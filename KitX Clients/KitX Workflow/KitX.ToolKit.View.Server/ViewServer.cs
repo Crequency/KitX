@@ -132,6 +132,18 @@ public sealed class ViewServer : IDisposable
     }
 
     /// <summary>Stops listening and closes every open connection.</summary>
+    /// <remarks>
+    /// <para><b>It says so when it finishes.</b> Until this line existed, a stopped server and a
+    /// server nobody ever stopped left the same log: the start line, then nothing. That is
+    /// undecidable from a log file, and the two cases are exactly the ones a shutdown bug looks like
+    /// — <c>ViewServerHost.Dispose</c> has its own line for the timeout case, so silence had come to
+    /// mean "fine" without anything having said that.</para>
+    ///
+    /// <para><b>The facts, not the reassurance.</b> The port and the number of sockets closed are
+    /// both observable from outside; "stopped cleanly" is not. A reader checking whether the port is
+    /// free can compare this line's number against what they see, and a reader with a leaked
+    /// connection can compare the count.</para>
+    /// </remarks>
     public void Stop()
     {
         List<Connection> open;
@@ -141,6 +153,10 @@ public sealed class ViewServer : IDisposable
             open = [.. _connections];
             _connections.Clear();
         }
+
+        // Read before the listener goes away: `Port` is a property on the socket wrapper, and what it
+        // answers afterwards is not something this method should have to know.
+        var port = Port;
 
         foreach (var connection in open)
         {
@@ -153,6 +169,9 @@ public sealed class ViewServer : IDisposable
         }
 
         _server.Dispose();
+
+        Log.Information(
+            "[ViewServer] Stopped: port {Port} released, {Count} connection(s) closed", port, open.Count);
     }
 
     /// <inheritdoc/>
