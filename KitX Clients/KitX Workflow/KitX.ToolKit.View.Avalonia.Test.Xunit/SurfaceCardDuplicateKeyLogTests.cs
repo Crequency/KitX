@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
+using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using KitX.ToolKit.Contract.Surface;
 using KitX.ToolKit.Contract.View;
@@ -59,6 +61,76 @@ public class SurfaceCardDuplicateKeyLogTests
             // are what a reader would otherwise have to reconstruct from the dictionary's behaviour.
             Assert.Contains("row 2", line, StringComparison.Ordinal);
             Assert.Contains("2 element", line, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Log.Logger = previous;
+        }
+    }
+
+    /// <summary>
+    /// The row the line names is the row that actually receives the value, whatever order the file
+    /// lists its elements in.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>This is the test the first version was missing, and its absence was the defect.</b>
+    /// Cells are registered as the card walks its rows **ascending**, so the element that ends up in
+    /// <c>_cells</c> is the last one in <i>row</i> order. The first version of this file only ever fed
+    /// documents sorted by row, where file order and row order are the same sequence — so a line that
+    /// took the last element in <i>file</i> order agreed with reality on every input the test had, and
+    /// disagreed on inputs it did not have. A probe with <c>[Row=3, Row=1]</c> showed the line naming
+    /// row 1 while the value drew on row 3.</para>
+    ///
+    /// <para><b>Why both orders, and why the drawing.</b> One order cannot tell the two algorithms
+    /// apart — that is exactly how the defect survived. And the assertion is not "the line says row 3"
+    /// alone: the value is written and the cell that shows it is located, so the sentence is checked
+    /// against the card rather than against the other half of the sentence.</para>
+    /// </remarks>
+    [AvaloniaTheory]
+    [InlineData(3, 1)]
+    [InlineData(1, 3)]
+    public void The_named_row_is_where_the_value_lands_whatever_order_the_file_lists(int first, int second)
+    {
+        var sink = new Collector();
+        var previous = Log.Logger;
+        Log.Logger = new LoggerConfiguration().MinimumLevel.Information().WriteTo.Sink(sink).CreateLogger();
+
+        try
+        {
+            var card = new SurfaceCard();
+
+            card.SetDocument(Document(
+                new SurfaceTextElement { Key = Key, Row = first },
+                new SurfaceTextElement { Key = Key, Row = second }));
+
+            var line = Assert.Single(sink.Lines, text => text.Contains(Key, StringComparison.Ordinal));
+
+            card.SetValue(Key, Json("\"here\""));
+
+            // Where the value actually landed, found by shape rather than by arithmetic on the
+            // fixture: the single label that now reads "here", and the row grid that contains it.
+            var showing = CardProbe.Elements(card)
+                .OfType<TextBlock>()
+                .Single(label => label.Text == "here");
+
+            var rows = CardProbe.Rows(card);
+            var occupied = rows.Where(row => row.Children.Contains(showing)).ToList();
+
+            Assert.Single(occupied);
+
+            // The winner is the last occupied row, in row order -- not the last element the file
+            // lists. `CardProbe.Rows` answers row order rather than file order: it sorts by
+            // `Bounds.Top`, and before any layout those are all zero, so the sort is stable and
+            // returns the order the grids were added in, which is rows ascending. (An index into
+            // `Rows` is not a row number when the row numbers are sparse -- a document with rows 1
+            // and 3 gets three grids -- which is why this compares *which* grid rather than turning
+            // an index into a number it does not carry.)
+            Assert.Same(rows[^1], occupied[0]);
+
+            // And the sentence names that row. The ground truth above is the card; this is the claim
+            // about the line, and in a two-row document the last row is the higher number, so the
+            // two together say "the line names the row that received the value".
+            Assert.Contains($"row {Math.Max(first, second)}", line, StringComparison.Ordinal);
         }
         finally
         {
@@ -133,6 +205,8 @@ public class SurfaceCardDuplicateKeyLogTests
 
     private static SurfaceDocument Document(params SurfaceElement[] elements) =>
         new() { Elements = [.. elements] };
+
+    private static JsonElement Json(string json) => JsonDocument.Parse(json).RootElement.Clone();
 
     /// <summary>Collects rendered log lines so a test can read what was actually written.</summary>
     private sealed class Collector : ILogEventSink

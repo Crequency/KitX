@@ -552,8 +552,11 @@ public sealed class SurfaceCard : Grid
 
         foreach (var group in repeated)
         {
-            // The element registered last is the one `_cells` ended up with, and the list order is the
-            // order `BuildCell` runs in.
+            // The last element in cell-building order is the one `_cells` ended up with: the second
+            // write to a key replaces the first. That order is rows ascending, then the order the file
+            // lists a row's elements -- which is the order this method is now handed, so taking the
+            // last of a group and naming its row are the same sentence rather than two that happen to
+            // agree when a file was already sorted by row.
             var winner = group.Last();
 
             Log.Warning(
@@ -618,7 +621,7 @@ public sealed class SurfaceCard : Grid
         // draws both — this is a statement about where values land, not a reason to refuse a
         // document — but it is said out loud, once per document, because nothing else in this
         // process sees the document as it actually arrived (the server normalises before sending).
-        ReportRepeatedKeys(elements);
+        ReportRepeatedKeys([.. rows.SelectMany(row => row.Value)]);
 
         foreach (var (slot, row) in rows)
             Children.Add(BuildRow(row, slot - 1));
