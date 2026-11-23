@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.VisualTree;
 using KitX.ToolKit.Contract.Surface;
+using Serilog;
 using KitX.ToolKit.Contract.View;
 using System.Diagnostics;
 using System.Text.Json;
@@ -523,6 +524,45 @@ public sealed class SurfaceCard : Grid
     public string? ShownTextOf(string key) =>
         _cells.TryGetValue(key, out var cell) ? Shown(cell) : null;
 
+    /// <summary>
+    /// Writes one log line per key that more than one element claims, naming the row that wins.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Once per document, not per frame.</b> <see cref="SetCells"/> runs again every time a
+    /// surface arrives or the card is rebuilt; each of those is a separate statement that <em>this</em>
+    /// document has a repeated key, so repeating the line within one call would be the noise version
+    /// of the same fact.</para>
+    ///
+    /// <para><b>Why the renderer and not the validator.</b> They answer different questions about
+    /// different documents. <c>SurfaceValidator</c> sees the file and reports to the editor;
+    /// this sees what came over the wire, which is not the same thing — <c>ViewSession</c> normalises
+    /// before sending, dropping keys the validator rejected, so a repeated key that survives to here
+    /// is one the server let through. The two observations cannot be substituted for each other.</para>
+    ///
+    /// <para><b>Why the last row wins, said plainly.</b> It is not a rule anybody chose: `_cells` is a
+    /// dictionary, so the second write to a key replaces the first. Naming the winning row is what
+    /// makes that behaviour something a reader can check rather than something they have to know.</para>
+    /// </remarks>
+    private static void ReportRepeatedKeys(IReadOnlyList<KitX.ToolKit.Contract.Surface.SurfaceElement> elements)
+    {
+        var repeated = elements
+            .Where(element => !string.IsNullOrEmpty(element.Key))
+            .GroupBy(element => element.Key!, StringComparer.Ordinal)
+            .Where(group => group.Count() > 1);
+
+        foreach (var group in repeated)
+        {
+            // The element registered last is the one `_cells` ended up with, and the list order is the
+            // order `BuildCell` runs in.
+            var winner = group.Last();
+
+            Log.Warning(
+                "[SurfaceCard] key {Key} is claimed by {Count} elements; only the one on row {Row} "
+                + "receives its value, the rest stay on the card showing nothing",
+                group.Key, group.Count(), winner.Row);
+        }
+    }
+
     /// <summary>Builds the cells for a document, carrying the given local inputs forward.</summary>
     private void SetCells(
         IReadOnlyList<KitX.ToolKit.Contract.Surface.SurfaceElement> elements,
@@ -572,6 +612,13 @@ public sealed class SurfaceCard : Grid
                 Height = new GridLength(height * SurfaceMetrics.SlotHeight),
             });
         }
+
+        // Two elements claiming one key: only the last one registered reaches `_cells`, so a value
+        // under that key is shown on one cell and silently missing from the other. The card still
+        // draws both — this is a statement about where values land, not a reason to refuse a
+        // document — but it is said out loud, once per document, because nothing else in this
+        // process sees the document as it actually arrived (the server normalises before sending).
+        ReportRepeatedKeys(elements);
 
         foreach (var (slot, row) in rows)
             Children.Add(BuildRow(row, slot - 1));

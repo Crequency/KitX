@@ -149,6 +149,25 @@ internal static class SurfaceValidator
                 data: [("count", Invariant(primaries))]);
         }
 
+        // Two cells reading the same stored value: both draw, but only one of them can receive it,
+        // and which one is decided by the order they happen to sit in. Nothing else in this
+        // validator compares elements to each other, so this is the only place the shape is visible.
+        //
+        // Warned, never pruned. A repeated key is a card defect, not an unreadable one: the author
+        // may be mid-edit, splitting one value across two rows, and taking either cell away would
+        // delete work to make a point.
+        foreach (var repeated in RepeatedKeys(kept))
+        {
+            (warnings ??= []).Add(Diagnostic.Warning(
+                SurfaceDiagnosticCodes.DuplicateKey,
+                $"key '{repeated.Key}' is claimed by {repeated.Count()} elements (rows "
+                + $"{string.Join(", ", repeated.Select(element => Invariant(element.Row)))}); "
+                + "only the last one registered receives its value, the rest show nothing. "
+                + "Both stay on the card.",
+                new DiagnosticPath(ToolkitId: keys.ToolkitId, Key: repeated.Key),
+                Values(("key", repeated.Key), ("count", Invariant(repeated.Count())))));
+        }
+
         if (warnings is null)
             return new SurfaceValidationResult(document, []);
 
@@ -157,6 +176,19 @@ internal static class SurfaceValidator
 
     /// <summary>The three emphasis values this build understands, in increasing weight order.</summary>
     private static readonly string[] KnownEmphasis = ["primary", "normal", "danger"];
+
+    /// <summary>The kept elements grouped by the stored value they read, keeping the repeated ones.</summary>
+    /// <remarks>
+    /// Only elements that read a key can collide: a <c>Button</c> reads none and an editing element's
+    /// key has already been dropped by the time this runs, so a key that appears twice here is two
+    /// cells genuinely competing for one value. Ordering by first appearance keeps the report stable
+    /// for a given document, which is what makes it quotable.
+    /// </remarks>
+    private static IEnumerable<IGrouping<string, SurfaceElement>> RepeatedKeys(
+        IReadOnlyList<SurfaceElement> kept) =>
+        kept.Where(element => !string.IsNullOrWhiteSpace(element.Key))
+            .GroupBy(element => element.Key!, StringComparer.Ordinal)
+            .Where(group => group.Count() > 1);
 
     /// <summary>
     /// Checks a button's emphasis and, separately, whether the card ends up with more than one
@@ -679,4 +711,16 @@ internal static class SurfaceDiagnosticCodes
 
     /// <summary>A number's decimals count was negative; it was dropped.</summary>
     public const string NumberDecimalsNegative = "surface.element.number.decimals-negative";
+
+    /// <summary>
+    /// Two elements read the same stored value. Both are kept; only one of them can show it.
+    /// </summary>
+    /// <remarks>
+    /// A warning for the same reason as <see cref="ValuesHaveNoWayOut"/> and
+    /// <see cref="ButtonRepeatedPrimary"/>: the card is drawable, the fault is in what it means. The
+    /// element that loses is not named here because nothing in the validator knows the renderer's
+    /// registration order — the message says which rows are involved and which one wins, and the
+    /// ordering rule is the renderer's to state.
+    /// </remarks>
+    public const string DuplicateKey = "surface.element.duplicate-key";
 }

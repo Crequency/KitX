@@ -30,7 +30,24 @@
 
   <ItemGroup>
     <PackageReference Include="Avalonia" Version="11.3.13" />
+    <PackageReference Include="Serilog" Version="4.3.1" />
   </ItemGroup>
+
+  <!--
+    Serilog, and why it belongs on this side of the seam.
+
+    The renderer observes something the server cannot: the document as it actually
+    arrived. ViewSession normalises before sending (a key the kind cannot read is
+    dropped, so a card the file describes and a card a renderer can draw are not
+    always the same document), which means "the card has two elements claiming one
+    key" is a fact about what was SENT, and this assembly is the only place that
+    sees it.
+
+    Version pinned to the five other places in the repository that already use it
+    (KitX.ToolKit, KitX.ToolKit.View.Server, KitX.WorkflowV6, KitX.Core,
+    KitX.Dashboard). A different version here would be resolved at this project's
+    boundary and could put two Serilog assemblies in a host that loads both.
+  -->
 
   <!--
     The coverage test has to call SlotsFor and CreateView for every element kind the contract declares,
