@@ -22,18 +22,18 @@ namespace KitX.ToolKit.View.Avalonia.Test.Xunit;
 /// template, and a template can demand more room than the box has. Measured at weight 1 of 10, where the
 /// share is 38.2 pixels.</para>
 ///
-/// <para><b>Two parts overflow and only one of them shows.</b> The <c>Select</c>'s Background border is
-/// arranged 52 wide inside a 38.2 box, but it is a filled rectangle and the control clips — clipping a
-/// fill to the box is what a box <em>does</em>, so nothing about it is visible or wrong. The drop-down
-/// glyph is a different case: it is <em>shape</em>, so clipping it removes the right edge of the arrow,
-/// and it sits at x=30..42 over a text area that runs to 38.2, so it also covers the end of a long
-/// option. Both are recorded below; only the second is asserted as a defect.</para>
+/// <para><b>Both overflows it recorded are now fixed, and the table below is empty for every kind.</b>
+/// The spinner buttons of a <c>NumericUpDown</c> were 34 wide each — 68 inside a 38.2 box — and the
+/// <c>Select</c>'s drop-down glyph sat at x=30..42 over a text area that runs to 38.2, so it both
+/// covered the end of a long option and had its own right edge cut off. The <c>/template/</c> setters
+/// fixed the spinner; the theme's own <c>ComboBox</c> template fixed the glyph, by stating the two
+/// columns instead of letting Fluent's Grid size itself to its widest child.</para>
 ///
-/// <para><b>Where the numbers came from.</b> The two spinner buttons of a <c>NumericUpDown</c> were 34
-/// wide each — 68 inside a 38.2 box — and the <c>Select</c>'s Background was 64. A setter on the control
-/// cannot reach either, because <c>MinWidth</c> on a <c>ComboBox</c> governs the <c>ComboBox</c>. The
-/// <c>/template/</c> setters in <c>KitX.axaml</c> fixed both; what is left is the glyph's offset, which
-/// is a position rather than a minimum and moving it is a separate decision.</para>
+/// <para><b>An empty table is not the same as a deleted test.</b> <see cref="Measured"/> is compared
+/// against what the templates do today, so a Fluent upgrade that reintroduces either overflow goes red
+/// here rather than passing because nobody remembered the number. The two assertions pull in opposite
+/// directions on purpose: one fails if a visible part escapes its box, the other fails if the
+/// recording stops describing the templates.</para>
 /// </remarks>
 public sealed class FieldPartOverflowTests
 {
@@ -51,20 +51,17 @@ public sealed class FieldPartOverflowTests
     /// Every part that is laid out wider than its control, at weight 1 of 10.
     /// </summary>
     /// <remarks>
-    /// <b>These are measurements, not tolerances.</b> <c>Input</c> and <c>Switch</c> are absent because
-    /// both are clean: their templates are a single TextBox and a CheckBox, and both accept the width
-    /// they are given. A kind that is fixed later drops out of this table and the change-detector below
-    /// says so.
+    /// <b>These are measurements, not tolerances.</b> All four kinds are absent because all four are
+    /// clean: an <c>Input</c> and a <c>Switch</c> are a single TextBox and CheckBox, a <c>Number</c>'s
+    /// spinner has had its 34-pixel minimums removed, and the <c>Select</c> now owns a template whose
+    /// columns are the control's width. A kind that grows an overflow is added here — and the
+    /// change-detector below says so when the measured list stops matching.
     /// </remarks>
     private static readonly Dictionary<string, Escapee[]> Measured = new(StringComparer.Ordinal)
     {
         ["Input"] = [],
         ["Switch"] = [],
-        ["Select"] =
-        [
-            new("Background", 13.8, false, "a fill: the control's clip trims it to the box, which is correct"),
-            new("DropDownGlyph", 3.8, true, "the arrow's right edge is cut off, and it covers the text"),
-        ],
+        ["Select"] = [],
         ["Number"] = [],
     };
 
@@ -121,9 +118,12 @@ public sealed class FieldPartOverflowTests
     /// drop-down arrow on top of a long option?" It does not need pixels. Both are laid-out controls
     /// with rectangles, and the answer at a narrow width is in those rectangles.</para>
     ///
-    /// <para>At 38.2 the content area runs 0..38.2 and the glyph 30..42, so they overlap by 8.2 — which
-    /// is why this fails today. It is kept as its own assertion because a fix that moved the glyph left
-    /// would satisfy the "nothing visible overflows" test while making this overlap worse.</para>
+    /// <para><b>What it read before the template was replaced.</b> At 38.2 the content area ran
+    /// 0..38.2 and the glyph 30..42, so they overlapped by 8.2 — and the arrow's right edge was cut off
+    /// by the same box. With the theme's own template the content host stops at its column, 22.2, and
+    /// the glyph starts at 24.2: a gap of 2, not an overlap. The assertion is kept because a later
+    /// template that moved the glyph left would satisfy "nothing visible overflows" while making the
+    /// overlap worse, and this is the only test that would notice.</para>
     /// </remarks>
     [AvaloniaFact]
     public void A_selects_drop_down_glyph_does_not_sit_on_top_of_its_text()

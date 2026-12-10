@@ -22,7 +22,16 @@ namespace KitX.ToolKit.View.Server;
 /// <param name="Id">The correlation id, or <see langword="null"/> for a push.</param>
 /// <param name="Message">The message, in the shape the contract already defines.</param>
 public sealed record ViewFrame(
-    [property: System.Text.Json.Serialization.JsonPropertyName("id")] string? Id,
+    // The envelope's null rule, stated on the envelope. ViewWire.Options suppresses nulls globally,
+    // which is what makes a push omit "id" — but that setting is also what omits a surface element's
+    // nullable fields, and the two rules are not the same decision. Putting this one here is what lets
+    // the global setting be relaxed later (the day an element field's null and absence mean different
+    // things) without the envelope starting to write "id": null and inviting a client to match a push
+    // to a request it never made.
+    [property: System.Text.Json.Serialization.JsonPropertyName("id")]
+    [property: System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Id,
     [property: System.Text.Json.Serialization.JsonPropertyName("message")] Contract.View.ViewMessage Message)
 {
     // There was an `ExpectsAnswer => Id is not null` here until 2026-11-20. Nothing consumed it:

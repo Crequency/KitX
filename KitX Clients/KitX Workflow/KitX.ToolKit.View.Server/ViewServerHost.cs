@@ -1,6 +1,4 @@
-using System.Net.WebSockets;
 using KitX.ToolKit.Contract.View;
-using KitX.ToolKit.View.Server;
 
 namespace KitX.ToolKit.View.Server;
 
@@ -19,13 +17,21 @@ namespace KitX.ToolKit.View.Server;
 /// <c>port: 0</c>, and in Fleck that means *bind whatever is free* — correct for a test that will
 /// read <c>Port</c> back, and useless in a desktop application, where it would open a listener
 /// nobody can find. So the configuration is read here and translated: absent or zero starts nothing
-/// and says so.</para>
+/// and says so. Numbers outside <c>1..65535</c> are the same answer reached through a different
+/// input — they cannot be a port, and forwarding one would surface as an exception from the socket
+/// stack rather than as the configuration error it is.</para>
 ///
 /// <para><b>Stopping is bounded.</b> The desktop's shutdown path waits on a
 /// <see cref="ManualResetEventSlim"/> with no timeout before calling <c>Environment.Exit(0)</c>, so a
 /// stop that blocks forever means a process that never exits. <see cref="Dispose"/> therefore gives
 /// the server a deadline and reports when it had to walk away — a leaked port is bad, a hung exit is
 /// worse, and a log line is how the difference gets found later.</para>
+///
+/// <para><b>Start and stop are atomic against each other.</b> A desktop can reach both from different
+/// threads (a settings dialog starting it, the shutdown hook stopping it), and the field they share
+/// used to be read, written and nulled without any coordination: two starts could open two listeners
+/// on one port, and a stop racing a start could dispose a server it had just replaced. Both paths go
+/// through <see cref="Interlocked"/> now, so whichever runs second sees the first one's result.</para>
 /// </remarks>
 public sealed class ViewServerHost : IDisposable
 {
@@ -37,6 +43,10 @@ public sealed class ViewServerHost : IDisposable
     /// instead of merely slow.
     /// </remarks>
     public static readonly TimeSpan StopPatience = TimeSpan.FromSeconds(2);
+
+    /// <summary>The range a TCP port can actually be.</summary>
+    private const int LowestPort = 1;
+    private const int HighestPort = 65535;
 
     private readonly Func<IViewChannel> _newChannel;
     private readonly Action<string> _log;
@@ -59,28 +69,32 @@ public sealed class ViewServerHost : IDisposable
     }
 
     /// <summary>The port actually bound, or <see langword="null"/> when nothing is running.</summary>
-    public int? Port => _server?.Port;
+    public int? Port => Volatile.Read(ref _server)?.Port;
 
     /// <summary>Whether a listener is currently open.</summary>
-    public bool IsListening => _server is not null;
+    public bool IsListening => Volatile.Read(ref _server) is not null;
 
     /// <summary>Starts on <paramref name="configuredPort"/> if that is a usable number.</summary>
     /// <returns><see langword="true"/> when a listener is now open.</returns>
     public bool Start(int? configuredPort)
     {
-        if (_server is not null)
+        // Read once. A second Start is answered with the port the first one bound, which is the only
+        // answer that does not open a second listener on a port the first one already holds.
+        if (Volatile.Read(ref _server) is { } already)
         {
-            // Starting twice would open a second listener on a port the first one already holds.
-            _log($"[ViewServer] Already listening on port {_server.Port}; ignoring the second request.");
+            _log($"[ViewServer] Already listening on port {already.Port}; ignoring the second request.");
 
             return true;
         }
 
-        // `null` and `0` and negatives all mean the same thing here: nobody asked for a listener.
-        // The transport's 0-means-random behaviour is exactly what must not leak out to a desktop.
-        if (configuredPort is not { } port || port <= 0)
+        // `null`, `0`, negatives and anything above 65535 all mean the same thing here: nobody asked
+        // for a listener that could work. The transport's 0-means-random behaviour is exactly what
+        // must not leak out to a desktop.
+        if (configuredPort is not { } port || port is < LowestPort or > HighestPort)
         {
-            _log("[ViewServer] No port configured (Web.UserSpecifiedViewServerPort is null or 0); not starting.");
+            _log(
+                "[ViewServer] No port configured (Web.UserSpecifiedViewServerPort is null, 0, or "
+                + "outside 1-65535); not starting.");
 
             return false;
         }
@@ -91,10 +105,22 @@ public sealed class ViewServerHost : IDisposable
 
             server.Start();
 
-            _server = server;
+            // If a start raced this one and won, its listener stays and this one is closed. The
+            // CompareExchange is what makes "the server field is the one listener that is open" true
+            // even when two callers arrive at once.
+            if (Interlocked.CompareExchange(ref _server, server, null) is not null)
+            {
+                server.Dispose();
 
-            _log($"[ViewServer] Listening on ws://127.0.0.1:{server.Port}/");
+                _log(
+                    $"[ViewServer] Already listening on port {Volatile.Read(ref _server)!.Port}; "
+                    + "ignoring the second request.");
 
+                return true;
+            }
+
+            // No line here: ViewServer.Start already logs the address it bound, and a second sentence
+            // saying the same thing is what made two log lines look like two listeners.
             return true;
         }
         catch (Exception ex)
@@ -129,9 +155,7 @@ public sealed class ViewServerHost : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
-        var server = _server;
-
-        _server = null;
+        var server = Interlocked.Exchange(ref _server, null);
 
         if (server is null)
             return;

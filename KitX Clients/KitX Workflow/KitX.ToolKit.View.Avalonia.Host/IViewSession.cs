@@ -47,8 +47,14 @@ internal interface IViewSession
     Task<(IReadOnlyList<ToolkitSummary> Rows, string? Error)> ListAsync();
 
     /// <summary>Attaches to one ToolKit and folds the handshake into the projection.</summary>
+    /// <param name="toolkitId">The ToolKit to attach to.</param>
+    /// <param name="cancellationToken">
+    /// Abandons the request. The window starts one handshake per row the person selects, so changing
+    /// their mind quickly leaves earlier ones in flight; a session that could not be told to abandon
+    /// them would let an older answer attach after a newer one.
+    /// </param>
     /// <returns><see langword="null"/> on success, otherwise the refusal's message.</returns>
-    Task<string?> ConnectAsync(string toolkitId);
+    Task<string?> ConnectAsync(string toolkitId, CancellationToken cancellationToken = default);
 
     /// <summary>Sends one command and reports a refusal.</summary>
     Task<string?> SendAsync(CommandMessage command);

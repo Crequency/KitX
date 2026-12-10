@@ -152,4 +152,22 @@ public static class SurfaceMetrics
     /// "a List grows with its data" from being expressible — see SurfaceLayout's SlotCountOf.
     /// </remarks>
     public const int ListSlotCount = 6;
+
+    /// <summary>
+    /// The most entries one <c>List</c> cell keeps, however many arrive.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>The same number as the server's ring, and it has to be.</b>
+    /// <c>ToolkitView.AppendLimit</c> and <c>DataStoreOptions.AppendLimit</c> both keep the newest
+    /// 1000 entries of a stream key; a renderer that kept every appended item would eventually draw
+    /// a list the server no longer has, and the divergence would only show up as a scrollbar with
+    /// more to scroll than the data plane acknowledges. <c>SurfaceCompletenessTests</c> asserts the
+    /// two constants are equal, so the copies cannot drift apart silently.</para>
+    ///
+    /// <para><b>Trimming drops the oldest entry, not the newest.</b> The ring overwrites its oldest
+    /// slot, so "the newest N" is the value; dropping the arriving item instead would freeze the
+    /// list at whatever it held when it filled up, which is the one behaviour a log must not
+    /// have.</para>
+    /// </remarks>
+    public const int ListEntryLimit = 1000;
 }

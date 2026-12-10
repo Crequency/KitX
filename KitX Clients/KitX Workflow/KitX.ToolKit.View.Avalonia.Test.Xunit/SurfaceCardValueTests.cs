@@ -178,7 +178,7 @@ public sealed class SurfaceCardValueTests
     /// <remarks>
     /// <para><b>This test does not reach <c>Show</c>'s default branch, and the distinction is the
     /// point.</b> <c>SetValue</c> looks the key up in <c>_cells</c> and returns when it is absent
-    /// (<c>SurfaceCard.cs:382-383</c>); a normalised element carries no key, so nothing is
+    /// (<see cref="SurfaceCard.SetValue"/>); a normalised element carries no key, so nothing is
     /// registered and <c>Show</c> is never called. <c>Show</c> has no arm for a <c>TextBox</c>, a
     /// <c>NumericUpDown</c> or a <c>ComboBox</c> (<c>:738-741</c>), and that throw is what the live
     /// remote window hit — but only because that file's element <em>did</em> carry a key.</para>
@@ -186,7 +186,7 @@ public sealed class SurfaceCardValueTests
     /// <para><b>Measured, not reasoned:</b> with <c>break;</c> inserted ahead of that throw, all
     /// eighteen cases here stay green. That is not a weak test, it is a path this test does not
     /// travel. Reaching the branch needs a document whose editing element declares a key — the shape
-    /// the renderer refuses to normalise (<c>SurfaceCard.cs:82-86</c>) and which the server now
+    /// the renderer refuses to normalise (<see cref="SurfaceCard"/>'s remarks on Q88) and which the server now
     /// strips before sending. Asserting against it here would pin the renderer's tolerance rather
     /// than the contract's output.</para>
     ///
@@ -679,30 +679,30 @@ public sealed class SurfaceCardValueTests
     /// </summary>
     /// <remarks>
     /// <para><b>This is the second instance of the same asymmetry, found by asking the same structural
-    /// question.</b> <see cref="SurfaceCard.SetDocument"/> clears <c>_cells</c>, <c>_names</c> and
-    /// <c>_selection</c> — every map keyed by an element of the document — and leaves
-    /// <c>_optionSources</c> alone. That map holds <c>ComboBox</c> instances, which the rebuild has
-    /// just removed from the tree.</para>
+    /// question.</b> <see cref="SurfaceCard.SetDocument"/> clears the maps keyed by an element of the
+    /// document, and it once left <c>_optionSources</c> alone — the map that says which key feeds
+    /// which picker. That map holds <c>ComboBox</c> instances the rebuild has just removed from the
+    /// tree.</para>
     ///
-    /// <para><b>The failure is silent and shaped like the append defect.</b>
-    /// <see cref="SurfaceCard.SetValue"/> asks <c>ReplaceCandidates</c> first and returns early when
-    /// that key feeds any Select. With a stale entry present, the key feeds only combos that are no
-    /// longer on the card: the early return fires, the new combo never receives candidates, and the
-    /// value never reaches the screen. No exception, no warning — the drop-down stays empty.</para>
+    /// <para><b>The failure was silent and shaped like the append defect.</b> A key still listed as
+    /// feeding a Select made <c>SetValue</c> treat the value as candidates, and the cells the rebuild
+    /// had just built never received it: the value reached a control nobody could see. No exception, no
+    /// warning — the drop-down stayed empty. The rebuild clearing the map is what fixes this half, and
+    /// <c>SurfaceCompletenessTests</c> pins the other one — a key that feeds a picker <em>and</em> a
+    /// text cell has to reach both, with no early return between them.</para>
     /// </remarks>
     /// <summary>
     /// After a document change, a key that stopped feeding a Select can still reach a Text cell.
     /// </summary>
     /// <remarks>
-    /// <para><b>This is where the stale <c>_optionSources</c> entry becomes visible.</b>
-    /// <see cref="SurfaceCard.SetValue"/> asks <c>ReplaceCandidates</c> first and returns early when
-    /// that key feeds <i>any</i> Select. The map is never cleared on a rebuild, so a key that fed a
-    /// Select in the previous document still "feeds" the combos that were removed from the tree —
-    /// and the early return fires, so the Text cell that now owns the key never shows anything.</para>
+    /// <para><b>This is where the stale <c>_optionSources</c> entry became visible.</b> The map was
+    /// never cleared on a rebuild, so a key that fed a Select in the previous document still "fed" the
+    /// combos that had been removed from the tree, and the Text cell that now owned the key never
+    /// showed anything.</para>
     ///
-    /// <para><b>What the reader sees is a blank cell, with no error anywhere.</b> The value is in the
-    /// projection, the document declares the cell, the cell is on screen, and it stays empty. That is
-    /// the same invisible shape as the append defect: a correct-looking early return that has gone
+    /// <para><b>What the reader saw was a blank cell, with no error anywhere.</b> The value was in the
+    /// projection, the document declared the cell, the cell was on screen, and it stayed empty — the
+    /// same invisible shape as the append defect: a correct-looking branch whose premise had gone
     /// stale.</para>
     /// </remarks>
     [AvaloniaFact]

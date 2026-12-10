@@ -104,6 +104,8 @@ internal static class Program
                 var suffix = variant == ThemeVariant.Light ? "light" : "dark";
                 var name = $"{scenario.Name}-{suffix}.png";
 
+                Window? window = null;
+
                 try
                 {
                     var card = Render(scenario);
@@ -112,7 +114,7 @@ internal static class Program
                     // window. Building a second, caption-less window for the checks and saving the
                     // other one produced images with no caption above the card — and the first run
                     // of this tool shipped exactly that, which is the failure this comment records.
-                    var window = CardWindow(card, variant, scenario.Caption);
+                    window = CardWindow(card, variant, scenario.Caption);
 
                     // The checks run against the laid-out card, not the pixels. A PNG cannot be
                     // asserted on without a baseline, and a baseline that silently drifts is the
@@ -125,6 +127,14 @@ internal static class Program
                 catch (Exception ex)
                 {
                     failures.Add($"{name}: {ex.GetType().Name}: {ex.Message}");
+                }
+                finally
+                {
+                    // A shown window holds a platform implementation and a render surface. This loop
+                    // makes ten of them; leaving them open is not a leak of bytes that a GC sees, it
+                    // is ten live windows stacking above each other, and past a few dozen the run
+                    // starts failing for reasons that have nothing to do with the image.
+                    window?.Close();
                 }
             }
         }
@@ -154,7 +164,14 @@ internal static class Program
             // Values are JSON text, not strings: a List holds an array and a Text holds a string, and
             // the renderer reads them differently. Serialising every entry as a string is what made
             // every List render empty the first time this was tried.
-            card.SetValue(key, JsonDocument.Parse(value).RootElement);
+            //
+            // The document is disposed and the element cloned, which is not noise: a JsonDocument
+            // holds pooled buffers, and `RootElement` is only valid while its document lives. Handing
+            // the card an element whose owner was disposed leaves it reading freed memory — the
+            // clone is what makes the value survive the using.
+            using var document = JsonDocument.Parse(value);
+
+            card.SetValue(key, document.RootElement.Clone());
         }
 
         return card;
@@ -184,11 +201,13 @@ internal static class Program
             // Rows rather than card.Children: since Q101 the card holds one child per row, so
             // counting children counts rows and calling them elements. This walks the same way a
             // reader would — row by row, then element by element inside it.
-            var shown = card.Children
-                .OfType<Grid>()
-                .SelectMany(row => row.Children.OfType<Control>())
-                .OfType<TextBlock>()
-                .Count(text => !string.IsNullOrEmpty(text.Text));
+            //
+            // A List's entries are not children of the row. They live inside a Border's ScrollViewer,
+            // so a check that only looked one level down would report "no text reached the card" for a
+            // scenario whose entire value is a list — and the first version of this check did exactly
+            // that. Every surface a value can reach is read here: a TextBlock in the row, a Button's
+            // content, and the lines inside a list's group.
+            var shown = ShownTexts(card).Count(text => !string.IsNullOrEmpty(text));
 
             if (shown == 0)
             {
@@ -233,6 +252,41 @@ internal static class Program
                 $"{name}: the scrim is {scrim.Bounds.Width}x{scrim.Bounds.Height} " +
                 $"over a {card.Bounds.Width}x{card.Bounds.Height} card — it does not cover it");
         }
+    }
+
+    /// <summary>Every line of text a person would read on the card, wherever the renderer put it.</summary>
+    /// <remarks>
+    /// <b>Three shapes, not one.</b> A <c>Text</c> is a <c>TextBlock</c> standing directly in its row; a
+    /// <c>Button</c> keeps its label in <c>Content</c> and Fluent's template draws it, so there is no
+    /// <c>TextBlock</c> to count; a <c>List</c>'s entries are inside the group's scroller. A check that
+    /// only counted the first shape reported a card full of values as empty.
+    /// </remarks>
+    private static List<string> ShownTexts(SurfaceCard card)
+    {
+        var texts = new List<string>();
+
+        foreach (var element in card.Children.OfType<Grid>().SelectMany(row => row.Children.OfType<Control>()))
+        {
+            switch (element)
+            {
+                case TextBlock block:
+                    texts.Add(block.Text ?? string.Empty);
+                    break;
+
+                case Button button:
+                    texts.Add(button.Content?.ToString() ?? string.Empty);
+                    break;
+
+                case Border group:
+                    // A list: the scroller's content is a StackPanel of one TextBlock per entry.
+                    foreach (var line in group.GetVisualDescendants().OfType<TextBlock>())
+                        texts.Add(line.Text ?? string.Empty);
+
+                    break;
+            }
+        }
+
+        return texts;
     }
 
     /// <summary>Frames the card the way a host would, then lays it out and returns the page.</summary>
@@ -294,11 +348,11 @@ internal static class Program
         // defect looked like the renderer's when it was this file's omission.
         //
         // The title is NOT overridden, and must not be: it is the label of the button that was
-        // clicked (SurfaceCard.cs), so it arrives translated already. These three stay
-        // action-neutral for the same reason -- this dialog is drawn for every dangerous button, and
-        // words naming one action would be the question asked about a different one. See
-        // HostWindow.cs:70-81, which had to learn this the hard way, and copy the fourth line at
-        // your peril.
+        // clicked (SurfaceCard's confirmation overlay), so it arrives translated already. These three
+        // stay action-neutral for the same reason -- this dialog is drawn for every dangerous button,
+        // and words naming one action would be the question asked about a different one. See the
+        // dialog-resource block in HostWindow's constructor, which had to learn this the hard way, and
+        // copy the fourth line at your peril.
         window.Resources["KitXDangerBody"] = "这一操作无法撤销。";
         window.Resources["KitXDangerConfirm"] = "确定";
         window.Resources["KitXDangerCancel"] = "取消";
@@ -322,8 +376,17 @@ internal static class Program
         AvaloniaHeadlessPlatform.ForceRenderTimerTick();
 
         using var frame = window.CaptureRenderedFrame();
+
+        // A null frame is a renderer that produced nothing, and the `frame?.Save(path)` this replaces
+        // then read `File.ReadAllBytes(path)` on a file that was never written — so the run died with a
+        // FileNotFoundException naming the PNG instead of saying the render failed. Failing here names
+        // the cause.
+        if (frame is null)
+            throw new InvalidOperationException("the headless renderer produced no frame for this window");
+
         var path = Path.Combine(outDir, name);
-        frame?.Save(path);
+
+        frame.Save(path);
 
         // Two numbers per image, on purpose. The byte count is what a human compares when looking
         // at two runs side by side; the hash is what tells you they are the same picture rather

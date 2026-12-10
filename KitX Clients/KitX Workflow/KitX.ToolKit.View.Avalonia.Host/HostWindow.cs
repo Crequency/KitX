@@ -52,13 +52,54 @@ internal sealed class HostWindow : Window
     private readonly SurfaceCard _card = new();
     private readonly TextBlock _status = new();
 
+    /// <summary>
+    /// Messages folded on another thread and waiting for the UI thread, with the version each was
+    /// folded at.
+    /// </summary>
+    /// <remarks>
+    /// <b>Bathed rather than posted one at a time.</b> A push arrives on the store's or the socket's
+    /// thread, and posting one UI callback per message makes a burst of deltas cost one layout pass
+    /// per delta. Collected here, the whole burst is one callback and one pass — the same pixels, a
+    /// fraction of the work, and the ordering is still the order they were folded in.
+    ///
+    /// <para>Each entry carries the version the projection was at <em>after</em> that message was
+    /// folded, which is what lets a delta that a later snapshot already contains be skipped instead of
+    /// applied twice.</para>
+    /// </remarks>
+    private readonly List<(ViewMessage Message, long Version)> _pending = [];
+
+    private readonly object _pendingGate = new();
+
+    /// <summary>The projection's version when the card was last brought up to date.</summary>
+    /// <remarks>
+    /// The duplicate-append defect lived here. A <c>surface</c> message rebuilds the card, and the
+    /// window then fills it from <see cref="IViewSession.View"/> — the projection as it is <em>now</em>,
+    /// which may already include an append that is still queued for the UI thread. Applying that delta
+    /// afterwards appended the same item a second time: the projection was right, the card showed the
+    /// line twice, and nothing anywhere failed. Recording the version the fill used is what makes the
+    /// queued delta recognisable as already reflected.
+    /// </remarks>
+    private long _renderedVersion;
+
+    private bool _flushQueued;
+
+    /// <summary>
+    /// The in-flight connect, so a person moving down the list quickly does not leave ten of them
+    /// racing.
+    /// </summary>
+    private CancellationTokenSource? _connecting;
+
+    /// <summary>Whether a command is on its way to the server.</summary>
+    private bool _sending;
+
+    private bool _detached;
+
     public HostWindow(IViewSession session, Func<Task<string?>>? prepare = null)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _prepare = prepare;
         Title = "KitX · Surface 客户端";
-        Width = 720;
-        Height = 940;
+
         // The reference window is the card plus the padding around it, on the theme's subtle
         // background (Shots/Program.cs:248-249, :283-286). That window has no sidebar, so its width is
         // 390 + 24 + 24 = 438; this one does, and copying 438 verbatim clipped the card instead of
@@ -98,14 +139,20 @@ internal sealed class HostWindow : Window
         Resources["KitXDangerConfirm"] = "确定";
         Resources["KitXDangerCancel"] = "取消";
 
-        _session.MessageApplied += (_, message) => OnMessage(message);
+        _session.MessageApplied += OnSessionMessage;
 
         // The card raises; this window is what carries it to the server. Without this line the
         // window is one-way — it could show every delta and still be unable to send one, and
         // `SomethingHappened` had no production subscriber at all until it was added here. The
         // gesture arrives on the UI thread, which is exactly where an `await` is safe: it returns
         // to the dispatcher rather than blocking it, so the click does not freeze the card.
-        _card.SomethingHappened += async (_, raised) => await RaiseAsync(raised);
+        _card.SomethingHappened += OnCardGesture;
+
+        // Both subscriptions above hold this window alive for as long as the session does, and the
+        // session outlives a closed window in the remote case (it owns a socket the caller handed
+        // over). Undoing them here is what makes closing the window stop the work rather than leaving
+        // a closed card being updated forever.
+        Closed += (_, _) => Detach();
 
         Opened += async (_, _) => await StartAsync();
     }
@@ -142,6 +189,18 @@ internal sealed class HostWindow : Window
             return;
         }
 
+        // A second click while the first command is still in flight is the same gesture twice, and
+        // sending it twice would run the workflow twice. The refusal is said out loud on the status
+        // line rather than enforced by disabling the control: a disabled button that silently does
+        // nothing is indistinguishable from a card that has stopped responding.
+        if (_sending)
+        {
+            _status.Text = $"「{command.EventName}」还在发送，这一次没有发出。";
+            return;
+        }
+
+        _sending = true;
+
         try
         {
             var error = await _session.SendAsync(command);
@@ -152,6 +211,32 @@ internal sealed class HostWindow : Window
         {
             _status.Text = $"{ex.GetType().Name}: {ex.Message}";
         }
+        finally
+        {
+            _sending = false;
+        }
+    }
+
+    /// <summary>Forwards a card gesture. A framework event, so nothing above can catch a throw.</summary>
+    private async void OnCardGesture(object? sender, SurfaceEvent raised) => await RaiseAsync(raised);
+
+    /// <summary>Forwards a session message from whatever thread the session raised it on.</summary>
+    private void OnSessionMessage(object? sender, ViewMessage message) => OnMessage(message);
+
+    /// <summary>Stops listening. Called once, when the window closes.</summary>
+    private void Detach()
+    {
+        if (_detached)
+            return;
+
+        _detached = true;
+
+        _session.MessageApplied -= OnSessionMessage;
+        _card.SomethingHappened -= OnCardGesture;
+
+        _connecting?.Cancel();
+        _connecting?.Dispose();
+        _connecting = null;
     }
 
     private Control Compose()
@@ -183,11 +268,7 @@ internal sealed class HostWindow : Window
             Children = { frame, _status },
         };
 
-        _list.SelectionChanged += async (_, _) =>
-        {
-            if (_list.SelectedItem is ToolkitSummary row)
-                await ConnectAsync(row.Id);
-        };
+        _list.SelectionChanged += OnListSelectionChanged;
 
         // Without a template the list renders `ToolkitSummary { Id = ..., ... }`: the record's
         // compiler-generated ToString. That is not "no styling" — it is the type's debug
@@ -294,6 +375,8 @@ internal sealed class HostWindow : Window
             return;
 
         // WorkingArea, not Bounds: the taskbar is part of the screen and not part of the workspace.
+        // ToRect(scaling) converts the physical rect into device-independent pixels, which is the
+        // space Width and Height are measured in.
         var area = screen.WorkingArea.ToRect(screen.Scaling);
 
         // The clamp has to be about the whole window, not about its client area. Width and Height are
@@ -307,11 +390,21 @@ internal sealed class HostWindow : Window
 
         // Size alone was not enough. Windows places a new window by cascading it from the last one, so
         // the window opened at y=256 DIP on a 1104-DIP workspace and its bottom 124 DIP -- the status
-        // line, which is where every failure is reported -- was below the screen edge. A window that
-        // fits but is positioned partly off-screen looks exactly like a window that does not fit.
-        var left = Math.Clamp(Position.X, area.X, Math.Max(area.X, area.Right - Bounds.Width));
-        var top = Math.Clamp(Position.Y, area.Y, Math.Max(area.Y, area.Bottom - Bounds.Height));
-        Position = new PixelPoint((int)left, (int)top);
+        // line, which is where every failure is reported -- was below the screen edge.
+        //
+        // Position is in physical pixels and `area` is in DIPs, and mixing the two is what put the
+        // window off-screen on any display whose scaling is not 1: on a 1.25x screen a position of
+        // 782 physical pixels was compared against a 1104-DIP workspace and clamped as if it were
+        // 782 DIP. Convert in, clamp in one space, convert back.
+        var scaling = screen.Scaling;
+
+        var left = Position.X / scaling;
+        var top = Position.Y / scaling;
+
+        left = Math.Clamp(left, area.X, Math.Max(area.X, area.Right - Bounds.Width));
+        top = Math.Clamp(top, area.Y, Math.Max(area.Y, area.Bottom - Bounds.Height));
+
+        Position = new PixelPoint((int)Math.Round(left * scaling), (int)Math.Round(top * scaling));
     }
 
     /// <summary>Seeds by proxy if this window owns the server, then lists. See the class remarks.</summary>
@@ -365,43 +458,143 @@ internal sealed class HostWindow : Window
         }
     }
 
-    private async Task ConnectAsync(string toolkitId)
+    /// <summary>
+    /// Attaches to the row the person picked, cancelling whatever connect was still in flight.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>An <c>async void</c> handler that throws takes the process down.</b> This is reached
+    /// from a framework event, so nothing above it can catch; the try/catch is the only backstop, and
+    /// the status line is where a failure has to become visible.</para>
+    ///
+    /// <para><b>Every selection supersedes the previous one.</b> A person holding the arrow key down
+    /// the list starts a handshake per row, and the answer to row 3 can arrive after the answer to row
+    /// 7 — the projection would then be attached to one ToolKit while the list says another. Cancelling
+    /// the earlier token makes the in-flight request abandonable, and a cancellation is not an error to
+    /// report: it is the person having moved on.</para>
+    /// </remarks>
+    private async void OnListSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        var error = await _session.ConnectAsync(toolkitId);
+        if (_list.SelectedItem is not ToolkitSummary row || _detached)
+            return;
 
-        if (error is not null)
-            _status.Text = error;
+        var connecting = new CancellationTokenSource();
+        var superseded = Interlocked.Exchange(ref _connecting, connecting);
+
+        if (superseded is not null)
+        {
+            superseded.Cancel();
+            superseded.Dispose();
+        }
+
+        try
+        {
+            var error = await _session.ConnectAsync(row.Id, connecting.Token);
+
+            if (error is not null)
+                _status.Text = error;
+        }
+        catch (OperationCanceledException)
+        {
+            // The person moved on before this handshake finished. Not a failure, and not something to
+            // report over the answer to the row they are actually looking at.
+        }
+        catch (Exception ex)
+        {
+            _status.Text = $"{ex.GetType().Name}: {ex.Message}";
+        }
     }
 
+    /// <summary>Queues a message for the UI thread, or applies it directly when already there.</summary>
+    /// <remarks>
+    /// <para><b>Everything to do with a control has to happen on the UI thread</b>, and that includes
+    /// the very first paint. The session folds the projection on whatever thread raised it; this is
+    /// where the fold stops and the controls begin.</para>
+    ///
+    /// <para><b>A burst is one callback, not one per message.</b> Messages are collected while a flush
+    /// is already queued, so a hundred deltas from a fast workflow cost one dispatcher turn and one
+    /// layout pass instead of a hundred. The order is preserved because the collection is a list.</para>
+    /// </remarks>
     private void OnMessage(ViewMessage message)
     {
-        // The session folds the projection on the server's thread; everything to do with a control
-        // has to happen here, on the UI thread, and that includes the very first paint.
-        //
-        // The `surface` case is the one that needs more than a forward: a surface message replaces
-        // the whole layout (Surface.md:818) and carries no values, so a card that just rebuilt its
-        // cells has nothing to show. The projection still holds the values from the earlier
-        // welcome, so they are re-sent after the rebuild.
+        // Read after the fold, so it names the version this message produced. That is what makes a
+        // delta an earlier snapshot already covered recognisable.
+        var version = _session.View.Version;
+
         if (Dispatcher.UIThread.CheckAccess())
         {
-            Forward(message);
+            Forward([(message, version)]);
             return;
         }
 
-        Dispatcher.UIThread.Post(() => Forward(message));
+        lock (_pendingGate)
+        {
+            _pending.Add((message, version));
+
+            if (_flushQueued)
+                return;
+
+            _flushQueued = true;
+        }
+
+        Dispatcher.UIThread.Post(FlushPending);
     }
 
-    /// <summary>Applies one message to the card. UI thread only.</summary>
-    private void Forward(ViewMessage message)
+    /// <summary>Takes everything queued and applies it in one UI-thread pass.</summary>
+    private void FlushPending()
+    {
+        (ViewMessage Message, long Version)[] batch;
+
+        lock (_pendingGate)
+        {
+            batch = [.. _pending];
+            _pending.Clear();
+            _flushQueued = false;
+        }
+
+        Forward(batch);
+    }
+
+    /// <summary>Applies messages to the card, in the order they were folded. UI thread only.</summary>
+    /// <remarks>
+    /// <para><b>The <c>surface</c> case needs more than a forward.</b> That message replaces the whole
+    /// layout (Surface.md:818) and carries no values, so a card that just rebuilt its cells has nothing
+    /// to show. The projection still holds the values, so they are re-sent after the rebuild —
+    /// <em>from one snapshot</em>, because reading the surface and the values separately is how a card
+    /// comes to show one document's layout over another document's values.</para>
+    ///
+    /// <para><b>And the snapshot's version is the answer to the duplicate-append bug.</b> The values it
+    /// returns may already include an append whose delta is still queued; recording the version means
+    /// that delta is skipped below instead of appending the same entry a second time. Without it the
+    /// card showed one line twice while the projection was exactly right — no exception, no log, just
+    /// a list that grew faster than the data plane.</para>
+    /// </remarks>
+    private void Forward(IReadOnlyList<(ViewMessage Message, long Version)> batch)
     {
         try
         {
-            _card.Apply(message);
-
-            if (message is SurfaceMessage)
+            foreach (var (message, version) in batch)
             {
-                foreach (var (key, value) in _session.View.Values)
-                    _card.SetValue(key, value);
+                if (message is SurfaceMessage)
+                {
+                    var snapshot = _session.View.Snapshot();
+
+                    _card.Apply(message);
+
+                    foreach (var (key, value) in snapshot.Values)
+                        _card.SetValue(key, value);
+
+                    _renderedVersion = snapshot.Version;
+
+                    continue;
+                }
+
+                // Already reflected in the card by a snapshot taken after this message was folded.
+                if (version <= _renderedVersion)
+                    continue;
+
+                _card.Apply(message);
+
+                _renderedVersion = version;
             }
         }
         catch (Exception ex)

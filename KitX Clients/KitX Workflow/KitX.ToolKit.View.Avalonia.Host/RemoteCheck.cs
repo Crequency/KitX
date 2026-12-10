@@ -138,12 +138,18 @@ internal static class RemoteCheck
                     Say($"  value {key,-10} {value.GetRawText()}");
             }
 
+            // The failure is decided before the success line is printed. It used to be the other way
+            // round — "ok" first, then the check — so a run that had failed still ended with an "ok"
+            // line in the middle of its output, and whoever read the tail believed it.
+            if (!wrote)
+                return Fail(
+                    $"the '{eventName}' flow never wrote a value — the event reached a trigger but its " +
+                    "compiled body did not run, or its delta was not folded into the projection");
+
             Say("");
             Say("ok — protocol, projection and mount order all agree");
 
-            return wrote ? 0 : Fail(
-                $"the '{eventName}' flow never wrote a value — the event reached a trigger but its " +
-                "compiled body did not run, or its delta was not folded into the projection");
+            return 0;
         }
         catch (Exception ex)
         {
@@ -166,16 +172,26 @@ internal static class RemoteCheck
 
     /// <summary>How many flows the last ack said it started, or null if the ack did not say.</summary>
     /// <remarks>
-    /// Null means "the ack did not answer that", which is a different thing from zero flows. Both are
-    /// reported, and the caller says which; collapsing them into one number is how "no trigger
-    /// matched" would come to read like "the chain is broken".
+    /// <para>Null means "the ack did not answer that", which is a different thing from zero flows. Both
+    /// are reported, and the caller says which; collapsing them into one number is how "no trigger
+    /// matched" would come to read like "the chain is broken".</para>
+    ///
+    /// <para><b>The shape is checked, not assumed.</b> <c>started</c> is documented as an array of
+    /// flow ids, and <c>GetArrayLength()</c> on anything else throws an <c>InvalidOperationException</c>
+    /// that the outer catch would report as a connection failure. A server that answered with a number
+    /// or a string said something this check cannot interpret, which is exactly what null means
+    /// here.</para>
     /// </remarks>
     private static int? StartedCount(RemoteSession session)
     {
         if (session.LastAck?.Values is not { } values)
             return null;
 
-        return values.TryGetValue("started", out var started) ? started.GetArrayLength() : null;
+        if (!values.TryGetValue("started", out var started)
+            || started.ValueKind != JsonValueKind.Array)
+            return null;
+
+        return started.GetArrayLength();
     }
 
     private static void Say(string message) => Console.WriteLine(message);

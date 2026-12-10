@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
+using KitX.ToolKit.Contract.Surface;
 using KitX.ToolKit.Contract.View;
 
 namespace KitX.ToolKit.View.Server;
@@ -29,6 +31,16 @@ namespace KitX.ToolKit.View.Server;
 /// <see cref="JsonStringEnumConverter"/>, so a client written against those files would see
 /// <c>"state": "Enabled"</c> there and <c>"state": 1</c> here. One of the two has to be wrong, and
 /// the one that is already written to disk in three formats is not going to change.</para>
+///
+/// <para><b>Source-generated metadata first, reflection behind it.</b> <see cref="ViewWireJsonContext"/>
+/// is a <c>[JsonSerializable]</c> context for every message, element and envelope type on this wire;
+/// it is what a Native AOT build would need, and it removes the reflective walk from the hot path.
+/// It is <em>combined</em> with <see cref="DefaultJsonTypeInfoResolver"/> rather than replacing it,
+/// and that is deliberate: this file's <see cref="Options"/> is also used by tests to serialise
+/// anonymous objects (a frame without an id, a toolkits payload written by hand), and a resolver that
+/// knew only the registered types would throw on them. The context answers first for the types the
+/// wire actually carries; everything else keeps working exactly as before, which is the property a
+/// wire format needs most — the bytes do not change.</para>
 /// </remarks>
 public static class ViewWire
 {
@@ -47,16 +59,64 @@ public static class ViewWire
     ///
     /// <para><b>That equivalence is the thing to re-check, not the setting.</b> The day an element
     /// field is added whose null and whose absence mean different things — "not specified, use the
-    /// default" versus "explicitly cleared" — this line starts lying, and the symptom will be a
+    /// default" versus "explicitly cleared" — this setting starts lying, and the symptom will be a
     /// renderer that shows a default where an author cleared it. If that day comes, the fix is to
-    /// move the condition onto the envelope (<c>JsonIgnore(Condition = ...)</c> on
-    /// <see cref="ViewFrame.Id"/>) rather than to drop null-suppression for the whole wire. This
-    /// paragraph is the only place that says so.</para>
+    /// move the condition onto the envelope:
+    /// <see cref="ViewFrame.Id"/> carries its own
+    /// <see cref="JsonIgnoreAttribute.Condition"/> so the envelope's rule is stated where the envelope
+    /// is, and dropping this setting would then leave the envelope unchanged while the payload starts
+    /// writing nulls. That paragraph is the only place that says so.</para>
     /// </remarks>
     public static readonly JsonSerializerOptions Options = new()
     {
         PropertyNameCaseInsensitive = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         Converters = { new JsonStringEnumConverter() },
+        TypeInfoResolver = JsonTypeInfoResolver.Combine(
+            ViewWireJsonContext.Default,
+            new DefaultJsonTypeInfoResolver()),
     };
+}
+
+/// <summary>
+/// The wire's types, as metadata generated at build time.
+/// </summary>
+/// <remarks>
+/// <para><b>Mirrors <see cref="ViewWire.Options"/>, and has to.</b> Source-generated metadata is built
+/// from these settings, not from whatever <c>JsonSerializerOptions</c> instance is passed at the call
+/// site: a context that omitted <c>DefaultIgnoreCondition</c> would write <c>"format": null</c> while
+/// the options asked it not to, and the difference would only appear in the bytes. <c>ViewWireOptionsTests</c>
+/// asserts the absence of those fields, which is what keeps the two in step.</para>
+///
+/// <para><b>Every message, envelope and element type is listed.</b> The polymorphic base is not enough
+/// on its own: the generator needs to see each concrete type to emit its metadata, and a type it has
+/// never seen would fall to the reflection resolver — correct, but no longer the generated path this
+/// context exists for.</para>
+/// </remarks>
+[JsonSourceGenerationOptions(
+    PropertyNameCaseInsensitive = true,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    UseStringEnumConverter = true)]
+[JsonSerializable(typeof(ViewFrame))]
+[JsonSerializable(typeof(ViewMessage))]
+[JsonSerializable(typeof(ConnectMessage))]
+[JsonSerializable(typeof(WelcomeMessage))]
+[JsonSerializable(typeof(DeltaMessage))]
+[JsonSerializable(typeof(SurfaceMessage))]
+[JsonSerializable(typeof(ClearedMessage))]
+[JsonSerializable(typeof(CommandMessage))]
+[JsonSerializable(typeof(AckedReply))]
+[JsonSerializable(typeof(RejectedReply))]
+[JsonSerializable(typeof(ListMessage))]
+[JsonSerializable(typeof(ToolkitsMessage))]
+[JsonSerializable(typeof(SurfaceDocument))]
+[JsonSerializable(typeof(SurfaceTextElement))]
+[JsonSerializable(typeof(SurfaceButtonElement))]
+[JsonSerializable(typeof(SurfaceInputElement))]
+[JsonSerializable(typeof(SurfaceNumberElement))]
+[JsonSerializable(typeof(SurfaceSelectElement))]
+[JsonSerializable(typeof(SurfaceSwitchElement))]
+[JsonSerializable(typeof(SurfaceListElement))]
+internal sealed partial class ViewWireJsonContext : JsonSerializerContext
+{
 }

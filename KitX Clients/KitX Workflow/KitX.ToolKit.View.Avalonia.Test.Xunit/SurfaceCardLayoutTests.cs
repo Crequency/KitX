@@ -381,8 +381,12 @@ public sealed class SurfaceCardLayoutTests
             buttonView.Bounds.Top - RowTopAt(card, 0),
             tolerance: 0.5);
 
-        // The list's control, on the other hand, is still one slot tall — §10.2.1.0's other half.
-        Assert.Equal(SurfaceMetrics.SlotHeight, listView.Bounds.Height, tolerance: 0.5);
+        // The list's control fills the same row. It used to be pinned to one slot here, which is the
+        // reading this assertion was written for; measured, it left the six-slot row reserving 384
+        // pixels while the scroller drew into the top 64. The other half of §10.2.1.0 — "the row's
+        // height does not depend on how many entries arrived" — is unchanged and is asserted in
+        // A_list_fills_the_six_slot_row_it_was_given_rather_than_stopping_at_one_slot.
+        Assert.Equal(ListSlots * SurfaceMetrics.SlotHeight, listView.Bounds.Height, tolerance: 0.5);
     }
 
     [AvaloniaFact]
@@ -415,32 +419,55 @@ public sealed class SurfaceCardLayoutTests
     }
 
     [AvaloniaFact]
-    public void A_list_control_is_one_slot_tall_even_though_its_row_is_six()
+    public void A_list_fills_the_six_slot_row_it_was_given_rather_than_stopping_at_one_slot()
     {
-        // §10.2.1.0: "how tall the element is painted" and "how tall the slot it stands in grows" are
-        // two quantities, and only the second is K.
+        // §10.2.1.0 separates the two heights: "how tall the element is painted" and "how tall the
+        // slot it stands in grows" are two quantities, and only the second is K.
         //
-        // This is the assertion that keeps the two apart, and it is the one that would look correct
-        // before this stage existed — with only Text on the card both heights are one slot, so a
-        // renderer that painted a list K tall passes everything else in this file. It stops looking
-        // correct the moment a scrollbar has to sit on the control's boundary rather than the cell's.
+        // <b>Which of the two the control is used to be the other way round, and it was wrong.</b>
+        // This test used to assert that the scroller stayed exactly one slot tall (64) inside a
+        // 384-pixel row, on the reading that the control does not grow with the row. Measured, that
+        // left a six-slot list drawing its entries into the top 64 pixels and a 320-pixel band of
+        // nothing below a scrollbar no entry could reach: the row reserved the height and the control
+        // refused to use it. The rule is now "the container fills the row, and the scroller fills the
+        // container" — the row's height still does not depend on how many entries arrived, which is
+        // the property that mattered, and the reserved height now means something.
         var listSlot = new SurfaceListElement { Row = 1, Key = "sessions" };
         var below = new SurfaceTextElement { Row = 2, Key = "footer" };
 
         var card = Card([listSlot, below]);
 
-        // The row grew by K slots — that half already holds, and it is read from the row structure
-        // rather than from the control's edge, so it is not an identity.
+        // The row that follows a list sits K slots down. That half already held, and it is read from
+        // the row structure rather than from the control's edge, so it is not an identity.
         Assert.Equal(
             ListSlots * SurfaceMetrics.SlotHeight,
             RowTopAt(card, 1),
             tolerance: 0.5);
 
-        // The control did not grow with it.
+        // The cell is the group container, and it takes the whole row.
+        var group = Assert.IsType<Border>(CellAt(card, 0));
+
         Assert.Equal(
-            SurfaceMetrics.SlotHeight,
+            ListSlots * SurfaceMetrics.SlotHeight,
+            group.Bounds.Height,
+            tolerance: 0.5);
+
+        // And the scroller fills the container's content area. The inset is read off the container
+        // rather than restated: the padding comes from the theme, and a host that replaces
+        // KitXListPadding must not have to edit this test to stay green.
+        var inset = group.Padding.Top + group.Padding.Bottom;
+
+        Assert.Equal(
+            group.Bounds.Height - inset,
             Scroller(card).Bounds.Height,
             tolerance: 0.5);
+
+        // The negative control: a scroller that was still pinned to one slot would pass the two
+        // assertions above only if the row were one slot tall, which the first assertion rules out.
+        Assert.True(
+            Scroller(card).Bounds.Height > SurfaceMetrics.SlotHeight,
+            $"the list's scroller is {Scroller(card).Bounds.Height}px tall inside a " +
+            $"{group.Bounds.Height}px box — it is drawing into one slot of a six-slot row");
     }
 
     [AvaloniaFact]
