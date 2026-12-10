@@ -196,7 +196,11 @@ internal sealed class ScriptCompiler : IDisposable
             name => BuiltinRuntimeTypes.Resolve(_baseType, name));
         var refinedLowering = effectiveLowering with { PubVarTypes = pubVarTypes };
 
-        var codegen = new DebugCodegen(_registry, _baseType);
+        // One generator, two modes: the debug facade is only meaningful when the run has
+        // a debugger, so the release path no longer constructs an (unused) debug wrapper.
+        CodegenBase codegen = isDebug
+            ? new DebugCodegen(_registry, _baseType)
+            : new StructuredCodegen(_registry, _baseType);
         return codegen.Generate(ir, refinedLowering, isDebug);
     }
 

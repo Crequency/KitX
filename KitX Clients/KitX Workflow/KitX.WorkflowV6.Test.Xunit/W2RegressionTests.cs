@@ -230,7 +230,8 @@ public class W2RegressionTests : IClassFixture<WorkflowTestFixture>
         var bp = _fixture.BpLens.Project(ir);
         var compare = bp.Nodes.OfType<BuiltinFunctionNode>().Single(n => n.FunctionName == "Compare");
         var aPin = compare.InputPins.Single(p => p.Name == "A");
-        var edge = Assert.Single(bp.Connections.Where(c => c.TargetNodeId == compare.Id && c.TargetPinId == aPin.Id));
+        var edge = Assert.Single(bp.Connections,
+            c => c.TargetNodeId == compare.Id && c.TargetPinId == aPin.Id);
         var source = bp.Nodes.Single(n => n.Id == edge.SourceNodeId);
         Assert.Equal("Add", Assert.IsType<BuiltinFunctionNode>(source).FunctionName);
         Assert.Null(StructuralReducer.Check(bp));
@@ -571,7 +572,7 @@ public class W2RegressionTests : IClassFixture<WorkflowTestFixture>
                     Print("c")
             """));
         var regions = _fixture.BpLens.AnalyzeScopes(bp);
-        var arm = Assert.Single(regions.Where(r => r.ScopeKind == "Arm:0"));
+        var arm = Assert.Single(regions, r => r.ScopeKind == "Arm:0");
         Assert.Equal(0, arm.Depth);   // "/top/arm/0" used to report depth 1
     }
 

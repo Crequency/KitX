@@ -111,12 +111,14 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         // a bare call statement, NOT `var __pipe_N = this.Print(5);` which fails to
         // compile with CS0815 (cannot assign void to an implicitly-typed variable).
         // The SEGMENT publishes no wire value (nothing to publish); the source node's
-        // own wire publication is unaffected.
+        // own wire publication is unaffected — and since W6 the source is evaluated once
+        // into __src_0, which the call reads instead of re-inlining `5`.
         var ir = Parse("5 > Print\n");
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
 
-        Assert.Contains("this.Print(5);", code);
+        Assert.Contains("var __src_0 = 5;", code);
+        Assert.Contains("this.Print(__src_0);", code);
         Assert.DoesNotContain("__pipe_0", code);
         Assert.DoesNotContain($"this.OnWireValue(\"w:{NodeId.Of("/top/stmt/0/seg/0")}\"", code);
     }
@@ -166,8 +168,11 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         var ir = Parse("forEach Range(0, 3, 1) as i:\n    i > Print\n");
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
+        // The loop item is a local, never a G field; the body reads it through the
+        // single-evaluation temporary rather than `this.i`.
         Assert.DoesNotContain("this.i)", code);
-        Assert.Contains("i)", code);
+        Assert.Contains("var __src_0 = i;", code);
+        Assert.Contains("this.Print(__src_0);", code);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -351,12 +356,15 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
     {
         // `5 > Print` — the source node must publish its value on w:{src/0} so the BP
         // source node's data port tooltip shows it (previously only segment outputs
-        // published, leaving source ports empty).
+        // published, leaving source ports empty). The published value is the
+        // single-evaluation temporary: the same `5` also feeds Print, and a source with a
+        // side effect must not run twice.
         var ir = Parse("5 > Print\n");
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
 
-        Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of("/top/stmt/0/src/0")}\", 5);", code);
+        Assert.Contains("var __src_0 = 5;", code);
+        Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of("/top/stmt/0/src/0")}\", __src_0);", code);
     }
 
     [Fact]
@@ -514,7 +522,10 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         Assert.Contains($"this.CheckpointAsync(\"{NodeId.Of($"{p}/src/0")}\"", code);
         Assert.Contains($"this.CheckpointAsync(\"{NodeId.Of($"{p}/src/1")}\"", code);
         Assert.Contains($"this.CheckpointAsync(\"{NodeId.Of($"{p}/seg/0")}\"", code);
-        Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of($"{p}/src/0")}\", this.i);", code);
+        // Sources are hoisted once and published from the temporary (a re-inlined
+        // `this.i` would evaluate the source expression a second time).
+        Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of($"{p}/src/0")}\", __src_0);", code);
+        Assert.Contains("var __src_0 = this.i;", code);
         Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of($"{p}/seg/0")}\", __cond_0);", code);
         // The While node's Condition input wire is preserved.
         Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of("/top/stmt/0")}:Condition\"", code);
