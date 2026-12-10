@@ -18,8 +18,15 @@ namespace KitX.ToolKit.Contract.View;
 /// returns a <see cref="ChannelReply"/> whose failure arm carries a stable code. Only
 /// <see cref="OperationCanceledException"/> escapes, because cancellation is not a refusal — it is
 /// the caller changing its mind.</para>
+///
+/// <para><b>Why this is <see cref="IDisposable"/>.</b> A channel owns a session, and a session is a
+/// set of subscriptions into the data store and the layout store. A transport that creates one per
+/// socket has to be able to say "this connection is gone", and without a disposal member on the
+/// contract the only way to say it was to downcast to the implementation — which the View is
+/// explicitly not allowed to see (ADR-0014 D5). Disposing releases the subscriptions; it is
+/// idempotent, and sending on a disposed channel answers <c>failed</c> rather than throwing.</para>
 /// </remarks>
-public interface IViewChannel
+public interface IViewChannel : IDisposable
 {
     /// <summary>
     /// Sends one message and, when it is the kind that has an answer, waits for it.
@@ -52,6 +59,23 @@ public interface IViewChannel
     /// nobody asked.
     /// </remarks>
     event EventHandler<ViewMessage>? Received;
+
+    /// <summary>
+    /// Releases whatever this channel subscribed to. The default does nothing.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Why the interface supplies a default.</b> A channel that owns no subscription — a
+    /// test double, a host's placeholder used before a connection exists — has nothing to release,
+    /// and forcing every implementor to write an empty <c>Dispose</c> makes the requirement look
+    /// like ceremony rather than a resource rule. A channel that does own subscriptions (the real
+    /// ones) implements this and the class's own method wins.</para>
+    /// <para>It is still on the contract rather than only on the implementations: without a member
+    /// here, a transport holding an <see cref="IViewChannel"/> could not release one at all without
+    /// downcasting to a type the View is not allowed to see (ADR-0014 D5).</para>
+    /// </remarks>
+    void IDisposable.Dispose()
+    {
+    }
 }
 
 /// <summary>What came back for one sent message.</summary>

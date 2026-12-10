@@ -151,41 +151,54 @@ public class ConfigTests
         Assert.False(new ConfigValidator().Validate(rooted).IsValid);
     }
 
+    /// <summary>
+    /// Timer triggers are retired, so <i>any</i> config that declares one is invalid — not just the
+    /// one whose interval was missing.
+    /// </summary>
+    /// <remarks>
+    /// The previous two tests here asserted the numeric rules (a periodic timer needs an interval, a
+    /// non-empty Cron is refused). Both described a feature that no longer exists: keeping them would
+    /// have said "a timer with a sane interval is fine", which is the one thing that is no longer
+    /// true. The replacement asserts the retirement itself, on the shape that used to pass.
+    /// </remarks>
     [Fact]
-    public void Validate_Rejects_PeriodicTimer_WithoutInterval()
+    public void Validate_Rejects_A_Well_Formed_Timer_As_Retired()
     {
         var tk = Sample();
+#pragma warning disable CS0618 // Declaring the retired trigger is exactly what this test is about.
         tk.Triggers.Add(new Trigger
         {
-            Id = "timer-bad",
+            Id = "timer-ok",
             Type = TriggerType.Timer,
-            Config = new TriggerConfig(),
+            Config = new TriggerConfig { IntervalMs = 1000, DueTimeMs = 0 },
         });
+#pragma warning restore CS0618
 
         var result = new ConfigValidator().Validate(tk);
 
         Assert.False(result.IsValid);
-        Assert.Contains(result.Errors, e => e.Contains("positive IntervalMs"));
+        Assert.Contains(result.Errors, e => e.Contains("retired", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]
     public void Validate_Rejects_Any_NonEmpty_Cron()
     {
-        // C7: Cron is not yet supported — a non-empty Cron (even a well-formed 5-field
-        // expression) is rejected at save/mount time, so a config that would otherwise
-        // validate and then spin uselessly at runtime is caught here.
+        // Cron never worked and now cannot: the trigger type it belongs to is retired. The message
+        // is the same single sentence the compiler emits, so the editor and the mount gate cannot
+        // drift apart in what they say.
         var tk = Sample();
+#pragma warning disable CS0618 // Declaring the retired trigger is exactly what this test is about.
         tk.Triggers.Add(new Trigger
         {
             Id = "timer-cron",
             Type = TriggerType.Timer,
             Config = new TriggerConfig { Cron = "0 9 * * 1" },
         });
+#pragma warning restore CS0618
 
         var result = new ConfigValidator().Validate(tk);
 
         Assert.False(result.IsValid);
-        Assert.Contains(result.Errors, e => e.Contains("Cron is not yet supported"));
+        Assert.Contains(result.Errors, e => e.Contains(ToolkitDiagnosticText.TimerRetired));
     }
-
 }

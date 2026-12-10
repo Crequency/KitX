@@ -23,7 +23,21 @@ public enum TriggerType
     /// the Bench scheduler, not by an external event pump.</summary>
     WorkflowCompletion,
 
-    /// <summary>A timer — one-shot or periodic (Cron). "Run at KitX launch" is a
-    /// one-shot special case of this type.</summary>
+    /// <summary>
+    /// <b>Retired.</b> Was a timer — one-shot or periodic (Cron).
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Retired by user ruling, not by deprecation drift.</b> Scheduling is a plugin's job:
+    /// a plugin fires <c>PluginEvent</c> on whatever cadence it likes, and the ToolKit side needs no
+    /// timer, no Cron parser and no second clock. Keeping a timer source here meant a second
+    /// scheduling authority beside that one.</para>
+    /// <para><b>Why the member and its three config fields are still here.</b> They are the
+    /// compatibility surface, not a feature: an external module (the Dashboard's canvas) still names
+    /// <c>TriggerType.Timer</c> and reads <c>TriggerConfig.Cron</c>/<c>DueTimeMs</c>/<c>IntervalMs</c>
+    /// to render an existing config. Removing them would break that module's build for a value it
+    /// only displays. A config that <i>uses</i> them no longer mounts: <c>ConfigValidator</c> and
+    /// <c>ToolkitCompiler</c> both refuse it with <c>trigger.timer.retired</c>.</para>
+    /// </remarks>
+    [Obsolete("Timer triggers are retired; use a timer plugin via PluginEvent.")]
     Timer,
 }

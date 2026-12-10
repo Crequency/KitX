@@ -78,7 +78,17 @@ internal sealed class PluginEventRouter : IPluginEventRouter
 
     private IPluginServer? _pluginServer;
     private long _nextId;
-    private bool _subscribed;
+
+    /// <summary>
+    /// Whether the single server subscription has been made.
+    /// </summary>
+    /// <remarks>
+    /// Written under <see cref="_subscribeGate"/> and read outside it as the fast path of
+    /// <see cref="EnsureSubscribed"/>, so it is <see langword="volatile"/>: without that, a thread
+    /// could keep reading a stale <c>false</c> and take the lock on every registration, or — worse
+    /// for the ordering guarantee — observe the subscription's side effects out of order.
+    /// </remarks>
+    private volatile bool _subscribed;
 
     /// <summary>Creates a router that lazily resolves <see cref="IPluginServer"/> on first use.</summary>
     public PluginEventRouter(IServiceProvider provider)
@@ -115,8 +125,13 @@ internal sealed class PluginEventRouter : IPluginEventRouter
             var server = _provider.GetService(typeof(IPluginServer)) as IPluginServer
                 ?? throw new InvalidOperationException(
                     "IPluginServer is not registered in the service provider; cannot subscribe to plugin messages.");
-            server.PluginMessageReceived += OnPluginMessageReceived;
+
+            // Assigned before the subscription, not after. The handler reads this field to resolve
+            // the sending plugin's connection, and a message delivered on the subscribing thread
+            // would otherwise run against a null server and route by the fallback name.
             _pluginServer = server;
+
+            server.PluginMessageReceived += OnPluginMessageReceived;
             _subscribed = true;
         }
     }
@@ -243,12 +258,17 @@ internal sealed class PluginEventRouter : IPluginEventRouter
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
 
-            if (_owner._registrations.TryGetValue(_key, out var bucket))
-            {
-                bucket.TryRemove(_id, out _);
-                if (bucket.IsEmpty)
-                    _owner._registrations.TryRemove(_key, out _);
-            }
+            if (!_owner._registrations.TryGetValue(_key, out var bucket))
+                return;
+
+            bucket.TryRemove(_id, out _);
+
+            // Removed as this exact instance, not by key. "Is it empty" then "remove the key" is a
+            // two-step that a concurrent registrar can invalidate: it adds to the same bucket between
+            // the two, and the removal takes the whole bucket away — the new registration then lives
+            // only in a dictionary nobody looks up.
+            if (bucket.IsEmpty)
+                _owner._registrations.TryRemove(new KeyValuePair<(string, string), ConcurrentDictionary<long, Action<JsonElement>>>(_key, bucket));
         }
     }
 }

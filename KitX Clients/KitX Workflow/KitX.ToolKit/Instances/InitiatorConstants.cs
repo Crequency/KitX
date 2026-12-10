@@ -18,11 +18,19 @@ internal static class InitiatorConstants
     /// Reserved constant carrying the id of the trigger that started this flow.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// A flow-level fact: it answers "what fired this", which no node in the flow could work out on
     /// its own, and it must NOT travel in the packet. A client-supplied property named <c>event</c>
     /// used to be able to collide with a workflow's own constant through the packet flattening
     /// (design Q89), which is why the trigger's identity is injected like the initiator's rather
     /// than carried as data.
+    /// </para>
+    /// <para>
+    /// <b>One constant, two names.</b> This literal used to be written out here and again in
+    /// <see cref="InstanceConstants"/>, which is the shape that drifts: change one and the run injects
+    /// a constant under a name the workflow no longer reads, with nothing failing. It is defined once
+    /// and aliased here for the call sites that group the initiator facts together.
+    /// </para>
     /// </remarks>
-    public const string TriggerId = "__KitXTriggerId__";
+    public const string TriggerId = InstanceConstants.TriggerId;
 }

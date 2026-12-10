@@ -18,6 +18,7 @@ public static class Program
         results.Add(Run("2 · 节点完成开销", SchedulerNodeOverheadBenchmark.Run));
         results.Add(Run("3 · DataStore Set/Append/Wait", DataStoreBenchmark.Run));
         results.Add(Run("4 · BindingResolver", BindingResolverBenchmark.Run));
+        results.Add(Run("5 · 真实链端到端", RealChainBenchmark.Run));
 
         var md = BuildMarkdown(results);
         Console.WriteLine();
@@ -44,15 +45,15 @@ public static class Program
         catch (Exception ex)
         {
             Console.WriteLine($"[{name}] BLOCKED: {ex.Message}");
-            return new Result(name, [$"| {name} | BLOCKED: {Flatten(ex.Message)} | — | — | — |"]);
+            return new Result(name, [$"| {name} | BLOCKED: {Flatten(ex.Message)} | — | — | — | — |"]);
         }
     }
 
     private static string BuildMarkdown(List<Result> results)
     {
         var sb = new StringBuilder();
-        sb.AppendLine("| 基准 | 场景 | mean | P50 | P99 |");
-        sb.AppendLine("|---|---|---|---|---|");
+        sb.AppendLine("| 基准 | 场景 | mean | P50 | P99 | 每单位分配 |");
+        sb.AppendLine("|---|---|---|---|---|---|");
         foreach (var r in results)
             foreach (var row in r.Rows)
                 sb.AppendLine(row);

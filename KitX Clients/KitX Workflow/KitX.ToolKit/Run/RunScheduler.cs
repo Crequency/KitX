@@ -65,6 +65,29 @@ internal sealed class RunScheduler : IDisposable
     /// <summary>Source of flow ids (ADR-0006 D1). Never <c>Guid.NewGuid</c> at the call site.</summary>
     private readonly IIdGenerator _ids;
 
+    /// <summary>
+    /// Node id → join arity (predecessor count), computed once for the life of the scheduler.
+    /// </summary>
+    /// <remarks>
+    /// <b>Immutable, so it belongs to the scheduler, not to the run.</b> It used to be rebuilt on
+    /// every <c>StartRun</c> by walking the graph twice — once for <c>Nodes</c> and once again per
+    /// node for <c>Successors</c>, each of those re-scanning the edge list to count predecessors.
+    /// That is O(nodes × edges) of pure recomputation for a graph that cannot change, paid on the
+    /// hot path of every trigger fire.
+    /// </remarks>
+    private readonly IReadOnlyDictionary<string, int> _initialJoinCounts;
+
+    /// <summary>
+    /// Node id → successor ids, precomputed. Same reasoning: the edge list is immutable.
+    /// </summary>
+    private readonly IReadOnlyDictionary<string, IReadOnlyList<string>> _successorsByNode;
+
+    /// <summary>
+    /// Trigger id → compiled trigger, so <see cref="StartRun"/> is a dictionary hit instead of a
+    /// linear scan of the trigger table on every fire.
+    /// </summary>
+    private readonly IReadOnlyDictionary<string, CompiledTrigger> _triggersById;
+
     private bool _disposed;
 
     /// <summary>
@@ -125,6 +148,33 @@ internal sealed class RunScheduler : IDisposable
                 g => (IReadOnlySet<string>)new HashSet<string>(
                     g.SelectMany(e => e.Consumes), StringComparer.Ordinal),
                 StringComparer.Ordinal);
+
+        // Everything below is derived from data that never changes for the lifetime of this
+        // scheduler, so it is computed once here rather than once per run.
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var node in _graph.Nodes)
+            counts[node] = _graph.PredecessorCount(node);
+
+        // A workflow the graph never mentions is still startable as a root; give it a counter.
+        // The graph now carries every declared workflow (the compiler passes them in), so this is
+        // a safety net for a compiled table built by something else.
+        foreach (var workflowId in _compiled.Workflows.Keys)
+            counts.TryAdd(workflowId, 0);
+
+        var successors = new Dictionary<string, IReadOnlyList<string>>(counts.Count, StringComparer.Ordinal);
+        foreach (var node in counts.Keys)
+        {
+            var edges = _graph.Successors(node);
+            successors[node] = edges.Count == 0 ? [] : edges.Select(e => e.To).ToArray();
+        }
+
+        _initialJoinCounts = counts;
+        _successorsByNode = successors;
+
+        var triggers = new Dictionary<string, CompiledTrigger>(_compiled.Triggers.Count, StringComparer.Ordinal);
+        foreach (var trigger in _compiled.Triggers)
+            triggers.TryAdd(trigger.Id, trigger);
+        _triggersById = triggers;
     }
 
     /// <summary>Raised when a triggered run settles.</summary>
@@ -195,34 +245,20 @@ internal sealed class RunScheduler : IDisposable
     }
 
     private CompiledTrigger? FindTrigger(string triggerId)
-    {
-        foreach (var ct in _compiled.Triggers)
-            if (string.Equals(ct.Id, triggerId, StringComparison.Ordinal))
-                return ct;
-        return null;
-    }
+        => !string.IsNullOrEmpty(triggerId) && _triggersById.TryGetValue(triggerId, out var trigger)
+            ? trigger
+            : null;
 
     private WorkflowRun CreateRun(string triggerId, Contract.Initiator initiator, string? namespaceId)
     {
         var runId = _ids.NewFlowId();
-        var joinCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var node in _graph.Nodes)
-            joinCounts[node] = _graph.PredecessorCount(node);
-        // A workflow the graph never mentions is still startable as a root; give it a counter.
-        foreach (var workflowId in _compiled.Workflows.Keys)
-            joinCounts.TryAdd(workflowId, 0);
 
-        var successors = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-        foreach (var node in joinCounts.Keys)
-        {
-            var edges = _graph.Successors(node);
-            successors[node] = edges.Count == 0
-                ? []
-                : edges.Select(e => e.To).ToArray();
-        }
-
+        // The join table and the successor table are shared, read-only copies: a run never mutates
+        // the graph-derived shape, only its own counters. Copying two dictionaries per run — one of
+        // them rebuilt from the edge list — was the single most expensive thing StartRun did.
         var run = new WorkflowRun(
-            _compiled.ToolkitId, runId, namespaceId ?? runId, triggerId, initiator, joinCounts, successors);
+            _compiled.ToolkitId, runId, namespaceId ?? runId, triggerId, initiator,
+            _initialJoinCounts, _successorsByNode);
 
         run.Completed += (sender, e) =>
         {
@@ -368,7 +404,11 @@ internal sealed class RunScheduler : IDisposable
 
             try
             {
-                run.BeginNode(workflowId);
+                // The claim can be gone by now (Cancel released it while this node queued for a
+                // slot). Running the body anyway did work whose result nobody would account for.
+                if (!run.BeginNode(workflowId))
+                    return;
+
                 Log.Verbose(
                     "[RunScheduler] Node started run={RunId} namespace={Namespace} workflow={Workflow}",
                     run.RunId, run.NamespaceId, workflowId);
@@ -515,15 +555,19 @@ internal sealed class RunScheduler : IDisposable
     /// </remarks>
     private static JsonElement BuildOutputPacket(JsonElement inputPacket, JsonElement? published)
     {
+        // Nothing published: the packet passes through as-is, by reference. That is the common case
+        // for a forwarding node, and rebuilding an identical object graph for it was pure copying.
+        if (published is not { ValueKind: JsonValueKind.Object } body || !body.EnumerateObject().Any())
+            return inputPacket;
+
         var obj = new JsonObject();
 
         if (inputPacket.ValueKind == JsonValueKind.Object)
             foreach (var prop in inputPacket.EnumerateObject())
                 obj[prop.Name] = WrapElement(prop.Value);
 
-        if (published is { ValueKind: JsonValueKind.Object } body)
-            foreach (var prop in body.EnumerateObject())
-                obj[prop.Name] = WrapElement(prop.Value);
+        foreach (var prop in body.EnumerateObject())
+            obj[prop.Name] = WrapElement(prop.Value);
 
         return JsonSerializer.SerializeToElement(obj);
     }

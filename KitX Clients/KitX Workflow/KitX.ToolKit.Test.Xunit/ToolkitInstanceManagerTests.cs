@@ -3,6 +3,7 @@ using KitX.ToolKit.Run;
 using KitX.ToolKit.Contract;
 using KitX.ToolKit.Contract.Events;
 using KitX.ToolKit.Data;
+using KitX.ToolKit.Hosting;
 using KitX.ToolKit.Instances;
 using KitX.ToolKit.Contract.Declaration;
 using KitX.ToolKit.Triggers;
@@ -109,7 +110,13 @@ public class ToolkitInstanceManagerTests : IDisposable
         var (manager, _) = Build(ToolkitWith());
         var bad = ToolkitWith(new Trigger { Id = "t", Type = TriggerType.Manual,
             Bindings = [new() { Workflow = "missing" }] });
-        Assert.Throws<InvalidOperationException>(() => manager.Mount(bad));
+
+        // The type and the code together: ADR-0007 D2 asks for a stable code, and a caller that
+        // branches on "was this a config problem or a compile problem" needs it to be there. A
+        // binding to a workflow that does not exist is caught by config validation, so the code is
+        // the config one — mount runs the validator first and stops there.
+        var refused = Assert.Throws<ToolkitServiceException>(() => manager.Mount(bad));
+        Assert.Equal(ToolkitServiceException.ConfigInvalidCode, refused.Code);
     }
 
     [Fact]
@@ -628,7 +635,12 @@ public class ToolkitInstanceManagerTests : IDisposable
             new Trigger { Id = "dup", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] });
 
         var (manager, _) = Build(tk);
-        Assert.Throws<InvalidOperationException>(() => manager.Mount(tk));
+
+        // A duplicate trigger id is caught by config validation, so the code says "invalid config"
+        // rather than "did not compile" — the two are different answers for a caller deciding what
+        // to tell the author.
+        var refused = Assert.Throws<ToolkitServiceException>(() => manager.Mount(tk));
+        Assert.Equal(ToolkitServiceException.ConfigInvalidCode, refused.Code);
     }
 
     // ── memory governance: ending a flow must not touch toolkit-level keys ──
@@ -917,11 +929,12 @@ public class ToolkitInstanceManagerTests : IDisposable
         // a binding that names it cannot be mounted at all.
         var (manager, executor) = BuildUiEventManager();
 
-        var refused = Assert.Throws<InvalidOperationException>(() =>
+        var refused = Assert.Throws<ToolkitServiceException>(() =>
             manager.Mount(ToolkitWithUiEventBinding(
                 new() { ["seen"] = "$payload.event", ["payload"] = "$payload.payload" },
                 fields: ["payload"])));
 
+        Assert.Equal(ToolkitServiceException.CompileFailedCode, refused.Code);
         Assert.Contains("trigger.ui-event.payload-field-undeclared", refused.Message, StringComparison.Ordinal);
         Assert.Empty(executor.Calls);
     }
@@ -937,11 +950,12 @@ public class ToolkitInstanceManagerTests : IDisposable
         // mention it at all.
         var (manager, executor) = BuildUiEventManager();
 
-        var refused = Assert.Throws<InvalidOperationException>(() =>
+        var refused = Assert.Throws<ToolkitServiceException>(() =>
             manager.Mount(ToolkitWithUiEventBinding(
                 new() { ["seen"] = "$payload.event", ["value"] = "$payload.value" },
                 fields: ["value"])));
 
+        Assert.Equal(ToolkitServiceException.CompileFailedCode, refused.Code);
         Assert.Contains("trigger.ui-event.payload-field-undeclared", refused.Message, StringComparison.Ordinal);
         Assert.Empty(executor.Calls);
     }

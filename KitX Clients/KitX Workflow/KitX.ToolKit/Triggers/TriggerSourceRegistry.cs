@@ -30,13 +30,19 @@ internal sealed class TriggerSourceRegistry
     public bool IsRegistered(TriggerType type) => _factories.ContainsKey(type);
 
     /// <summary>
-    /// Builds the registry with the default built-in source set: Manual / PluginEvent /
-    /// Timer. The UIEvent and WorkflowCompletion "shadow" sources were retired in the D4
-    /// cleanup — UIEvent is wired per-instance by the manager's RaiseControlEvent (which
-    /// reads the trigger config directly), and WorkflowCompletion is a scheduler edge, so
-    /// neither needs an ITriggerSource. The <see cref="TriggerType"/> enum keeps all five
-    /// types (the config model is unchanged).
+    /// Builds the registry with the default built-in source set: Manual / PluginEvent.
     /// </summary>
+    /// <remarks>
+    /// <para><b>No Timer.</b> Timer triggers are retired (user ruling): scheduling is a plugin's job,
+    /// and a plugin fires <c>PluginEvent</c> on whatever cadence it likes. The source type is gone,
+    /// not merely stopped, so a config that still declares one cannot be mounted — the compiler
+    /// refuses it with <c>trigger.timer.retired</c> before a source would ever be created.</para>
+    /// <para>The UIEvent and WorkflowCompletion "shadow" sources were retired earlier: UIEvent is
+    /// wired per-instance by the manager's RaiseEvent (which reads the compiled trigger table), and
+    /// WorkflowCompletion is a scheduler edge, so neither needs an ITriggerSource. The
+    /// <see cref="TriggerType"/> enum keeps all five members (the config model is unchanged, and the
+    /// retired one is a compatibility surface).</para>
+    /// </remarks>
     public static TriggerSourceRegistry BuildDefault()
     {
         var registry = new TriggerSourceRegistry();
@@ -48,9 +54,6 @@ internal sealed class TriggerSourceRegistry
             (t, sp) => new PluginEventTrigger(t.Id,
                 sp.GetRequiredService<KitX.Core.Contract.Plugin.IPluginServer>(),
                 t.Config));
-
-        registry.Register(TriggerType.Timer,
-            (t, _) => new TimerTrigger(t.Id, t.Config));
 
         return registry;
     }

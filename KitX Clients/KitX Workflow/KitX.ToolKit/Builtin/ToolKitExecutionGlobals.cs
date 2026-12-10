@@ -36,7 +36,7 @@ namespace KitX.ToolKit.Builtin;
 /// (DataStore, ToolkitInstanceManager). Generated workflow code derives its <c>G</c> from
 /// this type, so the methods are reachable without the reserved-name plugin bridge.
 /// </summary>
-public class ToolKitExecutionGlobals : ExecutionGlobals
+public class ToolKitExecutionGlobals : ExecutionGlobals, IDisposable
 {
     private DataStore _dataStore;
 
@@ -46,7 +46,19 @@ public class ToolKitExecutionGlobals : ExecutionGlobals
     /// store has no flows, and keeping the two apart is what let its surface shrink to the five
     /// members the contract allows.
     /// </summary>
+    /// <remarks>
+    /// <para><b>Shared, not per-run.</b> The registry subscribes to the store's change events, so one
+    /// per execution meant one permanent subscription per execution: the store's invocation list grew
+    /// without bound and pinned every run's globals (and its assembly load context) forever. Ten
+    /// thousand node executions left ten thousand live subscriptions on a singleton store. The
+    /// composition root registers one registry per store, which is the one-to-one relationship the
+    /// two types actually have.</para>
+    /// <para><b><see cref="_ownsWaits"/> covers the fallback.</b> A caller that constructs globals
+    /// without a container gets a registry of its own; that one is this instance's to dispose. The
+    /// shared one belongs to the container and disposing it here would break every other run.</para>
+    /// </remarks>
     private KeyWaitRegistry _waits;
+    private bool _ownsWaits;
     private ToolkitInstanceManager _manager;
     private DataStoreOptions _options;
 
@@ -57,10 +69,12 @@ public class ToolKitExecutionGlobals : ExecutionGlobals
     internal ToolKitExecutionGlobals(
         DataStore dataStore,
         ToolkitInstanceManager manager,
-        DataStoreOptions? options = null)
+        DataStoreOptions? options = null,
+        KeyWaitRegistry? waits = null)
     {
         _dataStore = dataStore ?? throw new ArgumentNullException(nameof(dataStore));
-        _waits = new KeyWaitRegistry(_dataStore);
+        _waits = waits ?? new KeyWaitRegistry(_dataStore);
+        _ownsWaits = waits is null;
         _manager = manager ?? throw new ArgumentNullException(nameof(manager));
         _options = options ?? new DataStoreOptions();
     }
@@ -94,12 +108,43 @@ public class ToolKitExecutionGlobals : ExecutionGlobals
     internal void Inject(
         DataStore dataStore,
         ToolkitInstanceManager manager,
-        DataStoreOptions? options = null)
+        DataStoreOptions? options = null,
+        KeyWaitRegistry? waits = null)
     {
         _dataStore = dataStore ?? throw new ArgumentNullException(nameof(dataStore));
-        _waits = new KeyWaitRegistry(_dataStore);
+        _waits = waits ?? new KeyWaitRegistry(_dataStore);
+        _ownsWaits = waits is null;
         _manager = manager ?? throw new ArgumentNullException(nameof(manager));
         _options = options ?? new DataStoreOptions();
+    }
+
+    /// <summary>
+    /// Releases this instance's own wait registry, when it has one.
+    /// </summary>
+    /// <remarks>
+    /// The per-run globals object is the only thing that knows whether the registry it holds is
+    /// shared (container-owned, must outlive the run) or private (created by the fallback path,
+    /// leaks a subscription per run if nobody disposes it). Nothing in the current pipeline disposes
+    /// globals — the backend drops them after each body — so the shared path is what keeps the
+    /// subscription count at one; this exists so the fallback path has a correct owner rather than a
+    /// silent leak.
+    /// </remarks>
+    public void Dispose()
+    {
+        Dispose(disposing: true);
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>Disposal hook, so a generated subclass can extend it without re-implementing it.</summary>
+    protected virtual void Dispose(bool disposing)
+    {
+        if (!disposing)
+            return;
+
+        if (_ownsWaits)
+            _waits?.Dispose();
+
+        _ownsWaits = false;
     }
 
     // ── ToolKit-scoped run context (from HostRunContext) ──
@@ -401,10 +446,16 @@ internal sealed class ToolKitExecutionGlobalsFactory : IExecutionGlobalsFactory
         // calls the parameterless base constructor, then we wire the ToolKit services so
         // the G's Toolkit*/Bench* builtins have their backing services at run time.
         var g = (ToolKitExecutionGlobals)Activator.CreateInstance(gType)!;
+
+        // The wait registry is a singleton, not a per-run object: it owns store subscriptions, and
+        // one per run leaked one per run. It is resolved through GetService rather than
+        // GetRequiredService so a host that composes only the implementation's services still gets a
+        // working (private) registry instead of a constructor failure.
         g.Inject(
             _services.GetRequiredService<DataStore>(),
             _services.GetRequiredService<ToolkitInstanceManager>(),
-            _services.GetRequiredService<DataStoreOptions>());
+            _services.GetRequiredService<DataStoreOptions>(),
+            _services.GetService(typeof(KeyWaitRegistry)) as KeyWaitRegistry);
         return g;
     }
 }

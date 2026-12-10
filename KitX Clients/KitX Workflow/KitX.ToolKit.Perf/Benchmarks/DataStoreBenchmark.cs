@@ -46,11 +46,14 @@ public static class DataStoreBenchmark
             .Select(i => waits.WaitAsync([$"never-{i}"], TimeSpan.FromSeconds(30), default))
             .ToArray();
 
-        var m = Benchmark.Measure(1, Rounds, () =>
+        var m = Benchmark.Measure(Benchmark.DefaultWarmup, Rounds, () =>
         {
-            for (var i = 0; i < AppendCount; i++)
+            // SetCount, not AppendCount. The two constants happen to be equal today, which is exactly
+            // why the mix-up survived: the row said "10,000 Set" and the loop did "10,000 appends'
+            // worth of iterations", so any future change to either number would silently mislabel it.
+            for (var i = 0; i < SetCount; i++)
                 store.Set("hot", HotValue);
-        }, perUnit: SetCount);
+        }, perUnit: SetCount, measureAllocations: true);
 
         for (var i = 0; i < w; i++)
             store.Set($"never-{i}", "x");
@@ -69,11 +72,11 @@ public static class DataStoreBenchmark
         for (var i = 0; i < 1000; i++)
             store.Append("log", AppendEntry);
 
-        var m = Benchmark.Measure(1, Rounds, () =>
+        var m = Benchmark.Measure(Benchmark.DefaultWarmup, Rounds, () =>
         {
             for (var i = 0; i < AppendCount; i++)
                 store.Append("log", AppendEntry);
-        }, perUnit: AppendCount);
+        }, perUnit: AppendCount, measureAllocations: true);
 
         return m.Row("DataStore Append", $"{scenario} · 上限 1000 · ~100B · 每 Append");
     }
@@ -88,7 +91,7 @@ public static class DataStoreBenchmark
         for (var i = 0; i < 3000; i++)
             fast.Set($"k{i}", "{\"v\":1}");
         fast.Set("present", "{\"v\":1}");
-        var fastM = Benchmark.Measure(1, Rounds, () =>
+        var fastM = Benchmark.Measure(Benchmark.DefaultWarmup, Rounds, () =>
         {
             for (var i = 0; i < 100; i++)
                 fastWaits.WaitAsync(["present"], TimeSpan.FromSeconds(30), default).GetAwaiter().GetResult();
@@ -102,20 +105,27 @@ public static class DataStoreBenchmark
             slow.Set($"k{i}", "{\"v\":1}");
 
         var round = 0;
-        var slowM = Benchmark.Measure(1, Rounds, () =>
+        var slowM = Benchmark.Measure(Benchmark.DefaultWarmup, Rounds, () =>
         {
+            // A fresh namespace per round *and* a cleanup afterwards. The keys used to be unique per
+            // round but were never removed, so the store grew by 100 keys every round and the last
+            // measured round ran against a store 1,000 keys larger than the first — a drift that
+            // silently turns "per wait" into "per wait, on a bigger table".
             var baseKey = $"r{round++}";
             var keys = Enumerable.Range(0, 100).Select(i => $"{baseKey}-later-{i}").ToArray();
             var setters = keys
                 .Select(key => Task.Run(async () => { await Task.Delay(10); slow.Set(key, "{\"v\":1}"); }))
                 .ToArray();
+
             // The measured loop is synchronous by construction (Benchmark.Measure takes an
             // Action), so the per-wait cost has to be read from here. The blocking GetResult is
             // the benchmark harness's shape, not the production call path — ToolkitWait itself
             // returns the Task and the generated workflow awaits it.
             foreach (var key in keys)
                 slowWaits.WaitAsync([key], TimeSpan.FromSeconds(30), default).GetAwaiter().GetResult();
+
             Task.WaitAll(setters);
+            slow.RemoveMany(keys);
         }, perUnit: 100);
         rows.Add(slowM.Row("DataStore Wait", "K=3k · 10ms 后 Set 唤醒 · 每 Wait"));
 

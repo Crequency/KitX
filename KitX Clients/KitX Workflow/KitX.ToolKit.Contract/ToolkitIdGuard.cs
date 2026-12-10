@@ -1,4 +1,4 @@
-namespace KitX.ToolKit.Compile;
+namespace KitX.ToolKit.Contract;
 
 /// <summary>
 /// The single path-safety rule for ToolKit and workflow ids (ADR-0002 D4).
@@ -14,8 +14,15 @@ namespace KitX.ToolKit.Compile;
 /// <para><b>The check is explicit</b>: separators, the two dot-segments, rooted paths, and a
 /// fixed set of characters that are reserved on at least one supported platform. Nothing here
 /// consults the current OS.</para>
+///
+/// <para><b>Why it lives in the contract.</b> The validator, the compiler, the store, the layout
+/// store and the workflow file store all ask the same question, and two of them cannot see the
+/// implementation assembly: <c>ConfigValidator</c> is contract-side by design, and the layout/file
+/// stores are reached through contract interfaces. Keeping the rule beside the declarations it
+/// protects is what makes "one rule" true rather than aspirational — a second copy in the
+/// implementation is exactly the drift this type was created to end.</para>
 /// </summary>
-internal static class ToolkitIdGuard
+public static class ToolkitIdGuard
 {
     /// <summary>
     /// Characters rejected on <b>every</b> platform, deliberately the union of the Windows and
@@ -125,5 +132,37 @@ internal static class ToolkitIdGuard
             rootFull += Path.DirectorySeparatorChar;
 
         return candidateFull.StartsWith(rootFull, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="relativeFile"/> under <c>{root}/{toolkitId}</c>, refusing both an
+    /// unusable segment and a resolved path that escapes that directory.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Every caller that turns an id plus a file name into a path goes through here.</b>
+    /// The layout store and the workflow file store used to do their own concatenation, and one of
+    /// them had no segment check at all — the check lived at "the compiler already rejected it",
+    /// which is a claim about a different code path. This overload makes the two questions
+    /// (is the segment usable, does the result stay inside) a single call so a caller cannot
+    /// answer only one of them.</para>
+    /// </remarks>
+    /// <exception cref="ArgumentException">The id is not a usable path segment.</exception>
+    /// <exception cref="InvalidOperationException">The resolved path escapes the toolkit directory.</exception>
+    public static string ResolveUnderToolkit(string root, string toolkitId, string relativeFile)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        ArgumentNullException.ThrowIfNull(relativeFile);
+
+        var directory = Combine(root, toolkitId);
+        var resolved = Path.GetFullPath(Path.Combine(directory, relativeFile));
+
+        var directoryFull = Path.GetFullPath(directory);
+        if (!directoryFull.EndsWith(Path.DirectorySeparatorChar))
+            directoryFull += Path.DirectorySeparatorChar;
+
+        if (!resolved.StartsWith(directoryFull, StringComparison.Ordinal))
+            throw new InvalidOperationException("Workflow path escapes the ToolKit root.");
+
+        return resolved;
     }
 }

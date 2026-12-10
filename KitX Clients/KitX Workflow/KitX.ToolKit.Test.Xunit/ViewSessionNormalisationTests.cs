@@ -122,7 +122,7 @@ public class ViewSessionNormalisationTests : IDisposable
 
         var store = Mount(out var manager);
         using var channel = new ViewChannel(
-            manager, new ToolkitStore(_root.Root), store, _surfaces, GuidIdGenerator.Instance);
+            manager, store, _surfaces, GuidIdGenerator.Instance);
 
         var reply = await channel.SendAsync(new ConnectMessage(Tk));
 
@@ -153,7 +153,7 @@ public class ViewSessionNormalisationTests : IDisposable
 
         var store = Mount(out var manager);
         using var channel = new ViewChannel(
-            manager, new ToolkitStore(_root.Root), store, _surfaces, GuidIdGenerator.Instance);
+            manager, store, _surfaces, GuidIdGenerator.Instance);
 
         Assert.True((await channel.SendAsync(new ConnectMessage(Tk))).Succeeded);
 

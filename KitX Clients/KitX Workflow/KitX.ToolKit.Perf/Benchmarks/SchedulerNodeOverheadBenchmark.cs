@@ -40,14 +40,23 @@ public static class SchedulerNodeOverheadBenchmark
             ?? throw new InvalidOperationException(
                 "benchmark toolkit did not compile: " + string.Join("; ", diagnostics.Select(d => d.Message)));
 
+        // Built once, outside the measured loop — this is the defect the row used to report.
+        //
+        // The round used to create a DataStore and preload 3,000 filler keys *inside* the timed body,
+        // then divide the elapsed time by 100 nodes. The number it printed as "per-node overhead"
+        // therefore contained one store construction and 3,000 writes per node — roughly 30 filler
+        // writes per node. The benchmark measured its own setup, and the row could not be compared
+        // with anything, least of all with a change to node overhead.
+        var store = new DataStore();
+        Preload(store, FillerKeyCount);
+        var executor = new InstantExecutor(store);
+
         var rows = new List<string>();
         var measurement = Benchmark.Measure(2, Rounds, () =>
         {
-            var store = new DataStore();
-            Preload(store, FillerKeyCount);
-            var executor = new InstantExecutor(store);
-            using var scheduler = new RunScheduler(compiled, executor,
-                StorageRoot);
+            // One scheduler per round, because the scheduler is per-mount in production and holds the
+            // run table the round needs to be empty again. Everything else is shared state.
+            using var scheduler = new RunScheduler(compiled, executor, StorageRoot);
 
             var tcs = new TaskCompletionSource();
             scheduler.RunCompleted += (_, _) => tcs.TrySetResult();
@@ -57,7 +66,7 @@ public static class SchedulerNodeOverheadBenchmark
                 throw new TimeoutException("调度器 100 节点链未在 30s 内完成");
         }, perUnit: NodeCount);
 
-        rows.Add(measurement.Row("节点完成开销", "100 节点链 A1→A100 · 3k 键 · 每节点 5×1KB 输出 · 每节点"));
+        rows.Add(measurement.Row("节点完成开销", "100 节点链 A1→A100 · 3k 键(循环外) · 每节点 5×1KB 输出 · 每节点"));
         return rows;
     }
 

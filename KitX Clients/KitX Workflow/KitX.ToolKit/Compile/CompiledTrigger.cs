@@ -9,8 +9,7 @@ namespace KitX.ToolKit.Compile;
 /// </summary>
 /// <remarks>
 /// <para><b>Why the original <see cref="Trigger"/> is carried here.</b> The built-in trigger
-/// sources are constructed from a <see cref="Trigger"/> — <c>TimerTrigger</c> reads
-/// <c>Config.DueTimeMs</c>/<c>IntervalMs</c>/<c>OneShot</c>, <c>PluginEventTrigger</c> reads
+/// sources are constructed from a <see cref="Trigger"/> — <c>PluginEventTrigger</c> reads
 /// <c>Config.PluginName</c>/<c>TriggerName</c>. Keeping the declaration on the compiled trigger
 /// is what lets the manager build sources without holding the whole config: it carries the one
 /// trigger it needs, not the document it came from.</para>
@@ -57,12 +56,18 @@ internal sealed record CompiledPluginEventTrigger(
     string PluginName,
     string? TriggerName) : CompiledTrigger(Id, TriggerType.PluginEvent);
 
-/// <summary>A timer trigger: starts an instance on a fixed period or one-off delay.</summary>
+/// <summary>
+/// A <b>retired</b> timer trigger. Kept so the projection over the enum stays total: a config that
+/// still declares one is compiled (and then refused with <c>trigger.timer.retired</c>) rather than
+/// falling into an arm that guesses a different type.
+/// </summary>
+#pragma warning disable CS0618 // TriggerType.Timer is retired; this record is its compiled shadow.
 internal sealed record CompiledTimerTrigger(
     string Id,
     double DueTimeMs,
     double? IntervalMs,
     bool OneShot) : CompiledTrigger(Id, TriggerType.Timer);
+#pragma warning restore CS0618
 
 /// <summary>
 /// A UI-event trigger: routes an external event into an existing instance. Named for the

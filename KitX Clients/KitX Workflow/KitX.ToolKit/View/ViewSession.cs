@@ -40,6 +40,22 @@ internal sealed class ViewSession : IDisposable
     private string? _toolkitId;
     private bool _disposed;
 
+    /// <summary>
+    /// Whether deltas may be pushed. False for the duration of an <see cref="Attach"/>.
+    /// </summary>
+    /// <remarks>
+    /// <b>Why this exists.</b> <see cref="Attach"/> reads the store and then builds a
+    /// <c>welcome</c>. A write landing between the subscription being live (it is live from the
+    /// constructor) and the caller sending the welcome raised a <c>delta</c> that overtook it on the
+    /// wire — a client applying "key = 5" and then the whole snapshot, ending up with the value the
+    /// snapshot happened to read. Deltas during that window are recorded instead, and folded into
+    /// the snapshot by <see cref="Attach"/> itself.
+    /// </remarks>
+    private bool _attached;
+
+    /// <summary>Local names that changed while an attach was taking its snapshot.</summary>
+    private readonly HashSet<string> _missedDuringAttach = new(StringComparer.Ordinal);
+
     public ViewSession(
         string sessionId,
         ToolkitInstanceManager manager,
@@ -115,11 +131,58 @@ internal sealed class ViewSession : IDisposable
                 $"ToolKit '{toolkitId}' is not mounted, so it has no live state to attach to.");
 
         lock (_gate)
+        {
             _toolkitId = toolkitId;
+            _attached = false;              // hold deltas until the snapshot is taken
+            _missedDuringAttach.Clear();
+        }
 
+        var values = new Dictionary<string, JsonElement>(
+            _manager.LocalValues(toolkitId), StringComparer.Ordinal);
         var loaded = LoadForView(toolkitId);
 
-        return new WelcomeMessage(toolkitId, _manager.LocalValues(toolkitId), loaded.Document);
+        lock (_gate)
+        {
+            // Anything that changed while the snapshot was being read is re-read here rather than
+            // sent as a delta: the welcome has not gone out yet, so a delta would arrive before the
+            // state it modifies. Reading the key again — rather than trusting the recorded event —
+            // also collapses several writes to one key into the value that is current now.
+            if (_missedDuringAttach.Count > 0 && _manager.GetKeyTableFor(toolkitId) is { } table)
+            {
+                var current = _manager.LocalValues(toolkitId);
+
+                foreach (var local in _missedDuringAttach)
+                {
+                    if (table.IsDeclared(local) && current.TryGetValue(local, out var value))
+                        values[local] = value;
+                    else
+                        values.Remove(local);
+                }
+            }
+
+            _missedDuringAttach.Clear();
+            _attached = true;
+        }
+
+        return new WelcomeMessage(toolkitId, values, loaded.Document);
+    }
+
+    /// <summary>
+    /// Stops forwarding pushes without disposing the session.
+    /// </summary>
+    /// <remarks>
+    /// Used when the ToolKit this session is attached to is unmounted: the session (and the
+    /// connection behind it) is still alive, but there is no live state left to project, and staying
+    /// attached would keep answering deltas for a toolkit that is no longer mounted.
+    /// </remarks>
+    public void Detach()
+    {
+        lock (_gate)
+        {
+            _toolkitId = null;
+            _attached = false;
+            _missedDuringAttach.Clear();
+        }
     }
 
     /// <summary>Forwarded to the wire when the client subscribes to a key's changes.</summary>
@@ -139,6 +202,20 @@ internal sealed class ViewSession : IDisposable
         var table = _manager.GetKeyTableFor(toolkitId);
         if (table is null || !table.IsDeclared(local))
             return;
+
+        lock (_gate)
+        {
+            if (_disposed || !string.Equals(_toolkitId, toolkitId, StringComparison.Ordinal))
+                return;
+
+            // Suppressed during an attach: record the name so the welcome can fold it in, and send
+            // nothing. See `_attached` for why the ordering matters.
+            if (!_attached)
+            {
+                _missedDuringAttach.Add(local);
+                return;
+            }
+        }
 
         var message = e.Removed
             ? new DeltaMessage(local, null)
@@ -165,20 +242,24 @@ internal sealed class ViewSession : IDisposable
     }
 
     /// <summary>
-    /// A batch deletion finished. Projects it as one <c>cleared</c>, but only when it touched this
-    /// session's ToolKit.
+    /// A batch deletion finished. Projects the keys that went away as individual <c>delta</c>s, or as
+    /// one <c>cleared</c> when the batch took this ToolKit's whole declared set.
     /// </summary>
     /// <remarks>
-    /// <para>The message carries no key names, and that is safe for a structural reason worth
-    /// writing down: everything in a client's projection arrived through a <c>welcome</c> or a
-    /// <c>delta</c>, and both were filtered to this ToolKit's declared keys on the way out. So
-    /// "clear everything I have" and "clear this ToolKit's keys" describe the same set — not because
-    /// they happen to coincide today, but because the projection can hold nothing else.</para>
+    /// <para><b>This used to send <c>cleared</c> for any batch that touched the toolkit</b>, which
+    /// meant "clear this region" emptied the client's entire projection: every other region — and
+    /// every key in them — vanished from the card until the next welcome. The message carried no key
+    /// names, so a client had no way to notice the mismatch.</para>
     ///
-    /// <para>This is separate from <see cref="OnStoreCleared"/> because the two events mean
-    /// different things. <c>Cleared</c> says the whole store is empty; this one says a subset went
-    /// away, and a subscriber that treated it as a wipe would clear a client that is attached to a
-    /// different ToolKit.</para>
+    /// <para><b>Why <c>cleared</c> is still right for a whole-toolkit clear.</b> The protocol has a
+    /// message for "everything you hold is gone", and a client that receives N deltas instead has to
+    /// reconstruct that conclusion itself. The test is the declared set: a batch that covered every
+    /// declared key <i>is</i> a wipe of what the client can hold, because the projection can contain
+    /// nothing else (every delta and welcome was filtered to declared keys).</para>
+    ///
+    /// <para><b>And why per-key deltas otherwise.</b> They name exactly what went away, so a client
+    /// that keeps other regions loses nothing. This is also the shape a client already handles: a
+    /// single <c>Remove</c> command produces the same message.</para>
     /// </remarks>
     private void OnStoreRemovedMany(object? sender, DataStoreRemovedManyEventArgs e)
     {
@@ -186,21 +267,46 @@ internal sealed class ViewSession : IDisposable
         if (toolkitId is null || _disposed)
             return;
 
-        var prefix = toolkitId + "/";
-        var touched = false;
+        var table = _manager.GetKeyTableFor(toolkitId);
+        if (table is null)
+            return;
+
+        var declared = table.Names;
+        var removed = new List<string>();
+        var removedAllDeclared = declared.Count > 0;
+
         foreach (var key in e.Keys)
         {
-            if (key.StartsWith(prefix, StringComparison.Ordinal))
+            if (!TrySplit(key, toolkitId, out var local))
+                continue;
+
+            if (!table.IsDeclared(local))
+                continue; // not this toolkit's key in the first place
+
+            if (!removed.Contains(local, StringComparer.Ordinal))
+                removed.Add(local);
+        }
+
+        if (removed.Count == 0)
+            return;
+
+        foreach (var name in declared)
+        {
+            if (!removed.Contains(name, StringComparer.Ordinal))
             {
-                touched = true;
+                removedAllDeclared = false;
                 break;
             }
         }
 
-        if (!touched)
+        if (removedAllDeclared)
+        {
+            Raise(new ClearedMessage(toolkitId));
             return;
+        }
 
-        Raise(new ClearedMessage(toolkitId));
+        foreach (var local in removed)
+            Raise(new DeltaMessage(local, null));
     }
 
     private void OnSurfaceChanged(object? sender, SurfaceChangedEventArgs e)
@@ -307,13 +413,20 @@ internal sealed class ViewSession : IDisposable
     /// Whether a fully-qualified store key belongs to <paramref name="toolkitId"/>, yielding its
     /// local name.
     /// </summary>
+    /// <remarks>
+    /// <b>A local name may contain '/'.</b> This used to reject one, which silently dropped the
+    /// deltas of any key whose declared name was a path (<c>book/current</c>). Nothing in the key
+    /// table forbids a slash — a local name is an opaque string that happens to be joined with the
+    /// toolkit id — so the filter was rejecting legal declarations rather than protecting anything.
+    /// The toolkit prefix is still matched exactly, which is what actually scopes the message.
+    /// </remarks>
     private static bool TrySplit(string key, string toolkitId, out string local)
     {
         var prefix = toolkitId + "/";
         if (key.StartsWith(prefix, StringComparison.Ordinal))
         {
             local = key[prefix.Length..];
-            return local.Length > 0 && !local.Contains('/');
+            return local.Length > 0;
         }
 
         local = string.Empty;
@@ -332,7 +445,11 @@ internal sealed class ViewSession : IDisposable
         _surfaces.Changed -= OnSurfaceChanged;
 
         lock (_gate)
+        {
             _toolkitId = null;
+            _attached = false;
+            _missedDuringAttach.Clear();
+        }
     }
 }
 

@@ -88,7 +88,9 @@ public class CompileDeterminismTests
             Triggers =
             [
                 new Trigger { Id = "", Type = TriggerType.Manual, Bindings = [] },
+#pragma warning disable CS0618 // The retired type is one of the diagnostics this test compares.
                 new Trigger { Id = "x", Type = TriggerType.Timer, Config = new() { DueTimeMs = -1 } },
+#pragma warning restore CS0618
             ],
         };
 

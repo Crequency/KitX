@@ -57,6 +57,14 @@ internal sealed class WorkflowRun : IDisposable
     private readonly IReadOnlyDictionary<string, IReadOnlyList<string>> _successors;
 
     private readonly CancellationTokenSource _cts = new();
+
+    /// <summary>
+    /// The run's token, captured once. <see cref="CancellationTokenSource.Token"/> throws after the
+    /// source is disposed, and this token is read by node bodies that may still be unwinding when
+    /// the run is torn down (scheduler shutdown).
+    /// </summary>
+    private readonly CancellationToken _token;
+
     private readonly object _gate = new();
     private int _activated;
     private int _running;
@@ -95,6 +103,8 @@ internal sealed class WorkflowRun : IDisposable
         _states = new Dictionary<string, RunNodeState>(joinCounts.Count, StringComparer.Ordinal);
         foreach (var node in joinCounts.Keys)
             _states[node] = RunNodeState.Pending;
+
+        _token = _cts.Token;
     }
 
     /// <summary>The ToolKit this run belongs to.</summary>
@@ -121,7 +131,7 @@ internal sealed class WorkflowRun : IDisposable
     public Initiator Initiator { get; }
 
     /// <summary>Cancels every node of this run.</summary>
-    public CancellationToken Token => _cts.Token;
+    public CancellationToken Token => _token;
 
     /// <summary>Raised when a node's body actually starts, i.e. after it obtained a slot.</summary>
     public event EventHandler<NodeStartedEventArgs>? NodeStarted;
@@ -226,11 +236,13 @@ internal sealed class WorkflowRun : IDisposable
         out string? conflict)
     {
         conflict = null;
+        activation = default;
+
+        IReadOnlyList<string>? skipped = null;
+        bool fire;
 
         lock (_gate)
         {
-            activation = default;
-
             if (!_states.TryGetValue(target, out var state) || state != RunNodeState.Pending)
                 return false; // Unknown node, or already claimed/settled: the delivery is dropped.
 
@@ -240,8 +252,8 @@ internal sealed class WorkflowRun : IDisposable
             var previous = _packets.TryGetValue(target, out var current) ? current : default;
 
             // Assembling a join means two parallel branches now contribute to one packet. A name
-            // both of them published is a modelling error (design Q69): picking a winner would make
-            // the node's inputs depend on which branch finished first.
+            // both of them published *with different values* is a modelling error (design Q69):
+            // picking a winner would make the node's inputs depend on which branch finished first.
             if (!TryMergeJoin(previous, packet, out var merged, out var collided))
             {
                 conflict = collided;
@@ -251,23 +263,42 @@ internal sealed class WorkflowRun : IDisposable
 
                 _firstFailure ??= Diagnostic.Error(
                     "flow.join.conflict",
-                    $"Workflow '{target}' would receive '{collided}' from two branches; " +
-                    "an AND-join cannot choose one without depending on arrival order",
+                    $"Workflow '{target}' would receive '{collided}' from two branches with different " +
+                    "values; an AND-join cannot choose one without depending on arrival order",
                     new DiagnosticPath(WorkflowId: target, Key: collided));
 
-                return false;
+                // The failed node can never deliver, so its downstream will never be satisfied.
+                // Marking them here — rather than only in SettleNode — is what keeps a conflict from
+                // leaving successors Pending forever: the node never ran, so nothing else will
+                // truncate the graph on its behalf.
+                skipped = MarkDownstreamSkipped(target);
+
+                // A conflict can leave the run with nothing in flight, and the caller has no other
+                // path to settling it: without this the run stays in the scheduler's table and
+                // holds a concurrency slot for the life of the process.
+                fire = TrySettle();
             }
+            else
+            {
+                _packets[target] = merged;
 
-            _packets[target] = merged;
+                if (remaining > 0)
+                    return false; // AND-join still waiting on other predecessors.
 
-            if (remaining > 0)
-                return false; // AND-join still waiting on other predecessors.
-
-            _states[target] = RunNodeState.Activated;
-            _activated++;
-            activation = merged;
-            return true;
+                _states[target] = RunNodeState.Activated;
+                _activated++;
+                activation = merged;
+                fire = false;
+            }
         }
+
+        if (skipped is { Count: > 0 })
+            NodesSkipped?.Invoke(this, new RunNodesSkippedEventArgs(RunId, skipped, target));
+
+        if (fire)
+            Completed?.Invoke(this, BuildCompletedArgs());
+
+        return activation.ValueKind != JsonValueKind.Undefined;
     }
 
     /// <summary>
@@ -275,12 +306,25 @@ internal sealed class WorkflowRun : IDisposable
     /// execution slot, so <see cref="ActiveRuns"/> counts bodies genuinely in flight rather
     /// than bodies queued behind the concurrency limit.
     /// </summary>
-    internal void BeginNode(string workflowId)
+    /// <summary>
+    /// Marks a claimed node as actually executing, and reports whether it may run.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Returns a bool because the claim can be gone.</b> The node is claimed by
+    /// <see cref="TryDeliver"/>, then waits for an execution slot. <see cref="Cancel"/> releases
+    /// claims in that window — so by the time a slot arrives the node may already be
+    /// <see cref="RunNodeState.Cancelled"/>. Executing it anyway ran a body for a run the user had
+    /// stopped, and its <see cref="SettleNode"/> then found a node that was not
+    /// <see cref="RunNodeState.Running"/> and did nothing, so the work was invisible *and* wasted.</para>
+    /// <para>The caller must not run the body when this returns <see langword="false"/>; the run has
+    /// already accounted for the node.</para>
+    /// </remarks>
+    internal bool BeginNode(string workflowId)
     {
         lock (_gate)
         {
             if (!_states.TryGetValue(workflowId, out var state) || state != RunNodeState.Activated)
-                return;
+                return false;
 
             _states[workflowId] = RunNodeState.Running;
             _activated--;
@@ -288,6 +332,7 @@ internal sealed class WorkflowRun : IDisposable
         }
 
         NodeStarted?.Invoke(this, new NodeStartedEventArgs(RunId, workflowId));
+        return true;
     }
 
     /// <summary>
@@ -296,7 +341,7 @@ internal sealed class WorkflowRun : IDisposable
     /// </summary>
     internal void AbandonNode(string workflowId)
     {
-        bool fire;
+        RunCompletedEventArgs? args = null;
         lock (_gate)
         {
             if (_states.TryGetValue(workflowId, out var state) && state == RunNodeState.Activated)
@@ -307,11 +352,12 @@ internal sealed class WorkflowRun : IDisposable
                 _completed++;
             }
 
-            fire = TrySettle();
+            if (TrySettle())
+                args = BuildCompletedArgs();
         }
 
-        if (fire)
-            Completed?.Invoke(this, BuildCompletedArgs());
+        if (args is not null)
+            Completed?.Invoke(this, args);
     }
 
     /// <summary>
@@ -321,15 +367,16 @@ internal sealed class WorkflowRun : IDisposable
     /// </summary>
     internal void MarkStartComplete()
     {
-        bool fire;
+        RunCompletedEventArgs? args = null;
         lock (_gate)
         {
             _started = true;
-            fire = TrySettle();
+            if (TrySettle())
+                args = BuildCompletedArgs();
         }
 
-        if (fire)
-            Completed?.Invoke(this, BuildCompletedArgs());
+        if (args is not null)
+            Completed?.Invoke(this, args);
     }
 
     /// <summary>
@@ -352,7 +399,7 @@ internal sealed class WorkflowRun : IDisposable
         string workflowId, bool succeeded, string? error, bool cancelled = false, string? failureCode = null)
     {
         IReadOnlyList<string>? skipped = null;
-        bool fire;
+        RunCompletedEventArgs? args = null;
 
         lock (_gate)
         {
@@ -388,7 +435,8 @@ internal sealed class WorkflowRun : IDisposable
                 skipped = MarkDownstreamSkipped(workflowId);
             }
 
-            fire = TrySettle();
+            if (TrySettle())
+                args = BuildCompletedArgs();
         }
 
         NodeCompleted?.Invoke(this, new NodeCompletedEventArgs(RunId, workflowId, succeeded, error));
@@ -396,8 +444,8 @@ internal sealed class WorkflowRun : IDisposable
         if (skipped is { Count: > 0 })
             NodesSkipped?.Invoke(this, new RunNodesSkippedEventArgs(RunId, skipped, workflowId));
 
-        if (fire)
-            Completed?.Invoke(this, BuildCompletedArgs());
+        if (args is not null)
+            Completed?.Invoke(this, args);
     }
 
     /// <summary>
@@ -419,7 +467,7 @@ internal sealed class WorkflowRun : IDisposable
             return;
         }
 
-        bool fire;
+        RunCompletedEventArgs? args = null;
         lock (_gate)
         {
             foreach (var node in _states.Keys.ToArray())
@@ -433,11 +481,12 @@ internal sealed class WorkflowRun : IDisposable
                 _completed++;
             }
 
-            fire = TrySettle();
+            if (TrySettle())
+                args = BuildCompletedArgs();
         }
 
-        if (fire)
-            Completed?.Invoke(this, BuildCompletedArgs());
+        if (args is not null)
+            Completed?.Invoke(this, args);
     }
 
     /// <summary>
@@ -559,19 +608,27 @@ internal sealed class WorkflowRun : IDisposable
     }
 
     /// <summary>
-    /// Merges two object packets, refusing to pick a winner when both carry the same name
-    /// (design Q69 §5.6.7).
+    /// Merges two object packets, refusing only when they carry the <i>same name with a different
+    /// value</i> (design Q69 §5.6.7, amended by user ruling).
     /// </summary>
     /// <remarks>
     /// <para><b>Why this exists next to <see cref="Merge"/>.</b> The two do different jobs. This
     /// one decides whether an AND-join can activate at all; <see cref="Merge"/> is still the right
     /// answer for a single-predecessor delivery, where there is nothing to collide with.</para>
     ///
-    /// <para><b>Why the collision is an error rather than "last one wins".</b> A join combines the
-    /// output of two branches that ran in parallel. When both name a property the same thing,
-    /// which value the node sees would be decided by <i>which branch happened to finish first</i>
-    /// — a race that changes results without changing any input. The design's ruling is that this
-    /// is a modelling error by the author, and the run reports it instead of hiding it.</para>
+    /// <para><b>Why a shared name is not automatically a collision.</b> The original rule refused
+    /// any repeated property name. That made the ordinary diamond — two branches fed by the same
+    /// upstream packet, each forwarding it unchanged — impossible to join, because both branches
+    /// legitimately carry every property they received with identical values. Nothing was ambiguous
+    /// there: the two branches agreed. The ambiguity the rule exists for is a name with two
+    /// <i>different</i> values, where picking one would make the node's inputs depend on which
+    /// branch finished first.</para>
+    ///
+    /// <para><b>Why <see cref="JsonElement.DeepEquals(JsonElement, JsonElement)"/> rather than a
+    /// string compare.</b> Two packets that serialize a number differently (<c>1</c> vs
+    /// <c>1.0</c>) or an object with different member order are the same value as far as a workflow
+    /// reading them is concerned; comparing text would report a conflict nobody could act on. Array
+    /// order still matters, which is right: <c>[1,2]</c> and <c>[2,1]</c> are different values.</para>
     /// </remarks>
     /// <param name="first">The packet delivered so far, or <see langword="default"/> if none.</param>
     /// <param name="second">The packet arriving now.</param>
@@ -600,13 +657,14 @@ internal sealed class WorkflowRun : IDisposable
             return true;
         }
 
-        var names = new HashSet<string>(StringComparer.Ordinal);
+        var byName = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (var prop in first.EnumerateObject())
-            names.Add(prop.Name);
+            byName[prop.Name] = prop.Value;
 
         foreach (var prop in second.EnumerateObject())
         {
-            if (names.Contains(prop.Name))
+            if (byName.TryGetValue(prop.Name, out var existing) &&
+                !JsonElement.DeepEquals(existing, prop.Value))
             {
                 conflict = prop.Name;
                 return false;
@@ -641,9 +699,12 @@ internal sealed class WorkflowRun : IDisposable
             return;
         _disposed = true;
 
-        bool fire;
+        RunCompletedEventArgs? args = null;
         lock (_gate)
-            fire = TrySettle();
+        {
+            if (TrySettle())
+                args = BuildCompletedArgs();
+        }
 
         // Settling here is not bookkeeping: whoever tracks this run (the scheduler's run table,
         // the instance manager's counters) learns it is over only through this event. Setting the
@@ -652,8 +713,8 @@ internal sealed class WorkflowRun : IDisposable
         //
         // Dispose after the run already settled raises nothing — TrySettle returns false once
         // _settled is set — so the "exactly once" contract still holds.
-        if (fire)
-            Completed?.Invoke(this, BuildCompletedArgs());
+        if (args is not null)
+            Completed?.Invoke(this, args);
 
         _cts.Dispose();
     }

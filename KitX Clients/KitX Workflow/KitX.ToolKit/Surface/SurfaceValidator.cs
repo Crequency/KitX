@@ -423,6 +423,31 @@ internal static class SurfaceValidator
             return null;
         }
 
+        // A keyed select has to name a key the ToolKit declares, and that key has to hold an array:
+        // the renderer enumerates the value and builds one row per element. An undeclared name
+        // renders an empty dropdown that nothing can ever fill, and a declared non-array one renders
+        // "3" as a list of one. Both are silent on the wire — the client just shows an empty card —
+        // so this is the only place they can be reported.
+        if (hasKey && !hasStatic)
+        {
+            if (!keys.TryResolve(select.OptionsKey!, out var declaration))
+            {
+                Drop(ref warnings, keys, select, SurfaceDiagnosticCodes.SelectOptionsKeyUnknown,
+                    $"key '{select.OptionsKey}' is not declared by this ToolKit, so the list has " +
+                    "nothing to enumerate",
+                    data: [("key", select.OptionsKey!)]);
+                return null;
+            }
+
+            if (!string.Equals(declaration.Type, ArrayTypeName, StringComparison.OrdinalIgnoreCase))
+            {
+                Drop(ref warnings, keys, select, SurfaceDiagnosticCodes.SelectOptionsKeyNotArray,
+                    $"key '{select.OptionsKey}' is declared as '{declaration.Type}', not '{ArrayTypeName}'",
+                    data: [("key", select.OptionsKey!), ("type", declaration.Type)]);
+                return null;
+            }
+        }
+
         return select;
     }
 
@@ -463,6 +488,23 @@ internal static class SurfaceValidator
         number = keptNumber;
 
         var result = number;
+
+        // NaN and infinities first: they are not numbers a range or a step can be compared against,
+        // and every comparison below would quietly answer "false" for NaN. A renderer handed one
+        // either draws nothing or throws while laying out — both far from the file that said it.
+        if (!IsFinite(result.Min) || !IsFinite(result.Max) || !IsFinite(result.Step))
+        {
+            Warn(ref warnings, keys, number, SurfaceDiagnosticCodes.NumberNotFinite,
+                "one of 'min', 'max' or 'step' is NaN or infinite; the range and step were dropped",
+                data:
+                [
+                    ("min", Invariant(result.Min)),
+                    ("max", Invariant(result.Max)),
+                    ("step", Invariant(result.Step)),
+                ]);
+
+            result = result with { Min = null, Max = null, Step = null };
+        }
 
         if (number.Min is { } min && number.Max is { } max && min > max)
         {
@@ -576,7 +618,20 @@ internal static class SurfaceValidator
         return values;
     }
 
-    private static string Invariant(int value) => value.ToString(CultureInfo.InvariantCulture);
+    private static string Invariant(double? value)
+        => value is { } number
+            ? number.ToString(CultureInfo.InvariantCulture)
+            : "null";
+
+    /// <summary>
+    /// True when every supplied double is a real number.
+    /// </summary>
+    /// <remarks>
+    /// A <see langword="null"/> bound is legal — it means "not declared" — so absence is not
+    /// questioned here; only the values that were actually written are.
+    /// </remarks>
+    private static bool IsFinite(double? value)
+        => value is not { } number || (!double.IsNaN(number) && !double.IsInfinity(number));
 
     private static string Invariant(double value) => value.ToString(CultureInfo.InvariantCulture);
 
@@ -688,6 +743,12 @@ internal static class SurfaceDiagnosticCodes
     /// <summary>A select had both option sources; the static one won.</summary>
     public const string SelectOptionsAmbiguous = "surface.element.select.ambiguous-options";
 
+    /// <summary>A select's <c>optionsKey</c> named a key the ToolKit does not declare; it was dropped.</summary>
+    public const string SelectOptionsKeyUnknown = "surface.element.select.options-key-unknown";
+
+    /// <summary>A select's <c>optionsKey</c> named a key that is not declared as an array; it was dropped.</summary>
+    public const string SelectOptionsKeyNotArray = "surface.element.select.options-key-not-array";
+
     /// <summary>A list's key was not declared as an array.</summary>
     public const string ListKeyNotArray = "surface.element.list.key-not-array";
 
@@ -705,6 +766,9 @@ internal static class SurfaceDiagnosticCodes
 
     /// <summary>A number's range was reversed; both bounds were dropped.</summary>
     public const string NumberRangeReversed = "surface.element.number.range-reversed";
+
+    /// <summary>A number declared NaN or an infinity; those fields were dropped.</summary>
+    public const string NumberNotFinite = "surface.element.number.not-finite";
 
     /// <summary>A number's step was not positive; it was dropped.</summary>
     public const string NumberStepNotPositive = "surface.element.number.step-not-positive";

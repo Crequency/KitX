@@ -25,6 +25,9 @@ internal sealed class ToolkitStore
     /// <summary>The per-ToolKit config file name, stored at <c>{root}/{id}/toolkit.json</c>.</summary>
     public const string ConfigFileName = "toolkit.json";
 
+    /// <summary>Where a ToolKit's bundled workflow files live, under its directory.</summary>
+    public const string WorkflowsDirectoryName = "workflows";
+
     /// <summary>
     /// Where deleted ToolKits are moved, under the storage root. A reserved name: see
     /// <see cref="ToolkitDir"/>, which refuses to resolve it as a ToolKit id.
@@ -86,15 +89,29 @@ internal sealed class ToolkitStore
             // Without this guard, one such directory makes `List` throw and the user loses sight
             // of every *other* ToolKit as well. Skipping still hides that one, which is why the
             // summary below says so.
-            if (!Compile.ToolkitIdGuard.IsValidSegment(Path.GetFileName(dir)))
+            if (!Contract.ToolkitIdGuard.IsValidSegment(Path.GetFileName(dir)))
             {
                 Log.Warning(
                     "Skipped '{Directory}': its name is not a usable path segment ({Reason}).",
-                    dir, Compile.ToolkitIdGuard.Explain(Path.GetFileName(dir)));
+                    dir, Contract.ToolkitIdGuard.Explain(Path.GetFileName(dir)));
                 continue;
             }
 
-            var toolkit = Load(Path.GetFileName(dir));
+            // One unreadable directory must not hide the rest. `Load` can throw on a locked file, a
+            // permission problem or a path that a concurrent delete removed between enumeration and
+            // the read — none of which say anything about the other ToolKits, and all of which used
+            // to abort the whole listing so the product showed an empty catalogue.
+            Toolkit? toolkit;
+            try
+            {
+                toolkit = Load(Path.GetFileName(dir));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                Log.Warning(ex, "Skipped '{Directory}': it could not be read.", dir);
+                continue;
+            }
+
             if (toolkit is not null)
                 result.Add(toolkit);
         }
@@ -105,13 +122,22 @@ internal sealed class ToolkitStore
     public Toolkit? Load(string toolkitId)
     {
         var path = ConfigPath(toolkitId);
-        if (!File.Exists(path))
-            return null;
 
-        var json = File.ReadAllText(path);
+        // Size-capped and exception-free: a single unreadable or absurd config must read as "not
+        // this one", not as a crash of the caller's whole listing.
+        if (!LimitedFile.TryReadAllText(path, out var json, out var reason))
+        {
+            if (reason is not "missing")
+                Log.Warning("[ToolkitStore] Could not read '{Path}': {Reason}.", path, reason);
+            return null;
+        }
+
         var toolkit = ToolkitConfig.Deserialize(json);
         if (toolkit is null)
+        {
+            Log.Warning("[ToolkitStore] '{Path}' is not a readable ToolKit config; treating it as absent.", path);
             return null;
+        }
 
         // The config owns the identity; the directory is only where it is stored (ADR-0006 D2,
         // requirement R1.1). This used to overwrite `toolkit.Id` with the directory name, so
@@ -141,13 +167,18 @@ internal sealed class ToolkitStore
     {
         ArgumentNullException.ThrowIfNull(toolkit);
 
+        // Id first, validation second. The order is load-bearing: with no id, `GetId()` falls back
+        // to the display name, and a perfectly ordinary name ("Book Scanner", "扫描本 2.0") is not a
+        // legal path segment. Validating first therefore rejected new ToolKits whose <i>display</i>
+        // name contained a symbol — the id the store would have assigned was never the thing being
+        // checked. Assigning first makes the validation ask about the id that will actually be used.
+        if (string.IsNullOrWhiteSpace(toolkit.Id))
+            toolkit.Id = _ids.NewToolkitId();
+
         var validation = _validator.Validate(toolkit);
         if (!validation.IsValid)
             throw new InvalidOperationException(
                 "Invalid ToolKit config:\n  " + string.Join("\n  ", validation.Errors));
-
-        if (string.IsNullOrWhiteSpace(toolkit.Id))
-            toolkit.Id = _ids.NewToolkitId();
 
         var dir = ToolkitDir(toolkit.Id);
         Directory.CreateDirectory(dir);
@@ -192,6 +223,75 @@ internal sealed class ToolkitStore
         return true;
     }
 
+    /// <summary>
+    /// Copies the files a ToolKit's config points at — its bundled workflow files and its
+    /// <c>surface.json</c> — into another ToolKit's directory.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Why this is not just "copy the directory".</b> The target directory already holds the
+    /// copied config, and it must not receive a second <c>toolkit.json</c> (the source's, with the
+    /// source's id) or a <c>state.json</c> (the source's values, which belong to an install this copy
+    /// is not). So the copy is by file kind: the executables it references, and the layout.</para>
+    /// <para><b>Which files, exactly.</b> Every workflow the config declares, resolved the same way the
+    /// compiler resolves it (<c>{root}/{id}</c> + the declared relative path, with the escape check).
+    /// Copying a fixed <c>workflows/</c> subdirectory was the tempting simplification and it is wrong:
+    /// <c>File</c> is a relative path, the product's own samples use both shapes, and a copy that only
+    /// looked in one of them produced a duplicate that could not mount.</para>
+    /// <para><b>Both halves are needed.</b> A duplicate carrying only <c>toolkit.json</c> looked
+    /// correct in the list and failed at mount with <c>workflow.file.missing</c>. The layout is
+    /// included because it is part of what the user sees as "this ToolKit".</para>
+    /// </remarks>
+    /// <returns>How many files were copied.</returns>
+    internal int CopyPayload(Toolkit source, string targetId)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+
+        var sourceId = source.GetId();
+        var sourceDirectory = ToolkitDir(sourceId);
+        var targetDirectory = ToolkitDir(targetId);
+        var copied = 0;
+
+        foreach (var workflow in source.Workflows)
+        {
+            if (string.IsNullOrWhiteSpace(workflow.File))
+                continue;
+
+            var relative = workflow.File;
+            if (!relative.EndsWith(".kcs", StringComparison.OrdinalIgnoreCase))
+                relative += ".kcs";
+
+            string from;
+            try
+            {
+                from = Contract.ToolkitIdGuard.ResolveUnderToolkit(_root, sourceId, relative);
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+            {
+                // A declaration that does not resolve was already reported by the compiler; a copy is
+                // not the place to invent a second verdict about it.
+                continue;
+            }
+
+            if (!File.Exists(from))
+                continue;
+
+            var to = Path.Combine(targetDirectory, Path.GetRelativePath(sourceDirectory, from));
+            Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+            File.Copy(from, to, overwrite: true);
+            copied++;
+        }
+
+        var sourceSurface = Path.Combine(sourceDirectory, SurfaceStore.FileName);
+        if (File.Exists(sourceSurface))
+        {
+            Directory.CreateDirectory(targetDirectory);
+            File.Copy(sourceSurface, Path.Combine(targetDirectory, SurfaceStore.FileName), overwrite: true);
+            copied++;
+        }
+
+        return copied;
+    }
+
     /// <summary>True when a ToolKit with the given id exists on disk.</summary>
     public bool Exists(string toolkitId) => Directory.Exists(ToolkitDir(toolkitId));
 
@@ -207,21 +307,10 @@ internal sealed class ToolkitStore
     public ToolkitStateFile? LoadState(string toolkitId)
     {
         var path = StatePath(toolkitId);
-        if (!File.Exists(path))
+        if (!LimitedFile.TryReadAllText(path, out var json, out _))
             return null;
 
-        try
-        {
-            return ToolkitStateFile.Deserialize(File.ReadAllText(path));
-        }
-        catch (IOException)
-        {
-            return null;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return null;
-        }
+        return ToolkitStateFile.Deserialize(json);
     }
 
     /// <summary>Writes the toolkit's runtime state. Overwrites atomically.</summary>
@@ -250,7 +339,7 @@ internal sealed class ToolkitStore
     /// </summary>
     /// <remarks>
     /// <para><b>Two rules, in two layers, and the order matters.</b> The segment rule comes from
-    /// <see cref="Compile.ToolkitIdGuard"/> — it is about what a path segment may contain, and the
+    /// <see cref="Contract.ToolkitIdGuard"/> — it is about what a path segment may contain, and the
     /// compiler enforces the same rule when it validates a config. What stays here is the one
     /// fact the guard cannot know: <c>.trash</c> is a legal segment, and this store keeps that
     /// name for itself. A rule about a segment belongs in the guard; a rule about <em>this
@@ -273,10 +362,10 @@ internal sealed class ToolkitStore
         // The guard first, so the segment rules are applied in the one place the compiler also
         // reads them from. Its own message names a reason token; that token is what the
         // diagnostic layer translates, so it is worth keeping in the exception text.
-        if (!Compile.ToolkitIdGuard.IsValidSegment(toolkitId))
+        if (!Contract.ToolkitIdGuard.IsValidSegment(toolkitId))
             throw new ArgumentException(
                 $"Toolkit id '{toolkitId}' is not a usable path segment: "
-                + Compile.ToolkitIdGuard.Explain(toolkitId), nameof(toolkitId));
+                + Contract.ToolkitIdGuard.Explain(toolkitId), nameof(toolkitId));
 
         if (string.Equals(toolkitId, TrashDirectoryName, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException(

@@ -32,21 +32,27 @@ namespace KitX.ToolKit.View;
 internal sealed class ViewChannel : IViewChannel, IDisposable
 {
     private readonly ToolkitInstanceManager _manager;
-    private readonly ToolkitStore _toolkits;
     private readonly ViewSession _session;
     private readonly IIdGenerator _ids;
 
     private bool _disposed;
 
+    /// <summary>
+    /// Builds a channel over one ToolKit manager and the stores a session needs.
+    /// </summary>
+    /// <remarks>
+    /// <b>No <c>ToolkitStore</c>.</b> It used to be a parameter because <c>list</c> resolved display
+    /// names by scanning the storage root. The mount table already holds those names (they are part
+    /// of the compiled metadata), so the store was only ever read to produce a subset of what memory
+    /// had — a directory enumeration and a JSON parse per ToolKit, per <c>list</c> message.
+    /// </remarks>
     public ViewChannel(
         ToolkitInstanceManager manager,
-        ToolkitStore toolkits,
         DataStore store,
         ISurfaceStore surfaces,
         IIdGenerator ids)
     {
         _manager = manager ?? throw new ArgumentNullException(nameof(manager));
-        _toolkits = toolkits ?? throw new ArgumentNullException(nameof(toolkits));
         _ids = ids ?? throw new ArgumentNullException(nameof(ids));
 
         _session = new ViewSession(ids.NewFlowId(), manager, store, surfaces);
@@ -121,7 +127,15 @@ internal sealed class ViewChannel : IViewChannel, IDisposable
                 $"the client sent {connect.ProtocolVersion}.");
         }
 
-        ArgumentException.ThrowIfNullOrWhiteSpace(connect.ToolkitId);
+        // A missing toolkit id is a refusal, not a programming error. `ArgumentException` used to
+        // escape here and reached the client as a dropped connection (or, in an in-process host, as
+        // an exception from a method documented never to throw for a business failure).
+        if (string.IsNullOrWhiteSpace(connect.ToolkitId))
+        {
+            throw new ViewProtocolException(
+                ViewErrorCodes.MissingArgument,
+                "The 'connect' message needs a toolkit id.");
+        }
 
         // Recorded before the attach, so a trigger that fires during the welcome already knows who
         // it is running for. Recorded on every connect, not just the first: a client may reconnect
@@ -176,7 +190,11 @@ internal sealed class ViewChannel : IViewChannel, IDisposable
         // The device comes from the session, not from the command: who a client is was settled at
         // connect and does not vary per trigger. A client cannot claim a different device for each
         // command it sends.
-        var flowId = _manager.Spawn(toolkitId, triggerId, initiator: _session.Device)
+        //
+        // The value, by contrast, comes from the command: a `trigger` carries a payload exactly like
+        // an `event` does, and dropping it meant the two ways of starting a flow disagreed about
+        // whether a payload could reach it.
+        var flowId = _manager.Spawn(toolkitId, triggerId, command.Value, _session.Device)
             ?? throw new ViewProtocolException(
                 ViewErrorCodes.Failed,
                 $"Trigger '{triggerId}' did not start a flow — it may be disabled, unknown, or " +
@@ -296,6 +314,12 @@ internal sealed class ViewChannel : IViewChannel, IDisposable
     private ChannelReply Unmount(string toolkitId)
     {
         _manager.Unmount(toolkitId);
+
+        // The session is detached in the same step, not left pointing at a toolkit that no longer
+        // has a scheduler: every later command would either act on a stale id or read a key table
+        // that is gone, and the client would be told "not attached" only after trying one.
+        _session.Detach();
+
         return ChannelReply.Accepted(new AckedReply { Command = ViewCommands.Unmount });
     }
 
@@ -308,26 +332,19 @@ internal sealed class ViewChannel : IViewChannel, IDisposable
     /// state to show, and listing it would offer the client a row it can never `connect` to. That
     /// is the same dead end the removed `mount` command used to be.</para>
     ///
-    /// <para>The names still come from the store rather than from the manager: the manager knows
-    /// which ids are mounted, the store knows what each one is called.</para>
+    /// <para><b>Answered from memory.</b> The names used to come from the store: a directory
+    /// enumeration plus one <c>toolkit.json</c> parse per Toolkit, filtered afterwards against the
+    /// mount table — i.e. a disk read whose result was then thrown away for everything not mounted.
+    /// The compiled form carries the metadata verbatim, and mounting is what made it available, so
+    /// the honest source is the mount table itself.</para>
     /// </remarks>
     private IReadOnlyList<ToolkitSummary> ListToolkits()
-    {
-        var mounted = new HashSet<string>(_manager.MountedToolkitIds, StringComparer.Ordinal);
-
-        return _toolkits.List()
-            .Where(t => mounted.Contains(t.GetId() ?? string.Empty))
-            .Select(t =>
-            {
-                var id = t.GetId() ?? string.Empty;
-                return new ToolkitSummary(
-                    id,
-                    t.Meta?.Name ?? id,
-                    _manager.GetLifecycleState(id) ?? LifecycleState.Installed);
-            })
-            .OrderBy(t => t.Id, StringComparer.Ordinal)
+        => _manager.MountedSummaries()
+            .Select(m => new ToolkitSummary(
+                m.Id,
+                string.IsNullOrWhiteSpace(m.Meta?.Name) ? m.Id : m.Meta.Name,
+                m.State))
             .ToList();
-    }
 
     private static string Require(string? value, string argumentName)
     {

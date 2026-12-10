@@ -35,15 +35,12 @@ public sealed class ConfigValidator
     private static void ValidateIdentity(Toolkit toolkit, List<string> errors)
     {
         // The toolkit id (falls back to Meta.Name) becomes a directory name under the
-        // storage root, so it must be a single valid path segment — reject invalid
-        // filename chars and traversal sequences at save time instead of failing at
-        // runtime file IO.
+        // storage root, so it must be a single valid path segment. The rule is shared with the
+        // compiler and the stores (ToolkitIdGuard) rather than spelled again here: three copies of
+        // it had already drifted apart, and the drift was a path-traversal hole on Unix.
         var id = toolkit.GetId();
-        if (string.IsNullOrWhiteSpace(id)
-            || id.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
-            || id.Contains("..")
-            || Path.IsPathRooted(id))
-            errors.Add($"Toolkit Id '{toolkit.Id}' (or its fallback Meta.Name) must be a non-empty file-name-safe segment.");
+        if (ToolkitIdGuard.Explain(id) is { } reason)
+            errors.Add($"Toolkit Id '{toolkit.Id}' (or its fallback Meta.Name) must be a non-empty file-name-safe segment ({reason}).");
 
         // Workflow ids must be unique.
         var workflowIds = toolkit.Workflows.Select(w => w.Id).ToList();
@@ -58,33 +55,26 @@ public sealed class ConfigValidator
             errors.Add($"Duplicate trigger Id '{dup.Key}'.");
     }
 
-    /// <summary>Runtime parameters (Timer fields) must be sane before mount. The concurrency
-    /// cap is a machine-wide Core setting, not a per-ToolKit field, so it is not validated here.</summary>
+    /// <summary>Runtime parameters (the retired Timer fields) must be refused before mount.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Timer triggers are retired</b>, so the only thing left to say about them is that the
+    /// config cannot be mounted. The three fields (<c>Cron</c>, <c>DueTimeMs</c>, <c>IntervalMs</c>)
+    /// and the enum member stay on the contract as a compatibility surface — an external module still
+    /// names them — but a <i>declaration</i> that uses the type is a hard error with one stable code,
+    /// not a warning and not a silent no-op. Validating the old numeric ranges would be validating a
+    /// feature that no longer exists: a config with a sane interval and a config with an insane one
+    /// are both unmountable, and reporting them differently would suggest a fix exists.</para>
+    /// <para>The concurrency cap is a machine-wide Core setting, not a per-ToolKit field, so it is not
+    /// validated here.</para>
+    /// </remarks>
     private static void ValidateRuntimeParams(Toolkit toolkit, List<string> errors)
     {
+#pragma warning disable CS0618 // TriggerType.Timer is retired; matching it is how the retirement is enforced.
         foreach (var trigger in toolkit.Triggers.Where(t => t.Type == TriggerType.Timer))
-        {
-            var config = trigger.Config;
-            if (config is null)
-                continue;
-
-            if (config.DueTimeMs is < 0)
-                errors.Add($"Timer trigger '{trigger.Id}' DueTimeMs must be >= 0.");
-            if (config.IntervalMs is < 0)
-                errors.Add($"Timer trigger '{trigger.Id}' IntervalMs must be >= 0.");
-
-            // Cron is not yet supported. Reject any non-empty Cron at save/mount time so a config
-            // that would otherwise validate and then spin uselessly at runtime is caught here
-            // instead of being "validated through" and silently no-op'ing.
-            if (!string.IsNullOrWhiteSpace(config.Cron))
-            {
-                errors.Add($"Timer trigger '{trigger.Id}': Cron is not yet supported; use DueTimeMs/IntervalMs/OneShot");
-            }
-            else if (config.OneShot != true && config.IntervalMs is null or <= 0)
-            {
-                errors.Add($"Timer trigger '{trigger.Id}' periodic mode requires a positive IntervalMs.");
-            }
-        }
+            errors.Add(
+                $"Timer trigger '{trigger.Id}': {ToolkitDiagnosticText.TimerRetired}");
+#pragma warning restore CS0618
     }
 
     private static void ValidateComments(Toolkit toolkit, List<string> errors)

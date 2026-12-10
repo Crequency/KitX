@@ -8,6 +8,7 @@ using KitX.ToolKit.Contract;
 using KitX.ToolKit.Contract.Events;
 using KitX.ToolKit.Data;
 using KitX.ToolKit.Contract.Declaration;
+using KitX.ToolKit.Hosting;
 using KitX.ToolKit.Time;
 using KitX.ToolKit.Storage;
 using KitX.ToolKit.Triggers;
@@ -48,10 +49,51 @@ internal sealed class ToolkitInstanceManager : IDisposable
     private readonly ConcurrentDictionary<string, MountedToolkit> _mounted = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ToolkitInstance> _instances = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Completion order of instances that have finished at least once, for the retention cap.
+    /// </summary>
+    /// <remarks>
+    /// A queue rather than a timestamp sort: the cap is a "keep the newest N" rule, so the only
+    /// order it needs is the order things finished, and appending on completion gives that for
+    /// free. Entries are advisory — an id may have been ended, or the instance re-activated — and
+    /// <see cref="EvictIfOverCompletedCap"/> re-checks before acting.
+    /// </remarks>
+    private readonly ConcurrentQueue<string> _completedInstances = new();
+
     // Serializes the "concurrency check → StartRun → _instances registration" sequence
     // so concurrent Spawn calls cannot all observe zero Running instances and jointly
     // exceed the cap (a TOCTOU window in the pre-existing code).
     private readonly object _spawnGate = new();
+
+    /// <summary>
+    /// Serializes lifecycle transitions (mount / unmount / disable / enable) on one manager.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Why a second gate rather than reusing <see cref="_spawnGate"/>.</b> Compiling a
+    /// toolkit reads files from disk; holding the gate that grants flow slots across that work would
+    /// park every spawn in the process behind a mount of an unrelated toolkit. Worse, a source that
+    /// fires synchronously from <c>Start</c> re-enters <see cref="Spawn"/>, which takes
+    /// <see cref="_spawnGate"/> — so the lifecycle gate must be the outer one and something else must
+    /// be the inner. The two are never taken in the opposite order, so there is no cycle.</para>
+    /// <para><b>What it fixes.</b> <see cref="Mount"/> used to test <c>_mounted.ContainsKey</c> and
+    /// only insert after a full validate/compile/restore. Two concurrent mounts of the same id both
+    /// passed the test and the second overwrote the first's entry — the first toolkits' sources and
+    /// scheduler leaked, still subscribed, still holding flows.</para>
+    /// </remarks>
+    private readonly object _lifecycleGate = new();
+
+    /// <summary>
+    /// How many flows this manager has started and that have not settled yet.
+    /// </summary>
+    /// <remarks>
+    /// Kept with <see cref="Interlocked"/> so the admission check is one atomic read instead of a
+    /// sum over every mounted toolkit (the old shape walked the mount table on every spawn and every
+    /// event). It is maintained at exactly the two points every flow passes through — the
+    /// <c>onRunCreated</c> callback and the run's <c>Completed</c> event — so it cannot drift: a run
+    /// whose callback ran has exactly one completion (settling or disposal), and
+    /// <see cref="WorkflowRun"/> raises that event exactly once.
+    /// </remarks>
+    private int _activeFlows;
 
     /// <summary>The injected clock (ADR-0006 D1) — no wall-clock reads anywhere in this file.</summary>
     private readonly IClock _clock;
@@ -108,6 +150,29 @@ internal sealed class ToolkitInstanceManager : IDisposable
     /// <summary>True when the given ToolKit is mounted.</summary>
     public bool IsMounted(string toolkitId) => _mounted.ContainsKey(toolkitId);
 
+    /// <summary>
+    /// The mounted ToolKits, with the display metadata the View protocol needs, straight out of
+    /// memory.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Why not scan the storage root.</b> Listing ToolKits to a View used to enumerate
+    /// directories and parse a <c>toolkit.json</c> per Toolkit, on every <c>list</c> message — to
+    /// answer a question the mount table already holds. The compiled form carries the metadata
+    /// verbatim (<see cref="CompiledToolkit.Meta"/>), and a View only shows mounted ToolKits
+    /// anyway, so the disk read produced a filtered subset of what was already in memory.</para>
+    /// <para>Ordered by id so two calls produce the same list; a client diffing responses would
+    /// otherwise see churn from dictionary ordering.</para>
+    /// </remarks>
+    internal IReadOnlyList<MountedToolkitSummary> MountedSummaries()
+    {
+        var summaries = new List<MountedToolkitSummary>(_mounted.Count);
+        foreach (var (id, mounted) in _mounted)
+            summaries.Add(new MountedToolkitSummary(id, mounted.Compiled.Meta, mounted.State));
+
+        summaries.Sort(static (a, b) => string.CompareOrdinal(a.Id, b.Id));
+        return summaries;
+    }
+
     /// <summary>How many flows each mounted ToolKit is running right now.</summary>
     /// <remarks>
     /// <para>The count comes from the same place the concurrency budget reads
@@ -155,61 +220,72 @@ internal sealed class ToolkitInstanceManager : IDisposable
         ThrowIfDisposed();
 
         var id = toolkit.GetId();
-        if (_mounted.ContainsKey(id))
-            return;
 
-        var validation = _validator.Validate(toolkit);
-        if (!validation.IsValid)
-            throw new InvalidOperationException(
-                "Invalid ToolKit config:\n  " + string.Join("\n  ", validation.Errors));
-
-        var fileStore = _fileStoreFactory(toolkit);
-        var compiled = Compile(toolkit, fileStore);
-
-        var scheduler = new RunScheduler(compiled, _executor, fileStore.Root);
-        var mounted = new MountedToolkit(compiled, scheduler);
-
-        // Restore before anything can run (design §4: "进程重启 → 声明的键恢复"; Q12/Q66).
-        // Restoring after the sources start would let a flow read a key that is about to be
-        // overwritten by older data, which is a state nobody wrote on purpose.
-        var restored = RestoreState(mounted);
-
-        // Registered before any source starts (ADR-0005 D5, requirement R2.1). A source may
-        // fire synchronously from Start, and Spawn resolves the toolkit through this dictionary
-        // — registering afterwards dropped that first event silently: no error, no log, no
-        // event. The built-in sources do not fire from Start today, but ITriggerSource is an
-        // open interface, so the ordering is the only thing that makes the guarantee true.
-        _mounted[id] = mounted;
-
-        // A toolkit disabled before the restart comes back disabled: that is the whole point of
-        // persisting the lifecycle. It is registered (so it stays addressable — design §4,
-        // "保留期 = 可寻址期") but its sources do not start.
-        if (mounted.State == LifecycleState.Disabled)
+        lock (_lifecycleGate)
         {
-            Log.Information(
-                "[ToolkitInstanceManager] Mounted ToolKit {Toolkit} in the disabled state it was left in; " +
-                "restored {Count} keys, triggers stay stopped",
+            // Re-checked inside the lock: the caller's check cannot be atomic with the insertion,
+            // and a duplicate mount used to leak the first mount's sources and scheduler.
+            if (_mounted.ContainsKey(id))
+                return;
+
+            var validation = _validator.Validate(toolkit);
+            if (!validation.IsValid)
+                throw new ToolkitServiceException(
+                    ToolkitServiceException.ConfigInvalidCode,
+                    "Invalid ToolKit config:\n  " + string.Join("\n  ", validation.Errors));
+
+            var fileStore = _fileStoreFactory(toolkit);
+            var compiled = Compile(toolkit, fileStore);
+
+            var scheduler = new RunScheduler(compiled, _executor, fileStore.Root);
+            var mounted = new MountedToolkit(compiled, scheduler);
+
+            // Restore before anything can run (design §4: "进程重启 → 声明的键恢复"; Q12/Q66).
+            // Restoring after the sources start would let a flow read a key that is about to be
+            // overwritten by older data, which is a state nobody wrote on purpose.
+            var restored = RestoreState(mounted);
+
+            // Registered before any source starts (ADR-0005 D5, requirement R2.1). A source may
+            // fire synchronously from Start, and Spawn resolves the toolkit through this dictionary
+            // — registering afterwards dropped that first event silently: no error, no log, no
+            // event. The built-in sources do not fire from Start today, but ITriggerSource is an
+            // open interface, so the ordering is the only thing that makes the guarantee true.
+            _mounted[id] = mounted;
+
+            // A toolkit disabled before the restart comes back disabled: that is the whole point of
+            // persisting the lifecycle. It is registered (so it stays addressable — design §4,
+            // "保留期 = 可寻址期") but its sources do not start.
+            if (mounted.State == LifecycleState.Disabled)
+            {
+                Log.Information(
+                    "[ToolkitInstanceManager] Mounted ToolKit {Toolkit} in the disabled state it was left in; " +
+                    "restored {Count} keys, triggers stay stopped",
+                    id, restored);
+                return;
+            }
+
+            try
+            {
+                StartSpawnSources(mounted);
+            }
+            catch (Exception ex)
+            {
+                // Partial rollback. Before this, a source that threw from Start left the toolkit
+                // registered with a half-started source set: some triggers live, some not, and no
+                // record of which. Un-registering and disposing makes the failed mount a failure
+                // the caller can retry, instead of a toolkit in a state nothing can describe.
+                Log.Error(ex,
+                    "[ToolkitInstanceManager] Mounting ToolKit {Toolkit} failed while starting its triggers; " +
+                    "rolling the mount back", id);
+
+                _mounted.TryRemove(id, out _);
+                mounted.Dispose();
+                throw;
+            }
+
+            Log.Information("[ToolkitInstanceManager] Mounted ToolKit {Toolkit}; restored {Count} keys",
                 id, restored);
-            return;
         }
-
-        // Start only Spawn sources. UIEvent/WorkflowCompletion are intra-instance: UIEvent is
-        // wired per-instance in the GUI iteration; WorkflowCompletion is a scheduler edge.
-        foreach (var trigger in toolkit.Triggers)
-        {
-            if (!trigger.Type.IsSpawn())
-                continue;
-
-            var source = _registry.Create(trigger, _services);
-            source.Fired += (_, e) => Spawn(id, e.TriggerId, e.Payload, null);
-            mounted.Sources.Add(source);
-            source.Start(_services);
-            Log.Information("[ToolkitInstanceManager] Mounted Spawn source {Id} ({Type}) for {Toolkit}",
-                trigger.Id, trigger.Type, id);
-        }
-
-        Log.Information("[ToolkitInstanceManager] Mounted ToolKit {Toolkit}; restored {Count} keys",
-            id, restored);
     }
 
     /// <summary>
@@ -316,7 +392,7 @@ internal sealed class ToolkitInstanceManager : IDisposable
             toolkit,
             out var diagnostics,
             storageRoot: fileStore.Root,
-            builtins: new BuiltinResolver(_services.GetServices<IBuiltinFunction>()));
+            builtins: BuildBuiltinResolver());
 
         _ = compiled;
         return diagnostics;
@@ -328,7 +404,7 @@ internal sealed class ToolkitInstanceManager : IDisposable
             toolkit,
             out var diagnostics,
             storageRoot: fileStore.Root,
-            builtins: new BuiltinResolver(_services.GetServices<IBuiltinFunction>()));
+            builtins: BuildBuiltinResolver());
 
         if (compiled is not null)
             return compiled;
@@ -340,7 +416,49 @@ internal sealed class ToolkitInstanceManager : IDisposable
             ? string.Join("\n  ", diagnostics.Select(d => $"[{d.Code}] {d.Message}"))
             : "the compiler reported failure without a diagnostic";
 
-        throw new InvalidOperationException("ToolKit config failed to compile:\n  " + errors);
+        // ADR-0007 D1/D2: a mount-time failure carries a stable code. The type stays internal
+        // (ADR-0012), and it derives from InvalidOperationException, so a host that already catches
+        // that keeps working while an adapter that needs the code can read it.
+        throw new ToolkitServiceException(
+            ToolkitServiceException.CompileFailedCode,
+            "ToolKit config failed to compile:\n  " + errors);
+    }
+
+    /// <summary>
+    /// Builds the builtin catalogue the compiler checks names against, from what the container
+    /// actually provides.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Why the registry and not <c>GetServices&lt;IBuiltinFunction&gt;()</c>.</b> That call
+    /// returns only the functions registered as services — in production, the twelve ToolKit ones.
+    /// The thirty-eight v6 core builtins (<c>Print</c>, <c>Add</c>, <c>Compare</c>, <c>PluginCall</c>,
+    /// <c>JsonGetField</c> …) live in the v6 <see cref="BuiltinFunctionRegistry"/> singleton, which
+    /// discovers them by reflection and folds in whatever <c>IBuiltinFunction</c> services exist.
+    /// Validating against the service list alone reported every core builtin as
+    /// <c>workflow.builtin.unknown</c>, so a real ToolKit using one refused to mount while every test
+    /// (which compiled without a catalogue) stayed green.</para>
+    /// <para><b>Why the service list is still unioned in.</b> The registry is a v6 registration; a
+    /// host that composes only this assembly's services (a test graph, an embedder) has no registry,
+    /// and silently checking against an empty catalogue turns <c>HasCatalogue</c> false, which means
+    /// "not checked" — the half of the compiler that this method exists to switch on. Unioning keeps
+    /// the narrow graph honest instead of merely quiet. Duplicate names are harmless: the resolver
+    /// keeps the first and both sources name the same instance in a full graph.</para>
+    /// </remarks>
+    private BuiltinResolver BuildBuiltinResolver()
+    {
+        var functions = new List<IBuiltinFunction>();
+
+        if (_services.GetService(typeof(BuiltinFunctionRegistry)) is BuiltinFunctionRegistry registry)
+            functions.AddRange(registry.All);
+
+        // Resolved as the enumerable rather than through GetServices<T>(): that extension method
+        // assumes a Microsoft container and throws for any other IServiceProvider, which turned a
+        // host that composes its own provider into "cannot mount anything" rather than "no builtins
+        // visible". The cast is the same list when the container is the real one.
+        if (_services.GetService(typeof(IEnumerable<IBuiltinFunction>)) is IEnumerable<IBuiltinFunction> registered)
+            functions.AddRange(registered);
+
+        return new BuiltinResolver(functions);
     }
 
     /// <summary>
@@ -354,12 +472,25 @@ internal sealed class ToolkitInstanceManager : IDisposable
     /// </remarks>
     public void Unmount(string toolkitId)
     {
-        if (!_mounted.TryRemove(toolkitId, out var mounted))
-            return;
+        lock (_lifecycleGate)
+        {
+            if (!_mounted.TryRemove(toolkitId, out var mounted))
+                return;
 
-        EndInstancesOf(toolkitId, InstanceEndReason.Unmount);
-        mounted.Dispose();
-        Log.Information("[ToolkitInstanceManager] Unmounted ToolKit {Toolkit}", toolkitId);
+            // ADR-0017 D1: the snapshot is written at lifecycle transitions, not on every key
+            // write. Unmount is the last moment the in-memory values exist, so it is also the last
+            // moment they can be written — skipping it lost everything a flow produced since the
+            // last mount/disable.
+            PersistState(mounted);
+
+            EndInstancesOf(toolkitId, InstanceEndReason.Unmount);
+
+            // Flows started by RaiseEvent carry no instance, so ending instances does not reach
+            // them. Their runs stay in the scheduler's table until cancelled.
+            mounted.Scheduler.CancelAll();
+            mounted.Dispose();
+            Log.Information("[ToolkitInstanceManager] Unmounted ToolKit {Toolkit}", toolkitId);
+        }
     }
 
     /// <summary>
@@ -376,20 +507,32 @@ internal sealed class ToolkitInstanceManager : IDisposable
     public void Disable(string toolkitId)
     {
         ThrowIfDisposed();
-        if (!_mounted.TryGetValue(toolkitId, out var mounted))
-            return;
-        if (mounted.State == LifecycleState.Disabled)
-            return;
 
-        mounted.StopSources();
-        EndInstancesOf(toolkitId, InstanceEndReason.Disabled);
-        mounted.State = LifecycleState.Disabled;
+        lock (_lifecycleGate)
+        {
+            if (!_mounted.TryGetValue(toolkitId, out var mounted))
+                return;
+            if (mounted.State == LifecycleState.Disabled)
+                return;
 
-        // Persisted immediately: "restart brings it back disabled" is the whole difference
-        // between a lifecycle state and a runtime flag (design §4, Q12).
-        PersistState(mounted);
+            // The state flips first, inside the lock, so a source that fires during the stop below
+            // is refused by Spawn/RaiseEvent instead of slipping one more flow in through the
+            // window between "stop the sources" and "record that we are disabled".
+            mounted.State = LifecycleState.Disabled;
 
-        Log.Information("[ToolkitInstanceManager] Disabled ToolKit {Toolkit}; data retained", toolkitId);
+            mounted.StopSources();
+            EndInstancesOf(toolkitId, InstanceEndReason.Disabled);
+
+            // Ending instances cancels their runs; a flow started by RaiseEvent has no instance and
+            // would otherwise keep running against a disabled toolkit.
+            mounted.Scheduler.CancelAll();
+
+            // Persisted immediately: "restart brings it back disabled" is the whole difference
+            // between a lifecycle state and a runtime flag (design §4, Q12).
+            PersistState(mounted);
+
+            Log.Information("[ToolkitInstanceManager] Disabled ToolKit {Toolkit}; data retained", toolkitId);
+        }
     }
 
     /// <summary>Re-activates a disabled ToolKit: spawn sources start again and triggering resumes.</summary>
@@ -399,15 +542,19 @@ internal sealed class ToolkitInstanceManager : IDisposable
     public void Enable(string toolkitId)
     {
         ThrowIfDisposed();
-        if (!_mounted.TryGetValue(toolkitId, out var mounted))
-            return;
-        if (mounted.State != LifecycleState.Disabled)
-            return;
 
-        mounted.State = LifecycleState.Enabled;
-        PersistState(mounted);
-        StartSpawnSources(mounted);
-        Log.Information("[ToolkitInstanceManager] Enabled ToolKit {Toolkit}", toolkitId);
+        lock (_lifecycleGate)
+        {
+            if (!_mounted.TryGetValue(toolkitId, out var mounted))
+                return;
+            if (mounted.State != LifecycleState.Disabled)
+                return;
+
+            mounted.State = LifecycleState.Enabled;
+            PersistState(mounted);
+            StartSpawnSources(mounted);
+            Log.Information("[ToolkitInstanceManager] Enabled ToolKit {Toolkit}", toolkitId);
+        }
     }
 
     /// <summary>
@@ -522,11 +669,13 @@ internal sealed class ToolkitInstanceManager : IDisposable
             if (run is null)
                 return null;
 
-            var instance = new ToolkitInstance(toolkitId, triggerId, run, initiator ?? Initiator.Unknown);
+            var instance = new ToolkitInstance(
+                toolkitId, triggerId, run, initiator ?? Initiator.Unknown, _clock);
             instance.Completed += (_, _) =>
             {
                 Log.Information("[ToolkitInstanceManager] Instance {Instance} completed (toolkit {Toolkit})",
                     instance.InstanceId, toolkitId);
+                _completedInstances.Enqueue(instance.InstanceId);
                 EvictIfOverCompletedCap();
             };
 
@@ -554,8 +703,17 @@ internal sealed class ToolkitInstanceManager : IDisposable
     /// </remarks>
     private void AttachRunEvents(WorkflowRun run)
     {
-        run.Completed += (_, e) => Raise(new FlowCompletedEvent(
-            NewId(), run.ToolkitId, Now(), e.FlowId, e.Outcome, e.Failure));
+        // Every flow this manager starts is counted here and released on completion — the two ends
+        // are one subscription apart, which is what makes the admission counter trustworthy. It is
+        // incremented before StartRun returns (this callback runs pre-scheduling), so a run that
+        // settles immediately is still counted exactly once at each end.
+        Interlocked.Increment(ref _activeFlows);
+
+        run.Completed += (_, e) =>
+        {
+            Interlocked.Decrement(ref _activeFlows);
+            Raise(new FlowCompletedEvent(NewId(), run.ToolkitId, Now(), e.FlowId, e.Outcome, e.Failure));
+        };
     }
     /// <summary>Ends an instance (cancels all its runs + destroys it). Idempotent.</summary>
     /// <param name="instanceId">The instance to end. Unknown ids are a no-op.</param>
@@ -590,28 +748,22 @@ internal sealed class ToolkitInstanceManager : IDisposable
         if (cap <= 0)
             return;
 
-        // Snapshot the completed instances oldest-first. O(n) per completion event, which is
-        // acceptable given completion frequency is low; an incremental counter was considered
-        // but rejected to keep the logic simple and the snapshot self-correcting.
-        var completed = _instances.Values
-            .Where(i => !i.IsRunning)
-            .OrderBy(i => i.CompletedAt)
-            .ToList();
-
-        if (completed.Count <= cap)
-            return;
-
-        foreach (var instance in completed.Take(completed.Count - cap))
+        // O(1) per completion: instances are queued when they finish, so eviction is a dequeue loop
+        // rather than an O(n log n) sort of the whole instance table on every completion. The queue
+        // may hold stale ids (an instance re-activated by a UIEvent chain, or one already ended);
+        // those are skipped rather than trusted, and a still-running instance re-queues itself the
+        // next time it completes.
+        while (_completedInstances.Count > cap && _completedInstances.TryDequeue(out var id))
         {
-            // A UIEvent chain may have re-activated a Completed instance since the snapshot;
-            // skip it so a Running instance is never evicted. Under-eviction self-heals the
-            // next time it completes (firing this method again).
+            if (!_instances.TryGetValue(id, out var instance))
+                continue;
+
             if (instance.IsRunning)
                 continue;
 
             Log.Information("[ToolkitInstanceManager] Instance {Instance} evicted by CompletedInstanceCap (cap={Cap})",
                 instance.InstanceId, cap);
-            EndInstance(instance.InstanceId, InstanceEndReason.Evicted);
+            EndInstance(id, InstanceEndReason.Evicted);
         }
     }
     /// <summary>The toolkit id an instance belongs to, or null when unknown.</summary>
@@ -783,8 +935,20 @@ internal sealed class ToolkitInstanceManager : IDisposable
         object? value = null,
         Initiator? initiator = null)
     {
+        ThrowIfDisposed();
+
         if (!_mounted.TryGetValue(toolkitId, out var mounted))
             return [];
+
+        // A disabled toolkit refuses events for the same reason it refuses spawns (ADR-0005 D2):
+        // "disabled" has to mean the toolkit cannot be made to run work, and an outside event is one
+        // of the two ways that happens. Without this the View could still drive a disabled card.
+        if (mounted.State == LifecycleState.Disabled)
+        {
+            Log.Debug("[ToolkitInstanceManager] Event '{Event}' of {Toolkit} refused: toolkit.not-enabled",
+                eventName, toolkitId);
+            return [];
+        }
 
         // The event's name does NOT go into the packet (design Q89: flow-level facts travel as
         // reserved constants, node-level facts travel in the packet). Putting it there meant a
@@ -804,35 +968,31 @@ internal sealed class ToolkitInstanceManager : IDisposable
             JsonElement element => FlattenOrWrap(element),
             _ => FlattenOrWrap(TriggerSourceBase.NormalizePayload(value)),
         };
-        var matching = mounted.Compiled.Triggers
-            .OfType<CompiledUiEventTrigger>()
-            .Where(t => MatchesEvent(t.Event, eventName))
-            .ToList();
+
+        var matching = mounted.UiTriggersFor(eventName);
+        if (matching.Count == 0)
+            return [];
 
         var started = new List<string>(matching.Count);
         foreach (var trigger in matching)
         {
-            // Each chain takes a flow slot, checked the same way Spawn checks it. Under the gate
-            // so two events cannot both consume the last slot.
+            // The budget check and the start are one atomic step. They used to be two: the check
+            // ran under the gate and the StartRun ran after it had been released, so two concurrent
+            // events could both pass a check that only allowed one more flow.
+            //
+            // The payload is projected per trigger, not shared: two triggers matched by the same
+            // event name may declare different fields, and each workflow may only see its own.
             lock (_spawnGate)
             {
                 if (!HasFlowBudget(toolkitId, trigger.Id))
                     break;
-            }
 
-            // A null namespace, deliberately: see the remarks. The initiator, by contrast, is now
-            // supplied by the caller — since Q90 it is the View client's self-reported device, and
-            // the only party that knows it is the client. Omitting it still yields Unknown, which
-            // is what a caller with no identity to report should get.
-            // StartRun cannot return null here — the trigger is a UIEvent type, a spawn type.
-            //
-            // The payload is projected per trigger, not shared: two triggers matched by the same
-            // event name may declare different fields, and each workflow may only see its own.
-            var run = mounted.Scheduler.StartRun(
-                trigger.Id, Project(payload, trigger.FieldNames), initiator ?? Initiator.Unknown,
-                null, AttachRunEvents);
-            if (run is not null)
-                started.Add(run.RunId);
+                var run = mounted.Scheduler.StartRun(
+                    trigger.Id, Project(payload, trigger.FieldNames), initiator ?? Initiator.Unknown,
+                    null, AttachRunEvents);
+                if (run is not null)
+                    started.Add(run.RunId);
+            }
         }
 
         return started;
@@ -880,10 +1040,6 @@ internal sealed class ToolkitInstanceManager : IDisposable
         return JsonSerializer.SerializeToElement(projected);
     }
 
-    private static bool MatchesEvent(string? declaredEvent, string eventName)
-        => declaredEvent is not null
-           && string.Equals(declaredEvent, eventName, StringComparison.OrdinalIgnoreCase);
-
     /// <summary>
     /// Turns an event value into the packet its handlers will see: an object is spread, anything
     /// else is wrapped under <c>value</c>.
@@ -922,7 +1078,10 @@ internal sealed class ToolkitInstanceManager : IDisposable
         if (max <= 0)
             return true;
 
-        var active = _mounted.Values.Sum(m => m.Scheduler.ActiveInstanceCount);
+        // One atomic read instead of a sum over the mount table. Both this and RunScheduler's own
+        // count answer "how busy is the machine"; this one is the admission view and is maintained
+        // by the manager's own start/completion pair.
+        var active = Volatile.Read(ref _activeFlows);
         if (active < max)
             return true;
 
@@ -987,7 +1146,35 @@ internal sealed class ToolkitInstanceManager : IDisposable
             TriggerById = new Dictionary<string, CompiledTrigger>(StringComparer.Ordinal);
             foreach (var trigger in compiled.Triggers)
                 TriggerById[trigger.Id] = trigger;
+
+            // Events are matched far more often than triggers are looked up by id: every View
+            // `command{event}` walks this index. Built once here, keyed case-insensitively — the
+            // match rule was always OrdinalIgnoreCase ("Submit" from a client, "submit" declared),
+            // so the comparison happens at build time instead of once per received event.
+            _uiByEvent = new Dictionary<string, List<CompiledUiEventTrigger>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var trigger in compiled.Triggers.OfType<CompiledUiEventTrigger>())
+            {
+                if (trigger.Event is null)
+                    continue;
+                if (!_uiByEvent.TryGetValue(trigger.Event, out var list))
+                    _uiByEvent[trigger.Event] = list = [];
+                list.Add(trigger);
+            }
         }
+
+        private readonly Dictionary<string, List<CompiledUiEventTrigger>> _uiByEvent;
+
+        /// <summary>
+        /// The UIEvent triggers an event name matches, in declaration order.
+        /// </summary>
+        /// <remarks>
+        /// An empty list (never null) for an unmatched name: "the event arrived and nothing wanted
+        /// it" is a valid, successful outcome and must not be distinguishable from an error.
+        /// </remarks>
+        public IReadOnlyList<CompiledUiEventTrigger> UiTriggersFor(string eventName)
+            => !string.IsNullOrEmpty(eventName) && _uiByEvent.TryGetValue(eventName, out var list)
+                ? list
+                : [];
 
         public CompiledToolkit Compiled { get; }
         public RunScheduler Scheduler { get; }
@@ -1030,3 +1217,14 @@ internal sealed class ToolkitInstanceManager : IDisposable
         }
     }
 }
+
+/// <summary>
+/// One mounted ToolKit as an observer sees it: identity, display metadata, lifecycle.
+/// </summary>
+/// <remarks>
+/// A projection rather than the live mount entry: a caller (the View protocol) gets the three facts
+/// it can show, and cannot reach the scheduler or the key table through this shape. Declared beside
+/// the manager rather than nested inside it so a consumer can name it without writing
+/// <c>ToolkitInstanceManager.MountedToolkitSummary</c> at every call site.
+/// </remarks>
+internal readonly record struct MountedToolkitSummary(string Id, ToolkitMeta Meta, LifecycleState State);

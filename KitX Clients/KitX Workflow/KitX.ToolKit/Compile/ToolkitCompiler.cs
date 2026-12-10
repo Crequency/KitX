@@ -58,6 +58,7 @@ internal static class ToolkitCompiler
         ValidateIdentity(config, toolkitId, sink);
         ValidateRuntimeParams(config, sink);
         ValidateComments(config, sink);
+        ValidateKeys(config, toolkitId, sink);
         ValidateWorkflowReferences(config, sink);
 
         // Workflows are projected first, before the graph and before every name check. Reading
@@ -151,51 +152,24 @@ internal static class ToolkitCompiler
     private static void ValidateRuntimeParams(Toolkit config, DiagnosticSink sink)
     {
         // The concurrency cap is a Core-level setting (machine-wide), not a per-ToolKit field —
-        // see ToolkitInstanceManagerOptions.MaxConcurrentFlows. Nothing to validate here.
-
+        // see ToolkitInstanceManagerOptions.MaxConcurrentFlows. Nothing to validate there.
+        //
+        // Timer triggers are retired (user ruling: scheduling belongs to a plugin firing
+        // PluginEvent). A declaration that still names the type is refused with one stable code and
+        // no range checks: a config with a sane interval and one with an insane interval are both
+        // unmountable, and grading them separately would imply a fix exists.
+#pragma warning disable CS0618 // TriggerType.Timer is retired; matching it is how the retirement is enforced.
         foreach (var trigger in config.Triggers)
         {
             if (trigger.Type != TriggerType.Timer)
                 continue;
 
-            var cfg = trigger.Config;
-
-            if (cfg is null)
-                continue;
-
-            if (cfg.Cron is { Length: > 0 })
-            {
-                sink.Error(
-                    "trigger.timer.cron-unsupported",
-                    $"Timer trigger '{trigger.Id}': Cron is not supported; use DueTimeMs/IntervalMs/OneShot.",
-                    new DiagnosticPath(ToolkitId: config.GetId(), TriggerId: trigger.Id));
-            }
-
-            if (cfg.DueTimeMs is < 0)
-            {
-                sink.Error(
-                    "trigger.timer.due-negative",
-                    $"Timer trigger '{trigger.Id}': DueTimeMs must be >= 0.",
-                    new DiagnosticPath(ToolkitId: config.GetId(), TriggerId: trigger.Id));
-            }
-
-            if (cfg.IntervalMs is < 0)
-            {
-                sink.Error(
-                    "trigger.timer.interval-negative",
-                    $"Timer trigger '{trigger.Id}': IntervalMs must be >= 0.",
-                    new DiagnosticPath(ToolkitId: config.GetId(), TriggerId: trigger.Id));
-            }
-
-            var oneShot = cfg.OneShot ?? false;
-            if (!oneShot && cfg.IntervalMs is not > 0)
-            {
-                sink.Error(
-                    "trigger.timer.interval-required",
-                    $"Timer trigger '{trigger.Id}': periodic mode requires a positive IntervalMs.",
-                    new DiagnosticPath(ToolkitId: config.GetId(), TriggerId: trigger.Id));
-            }
+            sink.Error(
+                "trigger.timer.retired",
+                $"Timer trigger '{trigger.Id}': {ToolkitDiagnosticText.TimerRetired}",
+                new DiagnosticPath(ToolkitId: config.GetId(), TriggerId: trigger.Id));
         }
+#pragma warning restore CS0618
     }
 
     // ── comments ──────────────────────────────────────────────────────────────
@@ -224,6 +198,74 @@ internal static class ToolkitCompiler
             }
         }
     }
+
+    // ── declared keys ─────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// The declared key table is valid: every entry names a key exactly once, and the advisory type
+    /// is one this build (and the surface validator) knows.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Why the compiler checks the table at all.</b> <see cref="KeyTable.From"/> silently
+    /// keeps the last declaration of a repeated name, so a config listing <c>count</c> twice mounted
+    /// fine and only one of the two declarations was ever consulted — the other looked load-bearing
+    /// and was not. Duplicate detection belonged to whoever builds the table; making that the
+    /// compiler means the table never has to guess.</para>
+    /// <para><b>Why the type is checked even though it is advisory.</b> Advisory means the store does
+    /// not enforce it on values; it does not mean any word is acceptable. The surface validator
+    /// compares this string against <c>"array"</c> to decide whether a <c>List</c> may render the
+    /// key, so a typo (<c>"arr"</c>) silently turned into "this is not a list key" instead of a
+    /// complaint about the typo.</para>
+    /// <para>An empty name is refused rather than skipped: <see cref="KeyTable"/> drops it, which
+    /// makes the declaration invisible while still occupying a line in the file.</para>
+    /// </remarks>
+    private static void ValidateKeys(Toolkit config, string toolkitId, DiagnosticSink sink)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var key in config.Keys)
+        {
+            if (string.IsNullOrWhiteSpace(key.Name))
+            {
+                sink.Error(
+                    "key.name.empty",
+                    "Every declared key must have a non-empty Name; an unnamed key is not addressable.",
+                    new DiagnosticPath(ToolkitId: toolkitId));
+                continue;
+            }
+
+            if (!seen.Add(key.Name))
+            {
+                sink.Error(
+                    "key.name.duplicate",
+                    $"Key '{key.Name}' is declared more than once. The later declaration wins, which " +
+                    "makes the earlier one look like it is doing something.",
+                    new DiagnosticPath(ToolkitId: toolkitId, Key: key.Name));
+            }
+
+            if (!KeyTypeNames.Contains(key.Type))
+            {
+                sink.Error(
+                    "key.type.unknown",
+                    $"Key '{key.Name}' declares type '{key.Type}'. Known types: " +
+                    $"{string.Join(", ", KeyTypeNames.Order(StringComparer.Ordinal))}.",
+                    new DiagnosticPath(ToolkitId: toolkitId, Key: key.Name));
+            }
+        }
+    }
+
+    /// <summary>
+    /// The JSON type hints a key may declare. One vocabulary with the surface and the trigger
+    /// fields: <c>enum</c> is deliberately absent — it is a constraint on a <i>field</i> a client
+    /// sends, not a shape the store can hold.
+    /// </summary>
+    /// <remarks>
+    /// Shared with <see cref="SurfaceValidator"/> in the sense that matters: the string a key
+    /// declares is compared against <c>"array"</c> there, so the set of legal words has to be the
+    /// same one. A future addition here must be considered there.
+    /// </remarks>
+    private static readonly HashSet<string> KeyTypeNames =
+        new(StringComparer.OrdinalIgnoreCase) { "string", "number", "boolean", "object", "array" };
 
     // ── workflows ─────────────────────────────────────────────────────────────
 
@@ -345,7 +387,14 @@ internal static class ToolkitCompiler
             }
         }
 
-        return new WorkflowGraph(edges);
+        return new WorkflowGraph(
+            edges,
+            // Declared nodes, so an isolated workflow is a node of the graph rather than something
+            // only the trigger table knows about. Without this, "what can run" had two answers:
+            // the scheduler seeded its join counters from the graph and then patched in every
+            // declared workflow by hand, and the exporter drew a canvas missing any node with no
+            // edge. The graph is the one object (ADR-0002 D3); it has to be complete.
+            config.Workflows.Where(w => !string.IsNullOrWhiteSpace(w.Id)).Select(w => w.Id));
     }
 
     /// <summary>
@@ -658,8 +707,8 @@ internal static class ToolkitCompiler
         var declared = trigger.Config?.Fields?
             .Where(f => !string.IsNullOrWhiteSpace(f.Name))
             .Select(f => f.Name)
-            .ToHashSet(StringComparer.Ordinal)
-            ?? [];
+            .ToHashSet(StringComparer.OrdinalIgnoreCase)
+            ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var binding in trigger.Bindings)
         {
@@ -670,7 +719,7 @@ internal static class ToolkitCompiler
                     continue;
 
                 var path = source[KitX.ToolKit.Triggers.BindingResolver.PayloadPrefix.Length..];
-                var head = path.Split('.', 2)[0];
+                var head = HeadOf(path);
 
                 if (head.Length == 0 || declared.Contains(head))
                     continue;
@@ -683,6 +732,26 @@ internal static class ToolkitCompiler
                     new DiagnosticPath(ToolkitId: toolkitId, TriggerId: trigger.Id, WorkflowId: binding.Workflow));
             }
         }
+    }
+
+    /// <summary>
+    /// The first property name of a <c>$payload.</c> path: everything before the first
+    /// <c>.</c> or <c>[</c>.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Both terminators matter.</b> Splitting on <c>.</c> alone made
+    /// <c>$payload.items[0]</c> produce the head <c>items[0]</c>, which no field is ever called — so a
+    /// perfectly declared array field was reported as undeclared the moment the author indexed it.
+    /// The resolver navigates <c>[n]</c> segments happily; only this check disagreed with it.</para>
+    /// <para><b>Case-insensitive, like the resolver's prefix match.</b> The prefix test accepts
+    /// <c>$Payload.</c>, and JSON property matching in the packet path is by exact name — the
+    /// declaration is the thing being compared, and a field declared <c>Barcode</c> should accept
+    /// <c>$payload.barcode</c> rather than demand the author remember its casing.</para>
+    /// </remarks>
+    private static string HeadOf(string path)
+    {
+        var end = path.IndexOfAny(['.', '[']);
+        return end < 0 ? path : path[..end];
     }
 
     private static void ValidateCompletionFrom(Toolkit config,
@@ -833,11 +902,18 @@ internal static class ToolkitCompiler
                     Declaration = trigger,
                 },
 
+            // The retired type still needs an arm: `Declaration` is required on every compiled
+            // trigger, and dropping the case would fall through to a guess.
+#pragma warning disable CS0618 // TriggerType.Timer is retired; see ValidateRuntimeParams.
                 TriggerType.Timer => new CompiledTimerTrigger(
+#pragma warning restore CS0618
                     trigger.Id,
-                    trigger.Config?.DueTimeMs ?? 0,
-                    trigger.Config?.IntervalMs,
-                    trigger.Config?.OneShot ?? false)
+                    // The declaration's timer fields are no longer read: the type is retired and
+                    // reported as `trigger.timer.retired` before this projection runs. Carrying the
+                    // raw values here would keep a retired feature looking live.
+                    0,
+                    null,
+                    false)
                 {
                     Declaration = trigger,
                 },
@@ -913,8 +989,24 @@ internal static class ToolkitCompiler
             var absolute = string.Empty;
             if (storageRoot is not null && !string.IsNullOrWhiteSpace(wf.File))
             {
-                var candidate = Path.Combine(storageRoot, toolkitId, wf.File);
-                absolute = ToolkitIdGuard.IsInside(storageRoot, candidate) ? Path.GetFullPath(candidate) : string.Empty;
+                try
+                {
+                    // Scoped to {storageRoot}/{toolkitId}, not merely to the storage root: a file
+                    // name of `../other-toolkit/workflows/x.kcs` stays inside the root and would have
+                    // been accepted by the weaker check, letting one ToolKit execute another's
+                    // bundled code. ResolveUnderToolkit applies the segment rule and the containment
+                    // rule in one place so no caller can answer only one of them.
+                    absolute = ToolkitIdGuard.ResolveUnderToolkit(storageRoot, toolkitId, wf.File);
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                {
+                    sink.Error(
+                        "workflow.file.outside-toolkit",
+                        $"Workflow '{wf.Id}' declares file '{wf.File}', which does not resolve inside " +
+                        $"'{toolkitId}': {ex.Message}",
+                        new DiagnosticPath(ToolkitId: toolkitId, WorkflowId: wf.Id));
+                    absolute = string.Empty;
+                }
             }
 
             // A declared file that cannot be found is an error whether or not a builtin
@@ -983,6 +1075,23 @@ internal static class ToolkitCompiler
     {
         surface = null;
 
+        // The file's identity is read *before* the text so a save that lands in between shows up as
+        // a mismatch on the next lookup rather than as a cache entry that claims to describe a file
+        // it never saw.
+        DateTime stamp;
+        long length;
+        try
+        {
+            var info = new FileInfo(absolutePath);
+            stamp = info.LastWriteTimeUtc;
+            length = info.Length;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            stamp = default;
+            length = -1;
+        }
+
         string json;
         try
         {
@@ -1016,6 +1125,11 @@ internal static class ToolkitCompiler
                 new DiagnosticPath(ToolkitId: toolkitId, WorkflowId: workflow.Id));
             return false;
         }
+
+        // Hand the object just built to the execution path. It is the same IR the first run would
+        // have read for itself, so mount and first execution share one parse instead of three.
+        if (length >= 0)
+            Run.WorkflowIrCache.Seed(absolutePath, stamp, length, ir);
 
         surface = KitX.WorkflowV6.Builtin.BuiltinCallCollector.CollectSurface(ir);
         return true;

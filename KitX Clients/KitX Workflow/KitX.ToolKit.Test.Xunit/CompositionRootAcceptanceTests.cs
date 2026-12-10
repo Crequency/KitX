@@ -111,7 +111,7 @@ public class CompositionRootAcceptanceTests : IDisposable
     {
         var id = SaveToolkit();   // declares wf.kcs, never writes it
 
-        var ex = Assert.Throws<InvalidOperationException>(() => Service.Mount(id));
+        var ex = Assert.Throws<ToolkitServiceException>(() => Service.Mount(id));
         Assert.Contains("failed to compile", ex.Message, StringComparison.Ordinal);
         Assert.Contains("workflow.file.missing", ex.Message, StringComparison.Ordinal);
 
@@ -144,7 +144,7 @@ public class CompositionRootAcceptanceTests : IDisposable
             },
             new Dictionary<string, string> { ["wf"] = "\"x\" > NoSuchBuiltin(_)" });
 
-        var ex = Assert.Throws<InvalidOperationException>(() => Service.Mount(id));
+        var ex = Assert.Throws<ToolkitServiceException>(() => Service.Mount(id));
         Assert.Contains("workflow.builtin.unknown", ex.Message, StringComparison.Ordinal);
         Assert.Contains("NoSuchBuiltin", ex.Message, StringComparison.Ordinal);
         Assert.False(Service.IsMounted(id));
@@ -269,7 +269,7 @@ public class CompositionRootAcceptanceTests : IDisposable
         Assert.NotEmpty(badDiagnostics);
         Assert.Contains(badDiagnostics, d => d.Code == "workflow.file.missing");
 
-        var mountFailure = Assert.Throws<InvalidOperationException>(() => Service.Mount(badId));
+        var mountFailure = Assert.Throws<ToolkitServiceException>(() => Service.Mount(badId));
         Assert.Contains("toolkit.compile.failed", mountFailure.Message, StringComparison.Ordinal);
 
         // ── good: the file exists ──

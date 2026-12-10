@@ -36,6 +36,7 @@ internal sealed class KeyWaitRegistry : IDisposable
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _store.Changed += OnChanged;
         _store.Cleared += OnCleared;
+        _store.RemovedMany += OnRemovedMany;
     }
 
     /// <summary>
@@ -71,6 +72,12 @@ internal sealed class KeyWaitRegistry : IDisposable
         // registration is caught by the check. Neither ordering loses it.
         lock (_gate)
         {
+            // A disposed registry cannot deliver a release, so a waiter registered into it would
+            // sit until its timeout on data nobody is watching. Answering "nothing arrived" at once
+            // is the honest reading of "this registry is gone".
+            if (_disposed)
+                return EmptyObject();
+
             _pending.Add(pending);
             foreach (var key in pending.Keys)
             {
@@ -88,18 +95,28 @@ internal sealed class KeyWaitRegistry : IDisposable
             return pending.BuildResult(_store);
         }
 
-        // One delay covers both timeout and cancellation: when the token fires the delay is
-        // cancelled, WhenAny returns it, and we take the empty-object branch. Awaiting instead of
-        // blocking is the whole point — the thread is released while this flow is parked.
-        var delay = Task.Delay(timeout, cancellationToken);
-        var completed = await Task.WhenAny(pending.Tcs.Task, delay).ConfigureAwait(false);
-        if (completed != pending.Tcs.Task)
+        // One timer covers both timeout and cancellation, and it is cancelled the moment the wait
+        // completes. The previous shape — a `Task.Delay(timeout, ct)` raced against the waiter with
+        // WhenAny — left a live 30-second timer behind for every satisfied wait, because a Delay
+        // that loses the race is never cancelled: ten thousand node executions meant ten thousand
+        // pending timers. `WaitAsync` cancels its own timer on completion.
+        try
+        {
+            return await pending.Tcs.Task.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
         {
             Detach(pending);
             return EmptyObject();
         }
-
-        return await pending.Tcs.Task.ConfigureAwait(false);
+        catch (OperationCanceledException)
+        {
+            // A cancelled flow degrades exactly like a timeout rather than throwing into the
+            // workflow: the body cannot act on the difference, and "your flow was stopped" is a
+            // reporting concern that belongs to the run.
+            Detach(pending);
+            return EmptyObject();
+        }
     }
 
     /// <summary>Removes a waiter from every bucket it registered against.</summary>
@@ -123,11 +140,21 @@ internal sealed class KeyWaitRegistry : IDisposable
     private void OnChanged(object? sender, DataStoreChangedEventArgs e)
     {
         List<Pending> satisfied;
+        List<JsonElement> results;
         lock (_gate)
         {
-            if (!_byKey.TryGetValue(e.Key, out var bucket))
+            if (_disposed || !_byKey.TryGetValue(e.Key, out var bucket))
                 return;
+
             satisfied = bucket.Where(p => p.IsSatisfied(_store)).ToList();
+            if (satisfied.Count == 0)
+                return;
+
+            // Built under the lock so the value handed to the waiter is the state that satisfied it.
+            // Building outside meant a burst of writes could let one waiter's result be assembled
+            // from a later store state than the one its condition was tested against.
+            results = satisfied.Select(p => p.BuildResult(_store)).ToList();
+
             foreach (var p in satisfied)
             {
                 _pending.Remove(p);
@@ -143,8 +170,8 @@ internal sealed class KeyWaitRegistry : IDisposable
             }
         }
 
-        foreach (var p in satisfied)
-            p.Tcs.TrySetResult(p.BuildResult(_store));
+        for (var i = 0; i < satisfied.Count; i++)
+            satisfied[i].Tcs.TrySetResult(results[i]);
     }
 
     /// <summary>
@@ -166,8 +193,12 @@ internal sealed class KeyWaitRegistry : IDisposable
     private void OnRemovedMany(object? sender, DataStoreRemovedManyEventArgs e)
     {
         List<Pending> affected = [];
+        List<JsonElement> results = [];
         lock (_gate)
         {
+            if (_disposed)
+                return;
+
             foreach (var key in e.Keys)
             {
                 if (!_byKey.TryGetValue(key, out var bucket))
@@ -183,7 +214,13 @@ internal sealed class KeyWaitRegistry : IDisposable
             // A removed key never satisfies an AND-join, so nothing leaves `_pending` here unless
             // the waiter's condition is already met for other reasons. Re-checking is still right:
             // an OR-wait may be satisfied by a key that was not touched.
-            foreach (var p in affected.Where(p => p.IsSatisfied(_store)))
+            var satisfied = affected.Where(p => p.IsSatisfied(_store)).ToList();
+            if (satisfied.Count == 0)
+                return;
+
+            results = satisfied.Select(p => p.BuildResult(_store)).ToList();
+
+            foreach (var p in satisfied)
             {
                 _pending.Remove(p);
                 foreach (var key in p.Keys)
@@ -196,10 +233,12 @@ internal sealed class KeyWaitRegistry : IDisposable
                     }
                 }
             }
+
+            affected = satisfied;
         }
 
-        foreach (var p in affected.Where(p => p.IsSatisfied(_store)))
-            p.Tcs.TrySetResult(p.BuildResult(_store));
+        for (var i = 0; i < affected.Count; i++)
+            affected[i].Tcs.TrySetResult(results[i]);
     }
 
     /// <summary>
@@ -212,6 +251,9 @@ internal sealed class KeyWaitRegistry : IDisposable
         List<Pending> all;
         lock (_gate)
         {
+            if (_disposed)
+                return;
+
             all = [.. _pending];
             _pending.Clear();
             _byKey.Clear();
@@ -223,21 +265,35 @@ internal sealed class KeyWaitRegistry : IDisposable
 
     private static JsonElement EmptyObject() => JsonSerializer.SerializeToElement(new JsonObject());
 
+    /// <summary>
+    /// Detaches from the store and releases every waiter.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Why release at all.</b> A waiter blocked on this registry would otherwise sit out its
+    /// full timeout after the registry that would have released it has stopped listening — a flow
+    /// that cannot be woken is worse than one told "nothing arrived".</para>
+    /// <para><b>The disposed flag is read and set under the gate.</b> It is not decoration: the
+    /// unsubscription below happens on one thread while a write may be raising
+    /// <c>Changed</c> on another, and a handler that keeps running after disposal is how a
+    /// disposed registry reaches into a store that outlives it.</para>
+    /// </remarks>
     public void Dispose()
     {
-        if (_disposed)
-            return;
-        _disposed = true;
-        _store.Changed -= OnChanged;
-        _store.Cleared -= OnCleared;
-
         List<Pending> all;
         lock (_gate)
         {
+            if (_disposed)
+                return;
+            _disposed = true;
+
             all = [.. _pending];
             _pending.Clear();
             _byKey.Clear();
         }
+
+        _store.Changed -= OnChanged;
+        _store.Cleared -= OnCleared;
+        _store.RemovedMany -= OnRemovedMany;
 
         foreach (var p in all)
             p.Tcs.TrySetResult(EmptyObject());

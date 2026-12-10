@@ -43,10 +43,23 @@ internal static class BindingResolver
 
     private static readonly Regex _segment = new(@"[^\[\].]+|\[(\d+)\]", RegexOptions.Compiled);
 
-    // F6: precompiled path→segment index so the per-param regex match + int.Parse runs at
+    // F6: precompiled path→segment index so the per-param regex match + parse runs at
     // most once per distinct path. Paths come from the ToolKit's binding config, which is
-    // fixed at mount time, so the key space is bounded by config — an unbounded cache is safe.
+    // fixed at mount time, so the key space is bounded by config — but not by *this* process: a
+    // View-driven editor can save a config repeatedly while the runtime is live, and each save may
+    // introduce a path. The cap below bounds the cache even when the key space is not.
     private static readonly ConcurrentDictionary<string, Segment[]> _compiled = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// How many distinct paths are memoised before the table is dropped.
+    /// </summary>
+    /// <remarks>
+    /// Generous relative to any real config (a ToolKit with a thousand bindings is already extreme)
+    /// and small enough that a pathological editor session cannot grow it without bound. Clearing is
+    /// the whole reset: the entries are pure functions of the path string, so there is nothing to
+    /// migrate.
+    /// </remarks>
+    private const int CompiledCacheLimit = 4096;
 
     /// <summary>Resolves params against the trigger payload that produced this run.</summary>
     public static IReadOnlyDictionary<string, string?> Resolve(
@@ -81,7 +94,7 @@ internal static class BindingResolver
             return null;
 
         var current = root;
-        var segments = _compiled.GetOrAdd(path, static p => Compile(p));
+        var segments = _compiled.TryGetValue(path, out var cached) ? cached : CompileCached(path);
 
         foreach (var segment in segments)
         {
@@ -106,6 +119,18 @@ internal static class BindingResolver
         return Render(current);
     }
 
+    /// <summary>Compiles and memoises a path, bounded by <see cref="CompiledCacheLimit"/>.</summary>
+    private static Segment[] CompileCached(string path)
+    {
+        var segments = Compile(path);
+
+        if (_compiled.Count >= CompiledCacheLimit)
+            _compiled.Clear();
+
+        _compiled.TryAdd(path, segments);
+        return segments;
+    }
+
     /// <summary>Parses a path into an ordered segment array (mirrors the original regex semantics exactly).</summary>
     private static Segment[] Compile(string path)
     {
@@ -114,8 +139,13 @@ internal static class BindingResolver
         for (var i = 0; i < matches.Count; i++)
         {
             var match = matches[i];
-            segments[i] = match.Groups[1].Success
-                ? new Segment(SegmentKind.Index, null, int.Parse(match.Groups[1].Value))
+
+            // An index that does not fit in an int is not an index. `int.Parse` threw
+            // OverflowException out of a *payload read*, which took the node down with a message
+            // about arithmetic rather than about the path. Treating it as "not a number" makes the
+            // reference resolve to nothing, which is what every other malformed segment does.
+            segments[i] = match.Groups[1].Success && int.TryParse(match.Groups[1].Value, out var index)
+                ? new Segment(SegmentKind.Index, null, index)
                 : new Segment(SegmentKind.Property, match.Value, 0);
         }
         return segments;

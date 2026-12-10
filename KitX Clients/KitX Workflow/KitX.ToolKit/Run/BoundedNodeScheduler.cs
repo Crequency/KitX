@@ -40,7 +40,30 @@ internal sealed class BoundedNodeScheduler : IDisposable
     internal int MaxConcurrency { get; }
 
     /// <summary>Number of slots currently held. Exposed for diagnostics and tests.</summary>
-    internal int InFlight => MaxConcurrency - _slots.CurrentCount;
+    /// <remarks>
+    /// Reads zero after disposal instead of throwing. <see cref="SemaphoreSlim.CurrentCount"/> is an
+    /// <see cref="ObjectDisposedException"/> once the gate is gone, and this property is read from
+    /// diagnostics paths that legitimately run during shutdown — "how much was in flight" has an
+    /// honest answer there (nothing this object can still promise), and a crash on a teardown path
+    /// is worse than a conservative number.
+    /// </remarks>
+    internal int InFlight
+    {
+        get
+        {
+            if (_disposed)
+                return 0;
+
+            try
+            {
+                return MaxConcurrency - _slots.CurrentCount;
+            }
+            catch (ObjectDisposedException)
+            {
+                return 0;
+            }
+        }
+    }
 
     /// <summary>
     /// Waits for a slot. Throws <see cref="OperationCanceledException"/> when
@@ -52,7 +75,6 @@ internal sealed class BoundedNodeScheduler : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         await _slots.WaitAsync(ct).ConfigureAwait(false);
     }
-
     /// <summary>
     /// Waits for a slot without observing a cancellation token. Used only on the shutdown path,
     /// where the run is being torn down and there is nothing left to cancel.

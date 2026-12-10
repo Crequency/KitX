@@ -33,17 +33,14 @@ internal sealed class WorkflowRunnerExecutor : IWorkflowExecutor
 
         try
         {
-            var kcs = await LoadKcsAsync(filePath);
-            if (kcs is null || string.IsNullOrWhiteSpace(kcs.IrData) || kcs.IrData == "{}")
+            // One metadata call and a dictionary hit in the common case. Reading and deserializing
+            // the .kcs per node execution was the hot path's largest avoidable cost — the file has
+            // not changed since mount, and the compiler has already parsed it once.
+            var ir = await WorkflowIrCache.GetAsync(filePath).ConfigureAwait(false);
+            if (ir is null)
                 return new WorkflowExecutionResult(
                     workflowId, false, $"Workflow '{workflowId}' not found", null,
                     "flow.workflow.not-found");
-
-            var ir = KitX.WorkflowV6.Serialization.WorkflowSerializer.Deserialize(kcs.IrData);
-            if (ir is null)
-                return new WorkflowExecutionResult(
-                    workflowId, false, $"Workflow '{workflowId}' IR invalid", null,
-                    "flow.workflow.unreadable");
 
             var result = await _runner.ExecuteAsync(ir, null, overrides, ct);
             Log.Information("[WorkflowRunnerExecutor] Workflow {Id} finished: succeeded={Succeeded} error={Error}",
@@ -59,10 +56,16 @@ internal sealed class WorkflowRunnerExecutor : IWorkflowExecutor
         }
         catch (OperationCanceledException)
         {
-            // Cancellation is not a failure (ADR-0009 acceptance #2), so the code is absent on
-            // purpose: the run reads `cancelled` from the token, not from this result.
+            // Rethrown, not turned into a failed result (ADR-0009 acceptance #2).
+            //
+            // This used to return `WorkflowExecutionResult(false, "Cancelled", null)`. With no
+            // Cancelled member on that record, the scheduler read `IsSuccess == false` and settled
+            // the node as *failed* — so a flow the user stopped ended as RunOutcome.Failed, and its
+            // diagnostic said a workflow had failed when nothing had. The scheduler already has the
+            // arm that reads cancellation from the exception; the only honest thing this layer can
+            // do is let that arm run.
             Log.Information("[WorkflowRunnerExecutor] Workflow {Id} cancelled", workflowId);
-            return new WorkflowExecutionResult(workflowId, false, "Cancelled", null);
+            throw;
         }
         catch (Exception ex)
         {
@@ -86,19 +89,4 @@ internal sealed class WorkflowRunnerExecutor : IWorkflowExecutor
         JsonElement element when element.ValueKind is JsonValueKind.Object => element,
         _ => null,
     };
-
-    /// <summary>
-    /// Reads + deserializes a <c>.kcs</c>. <b>Threat model:</b> a <c>.kcs</c> is executable
-    /// code (its IrData compiles and runs) — only load from trusted ToolKit packages.
-    /// </summary>
-    private static async Task<KcsFileFormat?> LoadKcsAsync(string filePath)
-    {
-        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
-            return null;
-
-        var json = await KcsFileIo.ReadAllWithLimitAsync(filePath);
-        if (json is null)
-            return null;
-        return KcsFileIo.DeserializeTolerant(json);
-    }
 }

@@ -13,10 +13,19 @@ public static class TriggerAffinity
 {
     /// <summary>
     /// True when firing this trigger type spawns a new instance; the payload becomes the
-    /// instance's initial context. Manual / PluginEvent / Timer.
+    /// instance's initial context. Manual / PluginEvent.
     /// </summary>
+    /// <remarks>
+    /// <see cref="TriggerType.Timer"/> is still classified here even though the type is retired:
+    /// the classification is a fact about the discriminant, and a config carrying the retired member
+    /// must be refused by the validator/compiler rather than silently become intra-instance. Keeping
+    /// the arm is what lets every switch over the enum stay exhaustive without a fallback that
+    /// guesses.
+    /// </remarks>
+#pragma warning disable CS0618 // TriggerType.Timer is retired; the arm stays so the mapping is total.
     public static bool IsSpawn(this TriggerType type)
         => type is TriggerType.Manual or TriggerType.PluginEvent or TriggerType.Timer;
+#pragma warning restore CS0618
 
     /// <summary>
     /// True when this trigger type fires only within an existing instance and never creates

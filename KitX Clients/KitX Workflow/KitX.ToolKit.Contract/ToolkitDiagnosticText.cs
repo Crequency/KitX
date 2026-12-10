@@ -26,4 +26,15 @@ public static class ToolkitDiagnosticText
     /// is the whole point: the prefix is what gets matched, so the prefix is what gets shared.
     /// </remarks>
     public static string Cycle(string path) => $"WorkflowCompletion cycle detected: {path}.";
+
+    /// <summary>
+    /// The single sentence a retired Timer trigger is refused with, at both the editor check and the
+    /// compile-time gate.
+    /// </summary>
+    /// <remarks>
+    /// Written once for the same reason as <see cref="Cycle"/>: two hand-synchronised copies of a
+    /// sentence a person acts on will drift, and the drift is invisible. It names the replacement
+    /// rather than only the refusal — "retired" alone leaves the author with no next step.
+    /// </remarks>
+    public const string TimerRetired = "Timer triggers are retired; use a timer plugin via PluginEvent.";
 }

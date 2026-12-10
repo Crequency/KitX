@@ -79,10 +79,15 @@ public static class MermaidExporter
             TriggerType.PluginEvent => $"插件:{trigger.Config?.PluginName}" +
                 (string.IsNullOrWhiteSpace(trigger.Config?.TriggerName) ? "" : $".{trigger.Config!.TriggerName}"),
             TriggerType.UIEvent => $"事件:{trigger.Config?.Event}",
+            // The retired type still needs a label: export walks whatever a config declares, and a
+            // diagram that printed the enum name instead of the old schedule would be a less
+            // faithful picture of a file the reader is about to edit.
+#pragma warning disable CS0618 // TriggerType.Timer is retired; rendering it keeps the export honest.
             TriggerType.Timer when !string.IsNullOrWhiteSpace(trigger.Config?.Cron) => $"Cron:{trigger.Config!.Cron}",
             TriggerType.Timer when trigger.Config?.OneShot == true =>
                 $"单次:{(trigger.Config.DueTimeMs is null ? 0 : trigger.Config.DueTimeMs)}ms",
             TriggerType.Timer => $"周期:{trigger.Config?.IntervalMs}ms",
+#pragma warning restore CS0618
             _ => trigger.Type.ToString(),
         };
         return $"{trigger.Id} ({type})";

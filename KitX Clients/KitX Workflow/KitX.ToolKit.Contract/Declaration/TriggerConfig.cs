@@ -20,21 +20,30 @@ public sealed class TriggerConfig
     /// <summary>Predecessor workflow id whose completion starts the target(s).</summary>
     public string? From { get; set; }
 
-    // ── Timer ──
+    // ── Timer (retired — kept only so an external module that renders an existing config
+    //    still compiles; see the Obsolete remarks on each member) ──
     /// <summary>
-    /// Cron expression (5-field). Not yet supported (C7): a non-empty Cron is rejected by
-    /// <c>ConfigValidator</c> at save/mount time — use
-    /// <see cref="DueTimeMs"/>/<see cref="IntervalMs"/>/<see cref="OneShot"/> instead.
+    /// <b>Retired.</b> Cron expression (5-field); never supported, and the trigger type it belongs
+    /// to is gone too.
     /// </summary>
+    /// <remarks>
+    /// Retained as a compatibility surface: an external module still reads it to display a config
+    /// written by an older build. A config that sets it is refused with <c>trigger.timer.retired</c>
+    /// by both <c>ConfigValidator</c> and <c>ToolkitCompiler</c>.
+    /// </remarks>
+    [Obsolete("Timer triggers are retired; use a timer plugin via PluginEvent.")]
     public string? Cron { get; set; }
 
-    /// <summary>Periodic interval in milliseconds (alternative to Cron).</summary>
+    /// <summary><b>Retired.</b> Periodic interval in milliseconds. See <see cref="Cron"/>.</summary>
+    [Obsolete("Timer triggers are retired; use a timer plugin via PluginEvent.")]
     public double? IntervalMs { get; set; }
 
     /// <summary>Fire once then stop (e.g. "run at KitX launch"). Default false = periodic.</summary>
     public bool? OneShot { get; set; }
 
-    /// <summary>Initial delay before the first fire, in milliseconds. Default 0.</summary>
+    /// <summary><b>Retired.</b> Initial delay before the first fire, in milliseconds. See
+    /// <see cref="Cron"/>.</summary>
+    [Obsolete("Timer triggers are retired; use a timer plugin via PluginEvent.")]
     public double? DueTimeMs { get; set; }
 
     // ── UIEvent ──

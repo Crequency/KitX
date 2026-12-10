@@ -58,6 +58,15 @@ public static class ServiceCollectionExtensions
         // `RemoveByPrefix`/`Clear`/`Append` are deliberately absent from it.
         services.AddSingleton<IKeyStore>(sp => sp.GetRequiredService<DataStore>());
 
+        // KeyWaitRegistry — one per process, paired with the one DataStore.
+        //
+        // It subscribes to the store's Changed/Cleared/RemovedMany events. Created per run (which is
+        // where it used to live, inside the execution globals) that is one permanent subscription
+        // per run: the store's invocation list grew without bound and every run's globals — and its
+        // collectible load context — stayed reachable from the singleton store forever. Registering
+        // it here makes the one-to-one relationship the container's job.
+        services.AddSingleton(sp => new KeyWaitRegistry(sp.GetRequiredService<DataStore>()));
+
         // IExecutionGlobalsFactory — the ToolKit execution-globals factory. AddKitXWorkflowV6
         // registers the default factory with TryAdd; this AddSingleton (registered later, when
         // the host calls AddKitXToolKit after AddKitXWorkflowV6) overrides it, so the generated
@@ -148,11 +157,10 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<Func<IViewChannel>>(sp =>
         {
             var manager = sp.GetRequiredService<ToolkitInstanceManager>();
-            var toolkits = sp.GetRequiredService<ToolkitStore>();
             var store = sp.GetRequiredService<DataStore>();
             var surfaces = sp.GetRequiredService<ISurfaceStore>();
 
-            return () => new ViewChannel(manager, toolkits, store, surfaces, GuidIdGenerator.Instance);
+            return () => new ViewChannel(manager, store, surfaces, GuidIdGenerator.Instance);
         });
 
         return services;

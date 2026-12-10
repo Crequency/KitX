@@ -38,6 +38,19 @@ internal sealed class ToolkitService : IToolkitService
     /// <inheritdoc/>
     public Toolkit CreateToolkit(Toolkit draft)
     {
+        ArgumentNullException.ThrowIfNull(draft);
+
+        // Creating is not saving. `Save` overwrites whatever is at the id it is given, which is right
+        // for an update and wrong for a create: a caller that supplied an id (or a config whose
+        // display name happened to be used as one) silently replaced an existing ToolKit — its
+        // workflows and layout were left behind in the directory and its mount state went stale.
+        if (!string.IsNullOrWhiteSpace(draft.Id) && _store.Exists(draft.Id))
+        {
+            throw new ToolkitServiceException(
+                ToolkitServiceException.ExistsCode,
+                $"ToolKit '{draft.Id}' already exists; create one without an id to let the store assign a new one.");
+        }
+
         var saved = _store.Save(draft);
         ToolkitListChanged?.Invoke(this, EventArgs.Empty);
         return saved;
@@ -81,8 +94,14 @@ internal sealed class ToolkitService : IToolkitService
 
         // `_store.Save` writes toolkit.json only, so the copy starts with no values under its keys.
         // That is the intended meaning of "a fresh ToolKit configured the same way", not an
-        // oversight.
+        // oversight — but the workflows and the layout are not values, they are the thing the config
+        // points at, and a copy without them cannot mount.
         var saved = _store.Save(copy);
+
+        // After the save, so the target directory exists and its toolkit.json is already the copy's
+        // own. Copying first would put the files in a directory the store had not created yet.
+        _store.CopyPayload(source, saved.GetId());
+
         ToolkitListChanged?.Invoke(this, EventArgs.Empty);
         return saved;
     }

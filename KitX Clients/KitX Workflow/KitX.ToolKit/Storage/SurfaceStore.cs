@@ -65,24 +65,35 @@ internal sealed class SurfaceStore : ISurfaceStore
         if (string.IsNullOrWhiteSpace(toolkitId))
             return SurfaceLoadResult.Empty;
 
-        var path = PathFor(toolkitId);
-        if (!File.Exists(path))
-        {
-            // Not a defect. ADR-0016 D4: a ToolKit with no card is a ToolKit with no card.
-            return SurfaceLoadResult.Empty;
-        }
-
-        string json;
+        string path;
         try
         {
-            json = File.ReadAllText(path);
+            path = PathFor(toolkitId);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (ArgumentException ex)
         {
+            // An id that is not a legal path segment is a refusal of this document, not a crash of
+            // the caller: `Load` is documented to report, never to throw.
+            return SurfaceLoadResult.Refused(FileError(
+                toolkitId, "surface.file.bad-toolkit-id",
+                $"'{FileName}' cannot be located: {ex.Message}",
+                ("file", FileName), ("reason", ex.Message)));
+        }
+
+        // Size-capped and exception-free: a layout is read and parsed whole, so an oversized or
+        // locked file has to be a refusal rather than an out-of-memory or a throw.
+        if (!LimitedFile.TryReadAllText(path, out var json, out var reason))
+        {
+            if (reason is "missing")
+            {
+                // Not a defect. ADR-0016 D4: a ToolKit with no card is a ToolKit with no card.
+                return SurfaceLoadResult.Empty;
+            }
+
             return SurfaceLoadResult.Refused(FileError(
                 toolkitId, "surface.file.unreadable",
-                $"Could not read '{FileName}': {ex.Message}",
-                ("file", FileName), ("reason", ex.Message)));
+                $"Could not read '{FileName}': {reason}",
+                ("file", FileName), ("reason", reason ?? "unknown")));
         }
 
         JsonDocument parsed;
@@ -401,13 +412,22 @@ internal sealed class SurfaceStore : ISurfaceStore
     /// base, plus the polymorphic discriminator when <paramref name="includeDiscriminator"/> is set.
     /// </summary>
     /// <remarks>
-    /// The discriminator is an element-only field: it says which concrete record an array entry is.
-    /// A document has no such thing, so asking for it there would quietly excuse a stray
+    /// <para>The discriminator is an element-only field: it says which concrete record an array entry
+    /// is. A document has no such thing, so asking for it there would quietly excuse a stray
     /// <c>type</c> on the root — a field nothing reads, reported by nothing, which is the exact shape
-    /// this whole check exists to catch.
+    /// this whole check exists to catch.</para>
+    ///
+    /// <para><b>Cached per type.</b> The result depends only on the compiled type, and this method is
+    /// called once per element of every layout that is loaded — a card of forty elements ran the same
+    /// reflection walk forty times per read. The table is built on first use and never invalidated:
+    /// types do not change while the process runs.</para>
     /// </remarks>
     private static HashSet<string> KnownMembers(Type type, bool includeDiscriminator = true)
     {
+        var key = (type, includeDiscriminator);
+        if (MemberNameCache.TryGetValue(key, out var cached))
+            return cached;
+
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (includeDiscriminator)
             names.Add(DiscriminatorName);
@@ -428,8 +448,12 @@ internal sealed class SurfaceStore : ISurfaceStore
             }
         }
 
+        MemberNameCache[key] = names;
         return names;
     }
+
+    /// <summary>The per-type member-name tables, built once each.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(Type, bool), HashSet<string>> MemberNameCache = new();
 
     /// <summary>The discriminator property every element carries. It names a type, not a field.</summary>
     private const string DiscriminatorName = "type";
@@ -513,8 +537,16 @@ internal sealed class SurfaceStore : ISurfaceStore
                 : "?";
 
     /// <summary>
-    /// The layout file's path for a ToolKit. The id is validated by <c>ToolkitIdGuard</c> at
-    /// compile time, so the segment cannot escape the root here.
+    /// The layout file's path for a ToolKit.
     /// </summary>
-    private string PathFor(string toolkitId) => Path.Combine(_root, toolkitId, FileName);
+    /// <remarks>
+    /// <b>The guard runs here, not only at compile time.</b> This used to be a bare
+    /// <c>Path.Combine</c> justified by "the compiler already rejected bad ids" — a claim about a
+    /// different code path. The layout store is reachable from the editor and from
+    /// <c>ISurfaceStore</c> with whatever id the caller has, and on a platform where
+    /// <c>Path.Combine(root, "../x")</c> simply resolves, that is a write outside the ToolKit.
+    /// </remarks>
+    /// <exception cref="ArgumentException">The id is not a usable path segment.</exception>
+    private string PathFor(string toolkitId)
+        => Path.Combine(Contract.ToolkitIdGuard.Combine(_root, toolkitId), FileName);
 }

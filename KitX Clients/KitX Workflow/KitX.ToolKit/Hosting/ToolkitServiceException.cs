@@ -34,6 +34,15 @@ internal sealed class ToolkitServiceException : InvalidOperationException
     /// <summary>The requested toolkit has no config on disk.</summary>
     public const string NotFoundCode = "toolkit.not-found";
 
+    /// <summary>The toolkit's config exists but did not compile (ADR-0007 D1/D2).</summary>
+    public const string CompileFailedCode = "toolkit.compile.failed";
+
+    /// <summary>The toolkit's config exists but failed validation before compilation.</summary>
+    public const string ConfigInvalidCode = "toolkit.config.invalid";
+
+    /// <summary>A create was refused because a toolkit with that id is already on disk.</summary>
+    public const string ExistsCode = "toolkit.exists";
+
     public ToolkitServiceException(string code, string message) : base(message)
         => Code = code;
 

@@ -73,7 +73,6 @@ public class ViewVisibilityTests : IDisposable
 
         return new ViewChannel(
             manager,
-            store2,
             store,
             new SurfaceStore(_root.Root),
             GuidIdGenerator.Instance);

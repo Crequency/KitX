@@ -220,6 +220,189 @@ public sealed class LifecyclePersistenceTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Unmounting writes the snapshot: values produced since the last transition survive the unmount.
+    /// </summary>
+    /// <remarks>
+    /// <para>ADR-0017 D1 puts the snapshot at lifecycle transitions rather than on every key write, so
+    /// unmount is the last moment those values exist. It used to be the one transition that did not
+    /// write, which meant everything a flow produced since mount was lost on the way out — and "mount
+    /// again" (the ordinary way to pick a toolkit back up) silently reverted to older data.</para>
+    /// <para>The assertion is a remount over a fresh store, because the file is the only thing that
+    /// can carry the value across; checking the live store would pass even if nothing were written.</para>
+    /// </remarks>
+    [Fact]
+    public void Unmount_persists_the_values_it_was_holding()
+    {
+        var toolkit = ToolkitWith(new KeyDeclaration("status", "string", KeyRole.Out));
+
+        var firstStore = new DataStore();
+        using (var manager = Manager(firstStore, StateStore()))
+        {
+            manager.Mount(toolkit);
+            firstStore.Set($"{TkId}/status", "written-before-unmount");
+            manager.Unmount(TkId);
+        }
+
+        var secondStore = new DataStore();
+        using (var manager = Manager(secondStore, StateStore()))
+        {
+            manager.Mount(toolkit);
+
+            Assert.True(secondStore.TryGet($"{TkId}/status", out var restored));
+            Assert.Equal("written-before-unmount", restored.GetString());
+        }
+    }
+
+    /// <summary>
+    /// Disabling refuses an outside event, not just a spawn.
+    /// </summary>
+    /// <remarks>
+    /// A disabled toolkit is still mounted and still readable, but it must not be made to run work
+    /// (ADR-0005 D2). <c>Spawn</c> checked that; <c>RaiseEvent</c> did not, so a View could start UIEvent
+    /// chains on a card whose switch was off — the switch said one thing and the runtime did another.
+    /// </remarks>
+    [Fact]
+    public void A_disabled_toolkit_refuses_an_outside_event()
+    {
+        var toolkit = new Toolkit
+        {
+            Id = TkId,
+            Meta = new ToolkitMeta { Name = "persisted" },
+            Workflows = [new ToolkitWorkflow { Id = "wf", Name = "wf", File = "wf.kcs" }],
+            Triggers =
+            [
+                new Trigger
+                {
+                    Id = "ui",
+                    Type = TriggerType.UIEvent,
+                    Config = new TriggerConfig { Event = "Submit" },
+                    Bindings = [new() { Workflow = "wf" }],
+                },
+            ],
+        };
+
+        using var manager = Manager(new DataStore(), StateStore());
+        manager.Mount(toolkit);
+
+        // Enabled: the event starts a flow.
+        Assert.Single(manager.RaiseEvent(TkId, "Submit"));
+
+        manager.Disable(TkId);
+
+        // Disabled: nothing starts, and it says so by returning an empty list.
+        Assert.Empty(manager.RaiseEvent(TkId, "Submit"));
+    }
+
+    /// <summary>
+    /// Disabling cancels flows that no instance owns.
+    /// </summary>
+    /// <remarks>
+    /// <c>RaiseEvent</c> starts runs without creating an instance, so ending the toolkit's instances
+    /// never reached them. Those flows kept running against a toolkit the user had just switched off.
+    /// </remarks>
+    [Fact]
+    public async Task Disabling_cancels_an_event_started_flow()
+    {
+        var started = new TaskCompletionSource();
+        var cancellationObserved = new TaskCompletionSource<bool>();
+
+        var executor = new BlockingExecutor(started, cancellationObserved);
+        var store = new DataStore();
+        using var manager = new ToolkitInstanceManager(
+            new ServiceCollection().BuildServiceProvider(),
+            TriggerSourceRegistry.BuildDefault(),
+            executor,
+            store,
+            tk => new ToolkitFileStore(_root.Prepare(tk)),
+            stateStore: StateStore());
+
+        manager.Mount(new Toolkit
+        {
+            Id = TkId,
+            Meta = new ToolkitMeta { Name = "persisted" },
+            Workflows = [new ToolkitWorkflow { Id = "wf", Name = "wf", File = "wf.kcs" }],
+            Triggers =
+            [
+                new Trigger
+                {
+                    Id = "ui",
+                    Type = TriggerType.UIEvent,
+                    Config = new TriggerConfig { Event = "Submit" },
+                    Bindings = [new() { Workflow = "wf" }],
+                },
+            ],
+        });
+
+        Assert.Single(manager.RaiseEvent(TkId, "Submit"));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        manager.Disable(TkId);
+
+        // The body observes its token: a flow nobody cancelled would block until this test's timeout.
+        var released = await cancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(released, "the flow started by an event was not cancelled by Disable");
+    }
+
+    /// <summary>An executor that blocks until its token is cancelled.</summary>
+    private sealed class BlockingExecutor(TaskCompletionSource started, TaskCompletionSource<bool> cancellationObserved)
+        : IWorkflowExecutor
+    {
+        public async Task<WorkflowExecutionResult> ExecuteAsync(
+            string workflowId, string filePath,
+            IReadOnlyDictionary<string, string?>? overrides, CancellationToken ct)
+        {
+            started.TrySetResult();
+            try
+            {
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                cancellationObserved.TrySetResult(true);
+                throw;
+            }
+
+            return new WorkflowExecutionResult(workflowId, true, null, null);
+        }
+    }
+
+    /// <summary>
+    /// Two concurrent mounts of one toolkit leave one mount, not two half-mounted ones.
+    /// </summary>
+    /// <remarks>
+    /// <para>Mount tested <c>_mounted.ContainsKey</c> and only inserted after validate/compile/restore.
+    /// Two threads could both pass the test and the second overwrote the first's entry — the first
+    /// toolkit's scheduler and trigger sources leaked, still subscribed, still able to start flows for a
+    /// toolkit the table no longer pointed at.</para>
+    /// <para>The observable is that nothing throws and exactly one mount exists. "Nothing throws" matters
+    /// on its own: a rollback racing a successful mount would surface as an exception from a call the
+    /// user made twice.</para>
+    /// </remarks>
+    [Fact]
+    public async Task Two_concurrent_mounts_produce_one_mount()
+    {
+        var toolkit = ToolkitWith(new KeyDeclaration("status", "string", KeyRole.Out));
+        _root.Prepare(toolkit);
+
+        using var manager = Manager(new DataStore(), StateStore());
+
+        var start = new TaskCompletionSource();
+        var mounts = Enumerable.Range(0, 8)
+            .Select(_ => Task.Run(async () =>
+            {
+                await start.Task;
+                manager.Mount(toolkit);
+            }))
+            .ToArray();
+
+        start.SetResult();
+        await Task.WhenAll(mounts).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.True(manager.IsMounted(TkId));
+        Assert.Single(manager.MountedToolkitIds, id => id == TkId);
+    }
+
     /// <summary>An executor that does nothing; these tests exercise the lifecycle, not scheduling.</summary>
     private sealed class SilentExecutor : IWorkflowExecutor
     {

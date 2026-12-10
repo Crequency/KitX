@@ -133,7 +133,6 @@ public class ViewDeviceIdentityTests : IDisposable
 
         var channel = new ViewChannel(
             manager,
-            new ToolkitStore(_root.Root),
             store,
             new SurfaceStore(_root.Root),
             GuidIdGenerator.Instance);

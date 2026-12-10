@@ -6,6 +6,14 @@ using KitX.WorkflowV6.Serialization;
 
 namespace KitX.ToolKit.Run;
 
+// Deliberately still `KitX.ToolKit.Run`, although the file lives in Storage/.
+//
+// The type was written in the Run namespace and every caller — the scheduler, the composition root,
+// the service, eight test sites — took a `using` for it. Moving it to `KitX.ToolKit.Storage` would be
+// the tidier layout and would break all of those for no behavioural gain, and the spec's rule is
+// "avoid needless breakage": a namespace is not a path, and the mismatch is recorded here rather than
+// silently papered over. The file stays where it belongs topically (storage I/O).
+
 /// <summary>
 /// File access for a ToolKit's bundled workflows (Bench RFC §10: storage at
 /// <c>Data/Toolkits/{toolkitId}/workflows/*.kcs</c>). A config workflow's <c>File</c> is a
@@ -32,9 +40,21 @@ internal sealed class ToolkitFileStore : IToolkitWorkflowFileStore
 
     private readonly string _root;
 
-    public ToolkitFileStore(string root)
+    /// <summary>
+    /// The clock used for a generated workflow's timestamps (ADR-0006 D1: no wall-clock reads at
+    /// call sites).
+    /// </summary>
+    /// <remarks>
+    /// A file's created/last-modified stamps are the one place this store ever needed a time, and it
+    /// read <see cref="DateTime.UtcNow"/> directly — which made "a new workflow was created now"
+    /// untestable without sleeping. The default keeps every existing construction site working.
+    /// </remarks>
+    private readonly Time.IClock _clock;
+
+    public ToolkitFileStore(string root, Time.IClock? clock = null)
     {
         _root = root ?? throw new ArgumentNullException(nameof(root));
+        _clock = clock ?? Time.SystemClock.Instance;
     }
 
     /// <summary>The ToolKit storage base root directory.</summary>
@@ -66,13 +86,11 @@ internal sealed class ToolkitFileStore : IToolkitWorkflowFileStore
         if (!relativeFile.EndsWith(".kcs", StringComparison.OrdinalIgnoreCase))
             relativeFile += ".kcs";
 
-        var root = Path.Combine(toolkitRoot, toolkitId);
-        var path = Path.GetFullPath(Path.Combine(root, relativeFile));
-        if (!path.StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(path, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Workflow path escapes the ToolKit root.");
-
-        return path;
+        // One rule for both halves of the question: the id has to be a usable segment (the old code
+        // simply combined it, so `../other` walked out) and the resolved file has to stay inside the
+        // toolkit's directory. Contract.ToolkitIdGuard owns that rule; this call site names it so
+        // there is no second implementation to drift.
+        return Contract.ToolkitIdGuard.ResolveUnderToolkit(toolkitRoot, toolkitId, relativeFile);
     }
 
     /// <inheritdoc/>
@@ -106,7 +124,10 @@ internal sealed class ToolkitFileStore : IToolkitWorkflowFileStore
     {
         var path = ResolveWorkflowPath(toolkitId, workflow.File);
 
-        var now = DateTime.UtcNow;
+        // The clock, not `DateTime.UtcNow` (ADR-0006 D1). Two calls to the same injected clock also
+        // keep created == modified for a freshly generated file, which the wall clock could not
+        // guarantee across a tick.
+        var now = _clock.UtcNow.UtcDateTime;
         var kcs = new KcsFileFormat
         {
             Id = workflow.Id,

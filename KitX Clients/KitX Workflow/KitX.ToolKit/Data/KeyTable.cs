@@ -23,10 +23,31 @@ internal sealed class KeyTable
 {
     private readonly Dictionary<string, KeyDeclaration> _byName;
 
+    /// <summary>Sorted names, computed once. <see cref="Names"/> used to sort on every call.</summary>
+    private readonly string[] _sortedNames;
+
+    /// <summary>
+    /// Full key per local name, precomputed.
+    /// </summary>
+    /// <remarks>
+    /// The hot path is a workflow reading or writing a key, which is one dictionary hit followed by
+    /// string concatenation of <c>"{toolkitId}/{name}"</c> — an allocation per call, on every node of
+    /// every flow. The table is immutable once built, so the concatenation happens once per declared
+    /// key instead.
+    /// </remarks>
+    private readonly Dictionary<string, string> _fullKeys;
+
     private KeyTable(string toolkitId, Dictionary<string, KeyDeclaration> byName)
     {
         ToolkitId = toolkitId;
         _byName = byName;
+
+        _sortedNames = [.. byName.Keys];
+        Array.Sort(_sortedNames, StringComparer.Ordinal);
+
+        _fullKeys = new Dictionary<string, string>(byName.Count, StringComparer.Ordinal);
+        foreach (var name in byName.Keys)
+            _fullKeys[name] = $"{toolkitId}/{name}";
     }
 
     /// <summary>The toolkit this table belongs to; the prefix of every full key.</summary>
@@ -57,15 +78,12 @@ internal sealed class KeyTable
     public static KeyTable Empty(string toolkitId) => From(toolkitId, null);
 
     /// <summary>Every declared key name, ordinally sorted so the result is stable.</summary>
-    public IReadOnlyList<string> Names
-    {
-        get
-        {
-            var names = _byName.Keys.ToList();
-            names.Sort(StringComparer.Ordinal);
-            return names;
-        }
-    }
+    /// <remarks>
+    /// The sorted array is built once, in the constructor. This property used to copy the key set and
+    /// sort it per call, and it is read by every <c>PersistState</c>, every <c>welcome</c> snapshot
+    /// and every clear — all of which iterate the table they just received.
+    /// </remarks>
+    public IReadOnlyList<string> Names => _sortedNames;
 
     /// <summary>Looks a declaration up by its local name.</summary>
     public bool TryResolve(string localName, out KeyDeclaration declaration)
@@ -77,7 +95,14 @@ internal sealed class KeyTable
     /// <para>This is the only place the prefix is applied. Nothing that a workflow can call takes a
     /// full key, so the prefix has no way to arrive from outside.</para>
     /// </summary>
-    public string FullKey(string localName) => $"{ToolkitId}/{localName}";
+    /// <remarks>
+    /// A declared name is answered from the precomputed map. An undeclared one still concatenates:
+    /// callers reach this through <see cref="ResolveForWorkflowRead"/> / <see cref="FullKey"/> on
+    /// paths that are already about to fail, and inventing a fallback that hides that would be worse
+    /// than the allocation.
+    /// </remarks>
+    public string FullKey(string localName)
+        => _fullKeys.TryGetValue(localName, out var full) ? full : $"{ToolkitId}/{localName}";
 
     /// <summary>
     /// Why a workflow may not write <paramref name="localName"/>, or null when it may.
