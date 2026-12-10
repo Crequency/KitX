@@ -158,31 +158,31 @@ public class BpGraphLensRoundTripTests : IClassFixture<WorkflowTestFixture>
     }
 
     [Fact]
-    public void BP_Edit_Delete_Produces_IR_Diff()
+    public void BP_Edit_Delete_Produces_No_IR_Diff()
     {
-        // BP-first edit (DeleteNode) should produce a WorkflowDiff with a Removed change.
+        // The v5.1 DeleteNode protocol has no V6 semantics: Diff must report an explicitly
+        // empty diff instead of the removed stub's null-valued Removed change (which the
+        // applier could never turn into an IR statement).
         var ir = ParseKS("Print(\"a\")\nPrint(\"b\")\n");
         var lens = _fixture.BpLens;
         var bp = lens.Project(ir);
-        // Delete the second Print node (find it by FunctionName).
         var printNodes = bp.Nodes.OfType<BuiltinFunctionNode>().Where(n => n.FunctionName == "Print").ToList();
         Assert.Equal(2, printNodes.Count);
         var edits = new BpEditAction[] { new DeleteNode(printNodes[1].Id) };
         var diff = lens.Diff(ir, edits);
-        Assert.NotNull(diff);
-        Assert.Contains(diff.StatementChanges, c => c.Kind == DiffKind.Removed);
+        Assert.True(diff.IsEmpty);
+        Assert.Empty(diff.StatementChanges);
     }
 
     [Fact]
-    public void BP_Edit_Add_Produces_IR_Diff()
+    public void BP_Edit_Add_Produces_No_IR_Diff()
     {
-        // BP-first edit (AddNodeInBlock) should produce a WorkflowDiff with an Added change.
         var ir = ParseKS("Print(\"a\")\n");
         var lens = _fixture.BpLens;
         var edits = new BpEditAction[] { new AddNodeInBlock("/top", "Print") };
         var diff = lens.Diff(ir, edits);
-        Assert.NotNull(diff);
-        Assert.Contains(diff.StatementChanges, c => c.Kind == DiffKind.Added);
+        Assert.True(diff.IsEmpty);
+        Assert.Empty(diff.StatementChanges);
     }
 
     // ── Comment preservation through BP round-trip (Phase B-2) ──

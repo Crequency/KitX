@@ -42,7 +42,8 @@ internal sealed class KsRenderer
             if (ir.ConstantsDocComment is { Length: > 0 } cdoc)
                 RenderDocLines(sb, cdoc);
             sb.Append("const {").Append('\n');
-            foreach (var c in ir.Constants.Values)
+            // Deterministic output: dictionary enumeration order is unspecified.
+            foreach (var c in ir.Constants.Values.OrderBy(c => c.Name, StringComparer.Ordinal))
                 sb.Append(RenderConstant(c)).Append('\n');
             sb.Append('}').Append('\n');
         }
@@ -53,7 +54,7 @@ internal sealed class KsRenderer
             if (ir.GlobalVarsDocComment is { Length: > 0 } gdoc)
                 RenderDocLines(sb, gdoc);
             sb.Append("var {").Append('\n');
-            foreach (var g in ir.GlobalVars.Values)
+            foreach (var g in ir.GlobalVars.Values.OrderBy(g => g.Name, StringComparer.Ordinal))
                 sb.Append(RenderGlobalVar(g)).Append('\n');
             sb.Append('}').Append('\n');
         }
@@ -162,7 +163,18 @@ internal sealed class KsRenderer
 
             case IfStatement iff:
                 RenderControlFlowHeader(sb, level, "if", iff.Condition, trailing: iff.TrailingComment);
-                RenderBody(sb, iff.ThenBody, level + 1);
+                if (iff.ThenBody.Length == 0)
+                {
+                    // `if c:` followed directly by `else:` (or the next statement) is not
+                    // valid KS — the emitter must produce a syntactically complete body.
+                    // `null` is a legal no-op read statement (KS053 explicitly allows a
+                    // single literal read).
+                    sb.Append(Indent(level + 1)).Append("null").Append('\n');
+                }
+                else
+                {
+                    RenderBody(sb, iff.ThenBody, level + 1);
+                }
                 if (iff.ElseBody.Length > 0)
                 {
                     // Always render `else:` with a nested body — the nested-if form is
@@ -175,7 +187,11 @@ internal sealed class KsRenderer
                 break;
 
             case SwitchStatement sw:
-                sb.Append(Indent(level)).Append("switch ").Append(RenderKsNode(sw.Selector)).Append(":\n");
+                sb.Append(Indent(level)).Append("switch ").Append(RenderKsNode(sw.Selector)).Append(':');
+                // The header's inline comment was dropped before: it lives on the
+                // statement (a pipeline selector keeps it on its last segment instead).
+                AppendTrailing(sb, sw.TrailingComment);
+                sb.Append('\n');
                 for (int i = 0; i < sw.Arms.Length; i++)
                 {
                     var label = i < sw.ArmLabels.Length ? sw.ArmLabels[i] : i;
@@ -360,7 +376,9 @@ internal sealed class KsRenderer
     /// Adapter overload of <see cref="RenderSegmentText(Segment)"/> over the shared core.
     /// </summary>
     private static string RenderSegmentText(KsPipelineSegment seg)
-        => RenderSegmentTextCore(seg.IsVariableTap, seg.Target, seg.Args);
+        => seg.SourceText.Length > 0
+            ? seg.SourceText   // preserves `F()` (zero-arg call) vs bare `> F` (implicit arg)
+            : RenderSegmentTextCore(seg.IsVariableTap, seg.Target, seg.Args);
 
     /// <summary>Shared core of the two segment renderers: variable tap or bare <c>&gt; Func</c>
     /// (implicit single arg) render as the bare target; a call renders with its args.</summary>
@@ -477,7 +495,9 @@ internal sealed class KsRenderer
         KsLiteral lit => RenderLiteral(lit),
         KsIdentifier id => id.Name,
         KsCall call => $"{call.MethodName}({string.Join(", ", call.Args.Select(RenderKsNode))})",
-        KsPipeline pipe => pipe.RenderPipelineSource(),
+        KsPipeline pipe => pipe.SourceText.Length > 0
+            ? pipe.SourceText
+            : pipe.RenderPipelineSource(),   // adds brackets when IsParenthesized
         KsPipelineSegment seg => seg.IsVariableTap
             ? seg.Target
             : $"{seg.Target}({string.Join(", ", seg.Args.Select(RenderKsNode))})",
@@ -487,5 +507,22 @@ internal sealed class KsRenderer
 
     private static string RenderLiteral(KsLiteral lit) => KsScalarLiteralCodec.Encode(lit);
 
-    private static string Indent(int level) => new(' ', level * IndentWidth);
+    /// <summary>
+    /// Cached indentation strings (0..64 levels). Every rendered line asked for a fresh
+    /// <c>new string</c> before; the cache turns the whole render into zero indent
+    /// allocations for ordinary nesting depths.
+    /// </summary>
+    private static readonly string[] IndentCache = BuildIndentCache(65);
+
+    private static string[] BuildIndentCache(int levels)
+    {
+        var cache = new string[levels];
+        for (int i = 0; i < levels; i++) cache[i] = new(' ', i * IndentWidth);
+        return cache;
+    }
+
+    private static string Indent(int level)
+        => level >= 0 && level < IndentCache.Length
+            ? IndentCache[level]
+            : new string(' ', level * IndentWidth);
 }

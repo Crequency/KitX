@@ -235,14 +235,46 @@ public sealed record KsPipeline : KsStatement
     public required ImmutableArray<KsNode> Sources { get; init; }
     public required ImmutableArray<KsPipelineSegment> Segments { get; init; }
 
+    /// <summary>
+    /// True when this pipeline was written as a bracketed source expression
+    /// (<c>(a &gt; F)</c>). Brackets are presentation-only (the lowered IR is identical)
+    /// but must be preserved on re-render, so this is AST state, not an IR field.
+    /// </summary>
+    public bool IsParenthesized { get; init; }
+
+    /// <summary>
+    /// Renders the pipeline as KS source text. Renders each child STRUCTURALLY with a
+    /// <see cref="SourceText"/> fallback: reverse translation builds nested pipelines
+    /// whose SourceText is empty, and the old text-only join produced an empty expression
+    /// (<c>if  &gt; Compare(...)</c>).
+    /// </summary>
     public string RenderPipelineSource()
     {
         var sb = new System.Text.StringBuilder();
-        sb.Append(string.Join(", ", Sources.Select(s => s.SourceText)));
+        sb.Append(string.Join(", ", Sources.Select(RenderNodeText)));
         foreach (var seg in Segments)
-            sb.Append(" > ").Append(seg.SourceText);
-        return sb.ToString();
+        {
+            sb.Append(" > ").Append(seg.SourceText.Length > 0 ? seg.SourceText : RenderSegmentText(seg));
+        }
+        var text = sb.ToString();
+        return IsParenthesized ? "(" + text + ")" : text;
     }
+
+    private static string RenderNodeText(KsNode node) => node switch
+    {
+        KsPipeline pipe => pipe.RenderPipelineSource(),
+        KsLiteral lit => KsScalarLiteralCodec.Encode(lit),
+        KsIdentifier id => id.Name,
+        KsCall call => $"{call.MethodName}({string.Join(", ", call.Args.Select(RenderNodeText))})",
+        KsPipelineSegment seg => RenderSegmentText(seg),
+        KsPlaceholder => "_",
+        _ => node.SourceText.Length > 0 ? node.SourceText : "_",
+    };
+
+    private static string RenderSegmentText(KsPipelineSegment seg)
+        => seg.IsVariableTap || (seg.Args.Length == 0 && seg.SourceText.Length == 0)
+            ? seg.Target
+            : $"{seg.Target}({string.Join(", ", seg.Args.Select(RenderNodeText))})";
 
     public bool Equals(KsPipeline? other)
     {

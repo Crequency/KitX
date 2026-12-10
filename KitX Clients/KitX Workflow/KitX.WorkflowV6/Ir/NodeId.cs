@@ -64,11 +64,24 @@ internal static class NodeId
     /// </summary>
     private static readonly object _gate = new();
 
+    /// <summary>
+    /// Soft cap on memoised paths. The maps are process-wide and would otherwise grow
+    /// without bound in a long-lived host that renders many workflows (a leak). On
+    /// overflow the memo is dropped: every path re-derives the same plain id, and a
+    /// previously disambiguated collision re-disambiguates identically as long as the
+    /// colliding paths are re-derived in the same order (the same persistence rule the
+    /// collision fallback already documents).
+    /// </summary>
+    private const int MaxMemoisedPaths = 65_536;
+
     /// <summary>Forget all issued ids (used by tests to build collision scenarios).</summary>
     public static void ResetIssuedIds()
     {
-        _pathToId.Clear();
-        _idToPath.Clear();
+        lock (_gate)
+        {
+            _pathToId.Clear();
+            _idToPath.Clear();
+        }
     }
 
     /// <summary>Derives the stable node id for the given lexical path.</summary>
@@ -83,6 +96,13 @@ internal static class NodeId
             // between the fast-path read and the lock acquisition.
             if (_pathToId.TryGetValue(path, out var again))
                 return again;
+
+            if (_pathToId.Count >= MaxMemoisedPaths)
+            {
+                // Bounded memo (see MaxMemoisedPaths): drop both maps and rebuild lazily.
+                _pathToId.Clear();
+                _idToPath.Clear();
+            }
 
             var id = ComputeId(path);
 
@@ -119,11 +139,32 @@ internal static class NodeId
         }
     }
 
+    /// <summary>
+    /// Standard FNV-1a 32-bit over the path's UTF-8 bytes. Hashing UTF-8 (not the old
+    /// <c>(byte)c</c> truncation) keeps CJK/full-width paths distinct: casting a char to
+    /// byte collapses every code point with the same low byte (e.g. 中 U+4E2D and 乙
+    /// U+4E59 share 0x2D), which made Chinese node paths collide almost immediately.
+    /// ASCII paths hash exactly as before, so persisted ids stay valid.
+    /// </summary>
     private static string ComputeId(string path)
     {
         uint hash = 0x811c9dc5u;
-        foreach (var c in path)
-            hash = (hash ^ (byte)c) * 0x01000193u;
+        Span<byte> small = stackalloc byte[128];
+        byte[]? rented = null;
+        try
+        {
+            int byteCount = System.Text.Encoding.UTF8.GetByteCount(path);
+            var bytes = byteCount <= small.Length
+                ? small[..byteCount]
+                : (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(byteCount))[..byteCount];
+            System.Text.Encoding.UTF8.GetBytes(path, bytes);
+            foreach (var b in bytes)
+                hash = (hash ^ b) * 0x01000193u;
+        }
+        finally
+        {
+            if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
         return $"n_{hash:X8}";
     }
 }

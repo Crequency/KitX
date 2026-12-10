@@ -45,6 +45,9 @@ public sealed record WorkflowDiff
 
     /// <summary>True when the diff describes no changes (statements nor declarations).</summary>
     public bool IsEmpty => StatementChanges.IsEmpty && DeclarationChanges.IsEmpty;
+
+    /// <summary>The canonical empty diff (no statement or declaration changes).</summary>
+    public static WorkflowDiff Empty { get; } = new();
 }
 
 /// <summary>Kind of a statement-level change.</summary>

@@ -93,28 +93,36 @@ internal static class Tokenizer
             return (tokens, sink);
         }
 
-        var lines = source.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
-        for (int li = 0; li < lines.Length; li++)
+        // Normalise line endings once, then slice the buffer into ReadOnlySpan<char>
+        // lines: the tokenizer used to allocate a string per line plus a string per
+        // Replace/Split step before doing any work.
+        var normalized = source.Replace("\r\n", "\n").Replace('\r', '\n');
+        int lineStartIndex = 0;
+        int nextLineNumber = 1;
+        for (int li = 0; li <= normalized.Length; li++)
         {
-            var line = lines[li];
-            var lineNo = li + 1;
+            bool atEnd = li == normalized.Length;
+            if (!atEnd && normalized[li] != '\n') continue;
+
+            var line = normalized.AsSpan(lineStartIndex, li - lineStartIndex);
+            lineStartIndex = li + 1;
+            // Increment BEFORE the body: the body's error paths `continue`, and a
+            // per-line counter must not be skipped with them.
+            int lineNo = nextLineNumber++;
 
             // ── Compute indent ──
+            // Only a literal SPACE is indentation. char.IsWhiteSpace also accepts vertical
+            // tab, form feed and NBSP, which are not legal KS indentation and used to be
+            // silently counted as spaces.
             int indentSpaces = 0;
             int idx = 0;
-            bool sawTab = false;
-            while (idx < line.Length && char.IsWhiteSpace(line[idx]))
+            while (idx < line.Length && line[idx] == ' ')
             {
-                if (line[idx] == '\t')
-                {
-                    sawTab = true;
-                    break;  // reject immediately — Tab anywhere in indent is KS001
-                }
                 indentSpaces++;
                 idx++;
             }
 
-            if (sawTab)
+            if (idx < line.Length && line[idx] == '\t')
             {
                 sink.AddError(KsErrors.TabNotAllowed, "Tab character is not allowed in indentation; use 4 spaces per level", lineNo, indentSpaces + 1);
                 // Skip the whole line — there's no point tokenising past an indent error.
@@ -122,8 +130,8 @@ internal static class Tokenizer
             }
 
             // Skip fully-blank lines (no Indent emitted).
-            var rest = idx < line.Length ? line[idx..] : string.Empty;
-            if (string.IsNullOrWhiteSpace(rest)) continue;
+            ReadOnlySpan<char> rest = idx < line.Length ? line[idx..] : ReadOnlySpan<char>.Empty;
+            if (rest.Length == 0) continue;
 
             // Full-line comment: emit Indent + Comment so the parser can associate it as
             // a leading comment for the following statement. Indent level uses floor
@@ -138,7 +146,7 @@ internal static class Tokenizer
                     Line = lineNo,
                     Column = 1,
                 });
-                var commentText = rest.TrimStart()[2..].Trim();
+                var commentText = rest.TrimStart()[2..].Trim().ToString();
                 tokens.Add(new KsToken
                 {
                     Kind = KsTokenKind.Comment,
@@ -167,13 +175,14 @@ internal static class Tokenizer
 
             // ── Tokenise the rest of the line ──
             TokenizeLine(rest, lineNo, indentSpaces, tokens, sink);
+            if (atEnd) break;
         }
 
-        tokens.Add(new KsToken { Kind = KsTokenKind.EndOfInput, Line = lines.Length, Column = 1 });
+        tokens.Add(new KsToken { Kind = KsTokenKind.EndOfInput, Line = nextLineNumber - 1, Column = 1 });
         return (tokens, sink);
     }
 
-    private static void TokenizeLine(string line, int lineNo, int indentSpaces,
+    private static void TokenizeLine(ReadOnlySpan<char> line, int lineNo, int indentSpaces,
         List<KsToken> tokens, KsDiagnosticSink sink)
     {
         int i = 0;
@@ -194,7 +203,7 @@ internal static class Tokenizer
             // tokenising this line (the comment terminates the line's token stream).
             if (c == '/' && i + 1 < line.Length && line[i + 1] == '/')
             {
-                var commentText = line[(i + 2)..].Trim();
+                var commentText = line[(i + 2)..].Trim().ToString();
                 tokens.Add(new KsToken { Kind = KsTokenKind.Comment, Text = commentText, Line = lineNo, Column = columnBase + i });
                 break;
             }
@@ -239,7 +248,7 @@ internal static class Tokenizer
             {
                 int start = i;
                 while (i < line.Length && (char.IsLetterOrDigit(line[i]) || line[i] == '_')) i++;
-                var word = line[start..i];
+                var word = line[start..i].ToString();
                 var kind = ClassifyWord(word);
                 tokens.Add(new KsToken
                 {
@@ -309,7 +318,7 @@ internal static class Tokenizer
         _ => KsTokenKind.Identifier,
     };
 
-    private static (string?, int) ReadString(string line, int i, int lineNo, int col, KsDiagnosticSink sink)
+    private static (string?, int) ReadString(ReadOnlySpan<char> line, int i, int lineNo, int col, KsDiagnosticSink sink)
     {
         // i points at the opening quote.
         var sb = new System.Text.StringBuilder();
@@ -340,7 +349,7 @@ internal static class Tokenizer
         return (null, line.Length);
     }
 
-    private static (char?, int) ReadChar(string line, int i, int lineNo, int col, KsDiagnosticSink sink)
+    private static (char?, int) ReadChar(ReadOnlySpan<char> line, int i, int lineNo, int col, KsDiagnosticSink sink)
     {
         // i points at the opening quote.
         int j = i + 1;
@@ -369,17 +378,37 @@ internal static class Tokenizer
         return (first, j + 2);
     }
 
-    private static (KsToken, int) ReadNumber(string line, int i, int lineNo, int col, KsDiagnosticSink sink)
+    private static (KsToken, int) ReadNumber(ReadOnlySpan<char> line, int i, int lineNo, int col, KsDiagnosticSink sink)
     {
         int start = i;
         bool isDouble = false;
         if (line[i] == '-') i++;
-        while (i < line.Length && (char.IsDigit(line[i]) || line[i] == '.'))
+        while (i < line.Length && char.IsDigit(line[i])) i++;
+        // Fractional part: only when a digit follows the dot, so `1.foo` stays malformed
+        // rather than swallowing the dot.
+        if (i < line.Length && line[i] == '.')
         {
-            if (line[i] == '.') isDouble = true;
+            isDouble = true;
             i++;
+            while (i < line.Length && char.IsDigit(line[i])) i++;
         }
-        var text = line[start..i];
+        // Scientific notation (1e5 / 1E-05) is a valid double literal.
+        if (i < line.Length && (line[i] == 'e' || line[i] == 'E'))
+        {
+            int expStart = i;
+            i++;
+            if (i < line.Length && (line[i] == '+' || line[i] == '-')) i++;
+            if (i < line.Length && char.IsDigit(line[i]))
+            {
+                isDouble = true;
+                while (i < line.Length && char.IsDigit(line[i])) i++;
+            }
+            else
+            {
+                i = expStart;   // not an exponent — leave the 'e' for the identifier lexer
+            }
+        }
+        var text = line[start..i].ToString();
         if (isDouble)
         {
             if (double.TryParse(text, System.Globalization.NumberStyles.Float,
@@ -390,7 +419,10 @@ internal static class Tokenizer
             sink.AddError(KsErrors.MalformedNumericLiteral, $"Malformed double literal: {text}", lineNo, col);
             return (new KsToken { Kind = KsTokenKind.DoubleLiteral, Text = text, Value = 0.0, Line = lineNo, Column = col }, i);
         }
-        if (int.TryParse(text, out var n))
+        // Invariant culture: the current culture's sign/separators must not decide how
+        // KS source is read (e.g. a negative value under a culture with a different sign).
+        if (int.TryParse(text, System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out var n))
         {
             return (new KsToken { Kind = KsTokenKind.IntegerLiteral, Text = text, Value = n, Line = lineNo, Column = col }, i);
         }

@@ -54,6 +54,15 @@ internal sealed class BpRenderer
     /// <summary>Tracks which node + output pin is the current exec chain tail.</summary>
     private readonly record struct ExecTail(BlueprintNode Node, string OutputPin);
 
+    /// <summary>
+    /// Undirected DATA-edge adjacency, maintained incrementally as connections are added.
+    /// <see cref="CollectDataComponent"/> used to rebuild this map by scanning every
+    /// connection and every node (with an O(N) FirstOrDefault per edge) for EVERY
+    /// statement — O(N^3) on a large workflow. Keeping it warm makes the component walk
+    /// O(V+E) per statement and removes the scans entirely.
+    /// </summary>
+    private readonly Dictionary<string, HashSet<string>> _dataAdj = new(StringComparer.Ordinal);
+
     public BpRenderer(BuiltinFunctionRegistry registry, ILayoutService? layout = null)
     {
         _registry = registry;
@@ -67,6 +76,7 @@ internal sealed class BpRenderer
         _helperNames.Clear();
         _helpersByName.Clear();
         _constNames.Clear();
+        _dataAdj.Clear();
         foreach (var name in ir.Constants.Keys)
             _constNames.Add(name);
         foreach (var h in ir.HelperFunctions)
@@ -80,12 +90,17 @@ internal sealed class BpRenderer
 
         RenderDefinitions(ir);
 
-        if (ir.Body.Length > 0)
-        {
-            var entry = Add(new EntryNode { Name = "Entry" }, "/entry");
-            SeedNodePins(entry);
-            RenderScope(ir.Body, NodePath.Top, [new ExecTail(entry, BpPinNames.Exec)]);
-        }
+        // The Entry node is part of the canvas contract for EVERY workflow, including an
+        // empty body (an empty workflow still needs its root, and the reverse translator's
+        // "find the entry" step must not depend on whether any statement follows).
+        var entry = Add(new EntryNode { Name = "Entry" }, "/entry");
+        SeedNodePins(entry);
+        RenderScope(ir.Body, NodePath.Top, [new ExecTail(entry, BpPinNames.Exec)]);
+
+        // Deterministic pin ids: projection is a pure function of the IR, so the same IR
+        // must produce the same view — Guid ids broke that contract (a re-projection
+        // produced a different graph, defeating view diffing and persisted selections).
+        MakePinIdsDeterministic();
 
         _layout.Layout(_bp);
 
@@ -288,7 +303,7 @@ internal sealed class BpRenderer
             // usage nodes, control-flow data pins connect only their own statement's
             // subgraph, Each.Current is not wired). Every node in the component belongs
             // to THIS statement's primary (frontend snap target).
-            var component = CollectDataComponent(primary, _bp);
+            var component = CollectDataComponent(primary);
             foreach (var id in component)
                 _bp.StatementNodeToPrimary[id] = primary.Id;
 
@@ -320,36 +335,31 @@ internal sealed class BpRenderer
     /// <summary>
     /// Collects the connected component of data edges (undirected) reachable from the root
     /// node. Exec edges are excluded — the data subgraph is the pure data-flow region.
+    /// Uses the incrementally maintained <see cref="_dataAdj"/> (O(V+E), no rescan).
     /// </summary>
-    private static HashSet<string> CollectDataComponent(BlueprintNode root, Blueprint bp)
+    private HashSet<string> CollectDataComponent(BlueprintNode root)
     {
-        var adj = new Dictionary<string, List<string>>();
-        foreach (var conn in bp.Connections)
-        {
-            var src = bp.Nodes.FirstOrDefault(n => n.Id == conn.SourceNodeId);
-            if (src == null) continue;
-            var srcPin = src.OutputPins.Find(p => p.Id == conn.SourcePinId);
-            if (srcPin is null || srcPin.Type == PinType.Execution) continue;
-
-            if (!adj.TryGetValue(conn.SourceNodeId, out var l1)) adj[conn.SourceNodeId] = l1 = new();
-            l1.Add(conn.TargetNodeId);
-            if (!adj.TryGetValue(conn.TargetNodeId, out var l2)) adj[conn.TargetNodeId] = l2 = new();
-            l2.Add(conn.SourceNodeId);
-        }
-
-        var visited = new HashSet<string>();
+        var visited = new HashSet<string>(StringComparer.Ordinal) { root.Id };
         var queue = new Queue<string>();
-        visited.Add(root.Id);
         queue.Enqueue(root.Id);
         while (queue.Count > 0)
         {
             var id = queue.Dequeue();
-            if (!adj.TryGetValue(id, out var neighbors)) continue;
+            if (!_dataAdj.TryGetValue(id, out var neighbors)) continue;
             foreach (var n in neighbors)
                 if (visited.Add(n))
                     queue.Enqueue(n);
         }
         return visited;
+    }
+
+    /// <summary>Records one data edge in the undirected adjacency used by component walks.</summary>
+    private void RegisterDataEdge(string sourceNodeId, string targetNodeId)
+    {
+        if (!_dataAdj.TryGetValue(sourceNodeId, out var src)) _dataAdj[sourceNodeId] = src = new(StringComparer.Ordinal);
+        src.Add(targetNodeId);
+        if (!_dataAdj.TryGetValue(targetNodeId, out var tgt)) _dataAdj[targetNodeId] = tgt = new(StringComparer.Ordinal);
+        tgt.Add(sourceNodeId);
     }
 
     private List<ExecTail> RenderCtrlNode(string name, string path, List<ExecTail> prevTails)
@@ -362,9 +372,15 @@ internal sealed class BpRenderer
 
     // ── Pipeline rendering ──
 
+    /// <summary>One pipeline segment as the shared renderer consumes it (IR Segment or KS AST segment).</summary>
+    private readonly record struct SegmentSpec(
+        string Target, ImmutableArray<KsNode> Args, bool IsVariableTap, string? Comment);
+
     private List<ExecTail> RenderPipelineStmt(PipelineStatement p, string path, List<ExecTail> prevTails)
     {
-        // Bare call: Print("hello") — one source that is a KsCall, no segments.
+        // Bare call: Print("hello") — one source that is a KsCall, no segments. The call
+        // node hangs on the statement path itself (not /src/0), matching the reverse
+        // translator's bare-call canonical id.
         if (p.Segments.Length == 0 && p.Sources.Length == 1 && p.Sources[0] is KsCall call)
         {
             var func = AddBuiltin(call.MethodName, path);
@@ -378,38 +394,88 @@ internal sealed class BpRenderer
             return [new ExecTail(func, BpPinNames.Exec)];
         }
 
-        // General pipeline: every source and every segment node is created with Exec pins
-        // (via AddUsageNode for ConstNode/VariableNode; AddBuiltin already adds Exec pins)
-        // and threaded into the exec chain in left-to-right order. This guarantees the BP
-        // exec graph stays connected for pure-assignment pipelines like `0 > counter`,
-        // which would otherwise produce an isolated ConstNode→VariableNode sub-graph.
+        var specs = new SegmentSpec[p.Segments.Length];
+        for (int i = 0; i < p.Segments.Length; i++)
+        {
+            var seg = p.Segments[i];
+            specs[i] = new SegmentSpec(seg.Target, seg.Arguments, seg.IsVariableTap, seg.Comment);
+        }
+
+        var (lastNode, _) = RenderPipelineCore(
+            p.Sources, specs, p.TrailingComment, path, prevTails);
+
+        if (lastNode is not null)
+        {
+            _currentPrimaryNode = lastNode;
+            return [new ExecTail(lastNode, BpPinNames.Exec)];
+        }
+
+        // No sources and no segments — should be unreachable (Parser rejects bare
+        // expressions via KS053), but keep the safety net for direct IR construction.
+        return prevTails;
+    }
+
+    /// <summary>
+    /// Single implementation of pipeline rendering shared by statement pipelines and
+    /// condition/source pipelines (they had drifted apart: the condition copy missed the
+    /// multi-segment source wiring, the statement copy missed the bracket-source exec
+    /// rule, and each had its own 90 lines to keep in sync).
+    ///
+    /// Threads every source and segment into the exec chain in left-to-right order, then
+    /// wires data: all sources feed the first segment, each later segment consumes the
+    /// preceding segment's value. A bracketed pipeline source (<c>(a &gt; F)</c>) is
+    /// rendered recursively and its LAST node becomes the source — with the recursive call
+    /// doing the exec threading, so the outer loop does not add a second exec input
+    /// (KS102) or leave the inner sources unreachable (KS100).
+    /// </summary>
+    private (BlueprintNode? Last, List<BlueprintNode> Sources) RenderPipelineCore(
+        ImmutableArray<KsNode> sources, IReadOnlyList<SegmentSpec> segments,
+        string? trailingComment, string path, List<ExecTail> entryTails)
+    {
         BlueprintNode? lastNode = null;
         var sourceNodes = new List<BlueprintNode>();
-        var currentTails = prevTails;
+        var currentTails = entryTails;
 
         // 1. Render every source as a node and chain it into the exec flow.
-        for (int i = 0; i < p.Sources.Length; i++)
+        for (int i = 0; i < sources.Length; i++)
         {
-            var srcNode = RenderSourceAsNode(p.Sources[i], NodePath.Source(path, i));
+            var src = sources[i];
+            string srcPath = NodePath.Source(path, i);
+            BlueprintNode srcNode;
+            if (src is KsPipeline inner)
+            {
+                // Bracketed source: render the inner pipeline with the current exec tails,
+                // so its internal nodes are chained exactly once. The returned last node is
+                // already the tail of that chain.
+                var innerResult = RenderPipelineCore(inner.Sources, AdaptSegments(inner.Segments),
+                    trailingComment: null, srcPath, currentTails);
+                if (innerResult.Last is null) continue;
+                srcNode = innerResult.Last;
+            }
+            else
+            {
+                srcNode = RenderSourceAsNode(src, srcPath);
+                ConnectExecTails(currentTails, srcNode);
+            }
+
             sourceNodes.Add(srcNode);
             // Statement TrailingComment lands on the LAST source node (parser capture
             // point A reads it back from the source list's final line) — unless the
             // source itself carries an inline comment.
-            if (i == p.Sources.Length - 1
-                && p.TrailingComment is { Length: > 0 }
+            if (i == sources.Length - 1
+                && trailingComment is { Length: > 0 }
                 && srcNode.Comment is null)
             {
-                srcNode.Comment = p.TrailingComment;
+                srcNode.Comment = trailingComment;
             }
-            ConnectExecTails(currentTails, srcNode);
             currentTails = [new ExecTail(srcNode, BpPinNames.Exec)];
             lastNode = srcNode;
         }
 
         // 2. Render every segment and chain it into the exec flow.
-        for (int i = 0; i < p.Segments.Length; i++)
+        for (int i = 0; i < segments.Count; i++)
         {
-            var seg = p.Segments[i];
+            var seg = segments[i];
             string segPath = NodePath.Segment(path, i);
             // The flag-OR is intentional: seg.IsVariableTap marks the KS `= name`
             // assignment form (Parser sets it; KsLowerer clears it for helper-colliding
@@ -417,7 +483,7 @@ internal sealed class BpRenderer
             // still render as a variable tap — KsSegmentClassifier alone would classify
             // it as a function call and break the `a = Print` round-trip.
             bool isVarTap = seg.IsVariableTap
-                         || KsSegmentClassifier.IsVariableTap(seg, name => _registry.Contains(name), _helperNames);
+                         || KsSegmentClassifier.IsVariableTap(seg.Target, seg.Args.Length, name => _registry.Contains(name), _helperNames);
 
             BlueprintNode segNode;
             if (isVarTap)
@@ -442,19 +508,18 @@ internal sealed class BpRenderer
                 // Per-segment inline comment → this segment's function node Comment.
                 if (seg.Comment is { Length: > 0 })
                     fn.Comment = seg.Comment;
-                WireCallArgs(fn, seg.Arguments, NodePath.Args(segPath));
+                WireCallArgs(fn, seg.Args, NodePath.Args(segPath));
                 if (i == 0)
                 {
-                    ConnectPipelineSources(fn, seg.Arguments, sourceNodes);
+                    ConnectPipelineSources(fn, seg.Args, sourceNodes);
                 }
                 else if (lastNode is not null)
                 {
-                    // Connect prev function's first data output → this function's first data input.
-                    // Use ConnectValue (direction-based) not ConnectToInput(name-based): the prev
-                    // node's output pin name (e.g. "Keys") rarely matches the next node's input pin
-                    // name (e.g. "Value"), so name-matching would silently drop the data edge and
-                    // break BP→IR round-trip for any function→function pipeline segment.
-                    ConnectValue(lastNode, fn);
+                    // Later segment: its value comes from the PREVIOUS segment. Reuse the
+                    // placeholder-aware source wiring (a single source) instead of blindly
+                    // connecting pin 0 — `x > Add(1) > Compare("BEQ", _, 5)` must land on
+                    // Compare.A, not Compare.Op.
+                    ConnectPipelineSources(fn, seg.Args, [lastNode]);
                 }
                 segNode = fn;
             }
@@ -464,15 +529,19 @@ internal sealed class BpRenderer
             lastNode = segNode;
         }
 
-        if (lastNode is not null)
-        {
-            _currentPrimaryNode = lastNode;
-            return currentTails;
-        }
+        return (lastNode, sourceNodes);
+    }
 
-        // No sources and no segments — should be unreachable (Parser rejects bare
-        // expressions via KS053), but keep the safety net for direct IR construction.
-        return prevTails;
+    /// <summary>Adapts KS AST pipeline segments to the shared <see cref="SegmentSpec"/> shape.</summary>
+    private static SegmentSpec[] AdaptSegments(ImmutableArray<KsPipelineSegment> segments)
+    {
+        var specs = new SegmentSpec[segments.Length];
+        for (int i = 0; i < segments.Length; i++)
+        {
+            var seg = segments[i];
+            specs[i] = new SegmentSpec(seg.Target, seg.Args, seg.IsVariableTap, seg.Comment);
+        }
+        return specs;
     }
 
     /// <summary>
@@ -489,27 +558,14 @@ internal sealed class BpRenderer
         var variadic = _registry?.Get(func.FunctionName)?.InputVariadic;
         for (int i = 0; i < args.Length; i++)
         {
-            var pin = i < dataPins.Count ? dataPins[i] : null;
-            if (pin is null)
-            {
-                // Beyond the static PortSpec: append a variadic input pin when the
-                // function declares one. Without this, KS calls with more arguments than
-                // static pins would silently drop the extra args on the way to the
-                // Blueprint, breaking the KS↔BP round-trip for e.g. StringConcat(a, b, c)
-                // or PluginCall(plugin, method, ...params). Placeholders at variadic
-                // positions must also materialise their pin so pipeline sources have
-                // somewhere to attach.
-                if (variadic is null) continue;
-                var variadicCount = dataPins.Count(p =>
-                    !string.IsNullOrEmpty(variadic.BasePinName)
-                    && p.Name.StartsWith(variadic.BasePinName, StringComparison.Ordinal));
-                var name = string.IsNullOrEmpty(variadic.BasePinName)
-                    ? (variadic.StartIndex + variadicCount).ToString()
-                    : $"{variadic.BasePinName}{variadic.StartIndex + variadicCount}";
-                pin = MakePin(name, PinDirection.Input, variadic.PinType);
-                func.InputPins.Add(pin);
-                dataPins.Add(pin);
-            }
+            // Beyond the static PortSpec: append a variadic input pin when the function
+            // declares one. Without this, KS calls with more arguments than static pins
+            // would silently drop the extra args on the way to the Blueprint, breaking the
+            // KS↔BP round-trip for e.g. StringConcat(a, b, c) or
+            // PluginCall(plugin, method, ...params). Placeholders at variadic positions
+            // must also materialise their pin so pipeline sources have somewhere to attach.
+            var pin = EnsureDataPinAt(func, dataPins, variadic, i);
+            if (pin is null) continue;
 
             // Skip placeholders — pipeline sources fill these positions separately.
             // (The pin above is already in place, including variadic positions.)
@@ -538,30 +594,40 @@ internal sealed class BpRenderer
     /// </summary>
     private void ConnectPipelineSources(BuiltinFunctionNode fn, ImmutableArray<KsNode> segArgs, List<BlueprintNode> sourceNodes)
     {
-        var dataPins = fn.InputPins.Where(p => p.Name != BpPinNames.Exec).ToList();
-        if (dataPins.Count == 0 || sourceNodes.Count == 0) return;
+        if (sourceNodes.Count == 0) return;
 
         // Map: arg index → pin index. Placeholders mark where pipeline sources insert.
         // Non-placeholder args (literals/identifiers) are already wired by WireCallArgs
         // and occupy their positional pin. Sources fill placeholder slots first, then
         // any remaining pins (the append rule for no-placeholder pipelines).
+        var dataPins = fn.InputPins.Where(p => p.Name != BpPinNames.Exec).ToList();
+        var variadic = _registry?.Get(fn.FunctionName)?.InputVariadic;
         var placeholderPinIndices = new List<int>();
         var occupiedPinIndices = new HashSet<int>();
+        var placeholderSet = new HashSet<int>();
         for (int i = 0; i < segArgs.Length; i++)
         {
-            if (i >= dataPins.Count) break;
             if (segArgs[i] is KsPlaceholder)
+            {
                 placeholderPinIndices.Add(i);
-            else
+                placeholderSet.Add(i);
+            }
+            else if (i < dataPins.Count)
+            {
                 occupiedPinIndices.Add(i);
+            }
         }
 
         int sourceIdx = 0;
-        // Fill placeholder positions first.
+        // Fill placeholder positions first. A placeholder beyond the static PortSpec still
+        // materialises a variadic pin — the placeholder IS the wiring slot, dropping it
+        // shifted every later source one argument left.
         foreach (var pinIdx in placeholderPinIndices)
         {
             if (sourceIdx >= sourceNodes.Count) break;
-            ConnectToInput(sourceNodes[sourceIdx], fn, dataPins[pinIdx].Name);
+            var pin = EnsureDataPinAt(fn, dataPins, variadic, pinIdx);
+            if (pin is null) break;
+            ConnectToInput(sourceNodes[sourceIdx], fn, pin.Name);
             sourceIdx++;
         }
         // Append remaining sources to unoccupied pins in order. When sources exceed
@@ -569,32 +635,52 @@ internal sealed class BpRenderer
         // pins occupied by literals, or `a, b > StringConcat("|")`), a variadic pin is
         // created on demand — otherwise the source edge is silently dropped and the
         // BP→IR reverse splits the statement (KS053 bare statement + bare call).
-        var variadic = _registry?.Get(fn.FunctionName)?.InputVariadic;
+        // Note: a function with NO static data pins still accepts variadic sources.
         for (int pinIdx = 0; sourceIdx < sourceNodes.Count; pinIdx++)
         {
-            if (pinIdx < dataPins.Count)
-            {
-                if (occupiedPinIndices.Contains(pinIdx)) continue;
-                if (placeholderPinIndices.Contains(pinIdx)) continue;
-                ConnectToInput(sourceNodes[sourceIdx], fn, dataPins[pinIdx].Name);
-                sourceIdx++;
-            }
-            else
-            {
-                if (variadic is null) break;
-                var variadicCount = dataPins.Count(p =>
-                    !string.IsNullOrEmpty(variadic.BasePinName)
-                    && p.Name.StartsWith(variadic.BasePinName, StringComparison.Ordinal));
-                var name = string.IsNullOrEmpty(variadic.BasePinName)
-                    ? (variadic.StartIndex + variadicCount).ToString()
-                    : $"{variadic.BasePinName}{variadic.StartIndex + variadicCount}";
-                var newPin = MakePin(name, PinDirection.Input, variadic.PinType);
-                fn.InputPins.Add(newPin);
-                dataPins.Add(newPin);
-                ConnectToInput(sourceNodes[sourceIdx], fn, newPin.Name);
-                sourceIdx++;
-            }
+            if (occupiedPinIndices.Contains(pinIdx)) continue;
+            if (placeholderSet.Contains(pinIdx)) continue;   // already filled above
+            var pin = EnsureDataPinAt(fn, dataPins, variadic, pinIdx);
+            if (pin is null) break;
+            ConnectToInput(sourceNodes[sourceIdx], fn, pin.Name);
+            sourceIdx++;
         }
+    }
+
+    /// <summary>
+    /// Returns the data input pin at <paramref name="index"/>, extending the node with
+    /// variadic pins when the index is beyond the static PortSpec. Returns null when the
+    /// function declares neither enough ports nor a variadic group.
+    /// </summary>
+    private BlueprintPin? EnsureDataPinAt(BuiltinFunctionNode fn, List<BlueprintPin> dataPins,
+        VariadicPinSpec? variadic, int index)
+    {
+        while (index >= dataPins.Count)
+        {
+            if (variadic is null) return null;
+            var pin = MakePin(NextVariadicPinName(dataPins, variadic), PinDirection.Input, variadic.PinType);
+            fn.InputPins.Add(pin);
+            dataPins.Add(pin);
+        }
+        return dataPins[index];
+    }
+
+    /// <summary>
+    /// Next free variadic pin name. The old counter counted names starting with the base
+    /// name and required the base name to be non-empty, so an EMPTY base name always
+    /// produced index 0 — every extra pin was named "0" and overwrote the first slot.
+    /// </summary>
+    private static string NextVariadicPinName(List<BlueprintPin> dataPins, VariadicPinSpec variadic)
+    {
+        var names = new HashSet<string>(dataPins.Select(p => p.Name), StringComparer.Ordinal);
+        int next = variadic.StartIndex;
+        if (!string.IsNullOrEmpty(variadic.BasePinName))
+        {
+            while (names.Contains($"{variadic.BasePinName}{next}")) next++;
+            return $"{variadic.BasePinName}{next}";
+        }
+        while (names.Contains(next.ToString(System.Globalization.CultureInfo.InvariantCulture))) next++;
+        return next.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     // ── If/Else ──
@@ -784,73 +870,21 @@ internal sealed class BpRenderer
     /// </summary>
     private BlueprintNode RenderPipelineAsCondition(KsPipeline pipe, string path, List<ExecTail> prevTails)
     {
-        // Same exec-chain threading as RenderPipelineStmt: every source and every
-        // segment node participates in the exec graph (v6 contract §3.3.1/§3.3.2 —
-        // "every non-definition node participates in the exec graph", else the data
-        // sub-graph feeding a control-flow pin is ambiguous during reverse translation).
-        // prevTails → src0 → src1 → seg0 → ... → lastFunc; the caller threads
-        // lastFunc's Exec out into the Branch/Each/While/Switch node.
-        var currentTails = prevTails;
-        BlueprintNode? lastFunc = null;
-        var sourceNodes = new List<BlueprintNode>();
+        // Same renderer as statement pipelines (see RenderPipelineCore) — the condition
+        // path only differs in what the caller does with the returned tail. The value of
+        // a pipeline is its LAST node; returning sourceNodes[0] (the old bug) handed the
+        // control-flow pin the first source instead of the final segment's output.
+        var (last, sources) = RenderPipelineCore(
+            pipe.Sources, AdaptSegments(pipe.Segments), trailingComment: null, path, prevTails);
 
-        for (int i = 0; i < pipe.Sources.Length; i++)
-        {
-            var srcNode = RenderSourceAsNode(pipe.Sources[i], NodePath.Source(path, i));
-            sourceNodes.Add(srcNode);
-            ConnectExecTails(currentTails, srcNode);
-            currentTails = [new ExecTail(srcNode, BpPinNames.Exec)];
-        }
-
-        for (int i = 0; i < pipe.Segments.Length; i++)
-        {
-            var seg = pipe.Segments[i];
-            if (KsSegmentClassifier.IsVariableTap(seg, name => _registry.Contains(name), _helperNames))
-            {
-                var tapNode = new VariableNode
-                {
-                    Name = seg.Target, VarName = seg.Target,
-                    VarKind = VariableKind.PubVar,
-                };
-                SeedNodePins(tapNode);
-                var vn = AddUsageNode(tapNode, NodePath.Segment(path, i));
-                if (lastFunc is not null) ConnectValue(lastFunc, vn);
-                ConnectExecTails(currentTails, vn);
-                currentTails = [new ExecTail(vn, BpPinNames.Exec)];
-                lastFunc = vn;
-            }
-            else
-            {
-                var fn = AddBuiltin(seg.Target, NodePath.Segment(path, i));
-                // Per-segment inline comment (condition pipeline) → this segment's node Comment.
-                if (seg.Comment is { Length: > 0 })
-                    fn.Comment = seg.Comment;
-                WireCallArgs(fn, seg.Args, NodePath.SegmentArgs(path, i));
-                if (lastFunc is null)
-                {
-                    ConnectPipelineSources(fn, seg.Args, sourceNodes);
-                }
-                else
-                {
-                    // See RenderPipelineStmt: connect by direction, not pin-name match.
-                    ConnectValue(lastFunc, fn);
-                }
-                ConnectExecTails(currentTails, fn);
-                currentTails = [new ExecTail(fn, BpPinNames.Exec)];
-                lastFunc = fn;
-            }
-        }
-
-        if (lastFunc is not null)
-            return lastFunc;
-        if (sourceNodes.Count > 0)
-            return sourceNodes[0];
+        if (last is not null) return last;
+        if (sources.Count > 0) return sources[^1];
 
         // No sources and no segments — safety net (Parser rejects empty conditions).
         var fallbackNode = new ConstNode { Name = "true", ConstName = "true", ConstValue = "true" };
         SeedNodePins(fallbackNode);
         var fallback = AddUsageNode(fallbackNode, NodePath.Fallback(path));
-        ConnectExecTails(currentTails, fallback);
+        ConnectExecTails(prevTails, fallback);
         return fallback;
     }
 
@@ -896,7 +930,9 @@ internal sealed class BpRenderer
                     return fn;
                 }
             case KsPipeline pipe:
-                // forEach source that is itself a pipeline (e.g. `loopMax > Range(0, _, 1) > forEach as i`).
+                // A pipeline nested as a single source is always bracketed
+                // (`(a > F)`); the caller has already chained prevTails, so pass them
+                // through and let the shared renderer thread the inner nodes once.
                 return RenderPipelineAsCondition(pipe, path, prevTails ?? []);
             default:
                 throw new InvalidOperationException($"Unexpected pipeline source: {node.GetType().Name}");
@@ -927,7 +963,10 @@ internal sealed class BpRenderer
             // break the BP→IR round-trip).
             foreach (var p in helper.Parameters)
                 n.InputPins.Add(MakePin(p.Name, PinDirection.Input, MapKsType(p.Type)));
-            n.OutputPins.Add(MakePin(BpPinNames.Value, PinDirection.Output, PinType.Any));
+            // A void helper produces no value: adding a Value output pin invented a data
+            // source the reverse translator would then read as an argument.
+            if (!string.Equals(helper.ReturnType, "void", StringComparison.OrdinalIgnoreCase))
+                n.OutputPins.Add(MakePin(BpPinNames.Value, PinDirection.Output, PinType.Any));
         }
         else
         {
@@ -1080,6 +1119,7 @@ internal sealed class BpRenderer
                 SourceNodeId = from.Id, SourcePinId = fp.Id,
                 TargetNodeId = to.Id, TargetPinId = tp.Id,
             });
+            RegisterDataEdge(from.Id, to.Id);
         }
     }
 
@@ -1094,6 +1134,41 @@ internal sealed class BpRenderer
                 SourceNodeId = from.Id, SourcePinId = fp.Id,
                 TargetNodeId = to.Id, TargetPinId = tp.Id,
             });
+            RegisterDataEdge(from.Id, to.Id);
+        }
+    }
+
+    // ── Deterministic pin ids ──
+
+    /// <summary>
+    /// Rewrites every pin id (and every connection endpoint) as a pure function of the
+    /// owning node id + pin direction + pin ordinal. <see cref="ILens.Project"/> is a pure
+    /// projection: the same IR must yield the same Blueprint, byte for byte. Guid ids made
+    /// two projections of one IR differ, so view diffing, selection persistence and
+    /// breakpoint-to-node mapping could never rely on id equality.
+    /// </summary>
+    private void MakePinIdsDeterministic()
+    {
+        var newIdByOldId = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var node in _bp.Nodes)
+        {
+            for (int i = 0; i < node.InputPins.Count; i++)
+                Stamp(node.InputPins[i], $"{node.Id}/in/{i}", newIdByOldId);
+            for (int i = 0; i < node.OutputPins.Count; i++)
+                Stamp(node.OutputPins[i], $"{node.Id}/out/{i}", newIdByOldId);
+        }
+        foreach (var conn in _bp.Connections)
+        {
+            if (newIdByOldId.TryGetValue(conn.SourcePinId, out var sourceId))
+                conn.SourcePinId = sourceId;
+            if (newIdByOldId.TryGetValue(conn.TargetPinId, out var targetId))
+                conn.TargetPinId = targetId;
+        }
+
+        static void Stamp(BlueprintPin pin, string newId, Dictionary<string, string> map)
+        {
+            map[pin.Id] = newId;
+            pin.Id = newId;
         }
     }
 }

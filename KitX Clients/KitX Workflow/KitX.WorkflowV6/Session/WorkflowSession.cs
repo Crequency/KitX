@@ -36,6 +36,10 @@ public sealed class WorkflowSession
     public WorkflowSession(Workflow ir)
     {
         Ir = ir ?? throw new ArgumentNullException(nameof(ir));
+        // Mirror the IR's helpers into the session's editable list. Without this the
+        // first ApplyKsEdit re-parsed with an empty helper list and silently dropped
+        // every user helper function from the workflow.
+        HelperFunctions = [.. ir.HelperFunctions];
     }
 
     /// <summary>Replaces the IR and fires <see cref="IrChanged"/>.</summary>

@@ -23,15 +23,18 @@ using KitX.WorkflowV6.Ir;
 // Status:
 //   • Project — fully implemented (BpRenderer + LayoutService)
 //   • Reverse — fully implemented (BpReverseTranslator, 13 round-trip tests)
-//   • Diff — currently a stub (BpEditTranslator produces placeholder StatementChanges
-//     with NewValue=null). Full V6-native implementation is deferred to the project's
-//     P2 milestone (dual-pane live highlight). See
-//     Package/Archive/Docs/V6-BpEditAction-Future-Design-ADR.md for the future design.
+//   • Diff — intentionally empty. The v5.1-era BpEditAction hierarchy is Block-centric
+//     and has no V6 equivalent, and the previous translator only emitted placeholder
+//     changes with NewValue=null (a dead stub that could never produce a valid IR
+//     statement). Rather than keep a protocol that lies about its capability, the lens
+//     reports "no IR-level change" and the real BP→KS path reverses the whole graph.
+//     A V6-native replay design is recorded in
+//     Package/Archive/Docs/V6-BpEditAction-Future-Design-ADR.md.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// <summary>
 /// BP graph ↔ structured-IR lens. Project and Reverse are fully implemented;
-/// Diff currently produces placeholder changes pending the P2 milestone redesign.
+/// <see cref="Diff"/> is intentionally empty (see the file header note).
 /// </summary>
 public sealed class BpGraphLens : ILens<Blueprint, IReadOnlyList<BpEditAction>>
 {
@@ -138,23 +141,17 @@ public sealed class BpGraphLens : ILens<Blueprint, IReadOnlyList<BpEditAction>>
     }
 
     /// <summary>
-    /// Folds a stream of BP edits back into the IR as a WorkflowDiff. Edit-time
-    /// structured-reduction rejection (§7.2) happens inside this entry.
+    /// Folds a stream of BP edits back into the IR as a WorkflowDiff. Returns an empty
+    /// diff: no V6-native edit protocol exists yet, and the removed v5.1 translator only
+    /// fabricated changes with a null statement value (which cannot be applied). Edit-time
+    /// structural validation lives in <see cref="ValidateDetailed"/> /
+    /// <see cref="StructuralReducer"/> and is called directly by the editor on every
+    /// connection edit.
     /// </summary>
     public WorkflowDiff Diff(Workflow baseline, IReadOnlyList<BpEditAction> delta)
     {
         ArgumentNullException.ThrowIfNull(baseline);
         ArgumentNullException.ThrowIfNull(delta);
-
-        // Project the baseline IR to a Blueprint so the translator can validate structure.
-        var bp = new BpRenderer(_registry).Render(baseline);
-        var translator = new BpEditTranslator(_registry);
-        var (diff, error) = translator.Translate(bp, delta);
-        if (error is not null)
-        {
-            // The structured-reduction check rejected the edit; surface the error.
-            throw new InvalidOperationException(error);
-        }
-        return diff!;
+        return WorkflowDiff.Empty;
     }
 }

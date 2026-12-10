@@ -92,7 +92,11 @@ public sealed record Workflow
         if (other is null) return false;
         if (ReferenceEquals(this, other)) return true;
         if (!Body.SequenceEqual(other.Body)) return false;
-        if (!HelperFunctions.SequenceEqual(other.HelperFunctions)) return false;
+        // HelperFunction is a Contract class with reference equality — compare field-wise
+        // (the same rule WorkflowDiffer uses; see HelperFunctionValue).
+        if (HelperFunctions.Length != other.HelperFunctions.Length) return false;
+        for (int i = 0; i < HelperFunctions.Length; i++)
+            if (!HelperFunctionValue.Equals(HelperFunctions[i], other.HelperFunctions[i])) return false;
         if (Constants.Count != other.Constants.Count) return false;
         foreach (var (k, v) in Constants)
             if (!other.Constants.TryGetValue(k, out var v2) || !v.Equals(v2)) return false;
@@ -106,9 +110,19 @@ public sealed record Workflow
     {
         var hash = new HashCode();
         foreach (var s in Body) hash.Add(s);
-        foreach (var h in HelperFunctions) hash.Add(h);
-        foreach (var (k, v) in Constants) { hash.Add(k); hash.Add(v); }
-        foreach (var (k, v) in GlobalVars) { hash.Add(k); hash.Add(v); }
+        foreach (var h in HelperFunctions) hash.Add(HelperFunctionValue.GetHashCode(h));
+        // ImmutableDictionary enumeration order is unspecified: sort keys ordinally so
+        // equal workflows hash equally in every process.
+        foreach (var k in Constants.Keys.OrderBy(k => k, StringComparer.Ordinal))
+        {
+            hash.Add(k, StringComparer.Ordinal);
+            hash.Add(Constants[k]);
+        }
+        foreach (var k in GlobalVars.Keys.OrderBy(k => k, StringComparer.Ordinal))
+        {
+            hash.Add(k, StringComparer.Ordinal);
+            hash.Add(GlobalVars[k]);
+        }
         return hash.ToHashCode();
     }
 }

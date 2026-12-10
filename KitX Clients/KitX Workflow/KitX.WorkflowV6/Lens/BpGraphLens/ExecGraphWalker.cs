@@ -99,12 +99,43 @@ internal abstract class ExecGraphWalker
         => ScopeSegment(pinName, armIndex) is { } seg ? scopePath + seg : scopePath;
 
     /// <summary>
+    /// Maximum exec-chain recursion depth. The walk follows the chain recursively, so a
+    /// pathological straight-line workflow (thousands of statements) could overflow the
+    /// call stack — an uncatchable process crash. Crossing the limit reports a structural
+    /// error (StructuralReducer) instead.
+    /// </summary>
+    private const int MaxWalkDepth = 2048;
+
+    /// <summary>True when the walk was aborted by <see cref="MaxWalkDepth"/>.</summary>
+    public bool DepthLimitExceeded { get; private set; }
+
+    private int _depth;
+
+    /// <summary>
     /// Walks the exec chain starting from <paramref name="sourceId"/>'s
     /// <paramref name="pinName"/> output pin. Returns false when a visitor stopped the
     /// walk (error short-circuit), true when it completed or dangled (no targets).
     /// Subclasses expose it as their public walk entry (the visitor hooks stay private).
     /// </summary>
     internal bool Walk(GraphIndex graph, string sourceId, string pinName, string scopePath)
+    {
+        if (++_depth > MaxWalkDepth)
+        {
+            _depth--;
+            DepthLimitExceeded = true;
+            return false;
+        }
+        try
+        {
+            return WalkCore(graph, sourceId, pinName, scopePath);
+        }
+        finally
+        {
+            _depth--;
+        }
+    }
+
+    private bool WalkCore(GraphIndex graph, string sourceId, string pinName, string scopePath)
     {
         if (!graph.TryGetLooseExecTargets(sourceId, pinName, out var targets)) return true;
 

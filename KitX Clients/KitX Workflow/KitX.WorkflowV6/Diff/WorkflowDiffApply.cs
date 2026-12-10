@@ -119,11 +119,18 @@ public static class WorkflowDiffApply
         var modifiedOldIndices = new HashSet<int>(modifiedAt.Values.Select(p => p.OldIndex));
 
         // Added slots: clamp out-of-range target indices (e.g. a caller-supplied
-        // Index beyond the end means "append at the end").
-        var addedByIndex = new Dictionary<int, Statement>();
+        // Index beyond the end means "append at the end"). Several out-of-range Adds
+        // clamp to the SAME slot, so each slot keeps a queue — overwriting lost every
+        // added statement but the last.
+        var addedByIndex = new Dictionary<int, Queue<Statement>>();
         int maxSlot = Math.Max(0, targetLength - 1);
         foreach (var (idx, stmt) in addedAt.OrderBy(a => a.Index))
-            addedByIndex[Math.Clamp(idx, 0, maxSlot)] = stmt;
+        {
+            int slot = Math.Clamp(idx, 0, maxSlot);
+            if (!addedByIndex.TryGetValue(slot, out var queue))
+                addedByIndex[slot] = queue = new Queue<Statement>();
+            queue.Enqueue(stmt);
+        }
 
         // Baseline statements kept verbatim: everything neither Removed nor Modified.
         var keptOldIndices = new List<int>();
@@ -139,9 +146,12 @@ public static class WorkflowDiffApply
         int keptCursor = 0;
         for (int slot = 0; slot < targetLength; slot++)
         {
-            if (addedByIndex.TryGetValue(slot, out var addedStmt))
+            if (addedByIndex.TryGetValue(slot, out var addedQueue) && addedQueue.Count > 0)
             {
-                result.Add(addedStmt);
+                // Drain every add clamped onto this slot: several out-of-range Adds all
+                // clamp to the last slot, and consuming only one dropped the rest.
+                while (addedQueue.Count > 0)
+                    result.Add(addedQueue.Dequeue());
             }
             else if (modifiedAt.TryGetValue(slot, out var mod))
             {
@@ -203,15 +213,83 @@ public static class WorkflowDiffApply
     /// Copies Layout annotations from <paramref name="baseline"/> to <paramref name="target"/>,
     /// preserving canvas positions when a statement is Modified in place. Only Layout
     /// annotations are copied (DebugHighlight etc. are not — they're runtime state).
+    ///
+    /// Recursive: a Modified container replaces its whole subtree, so its UNCHANGED child
+    /// statements would lose their canvas positions unless layout is copied child-by-child
+    /// (matched by fingerprint, not position, so an insertion does not shift every frame).
     /// 零生产者（生产代码无 Layout annotation 产出），T5 位置持久化立项预留——勿删勿改。
     /// </summary>
     private static Statement CopyLayoutFrom(Statement baseline, Statement target)
+        => CopyLayoutRecursive(baseline, target);
+
+    private static Statement CopyLayoutRecursive(Statement baseline, Statement target)
     {
         var layoutAnns = baseline.Annotations
             .Where(a => a.Kind == "Layout")
             .ToImmutableArray();
-        if (layoutAnns.IsEmpty) return target;
-        return target with { Annotations = layoutAnns };
+        var result = layoutAnns.IsEmpty ? target : target with { Annotations = layoutAnns };
+
+        return (baseline, result) switch
+        {
+            (KitX.WorkflowV6.Ir.Statements.IfStatement b, KitX.WorkflowV6.Ir.Statements.IfStatement t) =>
+                t with
+                {
+                    ThenBody = MapChildLayout(b.ThenBody, t.ThenBody),
+                    ElseBody = MapChildLayout(b.ElseBody, t.ElseBody),
+                },
+            (KitX.WorkflowV6.Ir.Statements.ForEachStatement b, KitX.WorkflowV6.Ir.Statements.ForEachStatement t) =>
+                t with { Body = MapChildLayout(b.Body, t.Body) },
+            (KitX.WorkflowV6.Ir.Statements.WhileStatement b, KitX.WorkflowV6.Ir.Statements.WhileStatement t) =>
+                t with { Body = MapChildLayout(b.Body, t.Body) },
+            (KitX.WorkflowV6.Ir.Statements.SwitchStatement b, KitX.WorkflowV6.Ir.Statements.SwitchStatement t) =>
+                t with
+                {
+                    Arms = MapArmLayout(b.Arms, t.Arms),
+                    Default = MapChildLayout(b.Default, t.Default),
+                },
+            _ => result,
+        };
+    }
+
+    private static ImmutableArray<Statement> MapChildLayout(
+        ImmutableArray<Statement> baseline, ImmutableArray<Statement> target)
+    {
+        if (baseline.IsEmpty || target.IsEmpty) return target;
+        var used = new bool[baseline.Length];
+        var builder = ImmutableArray.CreateBuilder<Statement>(target.Length);
+        foreach (var child in target)
+        {
+            int match = -1;
+            for (int i = 0; i < baseline.Length; i++)
+            {
+                if (used[i] || !baseline[i].Fingerprint.Equals(child.Fingerprint)) continue;
+                match = i;
+                break;
+            }
+            if (match >= 0)
+            {
+                used[match] = true;
+                builder.Add(CopyLayoutRecursive(baseline[match], child));
+            }
+            else
+            {
+                builder.Add(child);
+            }
+        }
+        return builder.MoveToImmutable();
+    }
+
+    private static ImmutableArray<ImmutableArray<Statement>> MapArmLayout(
+        ImmutableArray<ImmutableArray<Statement>> baseline,
+        ImmutableArray<ImmutableArray<Statement>> target)
+    {
+        var builder = ImmutableArray.CreateBuilder<ImmutableArray<Statement>>(target.Length);
+        for (int i = 0; i < target.Length; i++)
+        {
+            var oldArm = i < baseline.Length ? baseline[i] : [];
+            builder.Add(MapChildLayout(oldArm, target[i]));
+        }
+        return builder.MoveToImmutable();
     }
 
     /// <summary>

@@ -45,7 +45,11 @@ internal sealed class ScopeAnalyzer : IScopeAnalyzer
         ArgumentNullException.ThrowIfNull(blueprint);
         if (blueprint.Nodes.Count == 0) return [];
 
-        var byId = blueprint.Nodes.ToDictionary(n => n.Id);
+        // Duplicate canvas ids are malformed; analysis keeps the first node instead of
+        // throwing (the structural checker reports the duplicates).
+        var byId = new Dictionary<string, BlueprintNode>(StringComparer.Ordinal);
+        foreach (var node in blueprint.Nodes)
+            byId.TryAdd(node.Id, node);
         var graph = new GraphIndex(blueprint);
         // Entry or PluginTrigger (trigger entry node replaces Entry when TriggerType=PluginEvent).
         var entry = blueprint.Nodes.FirstOrDefault(n => n is EntryNode or PluginTriggerNode);
@@ -59,79 +63,91 @@ internal sealed class ScopeAnalyzer : IScopeAnalyzer
         visitor.Walk(graph, entry.Id, BpPinNames.Exec, NodePath.Top);
 
         // Compute bounding boxes from node coordinates. A parent region's frame must
-        // ENCLOSE all its nested sub-regions, so child frames are merged recursively
-        // (a child is a region whose owner control-flow node sits in this region's
-        // node set; grandchildren come along transitively through the child's frame).
-        var computed = new Dictionary<string, Box>();
-        var boxes = new Dictionary<string, Box>(regions.Count);
-        foreach (var r in regions)
-            boxes[r.ScopeId] = ComputeBox(r, regions, byId, computed);
+        // ENCLOSE all its nested sub-regions. The old implementation searched ALL regions
+        // for each region's children (O(R²·N)); the parent→children map below is built in
+        // one pass (O(R+N)) and walked bottom-up.
+        var boxes = ComputeBoxes(regions, byId);
         return [.. regions.Select(r => r with { X = boxes[r.ScopeId].X, Y = boxes[r.ScopeId].Y, Width = boxes[r.ScopeId].Width, Height = boxes[r.ScopeId].Height })];
     }
 
     private readonly record struct Box(double X, double Y, double Width, double Height);
 
-    private static Box ComputeBox(
-        ScopeRegion region,
-        IReadOnlyList<ScopeRegion> all,
-        Dictionary<string, BlueprintNode> byId,
-        Dictionary<string, Box> memo)
+    private static Dictionary<string, Box> ComputeBoxes(
+        IReadOnlyList<ScopeRegion> regions, Dictionary<string, BlueprintNode> byId)
     {
-        if (memo.TryGetValue(region.ScopeId, out var cached))
-            return cached;
+        // Which region owns each node (a node belongs to exactly one exec scope).
+        var ownerRegionByNode = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var r in regions)
+            foreach (var nodeId in r.NodeIds)
+                ownerRegionByNode.TryAdd(nodeId, r.ScopeId);
 
-        if (region.NodeIds.Count == 0)
+        // Parent = the region owning this region's control-flow node (empty key = root).
+        var children = new Dictionary<string, List<ScopeRegion>>(StringComparer.Ordinal);
+        foreach (var r in regions)
         {
-            // Empty body: place a minimal frame at the owner node's position.
-            if (byId.TryGetValue(region.OwnerNodeId, out var emptyOwner))
+            var parent = ownerRegionByNode.TryGetValue(r.OwnerNodeId, out var owner) && owner != r.ScopeId
+                ? owner
+                : string.Empty;
+            if (!children.TryGetValue(parent, out var list))
+                children[parent] = list = new List<ScopeRegion>();
+            list.Add(r);
+        }
+
+        var boxes = new Dictionary<string, Box>(regions.Count, StringComparer.Ordinal);
+        Compute(string.Empty);
+        return boxes;
+
+        void Compute(string parentKey)
+        {
+            if (!children.TryGetValue(parentKey, out var list)) return;
+            foreach (var region in list)
             {
-                var empty = new Box(
-                    emptyOwner.X + emptyOwner.Width + FramePadding,
-                    emptyOwner.Y,
-                    80, 50);
-                memo[region.ScopeId] = empty;
-                return empty;
+                Compute(region.ScopeId);
+                boxes[region.ScopeId] = BoxOf(region);
             }
-            memo[region.ScopeId] = default;
-            return default;
         }
 
-        double minX = double.MaxValue, minY = double.MaxValue;
-        double maxX = double.MinValue, maxY = double.MinValue;
-        foreach (var nodeId in region.NodeIds)
+        Box BoxOf(ScopeRegion region)
         {
-            if (!byId.TryGetValue(nodeId, out var n)) continue;
-            minX = Math.Min(minX, n.X);
-            minY = Math.Min(minY, n.Y);
-            maxX = Math.Max(maxX, n.X + n.Width);
-            maxY = Math.Max(maxY, n.Y + n.Height);
-        }
-        if (minX == double.MaxValue)
-        {
-            memo[region.ScopeId] = default;
-            return default;
-        }
+            if (region.NodeIds.Count == 0)
+            {
+                // Empty body: place a minimal frame at the owner node's position.
+                return byId.TryGetValue(region.OwnerNodeId, out var emptyOwner)
+                    ? new Box(emptyOwner.X + emptyOwner.Width + FramePadding, emptyOwner.Y, 80, 50)
+                    : default;
+            }
 
-        // Merge every nested sub-region's frame (child frames already include their own
-        // descendants). A child's owner node belongs to this region's node set.
-        foreach (var child in all)
-        {
-            if (child.ScopeId == region.ScopeId) continue;
-            if (!region.NodeIds.Contains(child.OwnerNodeId)) continue;
-            var cb = ComputeBox(child, all, byId, memo);
-            minX = Math.Min(minX, cb.X);
-            minY = Math.Min(minY, cb.Y);
-            maxX = Math.Max(maxX, cb.X + cb.Width);
-            maxY = Math.Max(maxY, cb.Y + cb.Height);
-        }
+            double minX = double.MaxValue, minY = double.MaxValue;
+            double maxX = double.MinValue, maxY = double.MinValue;
+            foreach (var nodeId in region.NodeIds)
+            {
+                if (!byId.TryGetValue(nodeId, out var n)) continue;
+                minX = Math.Min(minX, n.X);
+                minY = Math.Min(minY, n.Y);
+                maxX = Math.Max(maxX, n.X + n.Width);
+                maxY = Math.Max(maxY, n.Y + n.Height);
+            }
+            if (minX == double.MaxValue) return default;
 
-        var box = new Box(
-            minX - FramePadding,
-            minY - FramePadding,
-            (maxX - minX) + FramePadding * 2,
-            (maxY - minY) + FramePadding * 2);
-        memo[region.ScopeId] = box;
-        return box;
+            // Merge direct children's frames (they already include their descendants).
+            if (children.TryGetValue(region.ScopeId, out var nested))
+            {
+                foreach (var child in nested)
+                {
+                    var cb = boxes[child.ScopeId];
+                    minX = Math.Min(minX, cb.X);
+                    minY = Math.Min(minY, cb.Y);
+                    maxX = Math.Max(maxX, cb.X + cb.Width);
+                    maxY = Math.Max(maxY, cb.Y + cb.Height);
+                }
+            }
+
+            return new Box(
+                minX - FramePadding,
+                minY - FramePadding,
+                (maxX - minX) + FramePadding * 2,
+                (maxY - minY) + FramePadding * 2);
+        }
     }
 
     // ── ExecGraphWalker visitor: sub-scope region collection ──
@@ -198,15 +214,24 @@ internal sealed class ScopeAnalyzer : IScopeAnalyzer
         /// <summary>
         /// Nesting depth of a scope path (0 = direct child of top level). The root walk
         /// seeds NodePath.Top ("/top", 1 segment) and every sub-scope appends one
-        /// segment, so depth = segment count - 1 = "/" count - 1... the child scope of
-        /// a top-level control-flow node ("/top/then") has 2 segments → depth 0.
+        /// segment: "/top/then" → 1 segment above root → depth 0.
+        ///
+        /// Switch arms are the exception: NodePath.Arm appends TWO segments
+        /// ("/top/arm/0"), so a naive slash count made every arm one level deeper than a
+        /// then/else/body scope at the same nesting. The arm index belongs to the "arm"
+        /// segment and must not count as a level.
         /// </summary>
         private static int NestedDepth(string scopePath)
         {
-            int slashes = 0;
-            foreach (var c in scopePath)
-                if (c == '/') slashes++;
-            return slashes - 2;
+            var parts = scopePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+            int groups = 0;
+            for (int i = 1; i < parts.Length; i++)   // skip the root "top"
+            {
+                if (i > 1 && parts[i - 1] == "arm" && int.TryParse(parts[i], out _))
+                    continue;   // the numeric index of an arm segment
+                groups++;
+            }
+            return Math.Max(0, groups - 1);
         }
 
         /// <summary>

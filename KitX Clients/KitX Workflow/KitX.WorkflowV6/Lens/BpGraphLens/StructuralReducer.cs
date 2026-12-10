@@ -59,7 +59,11 @@ internal static class StructuralReducer
     {
         if (blueprint.Nodes.Count == 0) return null;
 
-        var nodeById = blueprint.Nodes.ToDictionary(n => n.Id);
+        // Duplicate ids cannot be keyed by ToDictionary: keep the first occurrence and let
+        // the E2 walk surface the duplicate as a structural violation below.
+        var nodeById = new Dictionary<string, BlueprintNode>(StringComparer.Ordinal);
+        foreach (var node in blueprint.Nodes)
+            nodeById.TryAdd(node.Id, node);
         var graph = new GraphIndex(blueprint);
         // Entry or PluginTrigger (the trigger entry node replaces Entry when TriggerType=PluginEvent).
         var entry = blueprint.Nodes.FirstOrDefault(n => n is EntryNode or PluginTriggerNode);
@@ -123,6 +127,13 @@ internal static class StructuralReducer
         // KScriptGrammarRule §14.6 note: "控制流的条件节点虽有 Exec pin 但悬空不接入
         // 主 exec 链"). Such nodes are connected to the exec graph *through* their
         // data consumer, which is itself exec-reachable.
+        //
+        // A connectivity failure is RECORDED, never returned here: returning early made
+        // the remaining constraints blind — a graph with one detached node skipped the
+        // KS101/KS140/KS113/KS112/KS120/KS130 checks entirely, so the first (often
+        // cosmetic) orphan masked real structural errors. The recorded orphans are fed
+        // to the E2 walk so it does not report the same nodes as second violations.
+        var unreachable = new List<BlueprintNode>();
         if (entry is not null)
         {
             var execReachable = new HashSet<string>();
@@ -172,16 +183,30 @@ internal static class StructuralReducer
                 if (BlueprintNodePredicates.IsDefinitionNodeByPins(node)) continue;
                 if (execReachable.Contains(node.Id)) continue;
                 if (dataReachable.Contains(node.Id)) continue;  // proxied via data edge
-                return new ConstraintViolation(KsConstraintErrors.KS100, "E1", $"{KsConstraintErrors.KS100}: 节点 '{node.Name ?? node.Id}' 未接入 exec graph，违反连通性约束（E1）。建议：将该节点的 Exec input 连接到上游节点的 Exec output。", new[] { node.Id }, null, "将该节点的 Exec input 连接到上游节点的 Exec output。");
+                unreachable.Add(node);
             }
+        }
+
+        // Duplicate node ids make the graph ambiguous (two nodes share one identity) —
+        // report it as a structural error instead of crashing on a dictionary build.
+        if (nodeById.Count != blueprint.Nodes.Count)
+        {
+            var dup = blueprint.Nodes.GroupBy(n => n.Id).First(g => g.Count() > 1);
+            return new ConstraintViolation(KsConstraintErrors.KS101, "E2",
+                $"{KsConstraintErrors.KS101}: 节点 ID '{dup.Key}' 重复出现 {dup.Count()} 次，图节点身份不唯一，违反结构化归约性（E2）。",
+                new[] { dup.Key }, null, "为每个节点分配唯一 ID。", IsConnectionStructural: true);
         }
 
         // ── E2 (KS101) + E4 (KS103) + E5 (KS104) + KS140: Structured reducibility walk ──
         // A single recursive walk verifies: graph reduces to a structured tree rooted
         // at EntryNode, sub-scope tails dangle, no scope leak, break/continue in loop.
+        Dictionary<string, string> nodeScope = new(StringComparer.Ordinal);
         if (entry is not null)
         {
-            var walkError = CheckStructuredReducibility(graph, entry, out var nodeScope);
+            var reportedOrphans = unreachable.Count == 0
+                ? null
+                : unreachable.Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
+            var walkError = CheckStructuredReducibility(graph, entry, reportedOrphans, out nodeScope);
             if (walkError is not null) return walkError;
 
             // ── D4 (KS113): Condition sub-graph containment ──
@@ -209,7 +234,7 @@ internal static class StructuralReducer
         }
 
         // ── N2 (KS130): VarName consistency ──
-        var defVarNames = new HashSet<string>();
+        var defVarNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var node in blueprint.Nodes.OfType<VariableNode>())
         {
             if (BlueprintNodePredicates.IsDefinitionNodeByPins(node) && node.VarName is not null)
@@ -218,19 +243,12 @@ internal static class StructuralReducer
         // const declarations (ConstNode definition nodes) are read-only, but a const
         // reference is still rendered as a VariableNode usage (VarKind=Const) — register
         // their names too, otherwise const references trip a KS130 false positive.
+        // The test is the SAME pin-shape predicate used everywhere else (not the
+        // renderer-set IsDefinition flag): a flag-less definition node still declares.
         foreach (var cn in blueprint.Nodes.OfType<ConstNode>())
         {
-            if (cn.IsDefinition && cn.ConstName is { Length: > 0 })
+            if (BlueprintNodePredicates.IsDefinitionNodeByPins(cn) && cn.ConstName is { Length: > 0 })
                 defVarNames.Add(cn.ConstName);
-        }
-        // ForEach Current item variable: declared via Each.Properties["ItemName"],
-        // not via a definition VariableNode.
-        foreach (var each in blueprint.Nodes.OfType<BuiltinFunctionNode>()
-            .Where(n => n.FunctionName == "Each"))
-        {
-            if (each.Properties.TryGetValue("ItemName", out var itemName)
-                && !string.IsNullOrEmpty(itemName))
-                defVarNames.Add(itemName);
         }
         // dict declarations (DictNew) declare a variable the same way a definition
         // VariableNode does — register their DeclName (both DeclKind "var" and "const")
@@ -242,12 +260,44 @@ internal static class StructuralReducer
                 && !string.IsNullOrEmpty(declName))
                 defVarNames.Add(declName);
         }
+        // ForEach item variables are LEXICALLY scoped: `ItemName` is visible only inside
+        // that loop's body (and nested scopes), never globally. Registering every item
+        // name globally let a sibling scope reference `i` and pass KS130.
+        var itemScopes = new List<(string Name, string BodyScope)>();
+        foreach (var each in blueprint.Nodes.OfType<BuiltinFunctionNode>()
+            .Where(n => n.FunctionName == "Each"))
+        {
+            if (!each.Properties.TryGetValue("ItemName", out var itemName)
+                || string.IsNullOrEmpty(itemName)
+                || !nodeScope.TryGetValue(each.Id, out var eachScope))
+            {
+                continue;
+            }
+            itemScopes.Add((itemName, eachScope + "/body"));
+        }
         foreach (var node in blueprint.Nodes.OfType<VariableNode>())
         {
             if (BlueprintNodePredicates.IsDefinitionNodeByPins(node)) continue;
             if (node.VarName is null) continue;
-            if (!defVarNames.Contains(node.VarName))
-                return new ConstraintViolation(KsConstraintErrors.KS130, "N2", $"{KsConstraintErrors.KS130}: 使用型 VariableNode '{node.VarName}' 没有对应的定义型节点，违反 VarName 一致性约束（N2）。建议：在 var {{ ... }} 块中声明该变量。", new[] { node.Id }, null, "在 var { ... } 块中声明该变量。");
+            if (defVarNames.Contains(node.VarName)) continue;
+            if (nodeScope.TryGetValue(node.Id, out var usageScope)
+                && itemScopes.Any(s => s.Name == node.VarName
+                    && (usageScope == s.BodyScope
+                        || usageScope.StartsWith(s.BodyScope + "/", StringComparison.Ordinal))))
+            {
+                continue;
+            }
+            return new ConstraintViolation(KsConstraintErrors.KS130, "N2", $"{KsConstraintErrors.KS130}: 使用型 VariableNode '{node.VarName}' 没有对应的定义型节点，违反 VarName 一致性约束（N2）。建议：在 var {{ ... }} 块中声明该变量。", new[] { node.Id }, null, "在 var { ... } 块中声明该变量。");
+        }
+
+        // ── E1 (KS100) final report ──
+        // Reported last so the more specific constraints above win when a graph has both
+        // an orphan and (say) a break outside a loop; the orphan is still never masked
+        // silently — it is the error when nothing more specific fired.
+        if (unreachable.Count > 0)
+        {
+            var node = unreachable[0];
+            return new ConstraintViolation(KsConstraintErrors.KS100, "E1", $"{KsConstraintErrors.KS100}: 节点 '{node.Name ?? node.Id}' 未接入 exec graph，违反连通性约束（E1）。建议：将该节点的 Exec input 连接到上游节点的 Exec output。", new[] { node.Id }, null, "将该节点的 Exec input 连接到上游节点的 Exec output。");
         }
 
         return null;  // structurally valid
@@ -334,13 +384,14 @@ internal static class StructuralReducer
             else
             {
                 // D1 (KS110): follow ALL edges (exec + data) — see FindCycle's note on
-                // why GraphIndex's data-only index cannot reproduce this scan.
-                foreach (var outPin in node.OutputPins)
+                // why GraphIndex's data-only index cannot reproduce this scan. The
+                // all-edge index replaces the per-pin full connection scan.
+                var outgoing = graph.OutgoingAllFrom(nodeId);
+                if (outgoing is not null)
                 {
-                    foreach (var conn in bp.Connections)
+                    foreach (var edge in outgoing)
                     {
-                        if (conn.SourceNodeId != nodeId || conn.SourcePinId != outPin.Id) continue;
-                        var result = FindCycleFrom(graph, bp, conn.TargetNodeId, execOnly, visited, inStack, path);
+                        var result = FindCycleFrom(graph, bp, edge.Target.Id, execOnly, visited, inStack, path);
                         if (result is not null) return result;
                     }
                 }
@@ -363,7 +414,8 @@ internal static class StructuralReducer
     /// (see ExecGraphWalker for the recursion contract).
     /// </summary>
     private static ConstraintViolation? CheckStructuredReducibility(GraphIndex graph,
-        BlueprintNode entry, out Dictionary<string, string> nodeScope)
+        BlueprintNode entry, HashSet<string>? alreadyReportedOrphans,
+        out Dictionary<string, string> nodeScope)
     {
         var visitor = new StructuredWalkVisitor();
         // The EntryNode itself is the root — mark it visited before walking its exec out.
@@ -374,6 +426,13 @@ internal static class StructuralReducer
         {
             nodeScope = visitor.NodeScope;
             return visitor.Error;
+        }
+        if (visitor.DepthLimitExceeded)
+        {
+            nodeScope = visitor.NodeScope;
+            return new ConstraintViolation(KsConstraintErrors.KS101, "E2",
+                $"{KsConstraintErrors.KS101}: exec 链路深度超过 {2048} 层，无法完成结构化归约遍历。",
+                new[] { entry.Id }, null, "将工作流拆分为更小的子图。", IsConnectionStructural: true);
         }
         nodeScope = visitor.NodeScope;
 
@@ -400,6 +459,8 @@ internal static class StructuralReducer
         foreach (var node in graph.Nodes)
         {
             if (BlueprintNodePredicates.IsDefinitionNodeByPins(node)) continue;
+            // Orphans already reported by E1 (KS100) are not a second, different violation.
+            if (alreadyReportedOrphans?.Contains(node.Id) == true) continue;
             if (visitor.Visited.Contains(node.Id)) continue;
             if (dataReachable.Contains(node.Id)) continue;
             return new ConstraintViolation(KsConstraintErrors.KS101, "E2", $"{KsConstraintErrors.KS101}: 节点 '{node.Name ?? node.Id}' 未被结构化归约遍历到，违反结构化归约性（E2）。exec graph 含非结构化模式。", new[] { node.Id }, null, "检查该节点的连线是否符合结构化控制流模式。", IsConnectionStructural: true);
@@ -413,7 +474,8 @@ internal static class StructuralReducer
     /// GraphIndex's per-pin data index (target pin resolved — dangling connections
     /// cannot exist under strong-constraint editing).
     /// </summary>
-    private static void CollectDataAncestors(GraphIndex graph, string nodeId, HashSet<string> set)
+    private static void CollectDataAncestors(GraphIndex graph, string nodeId, HashSet<string> set,
+        Dictionary<string, string>? viaPinByNode = null)
     {
         if (!set.Add(nodeId)) return;
         var n = graph.GetNode(nodeId);
@@ -424,7 +486,11 @@ internal static class StructuralReducer
             var edges = graph.IncomingTo(nodeId, inPin.Id);
             if (edges is null) continue;
             foreach (var e in edges)
-                CollectDataAncestors(graph, e.Source.Id, set);
+            {
+                if (viaPinByNode is not null)
+                    viaPinByNode.TryAdd(e.Source.Id, e.SourcePin?.Name ?? string.Empty);
+                CollectDataAncestors(graph, e.Source.Id, set, viaPinByNode);
+            }
         }
     }
 
@@ -505,7 +571,7 @@ internal static class StructuralReducer
             if (consumerScope == sourceScope
                 || consumerScope.StartsWith(sourceScope + "/", StringComparison.Ordinal)) continue;
             return new ConstraintViolation(KsConstraintErrors.KS112, "D3",
-                $"{KsConstraintErrors.KS112}: 数据边从作用域 '{sourceScope}' 引用内层作用域 '{consumerScope}' 的节点，违反作用域可达性约束（D3）。建议：将该数据源移到与消费者同级或外层作用域。",
+                $"{KsConstraintErrors.KS112}: 数据边从内层作用域 '{sourceScope}' 的节点流入外层/同级作用域 '{consumerScope}' 的消费者，违反作用域可达性约束（D3）。建议：将该数据源移到与消费者同级或外层作用域。",
                 new[] { conn.SourceNodeId, conn.TargetNodeId }, null,
                 "将该数据源移到与消费者同级或外层作用域。", IsConnectionStructural: true);
         }
@@ -527,18 +593,39 @@ internal static class StructuralReducer
             if (node is not BuiltinFunctionNode fn || !BpPinNames.IsControlFlowName(fn.FunctionName)) continue;
             if (!nodeScope.TryGetValue(fn.Id, out var ctrlScope)) continue;
             var subgraph = new HashSet<string>();
+            // Which output pin of the source node carried the data (Each.Current is the
+            // one source that belongs to a different scope than its node — see below).
+            var viaPin = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var inPin in fn.InputPins)
             {
                 if (inPin.Type == PinType.Execution) continue;
                 var edges = graph.IncomingTo(fn.Id, inPin.Id);
                 if (edges is null) continue;
                 foreach (var e in edges)
-                    CollectDataAncestors(graph, e.Source.Id, subgraph);
+                {
+                    // Record the pin that carries the value into the control-flow node:
+                    // the direct source's own output pin (CollectDataAncestors only
+                    // records pins for deeper ancestors).
+                    viaPin.TryAdd(e.Source.Id, e.SourcePin?.Name ?? string.Empty);
+                    CollectDataAncestors(graph, e.Source.Id, subgraph, viaPin);
+                }
             }
             foreach (var id in subgraph)
             {
                 if (!nodeScope.TryGetValue(id, out var s)) continue;
                 if (s == ctrlScope) continue;
+                // Each.Current is the loop element: it is DECLARED by the Each node (which
+                // lives in the outer scope) but its value is only valid inside the loop
+                // body, so the loop body (and nested scopes) may legally consume it. The
+                // node-scope check alone reported this as a D4 violation.
+                if (graph.GetNode(id) is BuiltinFunctionNode eachNode
+                    && eachNode.FunctionName == "Each"
+                    && viaPin.TryGetValue(id, out var pinName)
+                    && pinName == BpPinNames.Current
+                    && ctrlScope.StartsWith(s + "/body", StringComparison.Ordinal))
+                {
+                    continue;
+                }
                 var n = graph.GetNode(id);
                 return new ConstraintViolation(KsConstraintErrors.KS113, "D4",
                     $"{KsConstraintErrors.KS113}: 控制流节点的条件/源子图节点越出同级作用域，违反条件子图 contained 约束（D4）。建议：将条件/源子图的所有节点连接到控制流节点的同级 exec 链。",

@@ -175,7 +175,9 @@ public readonly record struct Fingerprint(string Value) : IEquatable<Fingerprint
                 foreach (var seg in pipe.Segments)
                 {
                     accum.AddString(seg.Target);
-                    accum.AddBool(seg.IsVariableTap);
+                    // IsVariableTap deliberately NOT hashed — the same rule Segment.Equals
+                    // and the IR fingerprint use (the flag is derived and set asymmetrically
+                    // by the forward/reverse paths).
                     accum.AddOptional(seg.Comment);
                     accum.AddInt(seg.Args.Length);
                     foreach (var a in seg.Args) accum.AddKsNode(a);
@@ -183,7 +185,6 @@ public readonly record struct Fingerprint(string Value) : IEquatable<Fingerprint
                 break;
             case KsPipelineSegment seg:
                 accum.AddString(seg.Target);
-                accum.AddBool(seg.IsVariableTap);
                 accum.AddOptional(seg.Comment);
                 accum.AddInt(seg.Args.Length);
                 foreach (var a in seg.Args) accum.AddKsNode(a);
@@ -199,6 +200,14 @@ public readonly record struct Fingerprint(string Value) : IEquatable<Fingerprint
                 accum.AddString(vd.Name);
                 accum.AddString(vd.Type);
                 accum.AddOptional(vd.InitialValueExpression);
+                break;
+            case KsDictLiteral dict:
+                accum.AddInt(dict.Entries.Length);
+                foreach (var e in dict.Entries)
+                {
+                    accum.AddKsNode(e.Key);
+                    accum.AddKsNode(e.Value);
+                }
                 break;
             case KsConstBlock cb:
                 accum.AddInt(cb.Declarations.Length);
@@ -265,49 +274,52 @@ public readonly record struct Fingerprint(string Value) : IEquatable<Fingerprint
     /// </summary>
     private sealed class HashAccum
     {
-        private readonly IncrementalHash _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        // Byte-buffer accumulator + one-shot SHA256.HashData. The previous implementation
+        // kept an IncrementalHash per accumulator and never disposed it: every fingerprint
+        // leaked a native CNG hash handle (plus one Encoding.UTF8.GetBytes array per
+        // contribution). The byte sequence is IDENTICAL, so existing fingerprints do not
+        // change.
+        private readonly System.Buffers.ArrayBufferWriter<byte> _buffer = new(256);
 
         public void AddKind(StatementKind kind)
         {
-            _hash.AppendData(Encoding.UTF8.GetBytes(kind.ToString()));
-            _hash.AppendData([(byte)':']);
+            AddUtf8(kind.ToString());
+            AddByte((byte)':');
         }
 
         public void AddString(string s)
         {
-            _hash.AppendData(Encoding.UTF8.GetBytes(s));
-            _hash.AppendData([(byte)',']);
+            AddUtf8(s);
+            AddByte((byte)',');
         }
 
         public void AddOptional(string? s)
         {
             if (s is null)
             {
-                _hash.AppendData([(byte)'?']);
+                AddByte((byte)'?');
                 return;
             }
-            _hash.AppendData([(byte)'!']);
-            _hash.AppendData(Encoding.UTF8.GetBytes(s));
-            _hash.AppendData([(byte)',']);
+            AddByte((byte)'!');
+            AddUtf8(s);
+            AddByte((byte)',');
         }
 
         public void AddInt(int i)
         {
-            _hash.AppendData(BitConverter.GetBytes(i));
-            _hash.AppendData([(byte)'#']);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(_buffer.GetSpan(4), i);
+            _buffer.Advance(4);
+            AddByte((byte)'#');
         }
 
-        public void AddBool(bool b)
-        {
-            _hash.AppendData([(byte)(b ? (byte)'T' : (byte)'F')]);
-        }
+        public void AddBool(bool b) => AddByte((byte)(b ? 'T' : 'F'));
 
         public void AddKsNode(KsNode node)
         {
             // Recurse: a nested AST node's full structural fingerprint folds into the parent.
             var sub = Compute(node);
-            _hash.AppendData(Encoding.UTF8.GetBytes(sub.Value));
-            _hash.AppendData([(byte)';']);
+            AddUtf8(sub.Value);
+            AddByte((byte)';');
         }
 
         public void AddChildFingerprints(ImmutableArray<Statement> children)
@@ -315,9 +327,13 @@ public readonly record struct Fingerprint(string Value) : IEquatable<Fingerprint
             AddInt(children.Length);
             foreach (var c in children)
             {
-                var sub = Compute(c);
-                _hash.AppendData(Encoding.UTF8.GetBytes(sub.Value));
-                _hash.AppendData([(byte)';']);
+                // Reuse the statement's own fingerprint when it already carries one (it
+                // does after lowering/reverse). Recomputing each subtree at every level
+                // made Compute O(N·D) — quadratic on a deep statement chain.
+                var value = c.Fingerprint.Value;
+                if (string.IsNullOrEmpty(value)) value = Compute(c).Value;
+                AddUtf8(value);
+                AddByte((byte)';');
             }
         }
 
@@ -327,15 +343,26 @@ public readonly record struct Fingerprint(string Value) : IEquatable<Fingerprint
             foreach (var c in children)
             {
                 var sub = Compute(c);
-                _hash.AppendData(Encoding.UTF8.GetBytes(sub.Value));
-                _hash.AppendData([(byte)';']);
+                AddUtf8(sub.Value);
+                AddByte((byte)';');
             }
         }
 
-        public string ToHex()
+        public string ToHex() => Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(_buffer.WrittenSpan));
+
+        private void AddByte(byte b)
         {
-            var bytes = _hash.GetHashAndReset();
-            return Convert.ToHexString(bytes);
+            _buffer.GetSpan(1)[0] = b;
+            _buffer.Advance(1);
+        }
+
+        private void AddUtf8(string s)
+        {
+            int byteCount = Encoding.UTF8.GetByteCount(s);
+            var span = _buffer.GetSpan(byteCount);
+            Encoding.UTF8.GetBytes(s, span);
+            _buffer.Advance(byteCount);
         }
     }
 }

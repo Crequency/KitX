@@ -31,13 +31,26 @@ public sealed record WorkflowChangeSet
     /// <summary>Builds the affected-path list from a WorkflowDiff.</summary>
     public static IReadOnlyList<string> CollectAffectedPaths(WorkflowDiff diff)
     {
-        var paths = new HashSet<string>();
+        var paths = new HashSet<string>(StringComparer.Ordinal);
         foreach (var c in diff.StatementChanges)
         {
             paths.Add(c.LexicalPath);
             // Also mark the parent path so a containing scope re-renders.
             var slash = c.LexicalPath.LastIndexOf('/');
             if (slash > 0) paths.Add(c.LexicalPath[..slash]);
+        }
+        // Declaration sections are not statements but still need a focused re-render
+        // (const/var block rows and helper list) — without them a declaration-only edit
+        // reported no affected path at all.
+        foreach (var d in diff.DeclarationChanges)
+        {
+            var prefix = d.Section switch
+            {
+                DeclarationSection.Constants => "/const/",
+                DeclarationSection.GlobalVars => "/var/",
+                _ => "/helper/",
+            };
+            paths.Add(prefix + d.Name);
         }
         return paths.ToArray();
     }

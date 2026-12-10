@@ -152,9 +152,23 @@ internal sealed class Parser
     /// </summary>
     private bool HasContinuationAfterCommentLine()
     {
-        for (int j = 2; j <= 8; j++)
-            if (Peek(j).Kind == KsTokenKind.Indent && Peek(j + 1).Kind == KsTokenKind.Pipe)
+        // Walk past the comment line, then past any further Indent+Comment pairs, and
+        // report whether a real `Indent + >` continuation follows. The old fixed 8-token
+        // window missed continuations separated by more than two comment lines (and
+        // matched a continuation that belonged to the NEXT statement).
+        int j = 2;
+        for (int guard = 0; guard < 20; guard++)
+        {
+            var kind = Peek(j).Kind;
+            if (kind == KsTokenKind.Indent && Peek(j + 1).Kind == KsTokenKind.Pipe)
                 return true;
+            if (kind == KsTokenKind.Indent && Peek(j + 1).Kind == KsTokenKind.Comment)
+            {
+                j += 2;
+                continue;
+            }
+            return false;
+        }
         return false;
     }
 
@@ -430,6 +444,7 @@ internal sealed class Parser
         var startTok = Current;
         ExpectLBrace();  // consume '{'
         var entries = ImmutableArray.CreateBuilder<KsDictEntry>();
+        SkipDictTrivia();
 
         if (Current.Kind == KsTokenKind.RBrace)
         {
@@ -439,11 +454,18 @@ internal sealed class Parser
 
         while (true)
         {
+            SkipDictTrivia();
+            // Trailing comma (`{a: 1,}`) — the RBrace after the comma closes the literal.
+            if (Match(KsTokenKind.RBrace)) break;
+
             var key = ParseDictKey(startTok.Line);
+            SkipDictTrivia();
             if (!Match(KsTokenKind.Colon))
                 Error(KsErrors.ExpectedColonAfterDictKey, "Expected ':' after dict key");
+            SkipDictTrivia();
             var value = ParseDictValue(startTok.Line);
             entries.Add(new KsDictEntry { Key = key, Value = value });
+            SkipDictTrivia();
 
             if (Match(KsTokenKind.Comma)) continue;
             if (Match(KsTokenKind.RBrace)) break;
@@ -454,6 +476,24 @@ internal sealed class Parser
         var src = "{" + string.Join(", ", entries.Select(e =>
             $"{e.Key.SourceText}: {e.Value.SourceText}")) + "}";
         return new KsDictLiteral { Entries = entries.ToImmutable(), SourceText = src, SourceLine = startTok.Line };
+    }
+
+    /// <summary>
+    /// Skips line breaks and full-line comments INSIDE a dict literal, so a dict may be
+    /// written across several lines:
+    /// <code>
+    /// dict settings = {
+    ///     a: 1,   // comment
+    ///     b: 2,
+    /// }
+    /// </code>
+    /// Indent/Comment tokens are only legal here (inside the braces); the statement-level
+    /// trivia rules are unchanged.
+    /// </summary>
+    private void SkipDictTrivia()
+    {
+        while (Current.Kind is KsTokenKind.Indent or KsTokenKind.Comment)
+            Advance();
     }
 
     private KsNode ParseDictKey(int line)
@@ -575,7 +615,7 @@ internal sealed class Parser
         var trailing = TryConsumeComment();  // post-colon inline comment
         string? stmtTrailing = null;
         var lastComment = lastSegComment ?? trailing;
-        if (lastComment is not null && cond is KsPipeline pipe)
+        if (lastComment is not null && cond is KsPipeline { Segments.Length: > 0 } pipe)
             pipe.Segments[^1].Comment = lastComment;
         else
             stmtTrailing = trailing;
@@ -627,10 +667,18 @@ internal sealed class Parser
         // indent (captured before the header expression can consume continuation lines).
         int keywordIndent = LastConsumedIndentLevel();
         var swTok = Advance();  // 'switch'
-        var selector = ParseExpression();
+        // A pipeline selector (`switch a, b > Compare(...):`) is legal for the same reason
+        // an if/while condition is; the old ParseExpression-only path rejected the comma.
+        var (selector, lastSegComment) = ParseHeaderPipelineExpression();
         if (!Match(KsTokenKind.Colon))
             Error(KsErrors.ExpectedColonAfterHeader, "Expected ':' after switch selector");
-        TryConsumeComment();  // post-colon comment on the `switch` header line (not attached)
+        var trailing = TryConsumeComment();  // post-colon inline comment on the header line
+        string? switchTrailing = null;
+        var lastComment = lastSegComment ?? trailing;
+        if (lastComment is not null && selector is KsPipeline { Segments.Length: > 0 } switchPipe)
+            switchPipe.Segments[^1].Comment = lastComment;
+        else
+            switchTrailing = trailing;
         int armIndent = keywordIndent + 1;
         var arms = ImmutableArray.CreateBuilder<ImmutableArray<KsStatement>>();
         var armLabels = ImmutableArray.CreateBuilder<int>();
@@ -692,6 +740,7 @@ internal sealed class Parser
             ArmLabels = armLabels.ToImmutable(),
             Default = defaultBody,
             SourceLine = swTok.Line,
+            TrailingComment = switchTrailing,
         };
     }
 
@@ -728,7 +777,7 @@ internal sealed class Parser
         var trailing = TryConsumeComment();
         string? stmtTrailing = null;
         var lastComment = lastSegComment ?? trailing;
-        if (lastComment is not null && source is KsPipeline pipe)
+        if (lastComment is not null && source is KsPipeline { Segments.Length: > 0 } pipe)
             pipe.Segments[^1].Comment = lastComment;
         else
             stmtTrailing = trailing;
@@ -754,7 +803,7 @@ internal sealed class Parser
         var trailing = TryConsumeComment();
         string? stmtTrailing = null;
         var lastComment = lastSegComment ?? trailing;
-        if (lastComment is not null && cond is KsPipeline pipe)
+        if (lastComment is not null && cond is KsPipeline { Segments.Length: > 0 } pipe)
             pipe.Segments[^1].Comment = lastComment;
         else
             stmtTrailing = trailing;
@@ -797,6 +846,10 @@ internal sealed class Parser
         //
         // forEach is NOT a valid pipeline segment target — it is a prefix keyword
         // statement: `forEach <source> as <item>`. Use that form instead.
+        // Anchor the continuation indentation to the STATEMENT's own line, captured
+        // before ParsePipelineCore can consume a source-continuation Indent (which would
+        // otherwise raise the expected minimum by one level).
+        int statementIndent = LastConsumedIndentLevel();
         var (sources, segments, lastSegComment) = ParsePipelineCore(ParseExpression(), "as a pipeline segment");
 
         // Capture point A — a trailing comment after the inline sources/segments. In a
@@ -806,7 +859,8 @@ internal sealed class Parser
         // Must run BEFORE the continuation loop — the comment precedes the continuation
         // lines, so the loop would otherwise never see its Indent + Pipe.
         string? sourceTrailing = TryConsumeComment();
-        ParsePipelineContinuations(segments, "as a pipeline segment", ref lastSegComment);
+        ParsePipelineContinuations(segments, "as a pipeline segment", ref lastSegComment,
+            minIndent: statementIndent + 1);
 
         // Terminal assignment `= name` becomes a variable-tap segment.
         if (Match(KsTokenKind.Assign))
@@ -999,9 +1053,11 @@ internal sealed class Parser
                         var (inner, _) = ParseHeaderPipelineExpression();
                         if (!Match(KsTokenKind.RParen))
                             Error(KsErrors.ExpectedRParenToCloseParenPipeline, "Expected ')' to close parenthesised pipeline source");
-                        // Wrap a pipeline's source text in parens for lossless round-trip.
-                        if (inner is KsPipeline)
-                            inner.SourceText = $"({inner.SourceText})";
+                        // Preserve the bracket as AST state (rendering adds the parens);
+                        // the old `"(" + SourceText + ")"` produced "()" because a parsed
+                        // pipeline's SourceText is empty (it is rendered structurally).
+                        if (inner is KsPipeline parenthesized)
+                            inner = parenthesized with { IsParenthesized = true };
                         else
                             inner.SourceLine = t.Line;
                         return inner;
@@ -1110,12 +1166,25 @@ internal sealed class Parser
     /// statement path (see <see cref="ParsePipelineCore"/>).
     /// </summary>
     private void ParsePipelineContinuations(
-        ImmutableArray<KsPipelineSegment>.Builder segments, string forEachContext, ref string? lastSegComment)
+        ImmutableArray<KsPipelineSegment>.Builder segments, string forEachContext,
+        ref string? lastSegComment, int minIndent)
     {
         while (true)
         {
             if (Current.Kind == KsTokenKind.Indent && Peek(1).Kind == KsTokenKind.Pipe)
             {
+                if (Current.IndentLevel < minIndent)
+                {
+                    // A continuation line must be indented deeper than the statement it
+                    // continues; otherwise it is a new statement (recover by skipping it
+                    // so it re-parses on its own).
+                    Error(KsErrors.ContinuationIndentTooShallow,
+                        $"多行管道续行缩进必须大于语句缩进（要求至少 {minIndent}，实际 {Current.IndentLevel}）");
+                    Advance();  // consume the offending Indent — otherwise the recovery
+                                // scan below starts ON an Indent and loops forever
+                    while (!AtEnd && Current.Kind != KsTokenKind.Indent) Advance();
+                    continue;
+                }
                 Advance(); // consume Indent
                 Advance(); // consume Pipe
                 while (true)
@@ -1167,8 +1236,10 @@ internal sealed class Parser
             return (firstSource, null);
 
         // Pipeline condition: build sources + segments.
+        int headerIndent = LastConsumedIndentLevel();
         var (sources, segments, lastSegComment) = ParsePipelineCore(firstSource, "in a pipeline expression");
-        ParsePipelineContinuations(segments, "in a pipeline expression", ref lastSegComment);
+        ParsePipelineContinuations(segments, "in a pipeline expression", ref lastSegComment,
+            minIndent: headerIndent + 1);
 
         if (segments.Count == 0)
             Error(KsErrors.MultipleSourcesNeedSegment, "Multiple sources in condition require a '>' pipeline segment");
@@ -1213,8 +1284,22 @@ internal sealed class Parser
         {
             var body = ImmutableArray.CreateBuilder<KsStatement>();
             var commentAcc = new CommentAccumulator();
-            while (Current.Kind == KsTokenKind.Indent && Current.IndentLevel == bodyIndent)
+            while (Current.Kind == KsTokenKind.Indent && Current.IndentLevel >= bodyIndent)
             {
+                if (Current.IndentLevel > bodyIndent)
+                {
+                    // Over-indented line: it is not a statement of this body. Reporting it
+                    // and skipping the whole over-indented run keeps the ENCLOSING bodies
+                    // open; the old `== bodyIndent` loop simply stopped here, so a single
+                    // stray indent closed every outer block and dumped the remaining file
+                    // at top level.
+                    Error(KsErrors.UnexpectedIndent,
+                        $"Statement is indented deeper than the expected body indent {bodyIndent} (got {Current.IndentLevel})");
+                    Advance();  // consume the over-indented Indent
+                    while (!AtEnd && !(Current.Kind == KsTokenKind.Indent && Current.IndentLevel <= bodyIndent))
+                        Advance();
+                    continue;
+                }
                 Advance();  // consume Indent(bodyIndent)
                 // A full-line comment emits Indent(bodyIndent) + Comment. Accumulate it as a
                 // leading comment for the next statement in this body.

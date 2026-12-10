@@ -81,9 +81,24 @@ internal sealed class GraphIndex
     // (that predicate matched connection node ids only, no pin lookups).
     private readonly Dictionary<string, List<BlueprintConnection>> _connsByNode = new();
 
+    // EVERY node-resolved edge by source node (exec included) — the D1 data-cycle scan
+    // used to re-scan the whole connection list for each output pin (O(V·E)); this index
+    // makes the same "all pins" traversal O(V+E).
+    private readonly Dictionary<string, List<Edge>> _allOutgoingByNode = new();
+
+    // Reverse exec index: (target node, target pin) → incoming exec edges, in connection
+    // order. Backs the reverse translator's "find the exec predecessor" query, which used
+    // to scan all connections per visited node (O(V·E) on a deep chain).
+    private readonly Dictionary<(string, string), List<Edge>> _incomingExecByPin = new();
+
     public GraphIndex(Blueprint bp)
     {
-        _byId = bp.Nodes.ToDictionary(n => n.Id);
+        // Duplicate node ids are malformed canvas input, but crashing every consumer with
+        // ArgumentException is worse than deterministically keeping the first node: the
+        // structural checker reports the duplicates itself.
+        _byId = new Dictionary<string, BlueprintNode>(StringComparer.Ordinal);
+        foreach (var node in bp.Nodes)
+            _byId.TryAdd(node.Id, node);
 
         foreach (var conn in bp.Connections)
         {
@@ -95,6 +110,14 @@ internal sealed class GraphIndex
 
             var srcPin = src.OutputPins.Find(p => p.Id == conn.SourcePinId);
             var tgtPin = tgt.InputPins.Find(p => p.Id == conn.TargetPinId);
+
+            var allEdge = new Edge(src, srcPin, tgt, tgtPin);
+            AddEdge(_allOutgoingByNode, conn.SourceNodeId, allEdge);
+            if (srcPin is not null && srcPin.Type == PinType.Execution
+                && tgtPin is not null && tgtPin.Type == PinType.Execution)
+            {
+                AddEdge(_incomingExecByPin, (conn.TargetNodeId, conn.TargetPinId), allEdge);
+            }
 
             if (srcPin is not null && srcPin.Type == PinType.Execution)
             {
@@ -282,4 +305,18 @@ internal sealed class GraphIndex
     /// <summary>All data-side edges originating from nodeId, in connection order.</summary>
     public IReadOnlyList<Edge>? OutgoingFrom(string nodeId)
         => _outgoingByNode.TryGetValue(nodeId, out var list) ? list : null;
+
+    /// <summary>
+    /// ALL node-resolved edges originating from nodeId (exec and data), in connection
+    /// order. The D1 cycle check follows every pin, which the data-only index cannot do.
+    /// </summary>
+    public IReadOnlyList<Edge>? OutgoingAllFrom(string nodeId)
+        => _allOutgoingByNode.TryGetValue(nodeId, out var list) ? list : null;
+
+    /// <summary>
+    /// Incoming EXEC edges targeting (nodeId, pinId), in connection order — the reverse
+    /// translator's exec-predecessor lookup (was a full connection scan per node).
+    /// </summary>
+    public IReadOnlyList<Edge>? IncomingExecTo(string nodeId, string pinId)
+        => _incomingExecByPin.TryGetValue((nodeId, pinId), out var list) ? list : null;
 }

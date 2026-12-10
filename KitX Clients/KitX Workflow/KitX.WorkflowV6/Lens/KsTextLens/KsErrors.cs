@@ -153,4 +153,11 @@ internal static class KsErrors
 
     /// <summary>KS078 — Expression/statement nesting depth exceeds the parser limit (StackOverflow guard).</summary>
     public const string NestingTooDeep = "KS078";
+
+    /// <summary>
+    /// A statement line is indented deeper than the body it appears in (and is not a
+    /// legal pipeline continuation). Previously this silently ENDED every enclosing body,
+    /// so the rest of the file fell out of its block.
+    /// </summary>
+    public const string UnexpectedIndent = "KS079";
 }
