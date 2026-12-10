@@ -15,6 +15,13 @@ public partial class ExecutionGlobals
     {
         if (PluginHost is null) return null;
         try { return AsJsonElement(PluginHost.Call(pluginName, methodName, args)); }
+        catch (OperationCanceledException)
+        {
+            // Cancellation is a control signal, not a plugin failure: the run is being
+            // stopped. Swallowing it made Stop look like "the plugin returned null" and
+            // the workflow kept executing the rest of its body.
+            throw;
+        }
         catch (Exception ex)
         {
             // The null return is load-bearing (generated code treats it as "no value"),
@@ -38,6 +45,10 @@ public partial class ExecutionGlobals
         {
             PluginHost.Notify(pluginName, methodName, args);
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             Log.Warning(ex, "[ExecutionGlobals] PluginNotify failed for plugin '{PluginName}' method '{MethodName}' (args: {ArgCount})",
@@ -45,15 +56,28 @@ public partial class ExecutionGlobals
         }
     }
 
-    /// <summary>PluginCallWithTarget: invokes a method on a target device's plugin.</summary>
-    public object? PluginCallWithTarget(string pluginName, string methodName, string targetDevice, params object[] args)
+    /// <summary>
+    /// PluginCallWithTarget: invokes a method on a target device's plugin.
+    /// </summary>
+    /// <param name="targetDevice">
+    /// The device name. Declared <c>object?</c> on purpose: the workflow side reaches it
+    /// either from a string constant or from <c>TryGetDevice</c> (which returns object?),
+    /// and a <c>string</c> parameter made that second wiring a CS1503 at compile time.
+    /// The value is converted to its text form here.
+    /// </param>
+    public object? PluginCallWithTarget(string pluginName, string methodName, object? targetDevice, params object[] args)
     {
         if (PluginHost is null) return null;
-        try { return AsJsonElement(PluginHost.CallWithTarget(pluginName, methodName, targetDevice, args)); }
+        var device = targetDevice?.ToString() ?? string.Empty;
+        try { return AsJsonElement(PluginHost.CallWithTarget(pluginName, methodName, device, args)); }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             Log.Warning(ex, "[ExecutionGlobals] PluginCallWithTarget failed for plugin '{PluginName}' method '{MethodName}' target '{TargetDevice}' (args: {ArgCount})",
-                pluginName, methodName, targetDevice, args.Length);
+                pluginName, methodName, device, args.Length);
             return null;
         }
     }

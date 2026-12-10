@@ -44,12 +44,8 @@ internal sealed class StructuredCodegen : CodegenBase
         _sb.Clear();
         _indent = 0;
         EmitClassHeader(ir, lowering);
-        EmitLine("public async System.Threading.Tasks.Task RunAsync()");
-        EmitLine("{");
-        Indent();
-        EmitBody(ir.Body);
-        Dedent();
-        EmitLine("}");
+        var body = CaptureBody(() => EmitBody(ir.Body));
+        EmitRunMethod(body);
         EmitHelperFunctions(ir);
         EmitClassFooter();
         return _sb.ToString();
@@ -76,20 +72,70 @@ internal sealed class StructuredCodegen : CodegenBase
         {
             staticType = varType;
         }
-        else if (source is KsCall call && _registry.Contains(call.MethodName))
+        else if (source is KsPipeline pipe && pipe.Segments.Length > 0)
         {
-            staticType = BuiltinRuntimeTypes.Resolve(BaseType, call.MethodName) switch
-            {
-                { } actual when actual == typeof(object) => "object",
-                { } actual when actual == typeof(System.Text.Json.JsonElement) => "JsonElement",
-                _ => null,   // typed collection (int[], List, ...) — direct foreach
-            };
+            // A pipeline source (e.g. `Range(0, 5, 1) > Reverse`) ends at its last
+            // segment's method, so that method's runtime return type is what forEach
+            // has to iterate.
+            staticType = RuntimeTypeKey(pipe.Segments[^1].Target);
+        }
+        else if (source is KsCall call)
+        {
+            staticType = RuntimeTypeKey(call.MethodName);
+        }
+        else if (source is KsLiteral)
+        {
+            // A literal source is a string/array literal at best; Enumerate handles both
+            // the JSON-array-text case and plain strings.
+            staticType = "object";
         }
 
-        if (staticType is "JsonElement" or "object")
-            return $"this.Enumerate({RenderKsNode(source)})";
+        if (staticType is "JsonElement" or "object") return $"this.Enumerate({RenderKsNode(source)})";
+
+        // A helper call's return type is whatever the author declared; unless it is a
+        // concrete collection, route it through Enumerate rather than emitting a
+        // foreach over a value whose shape is only known at run time (CS1579).
+        if (source is KsCall helperCall && IsHelper(helperCall.MethodName))
+        {
+            var declared = DeclaredHelperReturnType(helperCall.MethodName);
+            return IsKnownCollectionType(declared)
+                ? RenderKsNode(source)
+                : $"this.Enumerate({RenderKsNode(source)})";
+        }
+
         return RenderKsNode(source);
     }
+
+    /// <summary>Maps a builtin's runtime return type to the small vocabulary
+    /// <see cref="RenderForEachSource"/> branches on; null for concrete collections.</summary>
+    private string? RuntimeTypeKey(string methodName)
+        => BuiltinRuntimeTypes.Resolve(BaseType, methodName) switch
+        {
+            { } actual when actual == typeof(object) => "object",
+            { } actual when actual == typeof(System.Text.Json.JsonElement) => "JsonElement",
+            { } actual when IsKnownCollection(actual) => null,
+            { } actual => "object",
+            null => null,
+        };
+
+    private static bool IsKnownCollection(Type type)
+        => type.IsArray
+           || typeof(System.Collections.IEnumerable).IsAssignableFrom(type)
+           || type.IsGenericType;
+
+    private static bool IsKnownCollectionType(string? declared)
+        => declared is not null
+           && (declared.EndsWith("[]", StringComparison.Ordinal)
+               || declared.Contains("List<", StringComparison.Ordinal)
+               || declared.Contains("Dictionary<", StringComparison.Ordinal)
+               || declared.Contains("IEnumerable", StringComparison.Ordinal)
+               || declared.Contains("HashSet", StringComparison.Ordinal));
+
+    private bool IsHelper(string name)
+        => _ir.HelperFunctions.Any(h => string.Equals(h.Name, name, StringComparison.Ordinal));
+
+    private string? DeclaredHelperReturnType(string name)
+        => _ir.HelperFunctions.FirstOrDefault(h => string.Equals(h.Name, name, StringComparison.Ordinal))?.ReturnType;
 
     /// <summary>
     /// Global cancellation check: emitted every <see cref="CancelCheckInterval"/>
@@ -126,7 +172,7 @@ internal sealed class StructuredCodegen : CodegenBase
                 EmitPipeline(p, "");
                 break;
             case IfStatement iff:
-                EmitLine($"if ({RenderKsNode(iff.Condition)})");
+                EmitLine($"if ({RenderCondition(iff.Condition)})");
                 EmitLine("{");
                 Indent();
                 EmitBody(iff.ThenBody);
@@ -152,7 +198,7 @@ internal sealed class StructuredCodegen : CodegenBase
                 EmitLine("}");
                 break;
             case WhileStatement ws:
-                EmitLine($"while ({RenderKsNode(ws.Condition)})");
+                EmitLine($"while ({RenderCondition(ws.Condition)})");
                 EmitLine("{");
                 Indent();
                 EmitLoopIterationCheck();
@@ -213,6 +259,14 @@ internal sealed class StructuredCodegen : CodegenBase
                 EmitLine($"{RenderCallStatement(call)};");
                 return;
             }
+            if (p.Sources.Length == 0)
+            {
+                // An empty pipeline statement is a no-op; indexing Sources[0] here threw
+                // IndexOutOfRangeException out of codegen (which the compiler path reports
+                // as "compilation threw an exception", hiding the real shape).
+                EmitLine("/* empty pipeline statement */");
+                return;
+            }
             EmitLine($"/* bare expression: {RenderKsNode(p.Sources[0])} */");
             return;
         }
@@ -246,7 +300,20 @@ internal sealed class StructuredCodegen : CodegenBase
                 ? p.Sources.Select(RenderKsNode)
                 : new[] { currentExpr ?? "null" };
             var allArgs = BuildArgList(seg.Arguments, inputArgs);
-            currentExpr = Await($"{MethodRefFor(seg.Target)}({allArgs})", seg.Target);
+            var callExpr = Await($"{MethodRefFor(seg.Target)}({allArgs})", seg.Target);
+
+            // A void call in a non-final segment has no value to hand downstream; emit it
+            // as a statement and let the next segment see null (previously the void
+            // expression itself became the next call's argument — a compile error, but
+            // only on the release path because the debug path already split these out).
+            if (IsVoidFunction(seg.Target) && segIdx < p.Segments.Length - 1)
+            {
+                EmitLine($"{callExpr};");
+                currentExpr = "null";
+                continue;
+            }
+
+            currentExpr = callExpr;
         }
 
         if (!lastWasAssignment && currentExpr is not null)

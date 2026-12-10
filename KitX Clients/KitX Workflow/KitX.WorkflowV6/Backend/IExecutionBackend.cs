@@ -53,4 +53,22 @@ public interface IExecutionBackend
         CancellationToken ct,
         IBlueprintDebugController? debugger,
         HostRunContext? hostContext = null);
+
+    /// <summary>
+    /// Executes the structured IR with per-run constant/global overrides.
+    /// </summary>
+    /// <remarks>
+    /// Convenience overload for callers that hold the overrides themselves rather than a
+    /// <see cref="HostRunContext"/>: the overrides are carried to the backend as the run
+    /// context's <see cref="HostRunContext.RawOverrides"/> and applied to the generated
+    /// instance's fields. A default implementation keeps host backends that only implement
+    /// the two original overloads source-compatible.
+    /// </remarks>
+    Task<BlockScriptExecutionResult> ExecuteAsync(
+        Workflow ir,
+        LoweringResult? lowering,
+        IReadOnlyDictionary<string, string?>? constantOverrides,
+        CancellationToken ct,
+        IBlueprintDebugController? debugger = null)
+        => ExecuteAsync(ir, lowering, ct, debugger, new HostRunContext(null, constantOverrides));
 }

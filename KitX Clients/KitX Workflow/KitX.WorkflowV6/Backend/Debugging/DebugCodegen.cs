@@ -39,16 +39,15 @@ internal sealed class DebugCodegen : CodegenBase
         _sb.Clear();
         _indent = 0;
         EmitClassHeader(ir, lowering);
-        EmitLine("public async System.Threading.Tasks.Task RunAsync()");
-        EmitLine("{");
-        Indent();
-        EmitBody(ir.Body, NodePath.Top);
-        // Execution-complete stop point: in step-through mode the debugger pauses here
-        // once more after the last node, so the user steps once to formally finish the
-        // debug session (free-run / Continue passes straight through).
-        EmitCheckpoint(ExecutionEndCheckpointId, "end");
-        Dedent();
-        EmitLine("}");
+        var body = CaptureBody(() =>
+        {
+            EmitBody(ir.Body, NodePath.Top);
+            // Execution-complete stop point: in step-through mode the debugger pauses here
+            // once more after the last node, so the user steps once to formally finish the
+            // debug session (free-run / Continue passes straight through).
+            EmitCheckpoint(ExecutionEndCheckpointId, "end");
+        });
+        EmitRunMethod(body);
         // Helpers MUST be emitted on the debug path too — Run and Debug generate the
         // same G surface, otherwise every helper call fails with CS1061 in debug runs.
         EmitHelperFunctions(ir);
@@ -126,7 +125,10 @@ internal sealed class DebugCodegen : CodegenBase
 
     protected override void EmitCheckpoint(string stmtId, string lexicalPath)
     {
-        EmitLine($"this.Checkpoint(\"{stmtId}\", \"{lexicalPath}\");");
+        // Awaited, not blocking: the previous synchronous G.Checkpoint parked the thread
+        // in GetAwaiter().GetResult() for the whole pause, so every paused debug run held
+        // a thread-pool thread hostage until the user pressed Continue.
+        EmitLine($"await this.CheckpointAsync(\"{stmtId}\", \"{lexicalPath}\");");
     }
 
     protected override void EmitPipeline(PipelineStatement p, string stmtPath)
@@ -228,23 +230,6 @@ internal sealed class DebugCodegen : CodegenBase
         }
     }
 
-    /// <summary>
-    /// True when the named function returns no value (no output ports). Used to avoid
-    /// <c>var x = this.Print(...)</c> (CS0815) in debug codegen — void segments are
-    /// emitted as bare statements and the pipeline value stream ends there.
-    /// </summary>
-    private bool IsVoidFunction(string name)
-    {
-        if (_registry.Get(name) is { } bi)
-            return !bi.OutputPorts.Any();
-        foreach (var h in _ir.HelperFunctions)
-        {
-            if (string.Equals(h.Name, name, StringComparison.Ordinal))
-                return string.Equals(h.ReturnType, "void", StringComparison.OrdinalIgnoreCase);
-        }
-        return false;
-    }
-
     private void EmitIf(IfStatement iff, string stmtPath)
     {
         // Condition wire: the data source feeding Branch.Condition. Source path
@@ -255,7 +240,7 @@ internal sealed class DebugCodegen : CodegenBase
         // Branch checkpoint AFTER the condition sub-graph (BP exec order:
         // … → condition nodes → Branch → branches).
         EmitCheckpoint(NodeId.Of(stmtPath), stmtPath);
-        EmitLine($"if (__cond_{_condCounter - 1})");
+        EmitLine($"if (this.ToBool(__cond_{_condCounter - 1}))");
         EmitLine("{");
         Indent();
         EmitBody(iff.ThenBody, NodePath.Then(stmtPath));
@@ -277,7 +262,7 @@ internal sealed class DebugCodegen : CodegenBase
         // Each checkpoint AFTER the source sub-graph (BP exec order:
         // … → source nodes → Each → body).
         EmitCheckpoint(NodeId.Of(stmtPath), stmtPath);
-        EmitLine($"foreach (var {fe.ItemName} in __cond_{_condCounter - 1})");
+        EmitLine($"foreach (var {fe.ItemName} in this.Enumerate(__cond_{_condCounter - 1}))");
         EmitLine("{");
         Indent();
         PushLocal(fe.ItemName);
@@ -303,7 +288,7 @@ internal sealed class DebugCodegen : CodegenBase
         Indent();
         EmitConditionEvaluation(ws.Condition, stmtPath, "Condition", NodePath.Condition(stmtPath));
         EmitCheckpoint(NodeId.Of(stmtPath), stmtPath);
-        EmitLine($"if (!__cond_{_condCounter - 1}) break;");
+        EmitLine($"if (!this.ToBool(__cond_{_condCounter - 1})) break;");
         EmitBody(ws.Body, NodePath.Body(stmtPath));
         Dedent();
         EmitLine("}");

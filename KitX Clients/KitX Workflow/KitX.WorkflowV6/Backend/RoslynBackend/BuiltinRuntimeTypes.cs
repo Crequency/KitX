@@ -35,14 +35,65 @@ internal static class BuiltinRuntimeTypes
             var returns = key.Item1
                 .GetMethods(BindingFlags.Public | BindingFlags.Instance)
                 .Where(m => m.Name == key.Item2)
-                .Select(m => m.ReturnType)
+                .Select(m => UnwrapAwaitable(m.ReturnType))
                 .Distinct()
                 .ToArray();
             return returns.Length switch
             {
                 0 => null,                     // not a dispatch method (pure descriptor)
                 1 => returns[0],
-                _ => typeof(object),           // mixed-return overloads — safest meet
+                _ => PickRepresentative(returns),
             };
         });
+
+    /// <summary>
+    /// Maps an awaitable return type to the value type a caller actually gets:
+    /// <c>Task</c> stays <c>Task</c> (no value), <c>Task&lt;T&gt;</c> becomes <c>T</c>,
+    /// <c>ValueTask</c> becomes <c>Task</c> and <c>ValueTask&lt;T&gt;</c> becomes <c>T</c>.
+    /// </summary>
+    /// <remarks>
+    /// Generated code awaits task-returning builtins (CodegenBase.IsTaskReturning), so the
+    /// expression's static type is the *unwrapped* one. Without this a <c>Task&lt;int&gt;</c>
+    /// builtin was typed as <c>Task&lt;int&gt;</c>, and the generated field or var that held the
+    /// awaited value could not compile.
+    /// </remarks>
+    private static Type UnwrapAwaitable(Type type)
+    {
+        if (type == typeof(Task)) return type;
+        if (!type.IsGenericType) return type;
+
+        var definition = type.GetGenericTypeDefinition();
+        if (definition == typeof(Task<>)) return type.GetGenericArguments()[0];
+        if (definition == typeof(ValueTask)) return typeof(Task);
+        if (definition == typeof(ValueTask<>)) return type.GetGenericArguments()[0];
+        return type;
+    }
+
+    /// <summary>
+    /// Chooses one static type for a name with several overloads.
+    /// </summary>
+    /// <remarks>
+    /// <para>Overloads exist to drop boxing on the hot path (<c>Add(int,int)</c> next to
+    /// <c>Add(object?,object?)</c>), and the set is therefore mixed. Answering "object" for
+    /// the whole set was wrong in a way that is easy to miss: a var inferred as
+    /// <c>object</c> is declared without an initialiser, so its default is <b>null</b> rather
+    /// than 0 — and the next arithmetic or comparison against it failed with "requires
+    /// numeric operands, got null".</para>
+    /// <para>The representative is the narrowest concrete type the overloads share, in the
+    /// order a KS author would expect. <c>object</c> is only chosen when it is all there is.</para>
+    /// </remarks>
+    private static Type PickRepresentative(Type[] returns)
+    {
+        var preferred = new[]
+        {
+            typeof(int), typeof(long), typeof(double), typeof(string), typeof(bool),
+            typeof(System.Text.Json.JsonElement),
+        };
+        foreach (var candidate in preferred)
+            if (returns.Contains(candidate))
+                return candidate;
+
+        var concrete = returns.FirstOrDefault(t => t != typeof(object));
+        return concrete ?? typeof(object);
+    }
 }

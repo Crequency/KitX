@@ -13,8 +13,8 @@ using System.Threading;
 
 public partial class ExecutionGlobals
 {
-    /// <summary>Pause: sleep for N milliseconds.</summary>
-    public void Pause(int milliseconds) => Thread.Sleep(milliseconds);
+    // Pause lives in ExecutionGlobals.Arithmetic.cs: it is now a Task-returning delay that
+    // honours RunToken (see Pause there), not a Thread.Sleep.
 
     /// <summary>ReadTextFile: read a text file into a string.</summary>
     public string ReadTextFile(string path) => File.ReadAllText(path);

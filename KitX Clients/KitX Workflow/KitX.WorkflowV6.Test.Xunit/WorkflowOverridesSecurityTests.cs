@@ -59,7 +59,9 @@ public class WorkflowOverridesSecurityTests : IClassFixture<WorkflowTestFixture>
     [InlineData("-12.5e3", "double", "-12.5e3")]
     [InlineData("3.14", "double", "3.14")]
     [InlineData("1E5", "double", "1E5")]
-    [InlineData("-0.5", "float", "-0.5")]
+    // A float initialiser carries the `f` suffix: a decimal literal is always typed double by
+    // the parser, so `float f = -0.5;` is CS0664 ("cannot implicitly convert double to float").
+    [InlineData("-0.5", "float", "-0.5f")]
     [InlineData("2.5e-3", "double", "2.5e-3")]
     public void Valid_Literals_Are_Accepted(string text, string type, string expected)
         => Assert.Equal(expected, WorkflowOverrides.RenderLiteral(text, type));

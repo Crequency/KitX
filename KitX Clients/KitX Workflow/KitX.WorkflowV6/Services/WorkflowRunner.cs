@@ -48,7 +48,16 @@ public sealed class WorkflowRunner : IWorkflowRunner
     {
         ArgumentNullException.ThrowIfNull(ir);
 
-        var applied = WorkflowOverrides.ApplyConstantOverrides(ir, constantOverrides);
+        // Overrides are NOT rewritten into the IR any more. Rewriting InitialValueExpression
+        // changed the compile hash, so every distinct payload (a trigger's $payload, a
+        // per-run constant) forced a fresh Roslyn compile of the whole workflow — 50–300 ms
+        // for work that is a field assignment at run time. The values now travel with the
+        // run context and the backend applies them to the generated instance after the
+        // cached compilation is instantiated.
+        //
+        // WorkflowOverrides.ApplyConstantOverrides stays public and unchanged for callers
+        // that genuinely want a different IR (e.g. the Dashboard editor previewing the
+        // overridden constants, or a test asserting the rewritten value).
 
         // The ToolKit execution context (if any) is carried in the constant overrides;
         // extract it and hand it to the backend so it can inject the ExecutionGlobals
@@ -62,6 +71,6 @@ public sealed class WorkflowRunner : IWorkflowRunner
         }
         var toolkit = new Backend.HostRunContext(toolkitId, constantOverrides);
 
-        return _backend.ExecuteAsync(applied, lowering, ct, debugger, toolkit);
+        return _backend.ExecuteAsync(ir, lowering, ct, debugger, toolkit);
     }
 }

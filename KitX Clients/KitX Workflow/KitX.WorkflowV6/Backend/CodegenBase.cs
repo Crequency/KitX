@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text;
 using KitX.WorkflowV6.Builtin;
+using KitX.WorkflowV6.Backend.RoslynBackend;
 using KitX.WorkflowV6.Ir;
 using KitX.WorkflowV6.Ir.Ast;
 using KitX.WorkflowV6.Ir.Lowering;
@@ -38,7 +39,10 @@ internal abstract class CodegenBase
     /// a host-supplied base is emitted by its full name so no extra using is needed.
     /// </summary>
     protected string BaseTypeName
-        => BaseType == typeof(Runtime.ExecutionGlobals) ? "ExecutionGlobals" : BaseType.FullName!;
+        => BaseType == typeof(Runtime.ExecutionGlobals)
+            ? "ExecutionGlobals"
+            // Reflection spells a nested type Ns.Outer+Inner; C# source needs Ns.Outer.Inner.
+            : BaseType.FullName!.Replace('+', '.');
 
     protected void EmitLine(string line)
     {
@@ -101,9 +105,13 @@ internal abstract class CodegenBase
         {
             foreach (var m in baseType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
             {
-                if (string.Equals(m.Name, name, StringComparison.Ordinal)
-                    && typeof(Task).IsAssignableFrom(m.ReturnType))
-                    return true;
+                if (!string.Equals(m.Name, name, StringComparison.Ordinal)) continue;
+                var returnType = m.ReturnType;
+                // Task, Task<T>, ValueTask and ValueTask<T> are all awaited the same way.
+                if (typeof(Task).IsAssignableFrom(returnType)) return true;
+                if (returnType == typeof(ValueTask)) return true;
+                if (returnType.IsGenericType
+                    && returnType.GetGenericTypeDefinition() == typeof(ValueTask<>)) return true;
             }
             return false;
         }, BaseType);
@@ -120,15 +128,23 @@ internal abstract class CodegenBase
 
     protected string RenderIdentifier(KsIdentifier id)
     {
+        // Locals win over declarations. A forEach item that shadows a constant name
+        // (`forEach ... as loopMax:`) previously resolved to the constant's value, so the
+        // loop body silently read the wrong variable.
+        if (IsLocal(id.Name)) return id.Name;
+
         if (_ir.Constants.TryGetValue(id.Name, out var c))
         {
             // A dict const carries a structured DictInitializer — inline its C# Dictionary
-            // construction. This MUST take priority over InitialValueExpression: after a BP
-            // round-trip the text field may hold the JSON payload, not a valid C# expression.
+            // construction. This MUST take priority over the field: after a BP round-trip
+            // the text field may hold the JSON payload, not a valid C# expression.
             if (c.DictInitializer is not null)
                 return RenderDictInitializer(c.DictInitializer);
-            if (c.InitialValueExpression is not null)
-                return c.InitialValueExpression;
+
+            // Scalars are referenced through their field, not re-inlined. Every declared
+            // constant gets a field (EmitClassHeader), and the field is what
+            // G.ApplyOverrides writes, so a run-time override is actually observed.
+            return $"this.{id.Name}";
         }
         return IsLocal(id.Name) ? id.Name : $"this.{id.Name}";
     }
@@ -137,6 +153,8 @@ internal abstract class CodegenBase
     {
         if (pipe.Segments.Length == 0)
         {
+            // A segment-less pipeline with no sources has no value; `true` is the
+            // historical fallback for conditions and keeps the source compilable.
             return pipe.Sources.Length > 0 ? RenderKsNode(pipe.Sources[0]) : "true";
         }
 
@@ -148,6 +166,17 @@ internal abstract class CodegenBase
                 ? pipe.Sources.Select(RenderKsNode)
                 : [currentExpr];
             var allArgs = BuildArgList(seg.Args, inputArgs);
+
+            // A variable tap in expression position still has to write the variable: a
+            // parenthesised assignment is an expression, so `while ((this.i = Next()))`
+            // keeps both the write and the value flowing downstream.
+            if (seg.IsVariableTap && !_helperNames.Contains(seg.Target))
+            {
+                var value = string.IsNullOrEmpty(allArgs) ? "null" : allArgs;
+                currentExpr = $"(this.{seg.Target} = {value})";
+                continue;
+            }
+
             currentExpr = Await($"{MethodRef(seg.Target)}({allArgs})", seg.Target);
         }
         return currentExpr;
@@ -210,10 +239,17 @@ internal abstract class CodegenBase
             EmitLine($"public {func.ReturnType} {func.Name}({paramList})");
             EmitLine("{");
             Indent();
+            var isVoid = string.Equals(func.ReturnType, "void", StringComparison.OrdinalIgnoreCase);
             if (!string.IsNullOrWhiteSpace(func.Code))
             {
                 foreach (var codeLine in func.Code.Split('\n'))
                     EmitLine(codeLine.TrimEnd());
+            }
+            else if (isVoid)
+            {
+                // `return default(void);` is CS1547 — a void method returns by falling
+                // off the end (or with a bare `return;`).
+                EmitLine("return;");
             }
             else
             {
@@ -225,7 +261,92 @@ internal abstract class CodegenBase
         }
     }
 
+    /// <summary>
+    /// Renders a method body into a fresh buffer and returns the emitted text, leaving
+    /// <see cref="_sb"/> as it was. Used to decide whether <c>RunAsync</c> needs to be
+    /// <c>async</c> (a body with no <c>await</c> would otherwise still allocate a state
+    /// machine and capture a builder).
+    /// </summary>
+    protected string CaptureBody(Action render)
+    {
+        var outer = _sb.ToString();
+        _sb.Clear();
+        Indent();
+        render();
+        Dedent();
+        var body = _sb.ToString();
+        _sb.Clear();
+        _sb.Append(outer);
+        return body;
+    }
+
+    /// <summary>
+    /// Emits <c>RunAsync</c> around an already rendered body. A body without any
+    /// <c>await</c> is emitted as a plain method returning <c>Task.CompletedTask</c>, so a
+    /// synchronous workflow pays no async state machine and allocates no task.
+    /// </summary>
+    protected void EmitRunMethod(string bodyText)
+    {
+        var isAsync = bodyText.Contains("await ", StringComparison.Ordinal);
+        EmitLine(isAsync
+            ? "public override async System.Threading.Tasks.Task RunAsync()"
+            : "public override System.Threading.Tasks.Task RunAsync()");
+        EmitLine("{");
+        _sb.Append(bodyText);
+        if (!isAsync)
+        {
+            Indent();
+            EmitLine("return System.Threading.Tasks.Task.CompletedTask;");
+            Dedent();
+        }
+        EmitLine("}");
+    }
+
     protected abstract void EmitPipeline(PipelineStatement p, string stmtPath);
+
+    /// <summary>
+    /// Renders a control-flow condition/selector so it is usable as a C# bool. An
+    /// expression whose static type is <c>object?</c> (a plugin call, a dict lookup, a
+    /// <c>dynamic</c> var) cannot be used directly — CS0266 — so it goes through the
+    /// runtime <c>ToBool</c> converter instead. Statically-typed bools are left alone, so
+    /// the hot path keeps zero boxing.
+    /// </summary>
+    protected string RenderCondition(KsNode node)
+    {
+        var expr = RenderKsNode(node);
+        return ReturnsObject(node) ? $"this.ToBool({expr})" : expr;
+    }
+
+    /// <summary>True when the node's runtime method is declared to return <c>object?</c>.</summary>
+    protected bool ReturnsObject(KsNode node)
+    {
+        var method = node switch
+        {
+            KsCall call => call.MethodName,
+            KsPipeline pipe when pipe.Segments.Length > 0 => pipe.Segments[^1].Target,
+            KsPipelineSegment seg when !seg.IsVariableTap => seg.Target,
+            _ => null,
+        };
+        if (method is null) return false;
+        return BuiltinRuntimeTypes.Resolve(BaseType, method) == typeof(object);
+    }
+
+    /// <summary>
+    /// True when the named function returns no value (no output ports). A void call in a
+    /// pipeline's non-final position would otherwise be assigned to the temporary that
+    /// feeds the next segment (CS8150).
+    /// </summary>
+    protected bool IsVoidFunction(string name)
+    {
+        if (_registry.Get(name) is { } bi)
+            return !bi.OutputPorts.Any();
+        foreach (var h in _ir.HelperFunctions)
+        {
+            if (string.Equals(h.Name, name, StringComparison.Ordinal))
+                return string.Equals(h.ReturnType, "void", StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    }
 
     protected virtual void EmitCheckpoint(string stmtId, string lexicalPath) { }
 
@@ -239,7 +360,14 @@ internal abstract class CodegenBase
         var hasJsonElementType =
             (lowering?.PubVarTypes.Values.Any(t => t.Contains("JsonElement")) ?? false)
             || ir.Constants.Values.Any(c => c.Type.Contains("JsonElement"))
-            || ir.GlobalVars.Values.Any(g => g.Type.Contains("JsonElement"));
+            || ir.GlobalVars.Values.Any(g => g.Type.Contains("JsonElement"))
+            // Helper bodies are copied into the generated source verbatim, so a helper
+            // whose signature or code mentions JsonElement needs the using just as much
+            // as a declared field does.
+            || ir.HelperFunctions.Any(h =>
+                (h.ReturnType?.Contains("JsonElement") ?? false)
+                || (h.Code?.Contains("JsonElement") ?? false)
+                || h.Parameters.Any(p => p.Type.Contains("JsonElement")));
         if (hasJsonElementType)
             EmitLine("using System.Text.Json;");
         EmitLine("using KitX.WorkflowV6.Backend.Runtime;");
@@ -274,6 +402,78 @@ internal abstract class CodegenBase
                 EmitLine($"public {KsTypeToCSharp(g.Type)} {name}{RenderDeclInitializer(name, ir)};");
         }
         EmitLine("");
+        EmitApplyOverrides(ir);
+        EmitLine("");
+    }
+
+    /// <summary>
+    /// Emits <c>G.ApplyOverrides</c>: the per-run constant/global values, validated and
+    /// assigned to the declared fields. This is what lets a run with different inputs
+    /// reuse one compiled assembly — rewriting the IR instead would change the compile
+    /// hash and force a 50–300 ms Roslyn rebuild per distinct payload.
+    /// </summary>
+    private void EmitApplyOverrides(Workflow ir)
+    {
+        EmitLine("public override void ApplyOverrides(IReadOnlyDictionary<string, string?> overrides)");
+        EmitLine("{");
+        Indent();
+        EmitLine("if (overrides is null || overrides.Count == 0) return;");
+
+        foreach (var (name, type) in DeclaredTypes(ir))
+        {
+            if (!TryRenderOverrideAssignment(name, type, out var assignment)) continue;
+            EmitLine($"if (overrides.TryGetValue(\"{name}\", out var __ov_{name}) && __ov_{name} is not null)");
+            EmitLine("{");
+            Indent();
+            EmitLine(assignment);
+            Dedent();
+            EmitLine("}");
+        }
+
+        Dedent();
+        EmitLine("}");
+    }
+
+    /// <summary>Declared constant/global names and their KS type, in declaration order.</summary>
+    private static IEnumerable<(string Name, string Type)> DeclaredTypes(Workflow ir)
+    {
+        foreach (var (name, c) in ir.Constants) yield return (name, c.Type);
+        foreach (var (name, g) in ir.GlobalVars) yield return (name, g.Type);
+    }
+
+    /// <summary>
+    /// Renders the assignment for one declared name, or returns false when the declared
+    /// type has no override encoding (then the field keeps its default, which is the
+    /// behaviour a caller can predict).
+    /// </summary>
+    private static bool TryRenderOverrideAssignment(string name, string type, out string assignment)
+    {
+        var csharpType = KsTypeToCSharp(type);
+        const string parse = "KitX.WorkflowV6.Ir.WorkflowOverrides.ParseTypedOverride";
+        var ksType = type.Trim().ToLowerInvariant();
+
+        switch (ksType)
+        {
+            case "string":
+            case "bool":
+            case "int":
+            case "long":
+            case "double":
+            case "float":
+            case "char":
+            case "object":
+            case "dynamic":
+            case "jsonelement":
+            case "json":
+                assignment = $"this.{name} = ({csharpType}){parse}(__ov_{name}, \"{ksType}\")!;";
+                return true;
+            case "dict":
+                assignment = $"this.{name} = this.JsonToDict({parse}(__ov_{name}, \"dict\"));";
+                return true;
+            default:
+                assignment = string.Empty;
+                return false;
+        }
     }
 
     /// <summary>Maps a KS type keyword to its C# type name. Non-mapped types pass through.

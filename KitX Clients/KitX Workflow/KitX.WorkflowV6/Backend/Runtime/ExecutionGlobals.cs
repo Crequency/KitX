@@ -38,8 +38,51 @@ using KitX.Core.Contract.Workflow;
 /// output capture and the side-effect entry points (Print / Compare / Add / Range).
 /// Strong-typed PubVars are emitted as fields on a generated subclass of G (§十二-F).
 /// </summary>
-public partial class ExecutionGlobals
+/// <remarks>
+/// The execution contract lives here rather than on the generated class so the backend can
+/// drive a run through the <see cref="ExecutionGlobals"/> reference it already holds:
+/// <see cref="RunAsync"/> (overridden by the generated G), <see cref="CollectReturnValue"/>
+/// (the host's published payload), <see cref="ApplyOverrides"/> (per-run constant/global
+/// values applied to fields, never baked into the compiled source) and <see cref="Dispose"/>.
+/// </remarks>
+public partial class ExecutionGlobals : IDisposable
 {
+    /// <summary>
+    /// Runs the compiled workflow body. The generated <c>G</c> overrides this; the base
+    /// implementation is the "no body" case (a workflow whose IR is empty, and the host
+    /// globals subclasses used in tests).
+    /// </summary>
+    public virtual Task RunAsync() => Task.CompletedTask;
+
+    /// <summary>
+    /// Returns the value the run wants to hand back to its caller, or null. The base
+    /// implementation is null; a host globals subclass (KitX.ToolKit's
+    /// <c>PublishedPayload</c>) supplies its own. Replaces the backend's per-execution
+    /// reflection lookup of a host-named method.
+    /// </summary>
+    public virtual object? CollectReturnValue() => null;
+
+    /// <summary>
+    /// Applies per-run constant/global overrides to the instance's fields, after the
+    /// declared types were validated by the generated code. Called once per execution on
+    /// a freshly created instance; the base implementation ignores them (no declared
+    /// declarations to write).
+    /// </summary>
+    public virtual void ApplyOverrides(IReadOnlyDictionary<string, string?> overrides) { }
+
+    /// <summary>Releases the per-run instance. See <see cref="Dispose(bool)"/>.</summary>
+    public void Dispose()
+    {
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    /// <summary>
+    /// Per-run teardown hook. A host globals subclass releases what the run acquired
+    /// (e.g. a data-store subscription or an open file) here; the engine holds nothing.
+    /// </summary>
+    protected virtual void Dispose(bool disposing) { }
+
     /// <summary>Optional debug controller. When non-null, the generated code's checkpoint
     /// calls forward to it (breakpoints, step, pause).</summary>
     public IBlueprintDebugController? Debugger { get; set; }
@@ -73,13 +116,20 @@ public partial class ExecutionGlobals
     public CancellationToken RunToken => DebugToken;
 
     /// <summary>
-    /// Called before each statement in debug mode. Forwards to the debug controller
-    /// to enable pause/step/breakpoint. When debugger is null, this is a no-op.
+    /// Asynchronous checkpoint: called before each statement in debug mode. The generated
+    /// debug body awaits this so a paused run no longer blocks a thread-pool thread while
+    /// the user decides to continue (the old synchronous <see cref="Checkpoint"/> sat in
+    /// <c>GetAwaiter().GetResult()</c> for the whole pause).
+    /// </summary>
+    public Task CheckpointAsync(string stmtId, string lexicalPath)
+        => Debugger is null ? Task.CompletedTask : Debugger.CheckpointAsync(stmtId, lexicalPath, DebugToken);
+
+    /// <summary>
+    /// Synchronous checkpoint, kept for callers that cannot await. Prefer
+    /// <see cref="CheckpointAsync"/>: this overload parks the calling thread.
     /// </summary>
     public void Checkpoint(string stmtId, string lexicalPath)
-    {
-        Debugger?.CheckpointAsync(stmtId, lexicalPath, DebugToken).GetAwaiter().GetResult();
-    }
+        => CheckpointAsync(stmtId, lexicalPath).GetAwaiter().GetResult();
 
     /// <summary>
     /// Publishes a wire (data-line) value to the debug controller. Called by the

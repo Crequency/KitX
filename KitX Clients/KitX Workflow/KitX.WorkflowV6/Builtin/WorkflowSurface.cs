@@ -44,8 +44,13 @@ public sealed record WorkflowSurface(
     public static WorkflowSurface Empty { get; } = new([], [], [], PublishedNamesAreStatic: true);
 
     /// <summary>The names a plugin call can be made through.</summary>
+    /// <remarks>
+    /// <c>PluginCallWithTarget</c> is the cross-device form of the same call; leaving it out
+    /// meant a workflow that only reaches a plugin on another device reported "no plugins
+    /// used" to the ToolKit compiler's declared-plugin check.
+    /// </remarks>
     internal static readonly ImmutableHashSet<string> PluginCallNames =
-        ImmutableHashSet.Create(StringComparer.Ordinal, "PluginCall", "PluginNotify");
+        ImmutableHashSet.Create(StringComparer.Ordinal, "PluginCall", "PluginNotify", "PluginCallWithTarget");
 
     /// <summary>The builtin that publishes a name onto the output packet.</summary>
     internal const string PublishBuiltin = "FlowOut";

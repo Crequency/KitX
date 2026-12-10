@@ -98,20 +98,28 @@ public class AwaitEmissionTests
     {
         var source = Generate("ProbeAsync()");
 
-        Assert.Contains("public async System.Threading.Tasks.Task RunAsync()", source, StringComparison.Ordinal);
+        Assert.Contains("public override async System.Threading.Tasks.Task RunAsync()", source, StringComparison.Ordinal);
         Assert.DoesNotContain("public void RunAsync()", source, StringComparison.Ordinal);
     }
 
     /// <summary>
-    /// A workflow that touches no task-returning builtin still gets an async body — the
-    /// signature is a property of the generated class, not of what this particular body does.
+    /// A workflow that touches no task-returning builtin gets a RunAsync that is NOT async:
+    /// it returns Task.CompletedTask directly, so no async state machine (and no builder
+    /// capture) is allocated for a body that never awaits.
     /// </summary>
+    /// <remarks>
+    /// This used to assert the opposite ("the signature is a property of the generated class").
+    /// That made every synchronous workflow pay for a state machine it never used; the
+    /// signature is a property of the body after all.
+    /// </remarks>
     [Fact]
     public void Body_stays_await_free_when_no_builtin_is_async()
     {
         var source = Generate("ProbeSync() > StringConcat(\"x\", _)");
 
         Assert.DoesNotContain("await ", source, StringComparison.Ordinal);
-        Assert.Contains("public async System.Threading.Tasks.Task RunAsync()", source, StringComparison.Ordinal);
+        Assert.Contains("public override System.Threading.Tasks.Task RunAsync()", source, StringComparison.Ordinal);
+        Assert.Contains("return System.Threading.Tasks.Task.CompletedTask;", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("async System.Threading.Tasks.Task RunAsync()", source, StringComparison.Ordinal);
     }
 }

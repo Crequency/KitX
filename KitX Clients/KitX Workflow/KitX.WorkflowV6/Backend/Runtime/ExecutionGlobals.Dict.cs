@@ -29,16 +29,43 @@ public partial class ExecutionGlobals
         return new Dictionary<string, object?>();
     }
 
-    /// <summary>Converts a JsonElement scalar to its boxed .NET value (for JsonToDict).</summary>
+    /// <summary>Converts a JsonElement to its .NET value (for JsonToDict / AsDict).</summary>
+    /// <remarks>
+    /// Nested objects and arrays are converted recursively. They used to fall into the
+    /// <c>_ =&gt; el.GetRawText()</c> arm, so a dict built from a JSON payload held nested
+    /// structures as *raw JSON text* — writing one value back out produced a JSON string
+    /// containing JSON instead of a nested object, and every consumer had to re-parse.
+    /// Integers keep 64-bit precision (TryGetInt32 first would silently widen to double for
+    /// values above Int32.MaxValue, losing exactness past 2^53).
+    /// </remarks>
     private static object? JsonElementToObject(JsonElement el) => el.ValueKind switch
     {
         JsonValueKind.String => el.GetString(),
-        JsonValueKind.Number => el.TryGetInt32(out var i) ? i : el.GetDouble(),
+        JsonValueKind.Number => el.TryGetInt64(out var l)
+            ? (object)l
+            : el.TryGetDouble(out var d) ? d : el.GetRawText(),
         JsonValueKind.True => true,
         JsonValueKind.False => false,
-        JsonValueKind.Null => null,
+        JsonValueKind.Null or JsonValueKind.Undefined => null,
+        JsonValueKind.Array => el.EnumerateArray().Select(JsonElementToObject).ToList(),
+        JsonValueKind.Object => ObjectToDictionary(el),
         _ => el.GetRawText(),
     };
+
+    /// <summary>Materialises a JSON object into a Dictionary, keeping insertion order.</summary>
+    private static Dictionary<string, object?> ObjectToDictionary(JsonElement el)
+    {
+        var result = new Dictionary<string, object?>();
+        foreach (var property in el.EnumerateObject())
+        {
+            // A JSON object cannot carry a null or duplicate key, so this only guards
+            // against an empty name reaching Dictionary (which would throw ArgumentException
+            // and surface as an execution failure).
+            if (string.IsNullOrEmpty(property.Name)) continue;
+            result[property.Name] = JsonElementToObject(property.Value);
+        }
+        return result;
+    }
 
     /// <summary>DictGetValue: gets a value by key, or null if absent.</summary>
     public object? DictGetValue(object? dict, string key)

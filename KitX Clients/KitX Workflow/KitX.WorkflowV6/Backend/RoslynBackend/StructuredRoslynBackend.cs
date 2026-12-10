@@ -1,7 +1,7 @@
 namespace KitX.WorkflowV6.Backend.RoslynBackend;
 
+using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Reflection;
 using KitX.Core.Contract.Workflow;
 using KitX.WorkflowV6.Backend.Runtime;
 using KitX.WorkflowV6.Builtin;
@@ -14,32 +14,24 @@ using Serilog;
 // StructuredRoslynBackend — the default IExecutionBackend for v6 (discussion notes
 // §5.3, §十二-K).
 //
-// Pipeline: IR → (StructuredCodegen) → C# source string → Roslyn CSharpCompilation
-// → CollectibleAssemblyLoadContext → instantiate G_Workflow → RunAsync → collect
-// OutputLines into BlockScriptExecutionResult.
+// Pipeline: IR → (Structured/Debug codegen) → C# source → Roslyn CSharpCompilation
+// → CollectibleAssemblyLoadContext → cached factory → G.RunAsync() → collect output.
 //
-// What's gone vs v5's RoslynExecutionBackend:
-//   • No NextBlock trampoline (the generated C# is structured if/foreach/while).
-//   • No block-name addressing.
-//   • Plugin host is optional (injected via constructor, null = no-op defaults).
-//
-// What's preserved:
-//   • String-concatenation codegen: builtin calls emit this.Method(args) directly;
-//     no ICodeGenHandler dispatch (the v5 Roslyn SyntaxFactory path was retired in
-//     favour of the simpler structured-C# string builder).
-//   • LoweringResult-driven strong-typed PubVar fields on the generated G subclass
-//     (§十二-F).
-//   • Collectible ALC for unload.
-//   • In-memory LRU compilation cache (ScriptCompiler).
+// Per-execution work is a factory call, an ApplyOverrides call and an await — no
+// reflection, and no recompilation when only the run's constant/global *values* change
+// (they are applied to fields instead of being rewritten into the IR).
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// <summary>
 /// The default v6 execution backend: compiles the structured IR to structured C#
-/// via Roslyn, loads the assembly into a collectible ALC, instantiates the generated
-/// <c>G_Workflow</c>, runs <c>RunAsync</c>, and returns the captured output lines.
+/// via Roslyn, loads the assembly into a collectible ALC, runs the generated
+/// <c>G</c>, and returns the captured output lines.
 /// </summary>
-public sealed class StructuredRoslynBackend : IExecutionBackend
+public sealed class StructuredRoslynBackend : IExecutionBackend, IDisposable
 {
+    private static readonly ConcurrentDictionary<Type, Func<ExecutionGlobals, object?>?> PublishedPayloadAccessors = new();
+    private const string GeneratedTypeName = "KitX.WorkflowV6.Generated.G";
+
     private readonly BuiltinFunctionRegistry _registry;
     private readonly ScriptCompiler _compiler;
     private readonly IPluginHost? _pluginHost;
@@ -88,9 +80,10 @@ public sealed class StructuredRoslynBackend : IExecutionBackend
 
         var hasDebugger = debugger is not null;
 
-        // Use ScriptCompiler for cached compilation (in-memory LRU).
-        var (assembly, loadContext, compileErrors) = _compiler.Compile(ir, lowering, hasDebugger);
-        if (assembly is null)
+        // Cached compilation (in-memory LRU, keyed by the generated source). The returned
+        // entry is leased: eviction cannot unload an assembly that is still executing.
+        var (entry, compileErrors) = _compiler.Acquire(ir, lowering, hasDebugger);
+        if (entry is null)
         {
             Log.Error("StructuredRoslynBackend: compilation failed. Errors: {Errors}",
                 string.Join("\n", compileErrors));
@@ -101,37 +94,37 @@ public sealed class StructuredRoslynBackend : IExecutionBackend
             };
         }
 
+        using var lease = entry.AcquireLease();
+        ExecutionGlobals? g = null;
+        var sw = new Stopwatch();
+
         try
         {
-            var gType = assembly.GetType("KitX.WorkflowV6.Generated.G")
-                ?? throw new InvalidOperationException("Generated G type not found.");
-            // Instantiate the generated G through the injected factory so a host-supplied
-            // globals subclass (e.g. KitX.ToolKit's ToolKitExecutionGlobals) is constructed
-            // with its services. The factory receives the generated G type (which derives
-            // from its BaseType) and Activator-creates it, then wires the services.
-            var g = _factory.Create(gType);
+            // Instantiate the generated G. The default factory path uses the pre-compiled
+            // constructor delegate; a host factory still receives the generated type so it
+            // can wire its services onto the derived instance.
+            g = _factory is DefaultExecutionGlobalsFactory
+                ? entry.Factory()
+                : _factory.Create(entry.Assembly.GetType(GeneratedTypeName)
+                    ?? throw new InvalidOperationException("Generated G type not found."));
+
             g.Debugger = debugger;
             g.DebugToken = ct;
             g.PluginHost = _pluginHost;
             // The host-injected run context is carried opaquely; a host globals subclass
-            // casts it back to HostRunContext to read the instance id / namespace / overrides.
+            // casts it back to HostRunContext to read the instance id / namespace.
             g.RunContext = hostContext;
 
-            var runMethod = gType.GetMethod("RunAsync", BindingFlags.Public | BindingFlags.Instance)
-                ?? throw new InvalidOperationException("Generated RunAsync method not found.");
+            // Per-run constant/global values are applied to the instance's fields. This is
+            // the whole point of not rewriting the IR: the cache key (the generated source)
+            // stays identical across different input payloads, so a dynamic input costs a
+            // field assignment instead of a 50–300 ms Roslyn rebuild.
+            if (hostContext?.RawOverrides is { Count: > 0 } overrides)
+                g.ApplyOverrides(overrides);
 
-            // Measure only the generated workflow's RunAsync; compile/load time
-            // is reported separately (or not at all) to keep this metric aligned
-            // with user-perceived "workflow run duration".
-            //
-            // RunAsync is async Task, so awaiting the reflected Task is what actually runs the
-            // workflow. Without the await this method would return before the body did anything
-            // and report a zero-millisecond run as a success. The generated signature is not
-            // negotiable here: a builtin can be task-returning (ToolkitWait parks a flow on a key),
-            // and an async body is the only way to await it from inside the workflow.
-            var sw = Stopwatch.StartNew();
-            var runTask = (Task)runMethod.Invoke(g, null)!;
-            await runTask.ConfigureAwait(false);
+            // Measure only the workflow body; compile/load time is not part of it.
+            sw.Start();
+            await g.RunAsync().ConfigureAwait(false);
             sw.Stop();
 
             return new BlockScriptExecutionResult
@@ -139,31 +132,22 @@ public sealed class StructuredRoslynBackend : IExecutionBackend
                 IsSuccess = true,
                 Output = g.OutputLines,
                 ExecutionTimeMs = sw.ElapsedMilliseconds,
-                // A host globals subclass may have collected values the body published (ToolKit's
-                // FlowOut does). Carrying them back here is what lets the caller build the node's
-                // output packet without the body writing into any shared store — the execution
-                // result is the transport, and ReturnValue was unused until now.
-                //
-                // Discovery is by name, not by a base type: WorkflowV6 must not know that ToolKit
-                // exists, and a host that has nothing to publish simply has no such member.
-                ReturnValue = gType.GetMethod("PublishedPayload", Type.EmptyTypes)?.Invoke(g, null),
+                // The run's published value: CollectReturnValue() on a host globals
+                // subclass, or — for hosts that have not migrated yet — their
+                // PublishedPayload() method, resolved once per type instead of per run.
+                ReturnValue = g.CollectReturnValue() ?? ReadLegacyPublishedPayload(g),
             };
         }
-        catch (Exception ex) when (ct.IsCancellationRequested
-            && (ex is OperationCanceledException
-                || ex is TargetInvocationException { InnerException: OperationCanceledException }))
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // Cancellation surfaces as an OperationCanceledException — wrapped by
-            // reflection's TargetInvocationException when it escapes the generated
-            // RunAsync (the checkpoint wait throws inside G.Checkpoint). Re-throw the
-            // OCE so callers can present "cancelled" instead of a generic failure.
-            throw ex is OperationCanceledException oce
-                ? oce
-                : ((TargetInvocationException)ex).InnerException!;
+            // Cancellation is a control signal, not a failure: surface it so callers can
+            // present "cancelled" instead of a generic error.
+            throw;
         }
         catch (Exception ex)
         {
             Log.Error(ex, "StructuredRoslynBackend: execution failed");
+            sw.Stop();
             // Keep the full exception chain (reflection wraps runtime exceptions in
             // TargetInvocationException, whose InnerException is the real failure);
             // flattened so callers see the deepest cause without losing the wrapper.
@@ -174,15 +158,40 @@ public sealed class StructuredRoslynBackend : IExecutionBackend
             {
                 IsSuccess = false,
                 ErrorMessage = errorMessage,
+                // A failed run is still a run that produced output and took time; dropping
+                // both made a partially-executed workflow look like it never started.
+                Output = g?.OutputLines ?? new List<string>(),
+                ExecutionTimeMs = sw.ElapsedMilliseconds,
             };
         }
         finally
         {
-            // Successful compiles are owned by the ScriptCompiler cache — the cache
-            // entry unloads its ALC on LRU eviction (loadContext is null on those
-            // paths). Only the failure path returns an unregistered load context,
-            // which is dropped here.
-            loadContext?.Unload();
+            g?.Dispose();
         }
     }
+
+    /// <summary>
+    /// Reads a host's legacy <c>PublishedPayload()</c> method through a delegate compiled
+    /// once per globals type. Discovery is by name, not by a base type: WorkflowV6 must not
+    /// know that ToolKit exists.
+    /// </summary>
+    private static object? ReadLegacyPublishedPayload(ExecutionGlobals g)
+    {
+        var accessor = PublishedPayloadAccessors.GetOrAdd(g.GetType(), static type =>
+        {
+            var method = type.GetMethod("PublishedPayload", Type.EmptyTypes);
+            if (method is null || method.ReturnType == typeof(void)) return null;
+            var instance = System.Linq.Expressions.Expression.Parameter(typeof(ExecutionGlobals), "g");
+            var call = System.Linq.Expressions.Expression.Call(
+                System.Linq.Expressions.Expression.Convert(instance, type), method);
+            var boxed = System.Linq.Expressions.Expression.Convert(call, typeof(object));
+            return System.Linq.Expressions.Expression
+                .Lambda<Func<ExecutionGlobals, object?>>(boxed, instance)
+                .Compile();
+        });
+        return accessor?.Invoke(g);
+    }
+
+    /// <summary>Unloads every cached compiled assembly (host shutdown).</summary>
+    public void Dispose() => _compiler.Dispose();
 }
