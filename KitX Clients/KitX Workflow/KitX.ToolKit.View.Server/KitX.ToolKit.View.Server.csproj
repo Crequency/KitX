@@ -16,11 +16,14 @@
     KitX.ToolKit.Test.Xunit/ViewServerBoundaryTests.cs, which reads the compiled metadata the same
     way ProductBoundaryTests does for the Host.
 
-    FLECK, AND NOT HttpListener: HttpListener on Windows requires a URL ACL for anything outside
-    localhost-with-a-port-it-already-reserved, so a non-elevated process cannot bind and the failure
-    arrives as an exception at Start rather than as a missing capability. Fleck is already a
-    dependency of KitX.Core (1.2.0) and of Package/KXPBuilder, so this is the second and third user
-    of a package the repository has already accepted, not a new one.
+    NO THIRD-PARTY WEBSOCKET LIBRARY: Fleck 1.2.0 was the previous tenant and it has not had a
+    release in years, so the listener is a TcpListener plus a handshake plus
+    WebSocket.CreateFromStream — all BCL, none of it a package. HttpListener was rejected for a
+    different reason: on Windows it needs a URL ACL for anything outside a reserved prefix, so a
+    non-elevated process cannot bind and the failure arrives as an exception at Start rather than as
+    a missing capability. A TcpListener has neither problem, and it is also what makes the
+    handshake inspectable: the Origin check that keeps a browser page from opening this socket is a
+    few lines of header handling here and would be invisible inside a library.
   -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -36,8 +39,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Fleck" Version="1.2.0" />
-
     <!-- For the same reason KitX.ToolKit has it: a refused connection and a frame that could not
          be read are both invisible failures, and a transport that cannot say what it dropped is one
          where "the client connected but nothing happened" has no next question. -->

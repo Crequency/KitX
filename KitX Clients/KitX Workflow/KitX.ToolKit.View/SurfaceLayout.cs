@@ -144,19 +144,34 @@ public static class SurfaceLayout
         ArgumentNullException.ThrowIfNull(elements);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(listSlots);
 
+        // One pass, not one pass per row. Every row is one slot tall and a row holding a List is
+        // listSlots tall, so the whole card is "the number of rows in range, plus listSlots-1 for
+        // each distinct row that holds a List" — a formula, not a sum of per-row measurements. The
+        // previous loop asked SlotHeightOf about every row, which is O(rows × elements) on a card
+        // whose whole job is to be measured quickly.
         var last = 0;
-        foreach (var element in elements)
+        HashSet<int>? listRows = null;
+
+        for (var i = 0; i < elements.Count; i++)
         {
-            var slot = SlotIndex(element);
+            var element = elements[i];
+            var slot = element.Row;
+
             if (slot > last)
                 last = slot;
+
+            if (element is not SurfaceListElement)
+                continue;
+
+            (listRows ??= []).Add(slot);
         }
 
-        var total = 0;
-        for (var slot = 1; slot <= last; slot++)
-            total += SlotHeightOf(elements, slot, listSlots);
+        var rows = Math.Max(last, 0);
 
-        return total;
+        if (rows == 0)
+            return 0;
+
+        return rows + ((listSlots - 1) * Math.Min(listRows?.Count ?? 0, rows));
     }
 
     /// <summary>
@@ -182,10 +197,29 @@ public static class SurfaceLayout
         ArgumentNullException.ThrowIfNull(elements);
         ArgumentNullException.ThrowIfNull(target);
 
-        var slotsAbove = 0;
-        for (var slot = 1; slot < SlotIndex(target); slot++)
-            slotsAbove += SlotHeightOf(elements, slot, listSlots);
+        // The rows above the target are what push it down, and they all cost one slot except the
+        // ones holding a List. Counted in one pass over the elements instead of one pass per row
+        // (which was O(rows × elements) per measured element — the card measures every cell).
+        var targetSlot = SlotIndex(target);
 
-        return slotsAbove * rowHeightPx;
+        if (targetSlot <= 1)
+            return 0;
+
+        HashSet<int>? listRows = null;
+
+        for (var i = 0; i < elements.Count; i++)
+        {
+            var element = elements[i];
+
+            if (element is SurfaceListElement && element.Row < targetSlot && element.Row > 0)
+                (listRows ??= []).Add(element.Row);
+        }
+
+        var slots = targetSlot - 1;
+
+        if (listRows is not null)
+            slots += (listSlots - 1) * Math.Min(listRows.Count, slots);
+
+        return slots * rowHeightPx;
     }
 }

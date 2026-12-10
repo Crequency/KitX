@@ -65,7 +65,7 @@ where they deliberately do not:
 
 | | plugin chain | View chain |
 |---|---|---|
-| library and shape | Fleck, `ws://127.0.0.1:{port}` | same |
+| library and shape | Fleck, `ws://127.0.0.1:{port}` | no library: `TcpListener` + RFC 6455 handshake + `WebSocket.CreateFromStream`, same URL shape |
 | request correlation | `RequestId` on an out-of-band envelope | `id` on the frame itself |
 | timeout | 30 s per call, in the caller | 30 s per answer, in `SocketChannel` |
 | port when configured as 0 | **pick one** — 7777, then +1..+9, then a system-assigned port | **do not start** |
