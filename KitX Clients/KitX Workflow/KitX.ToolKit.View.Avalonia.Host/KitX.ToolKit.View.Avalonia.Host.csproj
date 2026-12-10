@@ -38,6 +38,20 @@
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.13" />
   </ItemGroup>
 
+  <!--
+    The concrete container, because HostSession is the process's composition root: it calls
+    BuildServiceProvider() and holds the resulting ServiceProvider. Abstractions (which is all
+    Hosting carries) declares IServiceCollection/IServiceProvider, not those two.
+
+    This reference is new rather than redundant: it used to arrive transitively, because Hosting
+    pulled in the ASP.NET Core shared framework for its own DI needs. That framework reference was
+    removed so the dependency surface stops carrying a web stack nobody names — which means each
+    container-building consumer now has to say what it builds.
+  -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.0" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\KitX.ToolKit.Contract\KitX.ToolKit.Contract.csproj" />
     <ProjectReference Include="..\KitX.ToolKit.View\KitX.ToolKit.View.csproj" />

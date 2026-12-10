@@ -36,7 +36,7 @@ namespace KitX.ToolKit.Builtin;
 /// (DataStore, ToolkitInstanceManager). Generated workflow code derives its <c>G</c> from
 /// this type, so the methods are reachable without the reserved-name plugin bridge.
 /// </summary>
-public class ToolKitExecutionGlobals : ExecutionGlobals, IDisposable
+public class ToolKitExecutionGlobals : ExecutionGlobals
 {
     private DataStore _dataStore;
 
@@ -122,29 +122,33 @@ public class ToolKitExecutionGlobals : ExecutionGlobals, IDisposable
     /// Releases this instance's own wait registry, when it has one.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// The per-run globals object is the only thing that knows whether the registry it holds is
     /// shared (container-owned, must outlive the run) or private (created by the fallback path,
     /// leaks a subscription per run if nobody disposes it). Nothing in the current pipeline disposes
     /// globals — the backend drops them after each body — so the shared path is what keeps the
     /// subscription count at one; this exists so the fallback path has a correct owner rather than a
     /// silent leak.
+    /// </para>
+    /// <para>
+    /// <b>Override, not a second IDisposable.</b> The base <see cref="ExecutionGlobals"/> is
+    /// already <see cref="IDisposable"/> and owns the public <c>Dispose()</c>/<c>SuppressFinalize</c>
+    /// sequence, and the backend disposes through its <see cref="ExecutionGlobals"/> reference — so a
+    /// same-named method here would be dead code that also hides the one the caller actually
+    /// resolves (CS0108). Only the per-run teardown hook belongs to this type.
+    /// </para>
     /// </remarks>
-    public void Dispose()
+    protected override void Dispose(bool disposing)
     {
-        Dispose(disposing: true);
-        GC.SuppressFinalize(this);
-    }
-
-    /// <summary>Disposal hook, so a generated subclass can extend it without re-implementing it.</summary>
-    protected virtual void Dispose(bool disposing)
-    {
-        if (!disposing)
-            return;
-
-        if (_ownsWaits)
+        if (disposing && _ownsWaits)
+        {
             _waits?.Dispose();
+            _ownsWaits = false;
+        }
 
-        _ownsWaits = false;
+        // The base implementation owns whatever the engine itself acquired; skipping it would
+        // silently change what a subclass inherits when the engine starts holding resources.
+        base.Dispose(disposing);
     }
 
     // ── ToolKit-scoped run context (from HostRunContext) ──
@@ -398,6 +402,32 @@ public class ToolKitExecutionGlobals : ExecutionGlobals, IDisposable
     /// </remarks>
     public JsonElement PublishedPayload()
         => JsonSerializer.SerializeToElement(_published);
+
+    /// <summary>
+    /// Hands <see cref="PublishedPayload"/> to the backend through the virtual the execution
+    /// contract already declares on <see cref="ExecutionGlobals"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Why this override exists.</b> <c>StructuredRoslynBackend</c> reads a run's published value
+    /// with <c>g.CollectReturnValue()</c> and only falls back to a name-based lookup of a host's
+    /// <c>PublishedPayload()</c> for hosts that have not migrated. Without this override the ToolKit
+    /// took the fallback: a <c>GetMethod("PublishedPayload")</c> plus one compiled expression
+    /// tree per globals type, cached in a static dictionary, on a path that runs once per node
+    /// execution. Overriding it turns that into a direct virtual dispatch.
+    /// </para>
+    /// <para>
+    /// <b>PublishedPayload stays.</b> It is the name the existing tests and the FlowIn/FlowOut
+    /// documentation use, and the two must not drift: this override forwards to it rather than
+    /// re-serialising <see cref="_published"/>, so there is exactly one definition of the payload.
+    /// </para>
+    /// <para>
+    /// The base returns <see langword="null"/> and the backend treats null as "nothing published",
+    /// so the empty case still yields an empty JSON object here (never null) — which is the
+    /// historical pass-through packet semantics.
+    /// </para>
+    /// </remarks>
+    public override object? CollectReturnValue() => PublishedPayload();
 
     private readonly Dictionary<string, JsonElement> _published = new(StringComparer.Ordinal);
 

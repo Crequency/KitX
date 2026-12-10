@@ -35,9 +35,15 @@
     </AssemblyAttribute>
   </ItemGroup>
 
-  <!-- DI abstractions (IServiceCollection) come via the shared framework, matching WorkflowV6. -->
+  <!--
+    DI abstractions only (IServiceCollection / IServiceProvider), matching KitX.WorkflowV6's
+    reference exactly. The ASP.NET Core shared framework was being pulled in for these two
+    interfaces alone, which dragged the whole web stack into the closure of every consumer —
+    including the NativeAOT evaluation, where an unused shared framework is a publish-time
+    liability rather than a free reference.
+  -->
   <ItemGroup>
-    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.0" />
   </ItemGroup>
 
   <ItemGroup>

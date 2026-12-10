@@ -12,6 +12,15 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+    <!--
+      The suite builds containers by the dozen (new ServiceCollection().BuildServiceProvider() is
+      how each test stands up the graph it is asserting on), so it declares the container itself.
+      This used to arrive transitively through Hosting's ASP.NET Core shared framework; Hosting now
+      carries Abstractions, which has IServiceCollection but neither ServiceProvider nor
+      BuildServiceProvider. Declaring it here is also the honest direction: a test that composes a
+      container is a consumer of the container.
+    -->
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.0" />
   </ItemGroup>
 
   <ItemGroup>

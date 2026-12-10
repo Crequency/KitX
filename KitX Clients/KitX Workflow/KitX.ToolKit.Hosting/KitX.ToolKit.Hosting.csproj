@@ -24,8 +24,14 @@
     That grant is narrow on purpose: this assembly has one public type, so it can only be reached
     through the composition root.
   -->
+  <!--
+    DI abstractions only (IServiceCollection / IServiceProvider), matching KitX.ToolKit and
+    KitX.WorkflowV6. This assembly publishes AddKitXToolKit and nothing else, so the ASP.NET Core
+    shared framework it used to pull in bought no types it actually calls — it only widened the
+    closure of everything that references Hosting.
+  -->
   <ItemGroup>
-    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.0" />
   </ItemGroup>
 
   <ItemGroup>
