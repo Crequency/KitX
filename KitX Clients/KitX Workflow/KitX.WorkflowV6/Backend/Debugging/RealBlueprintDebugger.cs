@@ -26,20 +26,33 @@ using Serilog;
 /// A real IBlueprintDebugController that bridges the IR execution backend's
 /// checkpoint calls to the Dashboard's debug UI (node highlight, step, breakpoints).
 /// </summary>
-public sealed class RealBlueprintDebugger : IBlueprintDebugController
+public sealed class RealBlueprintDebugger : IBlueprintDebugController, IDisposable
 {
     private readonly SemaphoreSlim _stepSignal = new(0, 1);
-    private readonly HashSet<string> _breakpoints = new();
+
+    /// <summary>
+    /// Guards <see cref="_breakpoints"/> and the resume permit. The debugger is driven from
+    /// two threads by design — the UI thread calls Step/Continue/Pause while the workflow
+    /// thread sits in a checkpoint — so a plain HashSet was a data race.
+    /// </summary>
+    private readonly object _gate = new();
+
+    private readonly HashSet<string> _breakpoints = new(StringComparer.Ordinal);
+
+    /// <summary>1 when a resume permit is sitting in <see cref="_stepSignal"/>.</summary>
+    private int _resumeArmed;
 
     /// <summary>
     /// Whether the NEXT checkpoint should pause. Armed on start (StepByStep speed) and
     /// after each Step; disarmed by Continue (free run). Breakpoint hits pause
     /// independently of this flag.
     /// </summary>
-    private bool _breakOnCheckpoint;
+    private volatile bool _breakOnCheckpoint;
 
     /// <summary>UI-visible paused state. True while the checkpoint wait is active.</summary>
-    private bool _paused;
+    private volatile bool _paused;
+
+    private int _disposed;
 
     // ── Events (consumed by BlueprintEditorViewModel for UI updates) ──
 
@@ -59,10 +72,25 @@ public sealed class RealBlueprintDebugger : IBlueprintDebugController
 
     // ── Breakpoints ──
 
-    public void SetBreakpoint(string nodeId) => _breakpoints.Add(nodeId);
-    public void RemoveBreakpoint(string nodeId) => _breakpoints.Remove(nodeId);
-    public void ClearBreakpoints() => _breakpoints.Clear();
-    public bool HasBreakpoint(string nodeId) => _breakpoints.Contains(nodeId);
+    public void SetBreakpoint(string nodeId)
+    {
+        lock (_gate) _breakpoints.Add(nodeId);
+    }
+
+    public void RemoveBreakpoint(string nodeId)
+    {
+        lock (_gate) _breakpoints.Remove(nodeId);
+    }
+
+    public void ClearBreakpoints()
+    {
+        lock (_gate) _breakpoints.Clear();
+    }
+
+    public bool HasBreakpoint(string nodeId)
+    {
+        lock (_gate) return _breakpoints.Contains(nodeId);
+    }
 
     // ── Flow control ──
 
@@ -79,7 +107,7 @@ public sealed class RealBlueprintDebugger : IBlueprintDebugController
         // pauses followed by Step must still pause at the NEXT checkpoint) and release
         // the waiting checkpoint: exactly one statement executes per step.
         _breakOnCheckpoint = true;
-        _stepSignal.Release();
+        ReleaseResume();
     }
 
     public void Continue()
@@ -88,7 +116,23 @@ public sealed class RealBlueprintDebugger : IBlueprintDebugController
         // checkpoint: free run until the next breakpoint or a manual Pause.
         _breakOnCheckpoint = false;
         _paused = false;
-        _stepSignal.Release();
+        ReleaseResume();
+    }
+
+    /// <summary>
+    /// Grants one resume permit. Idempotent: the semaphore has a capacity of one, so a
+    /// second Step/Continue before the workflow consumed the first threw
+    /// <see cref="SemaphoreFullException"/> out of the UI event handler. A double-click is
+    /// not an error — it is the same request twice.
+    /// </summary>
+    private void ReleaseResume()
+    {
+        lock (_gate)
+        {
+            if (_resumeArmed == 1) return;
+            _resumeArmed = 1;
+            _stepSignal.Release();
+        }
     }
 
     public void SetSpeed(ExecutionSpeed speed)
@@ -134,10 +178,15 @@ public sealed class RealBlueprintDebugger : IBlueprintDebugController
 
         if (shouldPause)
         {
+            // Pause() already announced the pause; announcing it again here produced two
+            // ExecutionPaused for one stop, and the UI's pause overlay toggled twice.
+            var alreadyAnnounced = _paused;
             _paused = true;
-            ExecutionPaused?.Invoke();
+            if (!alreadyAnnounced)
+                ExecutionPaused?.Invoke();
 
             await _stepSignal.WaitAsync(cancellationToken).ConfigureAwait(false);
+            lock (_gate) _resumeArmed = 0;
 
             _paused = false;
             ExecutionResumed?.Invoke();
@@ -145,5 +194,12 @@ public sealed class RealBlueprintDebugger : IBlueprintDebugController
 
         // Fire NodeExecuted after the pause (or immediately if no pause).
         NodeExecuted?.Invoke(statementId);
+    }
+
+    /// <summary>Releases the resume semaphore. Host shutdown calls this.</summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _stepSignal.Dispose();
     }
 }

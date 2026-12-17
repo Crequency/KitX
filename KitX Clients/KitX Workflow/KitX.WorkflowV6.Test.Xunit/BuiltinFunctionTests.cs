@@ -24,6 +24,18 @@ public class BuiltinFunctionTests : IClassFixture<WorkflowTestFixture>
     private readonly WorkflowTestFixture _fixture;
     public BuiltinFunctionTests(WorkflowTestFixture fixture) => _fixture = fixture;
 
+    /// <summary>
+    /// Escapes a value for embedding inside a KS double-quoted string literal.
+    /// </summary>
+    /// <remarks>
+    /// A Windows temp path contains backslashes, and KS honours C-style escapes, so
+    /// interpolating <c>C:\temp\x.txt</c> raw turned <c>\t</c> into a TAB and pointed the
+    /// workflow at a path that does not exist. The test then failed for a reason that had
+    /// nothing to do with file IO.
+    /// </remarks>
+    private static string KsLiteral(string value)
+        => value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+
     [Fact]
     public void Registry_Contains_MVP_Functions()
     {
@@ -334,7 +346,7 @@ public class BuiltinFunctionTests : IClassFixture<WorkflowTestFixture>
         var tempFile = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"kitx_test_{Guid.NewGuid():N}.txt");
         try
         {
-                    var src = $"WriteTextFile(\"{tempFile}\", \"hello\")\nReadTextFile(\"{tempFile}\") > Print\n";
+                    var src = $"WriteTextFile(\"{KsLiteral(tempFile)}\", \"hello\")\nReadTextFile(\"{KsLiteral(tempFile)}\") > Print\n";
             var ir = _fixture.KsLens.Parse(src, []);
             var backend = _fixture.MakeBackend();
             var result = await backend.ExecuteAsync(ir, null, CancellationToken.None);

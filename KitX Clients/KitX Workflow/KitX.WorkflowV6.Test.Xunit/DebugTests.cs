@@ -41,7 +41,7 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         var codegen = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var source = codegen.Generate(ir, null, hasDebugger: true);
         Assert.Contains("Checkpoint", source);
-        Assert.Contains("this.Checkpoint(", source);
+        Assert.Contains("this.CheckpointAsync(", source);
     }
 
     [Fact]
@@ -111,12 +111,14 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         // a bare call statement, NOT `var __pipe_N = this.Print(5);` which fails to
         // compile with CS0815 (cannot assign void to an implicitly-typed variable).
         // The SEGMENT publishes no wire value (nothing to publish); the source node's
-        // own wire publication is unaffected.
+        // own wire publication is unaffected — and since W6 the source is evaluated once
+        // into __src_0, which the call reads instead of re-inlining `5`.
         var ir = Parse("5 > Print\n");
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
 
-        Assert.Contains("this.Print(5);", code);
+        Assert.Contains("var __src_0 = 5;", code);
+        Assert.Contains("this.Print(__src_0);", code);
         Assert.DoesNotContain("__pipe_0", code);
         Assert.DoesNotContain($"this.OnWireValue(\"w:{NodeId.Of("/top/stmt/0/seg/0")}\"", code);
     }
@@ -166,8 +168,11 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         var ir = Parse("forEach Range(0, 3, 1) as i:\n    i > Print\n");
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
+        // The loop item is a local, never a G field; the body reads it through the
+        // single-evaluation temporary rather than `this.i`.
         Assert.DoesNotContain("this.i)", code);
-        Assert.Contains("i)", code);
+        Assert.Contains("var __src_0 = i;", code);
+        Assert.Contains("this.Print(__src_0);", code);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -235,7 +240,7 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         // Generate debug C#; harvest every `Checkpoint("...", "...")` call.
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
-        var checkpointIds = Regex.Matches(code, @"this\.Checkpoint\(""(n_[0-9A-F]{8})""")
+        var checkpointIds = Regex.Matches(code, @"this\.CheckpointAsync\(""(n_[0-9A-F]{8})""")
             .Select(m => m.Groups[1].Value)
             .ToList();
         Assert.NotEmpty(checkpointIds);
@@ -304,8 +309,8 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
 
-        Assert.Contains($"this.Checkpoint(\"{NodeId.Of("/top/stmt/0/src/0")}\"", code);
-        Assert.Contains($"this.Checkpoint(\"{NodeId.Of("/top/stmt/0/seg/0")}\"", code);
+        Assert.Contains($"this.CheckpointAsync(\"{NodeId.Of("/top/stmt/0/src/0")}\"", code);
+        Assert.Contains($"this.CheckpointAsync(\"{NodeId.Of("/top/stmt/0/seg/0")}\"", code);
     }
 
     [Fact]
@@ -317,7 +322,7 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
 
         // The execution-complete stop point lets the user step once more to formally
         // finish the debug session.
-        Assert.Contains("this.Checkpoint(\"end\", \"end\");", code);
+        Assert.Contains("this.CheckpointAsync(\"end\", \"end\");", code);
     }
 
     [Fact]
@@ -334,7 +339,7 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
             """);
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
-        var checkpointIds = Regex.Matches(code, @"this\.Checkpoint\(""(n_[0-9A-F]{8})""")
+        var checkpointIds = Regex.Matches(code, @"this\.CheckpointAsync\(""(n_[0-9A-F]{8})""")
             .Select(m => m.Groups[1].Value)
             .ToHashSet();
 
@@ -351,12 +356,15 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
     {
         // `5 > Print` — the source node must publish its value on w:{src/0} so the BP
         // source node's data port tooltip shows it (previously only segment outputs
-        // published, leaving source ports empty).
+        // published, leaving source ports empty). The published value is the
+        // single-evaluation temporary: the same `5` also feeds Print, and a source with a
+        // side effect must not run twice.
         var ir = Parse("5 > Print\n");
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
 
-        Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of("/top/stmt/0/src/0")}\", 5);", code);
+        Assert.Contains("var __src_0 = 5;", code);
+        Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of("/top/stmt/0/src/0")}\", __src_0);", code);
     }
 
     [Fact]
@@ -468,7 +476,7 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         // Condition evaluation must appear AFTER the loop opens.
         var loopIdx = code.IndexOf("while (true)", StringComparison.Ordinal);
         var condIdx = code.IndexOf("__cond_0 = this.Compare(\"BLT\"", StringComparison.Ordinal);
-        var breakIdx = code.IndexOf("if (!__cond_0) break;", StringComparison.Ordinal);
+        var breakIdx = code.IndexOf("if (!this.ToBool(__cond_0)) break;", StringComparison.Ordinal);
         Assert.True(loopIdx >= 0 && condIdx > loopIdx && breakIdx > condIdx,
             "while condition must be re-evaluated inside the loop (while(true) + break form)");
     }
@@ -511,10 +519,13 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         var code = cg.Generate(ir, null, hasDebugger: true);
         var p = "/top/stmt/0/cond";
 
-        Assert.Contains($"this.Checkpoint(\"{NodeId.Of($"{p}/src/0")}\"", code);
-        Assert.Contains($"this.Checkpoint(\"{NodeId.Of($"{p}/src/1")}\"", code);
-        Assert.Contains($"this.Checkpoint(\"{NodeId.Of($"{p}/seg/0")}\"", code);
-        Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of($"{p}/src/0")}\", this.i);", code);
+        Assert.Contains($"this.CheckpointAsync(\"{NodeId.Of($"{p}/src/0")}\"", code);
+        Assert.Contains($"this.CheckpointAsync(\"{NodeId.Of($"{p}/src/1")}\"", code);
+        Assert.Contains($"this.CheckpointAsync(\"{NodeId.Of($"{p}/seg/0")}\"", code);
+        // Sources are hoisted once and published from the temporary (a re-inlined
+        // `this.i` would evaluate the source expression a second time).
+        Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of($"{p}/src/0")}\", __src_0);", code);
+        Assert.Contains("var __src_0 = this.i;", code);
         Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of($"{p}/seg/0")}\", __cond_0);", code);
         // The While node's Condition input wire is preserved.
         Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of("/top/stmt/0")}:Condition\"", code);
@@ -529,7 +540,7 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
 
-        Assert.Contains($"this.Checkpoint(\"{NodeId.Of("/top/stmt/0/src")}\"", code);
+        Assert.Contains($"this.CheckpointAsync(\"{NodeId.Of("/top/stmt/0/src")}\"", code);
         Assert.Contains($"var __cond_0 = this.Range(0, 3, 1);", code);
         Assert.Contains($"this.OnWireValue(\"w:{NodeId.Of("/top/stmt/0/src")}\", __cond_0);", code);
     }
@@ -547,7 +558,7 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
             """);
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
-        var checkpointIds = Regex.Matches(code, @"this\.Checkpoint\(""(n_[0-9A-F]{8})""")
+        var checkpointIds = Regex.Matches(code, @"this\.CheckpointAsync\(""(n_[0-9A-F]{8})""")
             .Select(m => m.Groups[1].Value)
             .ToHashSet();
 
@@ -599,8 +610,8 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
 
-        var condCp = code.IndexOf($"this.Checkpoint(\"{NodeId.Of("/top/stmt/0/cond")}\"", StringComparison.Ordinal);
-        var branchCp = code.IndexOf($"this.Checkpoint(\"{NodeId.Of("/top/stmt/0")}\"", StringComparison.Ordinal);
+        var condCp = code.IndexOf($"this.CheckpointAsync(\"{NodeId.Of("/top/stmt/0/cond")}\"", StringComparison.Ordinal);
+        var branchCp = code.IndexOf($"this.CheckpointAsync(\"{NodeId.Of("/top/stmt/0")}\"", StringComparison.Ordinal);
         Assert.True(condCp >= 0 && branchCp > condCp,
             "control-flow checkpoint must follow the condition sub-graph checkpoint");
     }
@@ -618,8 +629,8 @@ public class DebugTests : IClassFixture<WorkflowTestFixture>
         var cg = new DebugCodegen(_fixture.Registry, typeof(ExecutionGlobals));
         var code = cg.Generate(ir, null, hasDebugger: true);
 
-        var condCp = code.IndexOf($"this.Checkpoint(\"{NodeId.Of("/top/stmt/0/cond/seg/0")}\"", StringComparison.Ordinal);
-        var whileCp = code.IndexOf($"this.Checkpoint(\"{NodeId.Of("/top/stmt/0")}\"", StringComparison.Ordinal);
+        var condCp = code.IndexOf($"this.CheckpointAsync(\"{NodeId.Of("/top/stmt/0/cond/seg/0")}\"", StringComparison.Ordinal);
+        var whileCp = code.IndexOf($"this.CheckpointAsync(\"{NodeId.Of("/top/stmt/0")}\"", StringComparison.Ordinal);
         Assert.True(condCp >= 0 && whileCp > condCp,
             "While checkpoint must follow the condition sub-graph checkpoints");
     }

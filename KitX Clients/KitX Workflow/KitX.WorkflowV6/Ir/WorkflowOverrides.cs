@@ -1,5 +1,7 @@
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace KitX.WorkflowV6.Ir;
@@ -46,22 +48,24 @@ public static class WorkflowOverrides
     /// <see cref="KsScalarLiteralCodec"/> (W-7); bool/int/long/double/float pass
     /// through ONLY after strict lexical validation (W-2) — invalid values throw
     /// <see cref="InvalidOperationException"/> with the offending value/type instead
-    /// of producing injectable source; unknown types (e.g. dict, which uses
-    /// DictInitializer) pass through untouched.
+    /// of producing injectable source.
     /// </summary>
+    /// <remarks>
+    /// There is no "pass the text through" arm. An earlier version ended in
+    /// <c>_ => text</c> (and skipped validation entirely for an empty type), which meant
+    /// a constant whose declared type was <c>object</c> — or any type this switch did
+    /// not know — had the user's text spliced straight into generated C#:
+    /// <c>0; File.Delete(...) //</c> compiled as a statement after the initialiser.
+    /// Unknown/structured types now go through <see cref="EncodeScalarLiteral"/>, which
+    /// can only produce a quoted string or a validated numeric/bool literal.
+    /// </remarks>
     public static string RenderLiteral(string? text, string type)
     {
         if (text is null) return "default";
-        if (string.IsNullOrEmpty(type)) return text;
-        return type.ToLowerInvariant() switch
+        return NormalizeType(type) switch
         {
             "string" => KsScalarLiteralCodec.EncodeStringLiteral(text),
-            "char" => text.Length == 1
-                ? KsScalarLiteralCodec.EncodeCharLiteral(text[0])
-                // Multi-char overrides for a char-typed const are a user error; keep
-                // the old tolerant quoting (quotes are for the C# char literal, so the
-                // char-side escape set — \ and ' — applies, not the string one).
-                : "'" + text.Replace("\\", "\\\\").Replace("'", "\\'") + "'",
+            "char" => EncodeCharLiteral(text),
             "bool" => ParseBool(text),
             "int" => ParseNumeric(text, "int", IntegralLexeme, static s =>
                 int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)),
@@ -69,11 +73,152 @@ public static class WorkflowOverrides
                 long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out _)),
             "double" => ParseNumeric(text, "double", FloatLexeme, static s =>
                 double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out _)),
+            // A float initialiser without the `f` suffix is CS0664 ("cannot implicitly
+            // convert double to float"): the literal parser always types a decimal
+            // literal as double.
             "float" => ParseNumeric(text, "float", FloatLexeme, static s =>
-                float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out _)),
-            _ => text   // dict / unknown: pass through (dict uses DictInitializer, not text)
+                float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out _)) + "f",
+            // dict / JsonElement / object / dynamic / any other declared type: no raw
+            // text ever reaches the source. A dict override carries JSON text, which is
+            // a STRING literal as far as C# is concerned; the runtime override path
+            // (ParseTypedOverride) parses it into a real dictionary instead.
+            _ => EncodeScalarLiteral(text),
         };
     }
+
+    /// <summary>
+    /// Parses a user override into the CLR value for its declared type, using exactly the
+    /// validation <see cref="RenderLiteral"/> applies. This is the runtime-override
+    /// counterpart: the generated <c>G.ApplyOverrides</c> assigns these values to fields
+    /// instead of the override being baked into the compiled source.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// The text is not a valid literal for <paramref name="type"/> (same rejection as
+    /// <see cref="RenderLiteral"/>: bad number, bad bool, multi-character char, bad JSON).
+    /// </exception>
+    public static object? ParseTypedOverride(string? text, string type)
+    {
+        if (text is null) return null;
+        return NormalizeType(type) switch
+        {
+            "string" => text,
+            "char" => text.Length == 1
+                ? text[0]
+                : throw InvalidValue(text, "char"),
+            "bool" => bool.TryParse(text, out var b) ? b : throw InvalidValue(text, "bool"),
+            "int" => int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var i)
+                ? i
+                : throw InvalidValue(text, "int"),
+            "long" => long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l)
+                ? l
+                : throw InvalidValue(text, "long"),
+            "double" => double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
+                ? d
+                : throw InvalidValue(text, "double"),
+            "float" => float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var f)
+                ? f
+                : throw InvalidValue(text, "float"),
+            // dict keeps its JSON text: the generated ApplyOverrides feeds it through
+            // JsonToDict, which needs the text rather than a pre-built element.
+            "dict" => text,
+            "jsonelement" or "json" => ParseJsonElement(text),
+            _ => InferScalar(text),
+        };
+    }
+
+    /// <summary>
+    /// Canonicalises a declared KS type: trimmed, lower-cased, nullable suffix removed.
+    /// Codegen writes the type verbatim into generated C#, so <c>int?</c> and <c>Int </c>
+    /// both have to land on the same override semantics.
+    /// </summary>
+    private static string NormalizeType(string? type)
+        => (type ?? string.Empty).Trim().TrimEnd('?').ToLowerInvariant();
+
+    /// <summary>
+    /// Encodes text as a C# literal without trusting its content: a recognised bool,
+    /// integer or decimal becomes that literal, everything else becomes a quoted string.
+    /// Used for types whose C# shape this class cannot know (object/dynamic/dict/...).
+    /// </summary>
+    private static string EncodeScalarLiteral(string text)
+    {
+        if (bool.TryParse(text, out var b)) return b ? "true" : "false";
+        if (IntegralLexeme.IsMatch(text)
+            && long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l))
+            return l.ToString(CultureInfo.InvariantCulture);
+        if (FloatLexeme.IsMatch(text)
+            && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+            return DoubleLiteral(d);
+        return KsScalarLiteralCodec.EncodeStringLiteral(text);
+    }
+
+    /// <summary>Infers the runtime CLR value of an untyped override, same order as
+    /// <see cref="EncodeScalarLiteral"/>: bool, then integer, then decimal, then text.</summary>
+    private static object InferScalar(string text)
+    {
+        if (bool.TryParse(text, out var b)) return b;
+        if (IntegralLexeme.IsMatch(text)
+            && long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l))
+            return l;
+        if (FloatLexeme.IsMatch(text)
+            && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+            return d;
+        return text;
+    }
+
+    private static JsonElement ParseJsonElement(string text)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<JsonElement>(text);
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException(
+                $"Override value '{text}' is not valid JSON: {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>
+    /// Renders a char-typed override. A single character goes through the shared codec
+    /// (which knows the char escape set); a longer value is a user error, but it is still
+    /// escaped rather than pasted raw — <c>\r</c>/<c>\n</c> in particular must become
+    /// escape sequences, not line breaks inside a char literal.
+    /// </summary>
+    private static string EncodeCharLiteral(string text)
+    {
+        if (text.Length == 1) return KsScalarLiteralCodec.EncodeCharLiteral(text[0]);
+        var sb = new StringBuilder(text.Length + 2);
+        sb.Append('\'');
+        foreach (var ch in text) AppendCharEscape(sb, ch);
+        sb.Append('\'');
+        return sb.ToString();
+    }
+
+    private static void AppendCharEscape(StringBuilder sb, char ch)
+    {
+        switch (ch)
+        {
+            case '\\': sb.Append("\\\\"); break;
+            case '\'': sb.Append("\\'"); break;
+            case '\0': sb.Append("\\0"); break;
+            case '\a': sb.Append("\\a"); break;
+            case '\b': sb.Append("\\b"); break;
+            case '\f': sb.Append("\\f"); break;
+            case '\n': sb.Append("\\n"); break;
+            case '\r': sb.Append("\\r"); break;
+            case '\t': sb.Append("\\t"); break;
+            case '\v': sb.Append("\\v"); break;
+            default:
+                if (char.IsControl(ch)) sb.Append("\\u").Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture));
+                else sb.Append(ch);
+                break;
+        }
+    }
+
+    /// <summary>Round-trippable double literal: <c>R</c> never emits a bare exponent that
+    /// C# would read differently, and the <c>d</c> suffix keeps it a double.</summary>
+    private static string DoubleLiteral(double value)
+        => value.ToString("R", CultureInfo.InvariantCulture) + "d";
 
     /// <summary>Validates a bool override; returns the canonical lowercase C# literal.</summary>
     private static string ParseBool(string text)

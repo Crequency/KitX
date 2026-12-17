@@ -1,6 +1,6 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Threading;
 
 namespace KitX.ToolKit.Data;
@@ -15,7 +15,18 @@ namespace KitX.ToolKit.Data;
 /// than the whole ring array. <see cref="Appended"/> defaults to <c>false</c> so existing
 /// Set/Remove subscribers are source-compatible.</para>
 /// </summary>
-public sealed record DataStoreChangedEventArgs(string Key, JsonElement? OldValue, JsonElement? NewValue, bool Removed, bool Appended = false);
+internal sealed record DataStoreChangedEventArgs(string Key, JsonElement? OldValue, JsonElement? NewValue, bool Removed, bool Appended = false);
+
+/// <summary>
+/// A batch deletion: several keys went away as one action.
+/// </summary>
+/// <remarks>
+/// Deliberately distinct from <see cref="DataStoreChangedEventArgs"/> and from the store's
+/// <c>Cleared</c> event. A batch is neither one change nor a wipe: it names the keys so a subscriber
+/// can decide, and it cannot be mistaken for "everything is gone".
+/// </remarks>
+/// <param name="Keys">The keys that were asked for. Some may already have been absent.</param>
+internal sealed record DataStoreRemovedManyEventArgs(IReadOnlyCollection<string> Keys);
 
 /// <summary>
 /// The ToolKit-held in-memory JSON data blackboard (Bench RFC §6). Workflow
@@ -34,25 +45,47 @@ public sealed record DataStoreChangedEventArgs(string Key, JsonElement? OldValue
 ///
 /// <para><see cref="Changed"/> is the panel-projection / remote-push primitive: the
 /// desktop renderer and (later) the WS bridge subscribe and filter by bound keys.</para>
+///
+/// <para><b>Locking, and why there is no global gate on the hot path.</b> The store is the most
+/// frequently touched object in the runtime: every node write, every delta, every wait. It used to
+/// carry one <c>object</c> around a plain <see cref="Dictionary{TKey,TValue}"/> of ring states, and
+/// every read — scalar or not — took it, so unrelated keys serialized against each other. Now:</para>
+/// <list type="bullet">
+///   <item>Values live in a <see cref="ConcurrentDictionary{TKey,TValue}"/>. A scalar read is one
+///   lock-free lookup, and a scalar write is one lock-free assignment.</item>
+///   <item>Only keys that ever had <see cref="Append"/> called on them have ring state, and each
+///   of those has its own lock. Two streams never contend.</item>
+///   <item>The namespace index has its own small lock. Its keys are buckets, mutations are rare
+///   (first write of a key, last removal of a bucket), and doing it lock-free was the source of a
+///   lost-key race: one thread removed an "empty" bucket while another was inserting into it, and
+///   the key became invisible to prefix queries while still present in the table.</item>
+/// </list>
 /// </summary>
-public sealed class DataStore
+internal sealed class DataStore : KitX.ToolKit.Contract.IKeyStore
 {
     private readonly ConcurrentDictionary<string, JsonElement> _data = new();
-    private readonly object _gate = new();
 
-    // F1: authoritative ring state per array key. Guarded by _gate. _data remains the
-    // lazily-materialized external view; a ring is only re-serialized on demand (Get).
-    private readonly Dictionary<string, RingState> _rings = new();
+    /// <summary>
+    /// Authoritative ring state per array key. Only keys that have been appended to appear here.
+    /// </summary>
+    /// <remarks>
+    /// Concurrent rather than guarded, so a scalar read can ask "is this a stream key?" without
+    /// taking any lock — the overwhelmingly common answer is no.
+    /// </remarks>
+    private readonly ConcurrentDictionary<string, RingState> _rings = new();
 
-    // F2: per-key waiter buckets. Guarded by _gate. _waiters is the master set used to
-    // release every pending waiter on Clear; buckets let SignalWaiters touch only the
-    // waiters that could possibly be satisfied by a given key write.
-    private readonly HashSet<Waiter> _waiters = [];
-    private readonly Dictionary<string, HashSet<Waiter>> _waiterBuckets = new();
-
-    // F3: inverted index from namespace bucket (first two key segments) to the keys in it.
-    // Nested ConcurrentDictionary keeps the hot Set/Append path lock-free for indexing.
-    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _nsIndex = new();
+    /// <summary>
+    /// Inverted index from namespace bucket (first two key segments) to the keys in it.
+    /// </summary>
+    /// <remarks>
+    /// Mutated under <see cref="_indexGate"/>. Nested concurrent dictionaries were tried and were
+    /// faster, but the empty-bucket pruning was racy: <c>TryRemove</c> after <c>IsEmpty</c> can drop
+    /// a bucket that a concurrent insert just filled, and the key then exists in <c>_data</c> while
+    /// being invisible to <see cref="KeysByPrefix"/>. Writes here happen on first-write and
+    /// last-removal only, so the lock is not on the per-value hot path.
+    /// </remarks>
+    private readonly ConcurrentDictionary<string, HashSet<string>> _nsIndex = new(StringComparer.Ordinal);
+    private readonly object _indexGate = new();
 
     private readonly DataStoreOptions _options;
 
@@ -62,27 +95,97 @@ public sealed class DataStore
     }
 
     /// <summary>Raised on Set/Remove/Append, outside the store lock. Subscribers marshal themselves.</summary>
+    /// <remarks>
+    /// This is the <i>internal</i> event, carrying the full change record. The contract's
+    /// <see cref="KitX.ToolKit.Contract.IKeyStore.Changed"/> is a separate, narrower event that
+    /// carries only the key — a per-change payload would allocate on every write, and the
+    /// protocol the View is heading for streams deltas and re-reads rather than values.
+    /// </remarks>
     public event EventHandler<DataStoreChangedEventArgs>? Changed;
 
-    /// <summary>Writes a key, notifying any waiters whose condition is now satisfied.</summary>
+    /// <summary>
+    /// Raised by <see cref="Clear"/> after every key is gone.
+    ///
+    /// <para>Flows blocked on keys listen to this: a clear makes their condition permanently
+    /// unsatisfiable, so releasing them is the only alternative to leaving each one to sit out its
+    /// full timeout on data that is provably gone.</para>
+    /// </summary>
+    public event EventHandler? Cleared;
+
+    /// <summary>
+    /// Raised once by <see cref="RemoveMany"/> when at least one key was dropped.
+    /// </summary>
+    /// <remarks>
+    /// Separate from <see cref="Cleared"/> on purpose. A subscriber that reacts to <c>Cleared</c> by
+    /// treating every key as gone must not see it for a partial deletion — the other ToolKits' keys
+    /// are still there, and releasing a flow waiting on them would hand it an empty object for data
+    /// that exists.
+    /// </remarks>
+    public event EventHandler<DataStoreRemovedManyEventArgs>? RemovedMany;
+
+    /// <inheritdoc/>
+    event EventHandler<string>? KitX.ToolKit.Contract.IKeyStore.Changed
+    {
+        add => _keyChanged += value;
+        remove => _keyChanged -= value;
+    }
+
+    private event EventHandler<string>? _keyChanged;
+
+    /// <inheritdoc/>
+    public bool TryGet(string key, out JsonElement value)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+
+        // Fast path: no ring, no work. A ring only exists for a key that has been appended to, so
+        // for every ordinary key this is the whole read.
+        if (!_rings.TryGetValue(key, out var ring))
+            return _data.TryGetValue(key, out value);
+
+        lock (ring.Sync)
+        {
+            if (ring.Dirty)
+            {
+                _data[key] = Materialize(ring);
+                ring.Dirty = false;
+            }
+        }
+
+        // _data.TryGetValue distinguishes "absent" from "present and JSON null": the latter
+        // stores a JsonElement whose ValueKind is Null, so the out value is meaningful even
+        // though the payload is null.
+        if (_data.TryGetValue(key, out value))
+            return true;
+
+        value = default;
+        return false;
+    }
+
+    /// <inheritdoc/>
+    void KitX.ToolKit.Contract.IKeyStore.Set(string key, JsonElement value) => Set(key, value);
+
+    /// <summary>Writes a key. Blocked flows are released by <see cref="Cleared"/> / <see cref="Changed"/> subscribers.</summary>
     /// <param name="value">Any value — normalized to a <see cref="JsonElement"/> (JSON object / array / string / number).</param>
     public void Set(string key, object? value)
     {
         ArgumentNullException.ThrowIfNull(key);
 
         var newValue = Normalize(value);
-        var isNewKey = !_data.TryGetValue(key, out var oldValue);
-        _data[key] = newValue;
+        var hasRing = _rings.TryGetValue(key, out var ring);
 
-        // Keep the ring authoritative state consistent with the external view.
-        lock (_gate)
+        // The assignment and the ring update have to be one step for a stream key: a reader that
+        // materializes the ring concurrently would otherwise write its array over the value that
+        // just landed, and the write would vanish. For every other key the assignment is lock-free.
+        JsonElement? oldValue;
+        if (hasRing)
         {
-            if (_rings.TryGetValue(key, out var ring))
+            lock (ring!.Sync)
             {
+                oldValue = _data.TryGetValue(key, out var previous) ? previous : null;
+                _data[key] = newValue;
+
                 if (newValue.ValueKind == JsonValueKind.Array)
                 {
-                    // Rebuild the ring from the new array (O(n) one-time); _data already
-                    // holds the array so the ring is not dirty.
                     ring.Entries.Clear();
                     foreach (var el in newValue.EnumerateArray())
                         ring.Entries.Enqueue(el.Clone());
@@ -91,15 +194,22 @@ public sealed class DataStore
                 else
                 {
                     // Non-array write drops the ring; a later Append reopens [value].
-                    _rings.Remove(key);
+                    _rings.TryRemove(key, out _);
                 }
             }
         }
+        else
+        {
+            oldValue = _data.TryGetValue(key, out var previous) ? previous : null;
+            _data[key] = newValue;
+        }
 
+        var isNewKey = oldValue is null;
         if (isNewKey)
             IndexAdd(key);
-        SignalWaiters(key);
-        Changed?.Invoke(this, new DataStoreChangedEventArgs(key, oldValue, newValue, Removed: false));
+
+        // No subscriber, no allocation: the change record is only built when somebody asked for it.
+        RaiseChanged(key, oldValue, newValue, removed: false, appended: false);
     }
 
     /// <summary>
@@ -119,24 +229,24 @@ public sealed class DataStore
         var limit = maxEntries ?? _options.AppendLimit;
         var newValue = Normalize(value);
         JsonElement? oldValue;
-        bool isNewKey;
+        var ringCreated = false;
 
-        lock (_gate)
+        var ring = _rings.GetOrAdd(key, _ =>
         {
-            isNewKey = !_data.TryGetValue(key, out var existing);
-            oldValue = existing;
+            ringCreated = true;
+            return new RingState();
+        });
 
-            bool ringCreated = false;
-            if (!_rings.TryGetValue(key, out var ring))
+        lock (ring.Sync)
+        {
+            oldValue = _data.TryGetValue(key, out var existing) ? existing : null;
+
+            // Only the thread that created the ring seeds it, and only if the key already held an
+            // array. Doing this for an existing ring would re-add every entry on every append.
+            if (ringCreated && oldValue is { ValueKind: JsonValueKind.Array } seed)
             {
-                ring = new RingState();
-                _rings[key] = ring;
-                ringCreated = true;
-                if (existing.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var el in existing.EnumerateArray())
-                        ring.Entries.Enqueue(el.Clone());
-                }
+                foreach (var el in seed.EnumerateArray())
+                    ring.Entries.Enqueue(el.Clone());
             }
 
             ring.Entries.Enqueue(newValue.Clone());
@@ -156,59 +266,33 @@ public sealed class DataStore
             }
         }
 
+        var isNewKey = oldValue is null;
         if (isNewKey)
             IndexAdd(key);
-        SignalWaiters(key);
-        Changed?.Invoke(this, new DataStoreChangedEventArgs(key, oldValue, newValue, Removed: false, Appended: true));
+
+        RaiseChanged(key, oldValue, newValue, removed: false, appended: true);
     }
 
     /// <summary>Synchronous read; null when the key is absent. Lazily materializes a dirty ring.</summary>
     public JsonElement? Get(string key)
-    {
-        ArgumentNullException.ThrowIfNull(key);
-        lock (_gate)
-        {
-            if (_rings.TryGetValue(key, out var ring) && ring.Dirty)
-            {
-                _data[key] = Materialize(ring);
-                ring.Dirty = false;
-            }
-        }
-        return _data.TryGetValue(key, out var value) ? value : null;
-    }
-
-    /// <summary>
-    /// Blocks until <b>all</b> of <paramref name="keys"/> are present (AND semantics),
-    /// then returns a JSON object <c>{key: value}</c>. Returns an empty object on timeout
-    /// or cancellation (never throws for a cancelled token).
-    /// </summary>
-    public JsonElement Wait(IEnumerable<string> keys, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
-    {
-        var keyArr = NormalizeKeys(keys);
-        return Block(keyArr, any: false, timeout ?? _options.DefaultWaitTimeout, cancellationToken);
-    }
-
-    /// <summary>
-    /// Blocks until <b>any</b> of <paramref name="keys"/> is present (OR semantics),
-    /// then returns a JSON object of the currently-present keys. Returns an empty object
-    /// on timeout or cancellation (never throws for a cancelled token).
-    /// </summary>
-    public JsonElement WaitAny(IEnumerable<string> keys, TimeSpan? timeout = null, CancellationToken cancellationToken = default)
-    {
-        var keyArr = NormalizeKeys(keys);
-        return Block(keyArr, any: true, timeout ?? _options.DefaultWaitTimeout, cancellationToken);
-    }
+        => TryGet(key, out var value) ? value : null;
 
     /// <summary>Removes a key. Returns true when it existed.</summary>
     public bool Remove(string key)
     {
         ArgumentNullException.ThrowIfNull(key);
+
         if (!_data.TryRemove(key, out var old))
             return false;
-        lock (_gate)
-            _rings.Remove(key);
+
+        if (_rings.TryRemove(key, out var ring))
+        {
+            lock (ring.Sync)
+                ring.Entries.Clear();
+        }
+
         IndexRemove(key);
-        Changed?.Invoke(this, new DataStoreChangedEventArgs(key, old, null, Removed: true));
+        RaiseChanged(key, old, null, removed: true, appended: false);
         return true;
     }
 
@@ -222,21 +306,90 @@ public sealed class DataStore
         return _data.ContainsKey(key);
     }
 
-    /// <summary>Drops all keys and cancels all pending waiters.</summary>
+    /// <summary>
+    /// Drops a whole set of keys and reports it once. Returns how many were actually there.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Why this is not a loop of <see cref="Remove"/>.</b> Each <see cref="Remove"/> raises
+    /// <see cref="Changed"/>, so deleting n keys as a single user action produced n deltas — a
+    /// thousand-key table meant a thousand messages, and a client watching them could see the table
+    /// half gone. One action, one notification.</para>
+    ///
+    /// <para><b>Why it does not raise <see cref="Cleared"/>.</b> That event means "the whole store is
+    /// empty", and <see cref="Clear"/> is the only thing that can honestly say it. Callers of this
+    /// method delete a <i>subset</i> — one ToolKit's declared keys — while other ToolKits' keys stay
+    /// put. Telling blocked flows their keys are gone when they are not would wake them with an
+    /// empty object for data that is still there, which is worse than letting them keep waiting.</para>
+    ///
+    /// <para><b>The narrow contract's <c>Changed</c> still fires per key.</b> A batch is one
+    /// notification for the <i>View</i>, which has a message for it; it is not one notification for a
+    /// subscriber that only knows individual keys (the contract exposes no batch event). Leaving
+    /// those subscribers silent made a bulk delete invisible to them, which is the opposite of what
+    /// "changed" means.</para>
+    /// </remarks>
+    /// <param name="fullKeys">Fully qualified keys to drop.</param>
+    public int RemoveMany(IReadOnlyCollection<string> fullKeys)
+    {
+        ArgumentNullException.ThrowIfNull(fullKeys);
+
+        if (fullKeys.Count == 0)
+            return 0;
+
+        var removed = new List<string>(fullKeys.Count);
+        foreach (var key in fullKeys)
+        {
+            if (!_data.TryRemove(key, out _))
+                continue;
+
+            if (_rings.TryRemove(key, out var ring))
+            {
+                lock (ring.Sync)
+                    ring.Entries.Clear();
+            }
+
+            IndexRemove(key);
+            removed.Add(key);
+        }
+
+        if (removed.Count == 0)
+            return 0;
+
+        RemovedMany?.Invoke(this, new DataStoreRemovedManyEventArgs(fullKeys));
+
+        foreach (var key in removed)
+            _keyChanged?.Invoke(this, key);
+
+        return removed.Count;
+    }
+
+    /// <summary>
+    /// Drops every key. Flows blocked on those keys are released through
+    /// <see cref="Cleared"/> — this type no longer knows who is waiting, which is the point
+    /// (ADR-0004 D1: waiting is flow scheduling, not storage).
+    /// </summary>
     public void Clear()
     {
+        // The keys are collected before the wipe so the narrow contract can report each one; after
+        // the wipe there is nothing left to enumerate.
+        string[] keys = _keyChanged is null ? [] : _data.Keys.ToArray();
+
         _data.Clear();
-        _nsIndex.Clear();
-        List<Waiter> pending;
-        lock (_gate)
+
+        foreach (var (_, ring) in _rings)
         {
-            _rings.Clear();
-            _waiterBuckets.Clear();
-            pending = [.. _waiters];
-            _waiters.Clear();
+            lock (ring.Sync)
+                ring.Entries.Clear();
         }
-        foreach (var w in pending)
-            w.Tcs.TrySetResult(EmptyObject());
+
+        _rings.Clear();
+
+        lock (_indexGate)
+            _nsIndex.Clear();
+
+        Cleared?.Invoke(this, EventArgs.Empty);
+
+        foreach (var key in keys)
+            _keyChanged?.Invoke(this, key);
     }
 
     /// <summary>
@@ -250,10 +403,16 @@ public sealed class DataStore
         if (SegmentCount(prefix) < 2)
             return _data.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList();
 
-        var bucket = NamespaceBucketOf(prefix);
-        if (!_nsIndex.TryGetValue(bucket, out var set))
-            return Array.Empty<string>();
-        return set.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList();
+        var candidates = new List<string>();
+        lock (_indexGate)
+        {
+            foreach (var set in BucketsFor(prefix))
+                candidates.AddRange(set);
+        }
+
+        return candidates
+            .Where(k => k.StartsWith(prefix, StringComparison.Ordinal))
+            .ToList();
     }
 
     /// <summary>
@@ -264,119 +423,48 @@ public sealed class DataStore
     public int RemoveByPrefix(string prefix)
     {
         ArgumentNullException.ThrowIfNull(prefix);
-        List<string> toRemove;
-        if (SegmentCount(prefix) < 2)
-        {
-            toRemove = _data.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList();
-        }
-        else
-        {
-            var bucket = NamespaceBucketOf(prefix);
-            if (!_nsIndex.TryGetValue(bucket, out var set))
-                return 0;
-            toRemove = set.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList();
-        }
+
+        var toRemove = KeysByPrefix(prefix);
+        if (toRemove.Count == 0)
+            return 0;
 
         var removed = 0;
         foreach (var key in toRemove)
         {
-            if (_data.TryRemove(key, out var old))
+            if (!_data.TryRemove(key, out var old))
+                continue;
+
+            if (_rings.TryRemove(key, out var ring))
             {
-                lock (_gate)
-                    _rings.Remove(key);
-                IndexRemove(key);
-                removed++;
-                Changed?.Invoke(this, new DataStoreChangedEventArgs(key, old, null, Removed: true));
+                lock (ring.Sync)
+                    ring.Entries.Clear();
             }
+
+            IndexRemove(key);
+            removed++;
+            RaiseChanged(key, old, null, removed: true, appended: false);
         }
+
         return removed;
     }
 
     /// <summary>
-    /// Collects and signals waiters whose condition is now satisfied by a write to
-    /// <paramref name="key"/>. Only the waiters registered against that key's bucket are
-    /// examined. Caller must not hold the lock.
+    /// Raises both change events for one key, skipping the payload allocation when nothing listens.
     /// </summary>
-    private void SignalWaiters(string key)
+    /// <remarks>
+    /// A store with no View, no waiter and no panel is the normal state of a headless run, and it
+    /// used to allocate a <see cref="DataStoreChangedEventArgs"/> for every write anyway.
+    /// </remarks>
+    private void RaiseChanged(
+        string key, JsonElement? oldValue, JsonElement? newValue, bool removed, bool appended)
     {
-        List<Waiter> toSignal;
-        lock (_gate)
-        {
-            if (!_waiterBuckets.TryGetValue(key, out var bucket))
-                return;
-            toSignal = bucket.Where(w => w.IsSatisfied(this)).ToList();
-            foreach (var w in toSignal)
-                RemoveWaiterFromBuckets(w);
-        }
-        foreach (var w in toSignal)
-            w.Tcs.TrySetResult(w.BuildResult(this));
-    }
+        var changed = Changed;
+        var keyChanged = _keyChanged;
 
-    /// <summary>Removes a waiter from the master set and every key bucket it is registered against. Caller must hold the lock.</summary>
-    private void RemoveWaiterFromBuckets(Waiter w)
-    {
-        _waiters.Remove(w);
-        foreach (var key in w.Keys)
-        {
-            if (_waiterBuckets.TryGetValue(key, out var bucket))
-            {
-                bucket.Remove(w);
-                if (bucket.Count == 0)
-                    _waiterBuckets.Remove(key);
-            }
-        }
-    }
+        if (changed is not null)
+            changed(this, new DataStoreChangedEventArgs(key, oldValue, newValue, removed, appended));
 
-    private JsonElement Block(string[] keyArr, bool any, TimeSpan timeout, CancellationToken cancellationToken)
-    {
-        if (keyArr.Length == 0)
-            return EmptyObject();
-
-        var waiter = new Waiter(keyArr, any);
-
-        // Fast path: already satisfied.
-        lock (_gate)
-        {
-            if (waiter.IsSatisfied(this))
-                return waiter.BuildResult(this);
-            _waiters.Add(waiter);
-            foreach (var key in keyArr)
-            {
-                if (!_waiterBuckets.TryGetValue(key, out var bucket))
-                {
-                    bucket = new HashSet<Waiter>();
-                    _waiterBuckets[key] = bucket;
-                }
-                bucket.Add(waiter);
-            }
-        }
-
-        // Blocking wait on the workflow's calling thread (mirrors the PluginCall
-        // TaskCompletionSource.Result precedent). A single delay with the caller's token
-        // covers both timeout and cancellation: when the token fires the delay becomes
-        // canceled, WhenAny returns it, and we take the empty-object branch — so a
-        // cancelled run degrades exactly like a timeout (no exception into the workflow).
-        var completed = Task.WhenAny(waiter.Tcs.Task, Task.Delay(timeout, cancellationToken)).GetAwaiter().GetResult();
-        if (completed != waiter.Tcs.Task)
-        {
-            lock (_gate)
-                RemoveWaiterFromBuckets(waiter);
-            return EmptyObject();
-        }
-
-        return waiter.Tcs.Task.GetAwaiter().GetResult();
-    }
-
-    /// <summary>Returns an empty JSON object as a <see cref="JsonElement"/>.</summary>
-    private static JsonElement EmptyObject() => JsonSerializer.SerializeToElement(new JsonObject());
-
-    private static string[] NormalizeKeys(IEnumerable<string> keys)
-    {
-        ArgumentNullException.ThrowIfNull(keys);
-        var arr = keys.Distinct().ToArray();
-        if (arr.Any(string.IsNullOrWhiteSpace))
-            throw new ArgumentException("DataStore keys must be non-empty.", nameof(keys));
-        return arr;
+        keyChanged?.Invoke(this, key);
     }
 
     private static JsonElement Normalize(object? value) => value switch
@@ -387,13 +475,28 @@ public sealed class DataStore
         _ => JsonSerializer.SerializeToElement(value),
     };
 
-    /// <summary>Materializes a ring's queue into a JSON array element.</summary>
+    /// <summary>
+    /// Serializes a ring's queue into a JSON array element.
+    /// </summary>
+    /// <remarks>
+    /// Written straight into a UTF-8 buffer. The previous implementation built a
+    /// <see cref="System.Text.Json.Nodes.JsonArray"/> by parsing every entry's raw text back into
+    /// nodes and then serializing the array — two full copies and an allocation per entry, per
+    /// materialization. With a thousand-entry stream that is a thousand parses to answer one read.
+    /// </remarks>
     private static JsonElement Materialize(RingState ring)
     {
-        var arr = new JsonArray();
-        foreach (var el in ring.Entries)
-            arr.Add(JsonNode.Parse(el.GetRawText()));
-        return JsonSerializer.SerializeToElement(arr);
+        var buffer = new ArrayBufferWriter<byte>(Math.Max(64, ring.Entries.Count * 14));
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartArray();
+            foreach (var entry in ring.Entries)
+                writer.WriteRawValue(entry.GetRawText(), skipInputValidation: true);
+            writer.WriteEndArray();
+        }
+
+        using var document = JsonDocument.Parse(buffer.WrittenMemory);
+        return document.RootElement.Clone();
     }
 
     /// <summary>
@@ -407,6 +510,39 @@ public sealed class DataStore
             return key;
         var second = key.IndexOf('/', first + 1);
         return second < 0 ? key : key[..second];
+    }
+
+    /// <summary>
+    /// Every index bucket whose keys could start with <paramref name="prefix"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>Buckets are keyed by a key's first two segments, but a prefix does not have to align
+    /// with that: <c>"tk-life/"</c> spans the buckets <c>tk-life/status</c>, <c>tk-life/panel</c>
+    /// and so on. Mapping the prefix to one bucket (<see cref="NamespaceBucketOf"/>) returned the
+    /// literal <c>tk-life/</c>, which never exists as a bucket, so a whole-toolkit sweep silently
+    /// found nothing.</para>
+    /// <para>A prefix with at least two complete segments (<c>a/b/c</c>) pins the bucket exactly,
+    /// which is the case every caller before S4 used. The shorter case is resolved by scanning the
+    /// buckets of the one namespace it can name.</para>
+    /// </remarks>
+    private IEnumerable<HashSet<string>> BucketsFor(string prefix)
+    {
+        var second = prefix.IndexOf('/', prefix.IndexOf('/') + 1);
+        if (second > 0)
+        {
+            // "a/b/..." — the bucket is fully determined.
+            return _nsIndex.TryGetValue(prefix[..second], out var exact)
+                ? [exact]
+                : [];
+        }
+
+        // "a/..." — the namespace segment is known, the rest is not. The separator is hoisted out of
+        // the comparison: it is the same two characters for every bucket in the loop.
+        var separator = "/";
+        var namespaceSegment = prefix[..prefix.IndexOf('/')] + separator;
+        return _nsIndex
+            .Where(kv => kv.Key.StartsWith(namespaceSegment, StringComparison.Ordinal))
+            .Select(kv => kv.Value);
     }
 
     /// <summary>Number of '/' separated segments in a key (at least 1).</summary>
@@ -423,50 +559,48 @@ public sealed class DataStore
     private void IndexAdd(string key)
     {
         var bucket = NamespaceBucketOf(key);
-        var set = _nsIndex.GetOrAdd(bucket, _ => new ConcurrentDictionary<string, byte>());
-        set[key] = 0;
+        lock (_indexGate)
+        {
+            if (!_nsIndex.TryGetValue(bucket, out var set))
+                _nsIndex[bucket] = set = new HashSet<string>(StringComparer.Ordinal);
+            set.Add(key);
+        }
     }
 
-    /// <summary>Removes a key from the inverted index, dropping the bucket when empty.</summary>
+    /// <summary>
+    /// Removes a key from the inverted index, dropping the bucket when empty.
+    /// </summary>
+    /// <remarks>
+    /// The emptiness test and the removal happen under the same lock as insertion, which is the
+    /// whole point: done concurrently, a thread could observe an empty bucket and remove it while
+    /// another thread was adding a key to that very instance — the key stayed in the table and
+    /// disappeared from every prefix query.
+    /// </remarks>
     private void IndexRemove(string key)
     {
         var bucket = NamespaceBucketOf(key);
-        if (_nsIndex.TryGetValue(bucket, out var set))
+        lock (_indexGate)
         {
-            set.TryRemove(key, out _);
-            if (set.IsEmpty)
+            if (!_nsIndex.TryGetValue(bucket, out var set))
+                return;
+
+            set.Remove(key);
+            if (set.Count == 0)
                 _nsIndex.TryRemove(bucket, out _);
         }
     }
 
-    /// <summary>Authoritative ring-buffer state for an array key. Guarded by <see cref="_gate"/>.</summary>
+    /// <summary>Authoritative ring-buffer state for an array key. Guarded by <see cref="Sync"/>.</summary>
     private sealed class RingState
     {
+        /// <summary>
+        /// This key's own lock. Streams do not contend with each other or with scalar traffic, which
+        /// is what replaced the one store-wide gate.
+        /// </summary>
+        public object Sync { get; } = new();
+
         public Queue<JsonElement> Entries { get; } = new();
+
         public bool Dirty { get; set; }
-    }
-
-    /// <summary>A pending blocking read registered by <see cref="Block"/> and signalled by <see cref="Set"/>.</summary>
-    private sealed class Waiter(string[] keys, bool any)
-    {
-        public string[] Keys { get; } = keys;
-        public bool Any { get; } = any;
-        public TaskCompletionSource<JsonElement> Tcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        public bool IsSatisfied(DataStore store)
-            => Any
-                ? Keys.Any(store._data.ContainsKey)
-                : Keys.All(store._data.ContainsKey);
-
-        public JsonElement BuildResult(DataStore store)
-        {
-            var obj = new JsonObject();
-            foreach (var key in Keys)
-            {
-                if (store._data.TryGetValue(key, out var value))
-                    obj[key] = JsonNode.Parse(value.GetRawText());
-            }
-            return JsonSerializer.SerializeToElement(obj);
-        }
     }
 }

@@ -1,0 +1,479 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <!--
+    The renderer's own appearance, and the reason it lives here rather than in a host.
+
+    SurfaceCard gives each control it builds a class name — kitx-card, kitx-text, kitx-title,
+    kitx-caption, kitx-field, kitx-button, kitx-primary, kitx-danger, kitx-list-group. Every one of
+    those names is half of a fact whose other half is a selector in this file. Splitting the two
+    halves across repositories produces the failure this project already had once
+    (InstanceConstants.SurfaceSilent): the code adds a string, nothing defines it, nothing
+    complains, and the only symptom is a control that is drawn without the appearance it was
+    supposed to have.
+
+    A host that wants different colours does not edit this file. It defines resources with the same
+    keys in its own dictionary and they win, because every selector here reads through
+    DynamicResource. That is the whole extension point, and it is why a host never has to know a
+    class name.
+
+    What this file deliberately does NOT set:
+      * Height on any control. Q100 pins 32 in code (SurfaceCard.Editing / Labelled) and the card's
+        slot arithmetic depends on it. Moving that number into a style would make the criterion pass
+        while the card silently changed height.
+      * VerticalAlignment on text. The renderer places text with Top plus a margin computed from the
+        slot height; a style that centred it would move it out of the cell it was measured into.
+  -->
+
+  <Styles.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="KitXCardBg" Color="#FFFFFF"/>
+          <SolidColorBrush x:Key="KitXCardBorder" Color="#E5E5E5"/>
+          <SolidColorBrush x:Key="KitXTextPrimary" Color="#1A1A1A"/>
+          <SolidColorBrush x:Key="KitXTextSecondary" Color="#616161"/>
+          <SolidColorBrush x:Key="KitXTextTertiary" Color="#8A8A8A"/>
+          <SolidColorBrush x:Key="KitXFieldBg" Color="#FBFBFB"/>
+          <SolidColorBrush x:Key="KitXFieldBorder" Color="#D6D6D6"/>
+          <SolidColorBrush x:Key="KitXFieldBorderHover" Color="#B8B8B8"/>
+          <SolidColorBrush x:Key="KitXAccent" Color="#3873D9"/>
+          <SolidColorBrush x:Key="KitXAccentHover" Color="#2F63BD"/>
+          <SolidColorBrush x:Key="KitXSubtleBg" Color="#F5F5F5"/>
+          <SolidColorBrush x:Key="KitXGroupBg" Color="#FAFAFA"/>
+          <SolidColorBrush x:Key="KitXDangerBg" Color="#FDF3F3"/>
+          <SolidColorBrush x:Key="KitXDangerBgHover" Color="#FBEAEA"/>
+          <SolidColorBrush x:Key="KitXDangerBorder" Color="#E0A6A8"/>
+          <SolidColorBrush x:Key="KitXDangerText" Color="#C0322F"/>
+          <SolidColorBrush x:Key="KitXScrim" Color="#66000000"/>
+        </ResourceDictionary>
+
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="KitXCardBg" Color="#252525"/>
+          <SolidColorBrush x:Key="KitXCardBorder" Color="#3A3A3A"/>
+          <SolidColorBrush x:Key="KitXTextPrimary" Color="#F5F5F5"/>
+          <SolidColorBrush x:Key="KitXTextSecondary" Color="#A8A8A8"/>
+          <SolidColorBrush x:Key="KitXTextTertiary" Color="#7D7D7D"/>
+          <SolidColorBrush x:Key="KitXFieldBg" Color="#2E2E2E"/>
+          <SolidColorBrush x:Key="KitXFieldBorder" Color="#4A4A4A"/>
+          <SolidColorBrush x:Key="KitXFieldBorderHover" Color="#5F5F5F"/>
+          <SolidColorBrush x:Key="KitXAccent" Color="#4B8BEA"/>
+          <SolidColorBrush x:Key="KitXAccentHover" Color="#5C97EE"/>
+          <SolidColorBrush x:Key="KitXSubtleBg" Color="#2B2B2B"/>
+          <SolidColorBrush x:Key="KitXGroupBg" Color="#2A2A2A"/>
+          <SolidColorBrush x:Key="KitXDangerBg" Color="#3B2325"/>
+          <SolidColorBrush x:Key="KitXDangerBgHover" Color="#472A2C"/>
+          <SolidColorBrush x:Key="KitXDangerBorder" Color="#7C3D41"/>
+          <SolidColorBrush x:Key="KitXDangerText" Color="#F0737A"/>
+          <SolidColorBrush x:Key="KitXScrim" Color="#99000000"/>
+        </ResourceDictionary>
+
+      </ResourceDictionary.ThemeDictionaries>
+
+      <x:Double x:Key="KitXTypeTitle">18</x:Double>
+      <x:Double x:Key="KitXTypeBody">13</x:Double>
+      <x:Double x:Key="KitXTypeCaption">12</x:Double>
+      <CornerRadius x:Key="KitXRadiusCard">8</CornerRadius>
+      <CornerRadius x:Key="KitXRadiusControl">4</CornerRadius>
+      <Thickness x:Key="KitXFieldPadding">10,0,10,0</Thickness>
+
+      <!--
+        The List element's container padding, the counterpart of KitXFieldPadding. It is a resource
+        rather than a number in Entries() for the same reason every other value here is: a host that
+        wants its lists to breathe differently defines this key and wins, without the card knowing.
+
+        Applied as a style setter on Border.kitx-list-group rather than read with TryFindResource
+        inside Entries(). The container is built before the card is attached to any visual root, so a
+        lookup there could only ever see this dictionary and never a host's; a DynamicResource setter
+        is re-evaluated once the control has a root. That is the same mechanism the colours use.
+      -->
+      <Thickness x:Key="KitXListPadding">0,6,0,6</Thickness>
+
+      <!--
+        The danger confirmation dialog's strings. A host overrides these keys to localise; the English
+        text below is what a host that overrides nothing gets, and having it here means the dialog is
+        never blank. The button's own Label supplies the subject and is used as the title, so these
+        carry only the frame around it, and that frame must not name the action: one set of words is
+        shown for every dangerous button. KitXDangerTitle is the fallback for a blank label.
+      -->
+      <x:String x:Key="KitXDangerTitle">Are you sure?</x:String>
+      <x:String x:Key="KitXDangerBody">This cannot be undone.</x:String>
+      <x:String x:Key="KitXDangerConfirm">Continue</x:String>
+      <x:String x:Key="KitXDangerCancel">Cancel</x:String>
+    </ResourceDictionary>
+  </Styles.Resources>
+
+  <!--
+    The card's own surface. SurfaceCard is a Grid, so it can carry a background but not a border or
+    a corner radius. A host that wants a framed card wraps it in its own Border — that is the
+    documented boundary: a different frame is the host's business, a different card is not.
+  -->
+  <Style Selector="Grid.kitx-card">
+    <Setter Property="Background" Value="{DynamicResource KitXCardBg}"/>
+  </Style>
+
+  <Style Selector="TextBlock.kitx-text">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeBody}"/>
+    <Setter Property="Foreground" Value="{DynamicResource KitXTextSecondary}"/>
+    <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+  </Style>
+
+  <!--
+    The other two roles a line of text can carry. SurfaceTextElement.Role picks one of three
+    classes, and the classes differ only in typography — font size, weight and colour. Height,
+    margin and slot are set in code and are identical for all three, so changing a line's role
+    never moves it. That is the same constraint `emphasis` has for buttons: if appearance could
+    reflow an element, `row` would stop being the only thing that decides position.
+  -->
+  <Style Selector="TextBlock.kitx-title">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeTitle}"/>
+    <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="Foreground" Value="{DynamicResource KitXTextPrimary}"/>
+    <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+  </Style>
+
+  <Style Selector="TextBlock.kitx-caption">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeCaption}"/>
+    <Setter Property="Foreground" Value="{DynamicResource KitXTextSecondary}"/>
+    <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+  </Style>
+
+  <Style Selector="TextBox.kitx-field">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeBody}"/>
+    <Setter Property="Padding" Value="{DynamicResource KitXFieldPadding}"/>
+    <Setter Property="MinHeight" Value="0"/>
+    <Setter Property="MinWidth" Value="0"/>
+    <Setter Property="CornerRadius" Value="{DynamicResource KitXRadiusControl}"/>
+    <Setter Property="Background" Value="{DynamicResource KitXFieldBg}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource KitXFieldBorder}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="HorizontalAlignment" Value="Stretch"/>
+  </Style>
+
+  <Style Selector="ComboBox.kitx-field">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeBody}"/>
+    <Setter Property="MinHeight" Value="0"/>
+    <Setter Property="MinWidth" Value="0"/>
+    <Setter Property="Padding" Value="{DynamicResource KitXFieldPadding}"/>
+    <Setter Property="CornerRadius" Value="{DynamicResource KitXRadiusControl}"/>
+    <Setter Property="Background" Value="{DynamicResource KitXFieldBg}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource KitXFieldBorder}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="HorizontalAlignment" Value="Stretch"/>
+
+    <!--
+      This renderer now owns the ComboBox template, and that is the fix the comment further down used
+      to describe as "when this red should go away".
+
+      What was wrong with Fluent's: its inner Grid sizes to its widest child, and that child is
+      Border#Background, which carries MinWidth = 64. In the 38.2-pixel box a weight-1-of-10 column
+      gives it, the Grid laid out 52 wide, so the drop-down glyph — aligned to the right of the Grid —
+      sat at x = 30..42: 8.2 pixels on top of the text area, and 3.8 pixels past the control's own
+      edge, where the clip sliced the arrow. Setting the Background's MinWidth to 0 (the /template/
+      style below) fixed the fill but not the Grid's width, because the glyph's position is decided by
+      the Grid, not by the border.
+
+      This template states the two columns explicitly instead of letting a Grid infer them:
+
+        column 0 (*)     the content host and the placeholder, clipped to their column
+        column 1 (Auto)  the glyph, 10 wide plus 2+4 of margin — 16 in total, never a 32px column
+
+      So at the same 38.2 pixels the content runs 0..22.2 and the glyph 24.2..34.2: no overlap, and
+      nothing past the edge. At a normal width the content host simply takes what is left, which is
+      the same arithmetic Fluent does with a star column — it only ever disagreed at the narrow end,
+      where its Auto column was measured from the wrong child.
+
+      The template parts are named as Fluent names them, and they are load-bearing rather than
+      decorative: ComboBox itself looks up PART_Popup and the ItemsPresenter, the theme's selectors and
+      FieldPartOverflowTests look up DropDownGlyph and PART_ContentPresenter, and PlaceholderTextBlock
+      is what shows a value whose list no longer contains it (SurfaceCard's projection uses
+      ComboBox.PlaceholderText for exactly that). A template that dropped one of these names would
+      still draw, and would stop behaving.
+
+      It does not open with DataValidationErrors the way Fluent's does, and that is a measurement
+      rather than a simplification. A DataValidationErrors is a ContentControl, and its own template
+      hosts a second ContentPresenter named PART_ContentPresenter — so a card with the Fluent shape
+      has two controls called PART_ContentPresenter inside one ComboBox, one wrapping the other. The
+      overlap criterion looks for the outermost of that name, which was the validation host, arranged
+      across the whole 38.2px control: the first version of this template measured 14px of overlap
+      that no person could see, because what it had found was not the text area. This renderer never
+      sets a validation error on a cell, so the wrapper bought nothing; without it there is exactly
+      one control with that name and it is the one the text is drawn in.
+    -->
+    <Setter Property="Template">
+      <ControlTemplate>
+        <Grid ColumnDefinitions="*,Auto">
+          <Border x:Name="Background"
+                  Grid.ColumnSpan="2"
+                  MinWidth="0"
+                  Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}"
+                  BorderThickness="{TemplateBinding BorderThickness}"
+                  CornerRadius="{TemplateBinding CornerRadius}"/>
+
+          <ContentPresenter x:Name="PART_ContentPresenter"
+                            Grid.Column="0"
+                            MinWidth="0"
+                            Margin="{TemplateBinding Padding}"
+                            HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                            VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"
+                            Content="{TemplateBinding SelectionBoxItem}"
+                            ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                            ClipToBounds="True"
+                            IsHitTestVisible="False"/>
+
+          <!--
+            The placeholder is always present rather than shown and hidden, and it needs no
+            visibility binding: a TextBlock whose text is empty occupies nothing. Tying it to
+            "SelectionBoxItem is null" would need a converter imported into this file, and this
+            renderer sets PlaceholderText to "" itself whenever a value is selected.
+          -->
+          <TextBlock x:Name="PlaceholderTextBlock"
+                     Grid.Column="0"
+                     MinWidth="0"
+                     Margin="{TemplateBinding Padding}"
+                     VerticalAlignment="Center"
+                     TextTrimming="CharacterEllipsis"
+                     Foreground="{TemplateBinding Foreground}"
+                     Text="{TemplateBinding PlaceholderText}"/>
+
+          <Viewbox x:Name="DropDownGlyph"
+                   Grid.Column="1"
+                   Width="10"
+                   Height="10"
+                   Margin="2,0,4,0"
+                   HorizontalAlignment="Center"
+                   VerticalAlignment="Center"
+                   IsHitTestVisible="False">
+            <Path Data="M 0,0 L 5,5 L 10,0"
+                  Stroke="{TemplateBinding Foreground}"
+                  StrokeThickness="1.5"
+                  StrokeLineCap="Round"
+                  StrokeJoin="Round"/>
+          </Viewbox>
+
+          <!--
+            The drop-down. MinWidth follows the control so the list is never narrower than the box
+            it drops from, and MaxHeight comes from ComboBox.MaxDropDownHeight rather than a number
+            here, because that property is the public way to bound it.
+          -->
+          <Popup x:Name="PART_Popup"
+                 IsOpen="{TemplateBinding IsDropDownOpen}"
+                 Placement="Bottom"
+                 PlacementTarget="{Binding RelativeSource={RelativeSource TemplatedParent}}"
+                 MinWidth="{Binding Bounds.Width, RelativeSource={RelativeSource TemplatedParent}}"
+                 MaxHeight="{TemplateBinding MaxDropDownHeight}">
+            <Border x:Name="PopupBorder"
+                    MinWidth="0"
+                    Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="{TemplateBinding CornerRadius}">
+              <ScrollViewer x:Name="PART_ScrollViewer" MinWidth="0">
+                <ItemsPresenter x:Name="PART_ItemsPresenter"
+                                ItemsPanel="{TemplateBinding ItemsPanel}"/>
+              </ScrollViewer>
+            </Border>
+          </Popup>
+        </Grid>
+      </ControlTemplate>
+    </Setter>
+  </Style>
+
+  <Style Selector="NumericUpDown.kitx-field">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeBody}"/>
+    <Setter Property="MinHeight" Value="0"/>
+    <Setter Property="MinWidth" Value="0"/>
+    <Setter Property="Padding" Value="{DynamicResource KitXFieldPadding}"/>
+    <Setter Property="CornerRadius" Value="{DynamicResource KitXRadiusControl}"/>
+    <Setter Property="Background" Value="{DynamicResource KitXFieldBg}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource KitXFieldBorder}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="HorizontalAlignment" Value="Stretch"/>
+  </Style>
+
+  <Style Selector="CheckBox.kitx-field">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeBody}"/>
+    <Setter Property="MinHeight" Value="0"/>
+    <Setter Property="MinWidth" Value="0"/>
+    <Setter Property="Foreground" Value="{DynamicResource KitXTextPrimary}"/>
+    <Setter Property="HorizontalAlignment" Value="Stretch"/>
+  </Style>
+
+  <!--
+    The parts inside a field's template carry minimum widths of their own, and a setter on the control
+    cannot reach them: MinWidth on the ComboBox governs the ComboBox.
+
+    Measured with the product theme at weight 1 of 10, where the row gives the control 38.2 pixels:
+
+      NumericUpDown  RepeatButton (each)    MinWidth 34, two of them = 68
+      ComboBox       Border#Background      MinWidth 64  (before this theme owned the template)
+
+    These are the twelfth defect's second half. The first half (MinWidth = 0 on the four field styles
+    above) made the control accept its column; these parts then refused to fit inside it.
+
+    /template/ is how a style reaches into a template. Same mechanism the button styles below use for
+    PART_ContentPresenter, for the same reason.
+
+    What an overflow actually looks like, measured rather than assumed:
+
+      NumericUpDown's spinner   nearest clipping ancestor is DataValidationErrors at 38.2, 0 levels up
+                                -> the buttons are cut off; they are NOT painted on the neighbour
+
+    The distance to that ancestor is the number that matters, and it is what makes "wider than the box"
+    two different problems:
+
+      spinner           0 levels to the clip: structural, no layout change can make it visible
+      a fill with no    3 levels (Grid, SurfaceCard, Window): it was visible then, and would become
+      child             visible again the moment anything in those three levels started clipping
+
+    So "a fill may overflow" is not a rule that stands on its own: it holds where a clip ancestor
+    exists, and says nothing where none does. The rule that does stand is "nothing visible may cross
+    the box", and visibility is answered by asking the tree, not by classifying the part.
+
+    The ComboBox setter is still here even though this theme now owns that template and writes
+    MinWidth = 0 on the border itself: the template part is the thing that must not demand 64, and a
+    style that says so is readable next to the template that produces it. It also keeps the rule true
+    for a host that replaces the template and keeps this file.
+  -->
+  <Style Selector="ComboBox.kitx-field /template/ Border#Background">
+    <Setter Property="MinWidth" Value="0"/>
+  </Style>
+
+  <!--
+    The red this file used to say was not fixed here: the drop-down glyph sat 3.8px past the control's
+    right edge at weight 1 of 10, and overlapped the text area by 8.2px. It is fixed now, and the
+    record of how is worth keeping because both attempts before it were measured and both were wrong
+    for the same reason.
+
+    Setting the glyph's own Margin to 0 made it worse (13.8px instead of 3.8): the glyph is aligned to
+    the right of the Grid it stands in, and in Fluent's template that Grid is as wide as its widest
+    child — Border#Background at MinWidth 64, arranged 52 inside a 38.2 box. So the defect was never
+    the glyph's margin; it was that the Grid sized to the border rather than to the control.
+
+    The template above is the fix: the two columns are stated (* for the content, Auto for the glyph)
+    so the Grid cannot grow past what it was given, and the glyph's column is 16 pixels wide in total
+    instead of being a share of a 52-pixel grid.
+
+    The assertions that watched this are FieldPartOverflowTests'
+    A_selects_drop_down_glyph_does_not_sit_on_top_of_its_text and
+    Nothing_that_shows_reaches_past_the_box_the_row_gave_it. They are green now, and their recorded
+    table is empty for the Select — which is what makes a Fluent upgrade that reintroduces the overflow
+    go red, instead of quietly agreeing with a table that had been edited to match.
+  -->
+
+  <Style Selector="NumericUpDown.kitx-field /template/ ButtonSpinner#PART_Spinner /template/ RepeatButton">
+    <Setter Property="MinWidth" Value="0"/>
+    <Setter Property="Padding" Value="0"/>
+  </Style>
+
+  <Style Selector="Button.kitx-button">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeBody}"/>
+    <Setter Property="MinHeight" Value="0"/>
+    <Setter Property="Padding" Value="12,0"/>
+    <Setter Property="CornerRadius" Value="{DynamicResource KitXRadiusControl}"/>
+    <Setter Property="Background" Value="{DynamicResource KitXFieldBg}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource KitXFieldBorder}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Foreground" Value="{DynamicResource KitXTextPrimary}"/>
+    <Setter Property="HorizontalAlignment" Value="Stretch"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+  </Style>
+
+  <Style Selector="Button.kitx-button:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource KitXSubtleBg}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource KitXFieldBorderHover}"/>
+  </Style>
+
+  <Style Selector="Button.kitx-primary">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeBody}"/>
+    <Setter Property="MinHeight" Value="0"/>
+    <Setter Property="Padding" Value="12,0"/>
+    <Setter Property="CornerRadius" Value="{DynamicResource KitXRadiusControl}"/>
+    <Setter Property="Background" Value="{DynamicResource KitXAccent}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource KitXAccent}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Foreground" Value="White"/>
+    <Setter Property="HorizontalAlignment" Value="Stretch"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+  </Style>
+
+  <Style Selector="Button.kitx-primary:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource KitXAccentHover}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource KitXAccentHover}"/>
+    <Setter Property="Foreground" Value="White"/>
+  </Style>
+
+  <!-- danger: red edge, tinted fill, red text. Reads as a button at rest. -->
+  <Style Selector="Button.kitx-danger">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeBody}"/>
+    <Setter Property="MinHeight" Value="0"/>
+    <Setter Property="Padding" Value="12,0"/>
+    <Setter Property="CornerRadius" Value="{DynamicResource KitXRadiusControl}"/>
+    <Setter Property="Background" Value="{DynamicResource KitXDangerBg}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource KitXDangerBorder}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Foreground" Value="{DynamicResource KitXDangerText}"/>
+    <Setter Property="HorizontalAlignment" Value="Stretch"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+  </Style>
+
+  <Style Selector="Button.kitx-danger:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="{DynamicResource KitXDangerBgHover}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource KitXDangerText}"/>
+    <Setter Property="Foreground" Value="{DynamicResource KitXDangerText}"/>
+  </Style>
+
+  <!--
+    The List element's container. It is the cell, not the scroller: the container takes the whole
+    K-slot row, and the scroller inside it fills the container and scrolls its own overflow — which is
+    what keeps the row's height independent of how many entries arrived while still letting the entries
+    use the height the row reserved for them.
+  -->
+  <Style Selector="Border.kitx-list-group">
+    <Setter Property="Background" Value="{DynamicResource KitXGroupBg}"/>
+    <Setter Property="CornerRadius" Value="{DynamicResource KitXRadiusControl}"/>
+    <Setter Property="Padding" Value="{DynamicResource KitXListPadding}"/>
+    <Setter Property="ClipToBounds" Value="True"/>
+  </Style>
+
+  <!--
+    The confirmation overlay. These four only exist while a danger button has been pressed and the
+    person has not answered yet, so a card taken straight from a document has none of them. The
+    reverse direction of the class test is what keeps them honest: it asserts that every class named
+    in a selector here is produced by the renderer at least once, which is why these were written in
+    the same change that started producing them rather than one commit earlier.
+  -->
+  <Style Selector="Panel.kitx-scrim">
+    <Setter Property="Background" Value="{DynamicResource KitXScrim}"/>
+    <Setter Property="HorizontalAlignment" Value="Stretch"/>
+    <Setter Property="VerticalAlignment" Value="Stretch"/>
+    <Setter Property="ClipToBounds" Value="True"/>
+  </Style>
+
+  <Style Selector="TextBlock.kitx-dialog-title">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeTitle}"/>
+    <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="Foreground" Value="{DynamicResource KitXTextPrimary}"/>
+  </Style>
+
+  <Style Selector="TextBlock.kitx-dialog-body">
+    <Setter Property="FontSize" Value="{DynamicResource KitXTypeBody}"/>
+    <Setter Property="Foreground" Value="{DynamicResource KitXTextSecondary}"/>
+  </Style>
+
+  <Style Selector="Border.kitx-dialog">
+    <Setter Property="Background" Value="{DynamicResource KitXCardBg}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource KitXCardBorder}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="CornerRadius" Value="{DynamicResource KitXRadiusCard}"/>
+  </Style>
+
+</Styles>

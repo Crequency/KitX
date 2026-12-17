@@ -58,7 +58,9 @@ internal sealed class KsLowerer
         {
             foreach (var d in program.ConstBlock.Declarations)
             {
-                constants.Add(d.Name, new Constant
+                // Duplicate declaration names are a source error the parser tolerates;
+                // lowering must not crash on them (last declaration wins).
+                constants[d.Name] = new Constant
                 {
                     Name = d.Name,
                     Type = d.Type,
@@ -66,7 +68,7 @@ internal sealed class KsLowerer
                     DictInitializer = d.DictInitializer,
                     LeadingComment = d.LeadingComment,
                     TrailingComment = d.TrailingComment,
-                });
+                };
                 pubVarTypes[d.Name] = d.Type;
             }
         }
@@ -74,7 +76,7 @@ internal sealed class KsLowerer
         {
             foreach (var d in program.VarBlock.Declarations)
             {
-                globalVars.Add(d.Name, new GlobalVar
+                globalVars[d.Name] = new GlobalVar
                 {
                     Name = d.Name,
                     Type = d.Type,
@@ -82,7 +84,7 @@ internal sealed class KsLowerer
                     DictInitializer = d.DictInitializer,
                     LeadingComment = d.LeadingComment,
                     TrailingComment = d.TrailingComment,
-                });
+                };
                 pubVarTypes[d.Name] = d.Type;
             }
         }
@@ -106,8 +108,16 @@ internal sealed class KsLowerer
         // consumers (StructuredRoslynBackend) pick up the corrected types.
         foreach (var (name, inferredType) in pubVarTypes)
         {
-            if (globalVars.TryGetValue(name, out var gv) && gv.Type != inferredType)
+            // Never rewrite a `dict` declaration to its CLR field type
+            // ("Dictionary<string, object?>"): the IR's GlobalVar.Type is rendered back
+            // into KS source, where that type is not parseable, so a KS round-trip would
+            // fail on its own output. Codegen maps "dict" to the CLR type itself.
+            if (globalVars.TryGetValue(name, out var gv)
+                && gv.Type != inferredType
+                && gv.Type != "dict")
+            {
                 globalVars[name] = gv with { Type = inferredType };
+            }
         }
 
         var ir = new Workflow

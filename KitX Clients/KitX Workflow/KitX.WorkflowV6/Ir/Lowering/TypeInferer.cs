@@ -125,47 +125,38 @@ public static class TypeInferer
                 // IsVariableTap is classified structurally (see KsSegmentClassifier) instead
                 // of trusting the flag alone — the forward (Parser) and reverse paths set it
                 // asymmetrically for the `> name` form (KScript-Blueprint-Correspondence §7.1-2).
-                string? target = null;
-                string? producingFunc = null;
-                ImmutableArray<KsNode> producingArgs = [];
-
+                // Track EVERY tap, not just the last one: `a > F > x > G > y` assigns x
+                // from F and y from G, but the old loop overwrote `target` at each tap, so
+                // only y got a producer type and x stayed object.
+                string? producer = pipe.Sources is [KsCall leadingCall] ? leadingCall.MethodName : null;
+                var taps = new List<(string Target, string? Producer)>();
                 foreach (var seg in pipe.Segments)
                 {
                     if (KsSegmentClassifier.IsVariableTap(seg, isKnownBuiltin, helperMap.Keys))
-                        target = seg.Target;
+                        taps.Add((seg.Target, producer));
                     else
-                    {
-                        producingFunc = seg.Target;
-                        producingArgs = seg.Arguments;
-                    }
+                        producer = seg.Target;
                 }
 
-                if (target is not null && pubVarTypes.ContainsKey(target))
+                foreach (var (target, producingFunc) in taps)
                 {
-                    // A leading function call is a legal pipeline SOURCE
-                    // (`PluginCall("P","M") > v`); when the only segment is the tap,
-                    // the source call is the producer.
-                    if (producingFunc is null && pipe.Sources is [KsCall call, ..] && pipe.Sources.Length == 1)
-                        producingFunc = call.MethodName;
+                    if (producingFunc is null || !pubVarTypes.ContainsKey(target)) continue;
 
-                    if (producingFunc is not null)
+                    // (a) Helper function return type.
+                    if (helperMap.TryGetValue(producingFunc, out var helper))
                     {
-                        // (a) Helper function return type.
-                        if (helperMap.TryGetValue(producingFunc, out var helper))
-                        {
-                            RecordProducer(producers, target, helper.ReturnType);
-                        }
-                        // (b) Builtin: resolve its first data output pin type via the injected
-                        // resolver (the caller derives it from the registry), then prefer the
-                        // actual ExecutionGlobals return type (when the runtime resolver knows
-                        // it) over the descriptor pin before recording it against the var's
-                        // producer set.
-                        else if (getBuiltinDataOutputPinType is not null
-                            && getBuiltinDataOutputPinType(producingFunc) is { } retPinType)
-                        {
-                            RecordProducer(producers, target,
-                                ProducedCSharpType(producingFunc, retPinType, runtimeTypeResolver));
-                        }
+                        RecordProducer(producers, target, helper.ReturnType);
+                    }
+                    // (b) Builtin: resolve its first data output pin type via the injected
+                    // resolver (the caller derives it from the registry), then prefer the
+                    // actual ExecutionGlobals return type (when the runtime resolver knows
+                    // it) over the descriptor pin before recording it against the var's
+                    // producer set.
+                    else if (getBuiltinDataOutputPinType is not null
+                        && getBuiltinDataOutputPinType(producingFunc) is { } retPinType)
+                    {
+                        RecordProducer(producers, target,
+                            ProducedCSharpType(producingFunc, retPinType, runtimeTypeResolver));
                     }
                 }
             }
@@ -232,6 +223,15 @@ public static class TypeInferer
         }
     }
 
+    /// <summary>Refines an object-typed PubVar argument to the parameter's demanded type.</summary>
+    private static void DemandParameterType(
+        KsNode argument, string demandedType, Dictionary<string, string> pubVarTypes)
+    {
+        if (argument is not KsIdentifier id) return;
+        if (pubVarTypes.TryGetValue(id.Name, out var type) && type == "object")
+            pubVarTypes[id.Name] = demandedType;
+    }
+
     /// <summary>
     /// If the condition is a bare KsIdentifier referencing an object-typed PubVar,
     /// refine it to bool (if/while conditions demand a boolean).
@@ -265,25 +265,29 @@ public static class TypeInferer
             if (isKnownBuiltin(seg.Target)) continue; // builtin — skip
             if (!helperMap.TryGetValue(seg.Target, out var helper)) continue;
 
-            // Collect KsIdentifiers feeding into this function's parameters:
-            // (1) explicit segment Arguments, then
-            // (2) pipeline Sources (only for the first segment — appended per v6 pipe rule).
-            var paramIdents = new List<KsIdentifier>();
-            foreach (var arg in seg.Arguments)
-                if (arg is KsIdentifier id)
-                    paramIdents.Add(id);
-            if (segIdx == 0)
-                foreach (var src in pipe.Sources)
-                    if (src is KsIdentifier id)
-                        paramIdents.Add(id);
-
-            // For each identifier arg referencing an object-typed PubVar, refine it
-            // to the helper's corresponding parameter type.
-            for (int i = 0; i < paramIdents.Count && i < helper.Parameters.Count; i++)
+            // Align by ORIGINAL argument position: arg[i] ↔ helper.Parameters[i]. The old
+            // code filtered the argument list down to identifiers first and then indexed
+            // it, so a literal before an identifier shifted every later demand one
+            // parameter left (`F(1, x)` demanded type of Parameters[0] for x).
+            for (int i = 0; i < seg.Arguments.Length && i < helper.Parameters.Count; i++)
             {
-                var name = paramIdents[i].Name;
-                if (pubVarTypes.TryGetValue(name, out var type) && type == "object")
-                    pubVarTypes[name] = helper.Parameters[i].Type;
+                DemandParameterType(seg.Arguments[i], helper.Parameters[i].Type, pubVarTypes);
+            }
+
+            // Pipeline sources: fill the explicit `_` placeholder positions in order, or
+            // append after the explicit arguments when the form has no placeholders.
+            if (segIdx == 0)
+            {
+                var placeholderSlots = new List<int>();
+                for (int i = 0; i < seg.Arguments.Length; i++)
+                    if (seg.Arguments[i] is KsPlaceholder)
+                        placeholderSlots.Add(i);
+                for (int s = 0; s < pipe.Sources.Length; s++)
+                {
+                    int slot = s < placeholderSlots.Count ? placeholderSlots[s] : seg.Arguments.Length + s;
+                    if (slot >= helper.Parameters.Count) break;
+                    DemandParameterType(pipe.Sources[s], helper.Parameters[slot].Type, pubVarTypes);
+                }
             }
         }
     }
@@ -347,6 +351,10 @@ public static class TypeInferer
         : type == typeof(double) ? "double"
         : type == typeof(float) ? "float"
         : type == typeof(System.Text.Json.JsonElement) ? "JsonElement"
+        // Keep the KS syntactic type for dicts: "Dictionary<string, object?>" is not a
+        // re-parseable declaration type, so propagating the CLR name into the IR made a
+        // KS round-trip fail to parse its own output.
+        : type == typeof(Dictionary<string, object?>) ? "dict"
         : type.IsArray ? ClrTypeToCSharp(type.GetElementType()!) + "[]"
         : "object";
 

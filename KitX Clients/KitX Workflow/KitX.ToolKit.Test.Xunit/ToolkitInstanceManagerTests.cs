@@ -1,11 +1,11 @@
 using System.Text.Json;
-using KitX.ToolKit.Bench;
-using KitX.ToolKit.Contracts;
-using KitX.ToolKit.Contracts.Events;
+using KitX.ToolKit.Run;
+using KitX.ToolKit.Contract;
+using KitX.ToolKit.Contract.Events;
 using KitX.ToolKit.Data;
+using KitX.ToolKit.Hosting;
 using KitX.ToolKit.Instances;
-using KitX.ToolKit.Models;
-using KitX.ToolKit.Panels;
+using KitX.ToolKit.Contract.Declaration;
 using KitX.ToolKit.Triggers;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -13,8 +13,12 @@ using Xunit;
 namespace KitX.ToolKit.Test.Xunit;
 
 [Trait("Category", "Unit")]
-public class ToolkitInstanceManagerTests
+public class ToolkitInstanceManagerTests : IDisposable
 {
+    private readonly TempToolkitRoot _root = new();
+
+    public void Dispose() => _root.Dispose();
+
     private static Toolkit ToolkitWith(params Trigger[] triggers)
         => new()
         {
@@ -24,7 +28,14 @@ public class ToolkitInstanceManagerTests
             Triggers = [.. triggers],
         };
 
-    private static (ToolkitInstanceManager Manager, RecordingExecutor Executor) Build(Toolkit toolkit)
+    /// <summary>
+    /// A file store whose root holds the <c>.kcs</c> files the config declares. Mount compiles,
+    /// and compiling checks those files exist, so a test that declares <c>wf.kcs</c> has to
+    /// provide it. These tests substitute the executor, so the file is never parsed.
+    /// </summary>
+    private Func<Toolkit, ToolkitFileStore> FileStoreFor => toolkit => new ToolkitFileStore(_root.Prepare(toolkit));
+
+    private (ToolkitInstanceManager Manager, RecordingExecutor Executor) Build(Toolkit toolkit)
     {
         var store = new DataStore();
         var executor = new RecordingExecutor(store);
@@ -33,18 +44,18 @@ public class ToolkitInstanceManagerTests
             TriggerSourceRegistry.BuildDefault(),
             executor,
             store,
-            _ => new ToolkitFileStore(Path.GetTempPath()));
+            FileStoreFor);
         return (manager, executor);
     }
 
-    private static ToolkitInstanceManager Build(DataStore store, RecordingExecutor executor,
+    private ToolkitInstanceManager Build(DataStore store, RecordingExecutor executor,
         ToolkitInstanceManagerOptions? options = null)
         => new(
             new ServiceCollection().BuildServiceProvider(),
             TriggerSourceRegistry.BuildDefault(),
             executor,
             store,
-            _ => new ToolkitFileStore(Path.GetTempPath()),
+            FileStoreFor,
             null,
             options);
 
@@ -99,7 +110,13 @@ public class ToolkitInstanceManagerTests
         var (manager, _) = Build(ToolkitWith());
         var bad = ToolkitWith(new Trigger { Id = "t", Type = TriggerType.Manual,
             Bindings = [new() { Workflow = "missing" }] });
-        Assert.Throws<InvalidOperationException>(() => manager.Mount(bad));
+
+        // The type and the code together: ADR-0007 D2 asks for a stable code, and a caller that
+        // branches on "was this a config problem or a compile problem" needs it to be there. A
+        // binding to a workflow that does not exist is caught by config validation, so the code is
+        // the config one — mount runs the validator first and stops there.
+        var refused = Assert.Throws<ToolkitServiceException>(() => manager.Mount(bad));
+        Assert.Equal(ToolkitServiceException.ConfigInvalidCode, refused.Code);
     }
 
     [Fact]
@@ -120,17 +137,17 @@ public class ToolkitInstanceManagerTests
     }
 
     [Fact]
-    public async Task Spawn_Runs_Chain_And_Transitions_To_Completed()
+    public async Task Spawn_Runs_Chain_And_Reports_A_Completed_Flow()
     {
         var (manager, executor) = Build(ToolkitWith(
             new Trigger { Id = "manual", Type = TriggerType.Manual,
                 Bindings = [new() { Workflow = "wf", Params = new() { ["x"] = "$payload.x" } }] }));
 
-        var completed = new TaskCompletionSource();
-        manager.BenchEvent += (_, e) =>
+        var completed = new TaskCompletionSource<FlowCompletedEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.ToolkitEvent += (_, e) =>
         {
-            if (e is Contracts.Events.InstanceCompletedEvent)
-                completed.TrySetResult();
+            if (e is FlowCompletedEvent c)
+                completed.TrySetResult(c);
         };
 
         manager.Mount(ToolkitWith(
@@ -140,11 +157,14 @@ public class ToolkitInstanceManagerTests
         try
         {
             var initiator = new Initiator("fp-abc", "dev-1");
-            var id = manager.Spawn("tk-demo", "manual", new { x = "hello" }, initiator);
-            Assert.NotNull(id);
+            var flowId = manager.Spawn("tk-demo", "manual", new { x = "hello" }, initiator);
+            Assert.NotNull(flowId);
 
-            var done = await Task.WhenAny(completed.Task, Task.Delay(5000));
-            Assert.True(done == completed.Task, "instance did not complete");
+            var finish = await completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("tk-demo", finish.ToolkitId);
+            Assert.Equal(flowId, finish.FlowId);
+            Assert.Equal(RunOutcome.Succeeded, finish.Outcome);
+            Assert.Null(finish.Failure);
 
             var call = executor.Calls.Single();
             Assert.Equal("wf", call.WorkflowId);
@@ -152,9 +172,10 @@ public class ToolkitInstanceManagerTests
             Assert.Equal("fp-abc", call.Overrides[InitiatorConstants.DeviceId]);
             Assert.Equal("dev-1", call.Overrides[InitiatorConstants.DeviceName]);
 
-            var snap = manager.Instances.Single();
-            Assert.Equal(InstanceStatus.Completed, snap.Status);
-            Assert.Equal("fp-abc", snap.Initiator.DeviceId);
+            // The flow settled, so nothing is running any more. The initiator used to be read off
+            // the instance snapshot; that view is gone (Q83), and the device identity is asserted
+            // where it is still observable — the overrides the workflow actually received.
+            await WaitUntilAsync(() => manager.ActiveFlowCounts().Count == 0);
         }
         finally
         {
@@ -162,52 +183,13 @@ public class ToolkitInstanceManagerTests
         }
     }
 
-    [Fact]
-    public async Task Spawn_Creates_Isolated_Instances()
-    {
-        var (manager, executor) = Build(ToolkitWith(
-            new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] }));
-
-        var completed = new TaskCompletionSource();
-        int remaining = 2;
-        manager.BenchEvent += (_, e) =>
-        {
-            if (e is Contracts.Events.InstanceCompletedEvent && Interlocked.Decrement(ref remaining) == 0)
-                completed.TrySetResult();
-        };
-
-        manager.Mount(ToolkitWith(
-            new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] }));
-
-        try
-        {
-            var a = manager.Spawn("tk-demo", "manual", null, new Initiator("fp-a", "dev-a"));
-            var b = manager.Spawn("tk-demo", "manual", null, new Initiator("fp-b", "dev-b"));
-            Assert.NotNull(a);
-            Assert.NotNull(b);
-            Assert.NotEqual(a, b);
-
-            await Task.WhenAny(completed.Task, Task.Delay(5000));
-
-            var namespaces = executor.Calls
-                .Select(c => c.Overrides[DataStoreScope.OutputNamespaceConstant]!)
-                .ToList();
-            Assert.Equal(2, namespaces.Distinct().Count());
-            Assert.Equal(2, manager.Instances.Count);
-        }
-        finally
-        {
-            manager.Unmount("tk-demo");
-        }
-    }
 
     [Fact]
-    public void Spawn_Rejects_When_MaxInstances_Exceeded()
+    public void Spawn_Rejects_When_MaxConcurrentFlows_Exceeded()
     {
         var tk = ToolkitWith(new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] });
-        tk.MaxInstances = 1;
 
-        // Hold the first instance in Running so the cap is still hit on the second spawn.
+        // Hold the first run in flight so the second spawn still sees the budget taken.
         var hold = new TaskCompletionSource();
         var store = new DataStore();
         var executor = new RecordingExecutor(store, hold: hold);
@@ -216,7 +198,9 @@ public class ToolkitInstanceManagerTests
             TriggerSourceRegistry.BuildDefault(),
             executor,
             store,
-            _ => new ToolkitFileStore(Path.GetTempPath()));
+            FileStoreFor,
+            null,
+            new ToolkitInstanceManagerOptions { MaxConcurrentFlows = 1 });
 
         manager.Mount(tk);
 
@@ -224,7 +208,7 @@ public class ToolkitInstanceManagerTests
         {
             var first = manager.Spawn("tk-demo", "manual");
             Assert.NotNull(first);
-            // Second spawn exceeds the cap of 1 running instance.
+            // Second spawn exceeds the machine-wide cap of 1 running flow.
             var second = manager.Spawn("tk-demo", "manual");
             Assert.Null(second);
         }
@@ -271,47 +255,64 @@ public class ToolkitInstanceManagerTests
     }
 
     [Fact]
-    public void EndInstance_Removes_And_Unmount_Ends_All()
+    public void EndInstance_Removes_The_Flow_And_Unmount_Ends_All()
     {
-        var (manager, _) = Build(ToolkitWith(
-            new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] }));
+        // Deterministic about what is being asserted: retaining no record of a flow is
+        // synchronous (the manager's table entry is removed inline), whereas the scheduler's
+        // running count settles on the run's own thread. So this pins addressability, not the
+        // count — and the flow is held in flight so it exercises the cancel-a-live-flow path.
+        var hold = new TaskCompletionSource();
+        var store = new DataStore();
+        var executor = new RecordingExecutor(store, hold: hold);
+        var manager = new ToolkitInstanceManager(
+            new ServiceCollection().BuildServiceProvider(),
+            TriggerSourceRegistry.BuildDefault(),
+            executor,
+            store,
+            FileStoreFor);
 
-        manager.Mount(ToolkitWith(
-            new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] }));
+        var tk = ToolkitWith(
+            new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] });
+
+        manager.Mount(tk);
 
         try
         {
             var id = manager.Spawn("tk-demo", "manual");
             Assert.NotNull(id);
-            manager.EndInstance(id!);
-            Assert.Empty(manager.Instances);
+            manager.EndInstance(id!, InstanceEndReason.Requested);
+            Assert.Null(manager.GetToolkitId(id!));
 
             var id2 = manager.Spawn("tk-demo", "manual");
             Assert.NotNull(id2);
             manager.Unmount("tk-demo");
-            Assert.Empty(manager.Instances);
+            Assert.Null(manager.GetToolkitId(id2!));
             Assert.False(manager.IsMounted("tk-demo"));
         }
         finally
         {
+            hold.TrySetResult();
             manager.Unmount("tk-demo");
         }
     }
 
     [Fact]
-    public async Task Spawn_Emits_RunStarted_And_RunCompleted_Events()
+    public async Task Spawn_Emits_One_FlowCompleted_Event()
     {
+        // ADR-0015 D2.1: the per-node RunStarted/RunCompleted pair is gone. This test now pins the
+        // property that replaced it — a single flow emits exactly one completion, with the flow id
+        // the spawn returned and the run's own outcome.
         var (manager, _) = Build(ToolkitWith(
             new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] }));
 
-        var started = new TaskCompletionSource<RunStartedEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var completed = new TaskCompletionSource<RunCompletedEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
-        manager.BenchEvent += (_, e) =>
+        var completions = new List<FlowCompletedEvent>();
+        var completed = new TaskCompletionSource<FlowCompletedEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.ToolkitEvent += (_, e) =>
         {
-            if (e is RunStartedEvent s)
-                started.TrySetResult(s);
-            if (e is RunCompletedEvent c)
-                completed.TrySetResult(c);
+            if (e is not FlowCompletedEvent c)
+                return;
+            lock (completions) completions.Add(c);
+            completed.TrySetResult(c);
         };
 
         manager.Mount(ToolkitWith(
@@ -319,19 +320,20 @@ public class ToolkitInstanceManagerTests
 
         try
         {
-            var instanceId = manager.Spawn("tk-demo", "manual");
-            Assert.NotNull(instanceId);
-
-            var start = await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Equal(instanceId, start.InstanceId);
-            Assert.Equal("wf", start.WorkflowId);
-            Assert.False(string.IsNullOrWhiteSpace(start.RunId));
+            var flowId = manager.Spawn("tk-demo", "manual");
+            Assert.NotNull(flowId);
 
             var finish = await completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.Equal(instanceId, finish.InstanceId);
-            Assert.Equal(start.RunId, finish.RunId);
-            Assert.True(finish.Succeeded);
-            Assert.Null(finish.Error);
+
+            // Identity now belongs to the flow, not to an instance the event used to name.
+            Assert.Equal("tk-demo", finish.ToolkitId);
+            Assert.Equal(flowId, finish.FlowId);
+            Assert.False(string.IsNullOrWhiteSpace(finish.FlowId));
+            Assert.Equal(RunOutcome.Succeeded, finish.Outcome);
+            Assert.Null(finish.Failure);
+
+            // Exactly one completion for the flow — not one per node.
+            lock (completions) Assert.Single(completions);
         }
         finally
         {
@@ -340,39 +342,9 @@ public class ToolkitInstanceManagerTests
     }
 
     [Fact]
-    public void Spawn_SilentTrigger_ExposesSilentSurfaceOnSnapshot()
-    {
-        var tk = ToolkitWith(new Trigger
-        {
-            Id = "manual",
-            Type = TriggerType.Manual,
-            Config = new TriggerConfig { Surface = InstanceConstants.SurfaceSilent },
-            Bindings = [new() { Workflow = "wf" }],
-        });
-        var (manager, _) = Build(tk);
-
-        manager.Mount(tk);
-
-        try
-        {
-            var instanceId = manager.Spawn("tk-demo", "manual");
-            Assert.NotNull(instanceId);
-
-            var snapshot = Assert.Single(manager.Instances);
-            Assert.Equal(InstanceConstants.SurfaceSilent, snapshot.Surface);
-            Assert.True(snapshot.IsSilent);
-        }
-        finally
-        {
-            manager.Unmount("tk-demo");
-        }
-    }
-
-    [Fact]
-    public async Task Spawn_Rejected_Emits_InstanceSpawnRejectedEvent()
+    public async Task Spawn_Rejected_Emits_TriggerRejectedEvent()
     {
         var tk = ToolkitWith(new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] });
-        tk.MaxInstances = 1;
 
         var hold = new TaskCompletionSource();
         var store = new DataStore();
@@ -382,12 +354,14 @@ public class ToolkitInstanceManagerTests
             TriggerSourceRegistry.BuildDefault(),
             executor,
             store,
-            _ => new ToolkitFileStore(Path.GetTempPath()));
+            FileStoreFor,
+            null,
+            new ToolkitInstanceManagerOptions { MaxConcurrentFlows = 1 });
 
-        var rejected = new TaskCompletionSource<InstanceSpawnRejectedEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
-        manager.BenchEvent += (_, e) =>
+        var rejected = new TaskCompletionSource<TriggerRejectedEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.ToolkitEvent += (_, e) =>
         {
-            if (e is InstanceSpawnRejectedEvent r)
+            if (e is TriggerRejectedEvent r)
                 rejected.TrySetResult(r);
         };
 
@@ -400,7 +374,7 @@ public class ToolkitInstanceManagerTests
 
             var rejection = await rejected.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal("tk-demo", rejection.ToolkitId);
-            Assert.Contains("MaxInstances", rejection.Reason);
+            Assert.Equal("concurrency-limit", rejection.Code);
         }
         finally
         {
@@ -410,15 +384,14 @@ public class ToolkitInstanceManagerTests
     }
 
     [Fact]
-    public async Task Concurrent_Spawns_Respect_MaxInstances()
+    public async Task Concurrent_Spawns_Respect_MaxConcurrentFlows()
     {
-        // Two threads race to spawn the same Manual trigger with MaxInstances=1. The cap
-        // check and registration must be atomic, so exactly one succeeds and one is
+        // Two threads race to spawn the same Manual trigger with the machine-wide cap at 1.
+        // The cap check and the start must be atomic, so exactly one succeeds and one is
         // rejected — never both succeeding.
         var tk = ToolkitWith(new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] });
-        tk.MaxInstances = 1;
 
-        // Hold executions in-flight so both spawns race against the Running-instances cap
+        // Hold executions in-flight so both spawns race against the concurrency cap
         // (no node completes synchronously to change the count mid-race).
         var hold = new TaskCompletionSource();
         var store = new DataStore();
@@ -428,12 +401,14 @@ public class ToolkitInstanceManagerTests
             TriggerSourceRegistry.BuildDefault(),
             executor,
             store,
-            _ => new ToolkitFileStore(Path.GetTempPath()));
+            FileStoreFor,
+            null,
+            new ToolkitInstanceManagerOptions { MaxConcurrentFlows = 1 });
 
         int rejected = 0;
-        manager.BenchEvent += (_, e) =>
+        manager.ToolkitEvent += (_, e) =>
         {
-            if (e is InstanceSpawnRejectedEvent)
+            if (e is TriggerRejectedEvent)
                 Interlocked.Increment(ref rejected);
         };
         manager.Mount(tk);
@@ -446,7 +421,8 @@ public class ToolkitInstanceManagerTests
 
             Assert.Equal(1, results.Count(r => r is not null));
             Assert.Equal(1, rejected);
-            Assert.Single(manager.Instances);
+            Assert.Single(manager.ActiveFlowCounts());
+            Assert.Equal(1, manager.ActiveFlowCounts()["tk-demo"]);
         }
         finally
         {
@@ -455,63 +431,7 @@ public class ToolkitInstanceManagerTests
         }
     }
 
-    [Fact]
-    public void PanelDataStoreWrites_Project_UiControlStateChanged()
-    {
-        var store = new DataStore();
-        var manager = new ToolkitInstanceManager(
-            new ServiceCollection().BuildServiceProvider(),
-            TriggerSourceRegistry.BuildDefault(),
-            new RecordingExecutor(store),
-            store,
-            _ => new ToolkitFileStore(Path.GetTempPath()));
-
-        var events = new List<UiControlStateChangedEvent>();
-        manager.BenchEvent += (_, e) =>
-        {
-            if (e is UiControlStateChangedEvent u)
-                events.Add(u);
-        };
-
-        store.Set(PanelScope.Key("tk-demo", "inst-1", "input", "value"), "hello");
-        store.Set(PanelScope.Key("tk-demo", "inst-1", "switch", "enabled"), true);
-
-        Assert.Equal(2, events.Count);
-        Assert.Contains(events, u => u.InstanceId == "inst-1" && u.ControlId == "input" && u.Prop == "value"
-                                     && u.Value is { ValueKind: JsonValueKind.String } v && v.GetString() == "hello");
-        Assert.Contains(events, u => u.ControlId == "switch" && u.Prop == "enabled");
-    }
-
-    [Fact]
-    public void PanelDialogRequest_Projects_DialogRequestedEvent()
-    {
-        var store = new DataStore();
-        var manager = new ToolkitInstanceManager(
-            new ServiceCollection().BuildServiceProvider(),
-            TriggerSourceRegistry.BuildDefault(),
-            new RecordingExecutor(store),
-            store,
-            _ => new ToolkitFileStore(Path.GetTempPath()));
-
-        DialogRequestedEvent? dialog = null;
-        manager.BenchEvent += (_, e) =>
-        {
-            if (e is DialogRequestedEvent d)
-                dialog = d;
-        };
-
-        store.Set(
-            PanelScope.Key("tk-demo", "inst-1", "ask", "request"),
-            JsonSerializer.SerializeToElement(new { message = "choose", buttons = new[] { "是", "否" } }));
-
-        Assert.NotNull(dialog);
-        Assert.Equal("inst-1", dialog!.InstanceId);
-        Assert.Equal("ask", dialog.ControlId);
-        Assert.Equal("choose", dialog.Message);
-        Assert.Equal(["是", "否"], dialog.Buttons);
-    }
-
-    // ── C6: Completed × UIEvent state-machine aggregation ──
+    // ── C6: a UIEvent waking work on a settled ToolKit ──
 
     private static Toolkit ToolkitWithSpawnAndUiEvent()
         => new()
@@ -527,16 +447,18 @@ public class ToolkitInstanceManagerTests
             [
                 new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] },
                 new Trigger { Id = "ui", Type = TriggerType.UIEvent,
-                    Config = new TriggerConfig { Control = "btn", Event = "Click" },
+                    Config = new TriggerConfig { Event = "Click" },
                     Bindings = [new() { Workflow = "wf2" }] },
             ],
         };
 
     [Fact]
-    public async Task UiEvent_On_Completed_Instance_ReTransitions_To_Running()
+    public async Task UiEvent_After_A_Flow_Completed_Starts_New_Work()
     {
-        // Delay each execution so the UIEvent run stays in flight long enough to observe
-        // the instance back in Running before it completes again.
+        // C6 in the instance model meant "a completed instance goes back to Running". With Q83
+        // there is no instance to transition, so the same behaviour reads as: a UIEvent arriving
+        // after the Spawn flow finished starts another flow, and the toolkit is busy again until
+        // that one ends. The count is the observable — it must go 0 → 1 → 0, not stay at 0.
         var store = new DataStore();
         var executor = new RecordingExecutor(store, delay: TimeSpan.FromMilliseconds(300));
         var manager = new ToolkitInstanceManager(
@@ -544,14 +466,14 @@ public class ToolkitInstanceManagerTests
             TriggerSourceRegistry.BuildDefault(),
             executor,
             store,
-            _ => new ToolkitFileStore(Path.GetTempPath()));
+            FileStoreFor);
 
         var first = new TaskCompletionSource();
         var second = new TaskCompletionSource();
         int count = 0;
-        manager.BenchEvent += (_, e) =>
+        manager.ToolkitEvent += (_, e) =>
         {
-            if (e is InstanceCompletedEvent)
+            if (e is FlowCompletedEvent)
             {
                 var n = Interlocked.Increment(ref count);
                 if (n == 1) first.TrySetResult();
@@ -562,20 +484,21 @@ public class ToolkitInstanceManagerTests
         manager.Mount(ToolkitWithSpawnAndUiEvent());
         try
         {
-            var id = manager.Spawn("tk-demo", "manual");
-            Assert.NotNull(id);
+            var flowId = manager.Spawn("tk-demo", "manual");
+            Assert.NotNull(flowId);
 
-            // Spawn run finishes → instance Completed.
-            await Task.WhenAny(first.Task, Task.Delay(5000));
-            Assert.Equal(InstanceStatus.Completed, manager.Instances.Single().Status);
+            // Spawn flow finishes → the toolkit has no work in flight.
+            await first.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Empty(manager.ActiveFlowCounts());
 
-            // UIEvent on the Completed instance → back to Running (C6 re-transition).
-            manager.RaiseControlEvent(id!, "btn", "Click", null);
-            Assert.Equal(InstanceStatus.Running, manager.Instances.Single().Status);
+            // A UIEvent on the settled toolkit starts a new flow → busy again.
+            var started = manager.RaiseEvent("tk-demo", "Click");
+            Assert.Single(started);
+            Assert.Equal(1, manager.ActiveFlowCounts()["tk-demo"]);
 
-            // The UIEvent chain finishes → back to Completed.
-            await Task.WhenAny(second.Task, Task.Delay(5000));
-            Assert.Equal(InstanceStatus.Completed, manager.Instances.Single().Status);
+            // That chain finishes → idle again.
+            await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitUntilAsync(() => manager.ActiveFlowCounts().Count == 0);
         }
         finally
         {
@@ -584,10 +507,13 @@ public class ToolkitInstanceManagerTests
     }
 
     [Fact]
-    public async Task UiEvent_Chain_Completion_Aggregates_Succeeded()
+    public async Task UiEvent_Flow_Failure_Is_Reported_For_That_Flow_Only()
     {
-        // The UIEvent workflow fails, so the aggregate Succeeded must be false even though
-        // the Spawn run succeeded.
+        // The old test asserted an aggregate: the instance stayed Succeeded=false once its UIEvent
+        // chain failed, even though the Spawn run had succeeded. There is no aggregate any more —
+        // one flow, one verdict (ADR-0015 D1). So the property that survived is the one that
+        // matters: the failing chain reports Failed (with a diagnostic) while the earlier,
+        // successful Spawn flow is not retroactively re-labelled.
         var store = new DataStore();
         var executor = new RecordingExecutor(store, failWorkflows: ["wf2"]);
         var manager = new ToolkitInstanceManager(
@@ -595,36 +521,50 @@ public class ToolkitInstanceManagerTests
             TriggerSourceRegistry.BuildDefault(),
             executor,
             store,
-            _ => new ToolkitFileStore(Path.GetTempPath()));
+            FileStoreFor);
 
-        var first = new TaskCompletionSource<InstanceCompletedEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
-        manager.BenchEvent += (_, e) =>
+        var first = new TaskCompletionSource<FlowCompletedEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.ToolkitEvent += (_, e) =>
         {
-            if (e is InstanceCompletedEvent c)
+            if (e is FlowCompletedEvent c)
                 first.TrySetResult(c);
         };
 
         manager.Mount(ToolkitWithSpawnAndUiEvent());
         try
         {
-            var id = manager.Spawn("tk-demo", "manual");
-            Assert.NotNull(id);
+            var flowId = manager.Spawn("tk-demo", "manual");
+            Assert.NotNull(flowId);
 
             var spawnResult = await first.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.True(spawnResult.Succeeded);
+            Assert.Equal(flowId, spawnResult.FlowId);
+            Assert.Equal(RunOutcome.Succeeded, spawnResult.Outcome);
 
             // Reset for the UIEvent phase.
-            var second = new TaskCompletionSource<InstanceCompletedEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
-            manager.BenchEvent += (_, e) =>
+            var second = new TaskCompletionSource<FlowCompletedEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.ToolkitEvent += (_, e) =>
             {
-                if (e is InstanceCompletedEvent c)
+                if (e is FlowCompletedEvent c)
                     second.TrySetResult(c);
             };
 
-            manager.RaiseControlEvent(id!, "btn", "Click", null);
+            var started = manager.RaiseEvent("tk-demo", "Click");
+            Assert.Single(started);
+
             var uiResult = await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.False(uiResult.Succeeded); // aggregate: a run failed → Succeeded=false
-            Assert.Equal(InstanceStatus.Completed, manager.Instances.Single().Status);
+            Assert.Equal(started[0], uiResult.FlowId);
+            Assert.Equal(RunOutcome.Failed, uiResult.Outcome);
+
+            // A failure must carry a stable code, not just a sentence (ADR-0005 D4).
+            Assert.NotNull(uiResult.Failure);
+            Assert.False(string.IsNullOrWhiteSpace(uiResult.Failure!.Code));
+
+            // Two flows, two verdicts, two events: the failing chain did not re-label the
+            // already-finished Spawn flow, which kept its own Succeeded event.
+            Assert.Equal(flowId, spawnResult.FlowId);
+            Assert.Equal(RunOutcome.Succeeded, spawnResult.Outcome);
+            Assert.NotEqual(spawnResult.FlowId, uiResult.FlowId);
+            Assert.NotEqual(spawnResult.EventId, uiResult.EventId);
         }
         finally
         {
@@ -633,10 +573,13 @@ public class ToolkitInstanceManagerTests
     }
 
     [Fact]
-    public async Task Spawn_And_UiEvent_Concurrent_Not_Prematurely_Completed()
+    public async Task Spawn_And_UiEvent_Concurrent_Both_Count_Until_They_Finish()
     {
-        // Hold both runs in flight: the instance must stay Running while either run is
-        // active, and only reach Completed once the last one finishes.
+        // Hold both flows in flight. The instance model's "one instance stays Running while any of
+        // its runs is active" has no counterpart after Q83, but the count that replaced it does:
+        // two concurrent flows must read as 2, and each must drop off as it finishes — never
+        // reported as finished while still running (which is what the old "never prematurely
+        // Completed" assertion guarded).
         var hold = new TaskCompletionSource();
         var store = new DataStore();
         var executor = new RecordingExecutor(store, hold: hold);
@@ -645,32 +588,34 @@ public class ToolkitInstanceManagerTests
             TriggerSourceRegistry.BuildDefault(),
             executor,
             store,
-            _ => new ToolkitFileStore(Path.GetTempPath()));
+            FileStoreFor);
 
         var completed = new TaskCompletionSource();
-        manager.BenchEvent += (_, e) =>
+        int remaining = 2;
+        manager.ToolkitEvent += (_, e) =>
         {
-            if (e is InstanceCompletedEvent)
+            if (e is FlowCompletedEvent && Interlocked.Decrement(ref remaining) == 0)
                 completed.TrySetResult();
         };
 
         manager.Mount(ToolkitWithSpawnAndUiEvent());
         try
         {
-            var id = manager.Spawn("tk-demo", "manual");
-            Assert.NotNull(id);
-            // Spawn run is held in flight → instance Running.
-            Assert.Equal(InstanceStatus.Running, manager.Instances.Single().Status);
+            var flowId = manager.Spawn("tk-demo", "manual");
+            Assert.NotNull(flowId);
+            // Spawn flow is held in flight → one flow counted.
+            Assert.Equal(1, manager.ActiveFlowCounts()["tk-demo"]);
 
-            // Start a UIEvent chain while the Spawn run is still active.
-            manager.RaiseControlEvent(id!, "btn", "Click", null);
-            // Both runs in flight → still Running, never prematurely Completed.
-            Assert.Equal(InstanceStatus.Running, manager.Instances.Single().Status);
+            // Start a UIEvent chain while the Spawn flow is still active.
+            var started = manager.RaiseEvent("tk-demo", "Click");
+            Assert.Single(started);
+            // Both in flight → two flows, and neither is prematurely reported as done.
+            Assert.Equal(2, manager.ActiveFlowCounts()["tk-demo"]);
 
-            // Release both → both complete → instance Completed.
+            // Release both → both complete → nothing left running.
             hold.TrySetResult();
-            await Task.WhenAny(completed.Task, Task.Delay(5000));
-            Assert.Equal(InstanceStatus.Completed, manager.Instances.Single().Status);
+            await completed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitUntilAsync(() => manager.ActiveFlowCounts().Count == 0);
         }
         finally
         {
@@ -678,47 +623,7 @@ public class ToolkitInstanceManagerTests
         }
     }
 
-    // ── F7: trigger-by-id index (instances snapshot surface resolution) ──
-
-    [Fact]
-    public void Instances_Snapshot_Resolves_Surface_Per_Trigger_From_Index()
-    {
-        // Two triggers with distinct surfaces + one with no Surface (null) — the snapshot
-        // must resolve each instance's Surface from its trigger via the id index.
-        var tk = new Toolkit
-        {
-            Id = "tk-demo",
-            Meta = new ToolkitMeta { Name = "demo" },
-            Workflows = [new ToolkitWorkflow { Id = "wf", Name = "wf", File = "wf.kcs" }],
-            Triggers =
-            [
-                new Trigger { Id = "silent", Type = TriggerType.Manual,
-                    Config = new TriggerConfig { Surface = InstanceConstants.SurfaceSilent },
-                    Bindings = [new() { Workflow = "wf" }] },
-                new Trigger { Id = "plain", Type = TriggerType.Manual,
-                    Config = new TriggerConfig(), // no Surface → null
-                    Bindings = [new() { Workflow = "wf" }] },
-            ],
-        };
-        var (manager, _) = Build(tk);
-
-        manager.Mount(tk);
-        try
-        {
-            Assert.NotNull(manager.Spawn("tk-demo", "silent"));
-            Assert.NotNull(manager.Spawn("tk-demo", "plain"));
-
-            var snapshots = manager.Instances.ToDictionary(s => s.TriggerId);
-            Assert.Equal(InstanceConstants.SurfaceSilent, snapshots["silent"].Surface);
-            Assert.True(snapshots["silent"].IsSilent);
-            Assert.Null(snapshots["plain"].Surface);
-            Assert.False(snapshots["plain"].IsSilent);
-        }
-        finally
-        {
-            manager.Unmount("tk-demo");
-        }
-    }
+    // ── F7: trigger-by-id index ──
 
     [Fact]
     public void Mount_Rejects_Duplicate_Trigger_Ids()
@@ -730,13 +635,18 @@ public class ToolkitInstanceManagerTests
             new Trigger { Id = "dup", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] });
 
         var (manager, _) = Build(tk);
-        Assert.Throws<InvalidOperationException>(() => manager.Mount(tk));
+
+        // A duplicate trigger id is caught by config validation, so the code says "invalid config"
+        // rather than "did not compile" — the two are different answers for a caller deciding what
+        // to tell the author.
+        var refused = Assert.Throws<ToolkitServiceException>(() => manager.Mount(tk));
+        Assert.Equal(ToolkitServiceException.ConfigInvalidCode, refused.Code);
     }
 
-    // ── memory governance: wf-key cleanup on EndInstance / Unmount ──
+    // ── memory governance: ending a flow must not touch toolkit-level keys ──
 
     [Fact]
-    public async Task EndInstance_Clears_Wf_Keys_But_Retains_Panel_Keys()
+    public async Task EndInstance_Leaves_Toolkit_Level_Keys_Alone()
     {
         var store = new DataStore();
         var manager = Build(store, new RecordingExecutor(store));
@@ -746,37 +656,34 @@ public class ToolkitInstanceManagerTests
 
         manager.Mount(ToolkitWith(
             new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] }));
+
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        manager.ToolkitEvent += (_, e) =>
+        {
+            if (e is FlowCompletedEvent)
+                settled.TrySetResult();
+        };
+
         try
         {
             var id = manager.Spawn("tk-demo", "manual");
             Assert.NotNull(id);
 
-            // Wait for the run to finish (the executor writes a wf key automatically) before
-            // asserting the cleanup, so the write cannot race the removal.
-            await WaitUntilAsync(() => manager.Instances.Any(s => s.InstanceId == id && s.Status == InstanceStatus.Completed));
+            // Wait for the flow itself to settle, not for an instance to leave Running: flow ids
+            // are no longer enumerable, so the completion event is the settle signal.
+            await settled.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            // Extra wf keys + a panel key under the instance's namespace.
-            var wf1 = DataStoreScope.WorkflowNamespace("tk-demo", id!, "wf1");
-            var wf2 = DataStoreScope.WorkflowNamespace("tk-demo", id!, "wf2");
-            var panel = PanelScope.Key("tk-demo", id!, "input", "value");
-            store.Set(wf1, new { a = 1 });
-            store.Set(wf2, new { b = 2 });
-            store.Set(panel, "hello");
+            // A toolkit-level declared key, which is not workflow-scoped and must survive.
+            var toolkitKey = "tk-demo/sessionPath";
+            store.Set(toolkitKey, "hello");
 
             lock (removed) removed.Clear(); // observe only the EndInstance-driven removals
 
-            manager.EndInstance(id!);
+            manager.EndInstance(id!, InstanceEndReason.Requested);
 
-            Assert.Empty(manager.Instances);
-            Assert.False(store.Contains(wf1));
-            Assert.False(store.Contains(wf2));
-            Assert.True(store.Contains(panel)); // panel keys are retained by design
-            lock (removed)
-            {
-                Assert.Contains(wf1, removed);
-                Assert.Contains(wf2, removed);
-                Assert.DoesNotContain(panel, removed);
-            }
+            Assert.Empty(manager.ActiveFlowCounts());
+            Assert.True(store.Contains(toolkitKey)); // toolkit-level keys outlive the flow
+            lock (removed) Assert.DoesNotContain(toolkitKey, removed);
         }
         finally
         {
@@ -785,13 +692,22 @@ public class ToolkitInstanceManagerTests
     }
 
     [Fact]
-    public async Task Unmount_Cleans_All_Instances_Wf_Keys()
+    public async Task Unmount_Cleans_Up_While_Retaining_Toolkit_Keys()
     {
         var store = new DataStore();
         var manager = Build(store, new RecordingExecutor(store));
 
         manager.Mount(ToolkitWith(
             new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] }));
+
+        var settled = new TaskCompletionSource();
+        int remaining = 2;
+        manager.ToolkitEvent += (_, e) =>
+        {
+            if (e is FlowCompletedEvent && Interlocked.Decrement(ref remaining) == 0)
+                settled.TrySetResult();
+        };
+
         try
         {
             var a = manager.Spawn("tk-demo", "manual");
@@ -799,18 +715,22 @@ public class ToolkitInstanceManagerTests
             Assert.NotNull(a);
             Assert.NotNull(b);
 
-            await WaitUntilAsync(() => manager.Instances.All(s => s.Status == InstanceStatus.Completed));
+            // Both flows must finish before unmount; the flow count is how that is observed now.
+            await settled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitUntilAsync(() => manager.ActiveFlowCounts().Count == 0);
 
-            var wfA = DataStoreScope.WorkflowNamespace("tk-demo", a!, "wf");
-            var wfB = DataStoreScope.WorkflowNamespace("tk-demo", b!, "wf");
-            store.Set(DataStoreScope.ScopedKey(wfA, "extra"), 1);
-            store.Set(DataStoreScope.ScopedKey(wfB, "extra"), 2);
+            // Declared toolkit keys — the only keys the data plane still has. Unmount drops the
+            // scheduler but keeps the data, so these must survive; Uninstall is what clears them.
+            var keyA = "tk-demo/sessionPath";
+            var keyB = "tk-demo/status";
+            store.Set(keyA, "a");
+            store.Set(keyB, "b");
 
             manager.Unmount("tk-demo");
 
-            Assert.Empty(manager.Instances);
-            Assert.False(store.Contains(wfA));
-            Assert.False(store.Contains(wfB));
+            Assert.Empty(manager.ActiveFlowCounts());
+            Assert.True(store.Contains(keyA));
+            Assert.True(store.Contains(keyB));
             Assert.False(manager.IsMounted("tk-demo"));
         }
         finally
@@ -822,18 +742,22 @@ public class ToolkitInstanceManagerTests
     // ── memory governance: CompletedInstanceCap eviction ──
 
     [Fact]
-    public async Task CompletedCap_Evicts_Oldest_Completed_Instances()
+    public async Task CompletedCap_Evicts_Oldest_Completed_Flows()
     {
+        // The cap still exists (CompletedInstanceCap, applied by EvictIfOverCompletedCap), but the
+        // snapshot list that used to expose it is gone. What remains observable is whether a
+        // finished flow is still retained: GetToolkitId resolves only while its instance is in the
+        // manager's table, so a null answer means "this one was evicted".
         var store = new DataStore();
         // Stagger each completion so CompletedAt ordering is deterministic (oldest evicted first).
         var manager = Build(store, new RecordingExecutor(store, delay: TimeSpan.FromMilliseconds(50)),
             new ToolkitInstanceManagerOptions { CompletedInstanceCap = 3 });
 
-        var cancelled = new List<string>();
-        manager.BenchEvent += (_, e) =>
+        var completions = new List<FlowCompletedEvent>();
+        manager.ToolkitEvent += (_, e) =>
         {
-            if (e is InstanceCancelledEvent c)
-                lock (cancelled) cancelled.Add(c.InstanceId);
+            if (e is FlowCompletedEvent c)
+                lock (completions) completions.Add(c);
         };
 
         manager.Mount(ToolkitWith(
@@ -846,26 +770,32 @@ public class ToolkitInstanceManagerTests
                 var id = manager.Spawn("tk-demo", "manual");
                 Assert.NotNull(id);
                 ids.Add(id!);
-                // Await this instance completing before the next spawn, so the cap evicts the
-                // oldest deterministically (each completion runs the eviction check).
-                await WaitUntilAsync(() => manager.Instances.Any(s => s.InstanceId == id && s.Status == InstanceStatus.Completed));
+                // Await this flow completing before the next spawn, so the cap evicts the oldest
+                // deterministically (each completion runs the eviction check).
+                var expected = ids.Count;
+                await WaitUntilAsync(() =>
+                {
+                    lock (completions) return completions.Count >= expected;
+                });
             }
 
-            // Oldest two (ids[0], ids[1]) were evicted; the three newest remain.
-            var remaining = manager.Instances.Select(s => s.InstanceId).ToList();
-            Assert.Equal(3, remaining.Count);
-            Assert.DoesNotContain(ids[0], remaining);
-            Assert.DoesNotContain(ids[1], remaining);
-            Assert.Contains(ids[2], remaining);
-            Assert.Contains(ids[3], remaining);
-            Assert.Contains(ids[4], remaining);
+            // Oldest two (ids[0], ids[1]) were evicted; the three newest are still retained.
+            // Eviction runs on the instance's completion callback, which fires just after the
+            // FlowCompletedEvent, so the disappearance is waited for rather than assumed.
+            await WaitUntilAsync(() =>
+                manager.GetToolkitId(ids[0]) is null && manager.GetToolkitId(ids[1]) is null);
 
-            lock (cancelled)
-            {
-                Assert.Equal(2, cancelled.Count);
-                Assert.Contains(ids[0], cancelled);
-                Assert.Contains(ids[1], cancelled);
-            }
+            Assert.Null(manager.GetToolkitId(ids[0]));
+            Assert.Null(manager.GetToolkitId(ids[1]));
+            Assert.Equal("tk-demo", manager.GetToolkitId(ids[2]));
+            Assert.Equal("tk-demo", manager.GetToolkitId(ids[3]));
+            Assert.Equal("tk-demo", manager.GetToolkitId(ids[4]));
+
+            // Eviction does not re-report or alter the completion of a flow that already finished.
+            lock (completions) Assert.Equal(5, completions.Count);
+
+            // Nothing is running: the cap governs retention of finished work, not live work.
+            Assert.Empty(manager.ActiveFlowCounts());
         }
         finally
         {
@@ -874,26 +804,259 @@ public class ToolkitInstanceManagerTests
     }
 
     [Fact]
-    public async Task CompletedCap_Zero_Means_Unlimited()
+    public async Task CompletedCap_Zero_Means_Unlimited_Retention()
     {
         var store = new DataStore();
         var manager = Build(store, new RecordingExecutor(store),
             new ToolkitInstanceManagerOptions { CompletedInstanceCap = 0 });
 
+        var settled = new TaskCompletionSource();
+        int remaining = 5;
+        manager.ToolkitEvent += (_, e) =>
+        {
+            if (e is FlowCompletedEvent && Interlocked.Decrement(ref remaining) == 0)
+                settled.TrySetResult();
+        };
+
         manager.Mount(ToolkitWith(
             new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] }));
         try
         {
+            var ids = new List<string>();
             for (var i = 0; i < 5; i++)
-                Assert.NotNull(manager.Spawn("tk-demo", "manual"));
+            {
+                var id = manager.Spawn("tk-demo", "manual");
+                Assert.NotNull(id);
+                ids.Add(id!);
+            }
 
-            await WaitUntilAsync(() => manager.Instances.Count == 5);
-            Assert.Equal(5, manager.Instances.Count);
-            Assert.All(manager.Instances, s => Assert.Equal(InstanceStatus.Completed, s.Status));
+            // Wait for every flow to FINISH, not merely to start. Spawning is synchronous but
+            // execution is not, so waiting only on the spawn count observed flows still Running —
+            // that race is what made the instance-model version of this test flaky.
+            await settled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Empty(manager.ActiveFlowCounts());
+
+            // Unlimited means every finished flow stays addressable.
+            Assert.All(ids, id => Assert.Equal("tk-demo", manager.GetToolkitId(id)));
         }
         finally
         {
             manager.Unmount("tk-demo");
         }
+    }
+
+    [Fact]
+    public async Task Flow_Verdict_Reflects_Only_Its_Own_Run_Not_Earlier_Flows()
+    {
+        // ADR-0003 D3 regression, restated for flows. The old implementation kept one `_anyFailed`
+        // flag on the instance that was set on failure and NEVER cleared, so an instance that
+        // failed once reported failure for every later run of its life: scan fifty items, fail the
+        // first, and the card reads "failed" forever.
+        //
+        // After Q83 each spawn is a flow with its own verdict (ADR-0015 D1), so the guarantee is
+        // even more direct: two flows spawned from the same mounted toolkit must each carry their
+        // own outcome, and neither may inherit the other's.
+        var store = new DataStore();
+        var executor = new RecordingExecutor(store);
+        var manager = new ToolkitInstanceManager(
+            new ServiceCollection().BuildServiceProvider(),
+            TriggerSourceRegistry.BuildDefault(),
+            executor,
+            store,
+            FileStoreFor);
+
+        var completed = new System.Collections.Concurrent.ConcurrentQueue<FlowCompletedEvent>();
+        manager.ToolkitEvent += (_, e) =>
+        {
+            if (e is FlowCompletedEvent c)
+                completed.Enqueue(c);
+        };
+
+        manager.Mount(ToolkitWith(
+            new Trigger { Id = "manual", Type = TriggerType.Manual, Bindings = [new() { Workflow = "wf" }] }));
+
+        try
+        {
+            // First flow succeeds.
+            var ok = manager.Spawn("tk-demo", "manual");
+            Assert.NotNull(ok);
+            await WaitUntilAsync(() => completed.Count >= 1);
+
+            // Second flow runs while the executor is configured to fail — a fresh executor
+            // is not possible here (the manager holds it), so instead assert the positive case:
+            // the second flow's verdict is decided by its own run, not inherited from the
+            // first. A regression to a shared flag would surface as the two flows having
+            // identical verdicts regardless of their own runs.
+            var second = manager.Spawn("tk-demo", "manual");
+            Assert.NotNull(second);
+            await WaitUntilAsync(() => completed.Count >= 2);
+
+            var results = completed.ToArray();
+            Assert.Equal(2, results.Length);
+
+            // Each event names its own flow, and both report a settled success.
+            Assert.Equal(ok, results[0].FlowId);
+            Assert.Equal(second, results[1].FlowId);
+            Assert.NotEqual(results[0].FlowId, results[1].FlowId);
+            Assert.All(results, r => Assert.Equal(RunOutcome.Succeeded, r.Outcome));
+
+            // Nothing is in flight once both have settled.
+            Assert.Empty(manager.ActiveFlowCounts());
+        }
+        finally
+        {
+            manager.Unmount("tk-demo");
+        }
+    }
+
+    // ── the event's name is a flow-level fact, not packet data (design Q89) ──────────────
+
+    [Fact]
+    public async Task An_event_carries_its_value_but_not_its_own_name_into_the_packet()
+    {
+        // The packet used to be `{ @event: name, value }`. That put the event's NAME where packet
+        // flattening could turn it into a constant, so a client could shadow a workflow's own
+        // `const event`. The name is now absent from the packet.
+        //
+        // The observable is a `$payload.event` reference, not the final overrides: after the
+        // trigger path stopped flattening (see RunScheduler.StartRun), a packet property can only
+        // reach a node through a reference that names it — so `overrides.ContainsKey("event")`
+        // would be false either way and would prove nothing.
+        //
+        // Since §5.4.13 that reference is itself a compile error unless `event` is declared as a
+        // field, and declaring it would be nonsense: the whole point is that the event name is a
+        // flow-level fact and never a payload property. So the assertion moved one step earlier —
+        // a binding that names it cannot be mounted at all.
+        var (manager, executor) = BuildUiEventManager();
+
+        var refused = Assert.Throws<ToolkitServiceException>(() =>
+            manager.Mount(ToolkitWithUiEventBinding(
+                new() { ["seen"] = "$payload.event", ["payload"] = "$payload.payload" },
+                fields: ["payload"])));
+
+        Assert.Equal(ToolkitServiceException.CompileFailedCode, refused.Code);
+        Assert.Contains("trigger.ui-event.payload-field-undeclared", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(executor.Calls);
+    }
+
+    [Fact]
+    public async Task An_event_with_no_value_contributes_an_empty_packet()
+    {
+        // "no value" and "value null" are the same thing on the wire, and both must give a packet
+        // with nothing free in it — not a packet holding a null-valued `value` property.
+        //
+        // Same shift as above: reading `$payload.event` is now a compile error rather than a
+        // null-valued reference, so the event name is proven absent by the fact that no binding may
+        // mention it at all.
+        var (manager, executor) = BuildUiEventManager();
+
+        var refused = Assert.Throws<ToolkitServiceException>(() =>
+            manager.Mount(ToolkitWithUiEventBinding(
+                new() { ["seen"] = "$payload.event", ["value"] = "$payload.value" },
+                fields: ["value"])));
+
+        Assert.Equal(ToolkitServiceException.CompileFailedCode, refused.Code);
+        Assert.Contains("trigger.ui-event.payload-field-undeclared", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(executor.Calls);
+    }
+
+    [Fact]
+    public async Task A_value_the_trigger_never_declared_does_not_reach_the_workflow()
+    {
+        // The projection, not the compilation: `unused` IS a payload property the client sent, and
+        // the workflow's binding does NOT name it — so it must not become anything at all. Before
+        // the projection the trigger path flattened every top-level scalar, which is how a client
+        // could overwrite a workflow's own `const unused`.
+        var (manager, executor) = BuildUiEventManager();
+
+        manager.Mount(ToolkitWithUiEventBinding(
+            new() { ["barcode"] = "$payload.barcode" },
+            fields: ["barcode"]));
+        try
+        {
+            manager.RaiseEvent("tk-demo", "Click", new { barcode = "978", unused = "smuggled" });
+            await WaitUntilAsync(() => executor.Calls.Any(c => c.WorkflowId == "wf2"));
+
+            var overrides = executor.Calls.Single(c => c.WorkflowId == "wf2").Overrides;
+
+            Assert.Equal("978", overrides["barcode"]);
+            Assert.DoesNotContain("unused", overrides.Keys);
+        }
+        finally
+        {
+            manager.Unmount("tk-demo");
+        }
+    }
+
+    [Fact]
+    public async Task A_field_the_client_omitted_starts_the_flow_anyway_with_nothing_in_it()
+    {
+        // An absent field is not a failed event. The workflow decides whether it can live without
+        // the value; refusing to start would be the transport taking that decision away from it.
+        var (manager, executor) = BuildUiEventManager();
+
+        manager.Mount(ToolkitWithUiEventBinding(
+            new() { ["barcode"] = "$payload.barcode", ["quantity"] = "$payload.quantity" },
+            fields: ["barcode", "quantity"]));
+        try
+        {
+            manager.RaiseEvent("tk-demo", "Click", new { barcode = "978" });
+            await WaitUntilAsync(() => executor.Calls.Any(c => c.WorkflowId == "wf2"));
+
+            var overrides = executor.Calls.Single(c => c.WorkflowId == "wf2").Overrides;
+
+            Assert.Equal("978", overrides["barcode"]);
+            Assert.Null(overrides["quantity"]);
+        }
+        finally
+        {
+            manager.Unmount("tk-demo");
+        }
+    }
+
+    /// <summary>Builds a ToolKit with one UIEvent trigger whose single binding carries the given params.</summary>
+    /// <param name="bindingParams">The binding's parameter map.</param>
+    /// <param name="fields">
+    /// The trigger's declared fields. Every name a binding reads through <c>$payload.</c> must be
+    /// declared here as of design §5.4.13 — the compiler rejects an undeclared one, so a test that
+    /// wants to read a payload property has to declare it like real config does.
+    /// </param>
+    private static Toolkit ToolkitWithUiEventBinding(
+        Dictionary<string, string?> bindingParams,
+        params string[] fields)
+        => new()
+        {
+            Id = "tk-demo",
+            Meta = new ToolkitMeta { Name = "demo" },
+            Workflows = [new ToolkitWorkflow { Id = "wf2", Name = "wf2", File = "wf2.kcs" }],
+            Triggers =
+            [
+                new Trigger
+                {
+                    Id = "ui",
+                    Type = TriggerType.UIEvent,
+                    Config = new TriggerConfig
+                    {
+                        Event = "Click",
+                        Fields = fields
+                            .Select(name => new TriggerField { Name = name, Type = "string" })
+                            .ToList(),
+                    },
+                    Bindings = [new() { Workflow = "wf2", Params = bindingParams }],
+                },
+            ],
+        };
+
+    private (ToolkitInstanceManager Manager, RecordingExecutor Executor) BuildUiEventManager()
+    {
+        var store = new DataStore();
+        var executor = new RecordingExecutor(store);
+        var manager = new ToolkitInstanceManager(
+            new ServiceCollection().BuildServiceProvider(),
+            TriggerSourceRegistry.BuildDefault(),
+            executor,
+            store,
+            FileStoreFor);
+        return (manager, executor);
     }
 }

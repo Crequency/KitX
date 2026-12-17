@@ -31,25 +31,22 @@ public class BpGraphLensDiffTests : IClassFixture<WorkflowTestFixture>
     }
 
     [Fact]
-    public void Diff_Add_Node_Produces_Added_Change()
+    public void Diff_Bp_Edits_Are_Explicitly_Empty()
     {
+        // The v5.1 BpEditAction protocol has no V6 meaning: Diff must report "no IR
+        // change" rather than fabricate StatementChanges with a null NewValue (the old
+        // stub behaviour this test used to pin). BP→KS sync reverses the whole graph.
         var lens = _fixture.BpLens;
         var ir = ParseKS("Print(\"a\")\n");
-        var edits = new BpEditAction[] { new AddNodeInBlock("/top", "Print") };
+        var edits = new BpEditAction[]
+        {
+            new AddNodeInBlock("/top", "Print"),
+            new DeleteNode("v6-/top/stmt/0"),
+        };
         var diff = lens.Diff(ir, edits);
         Assert.NotNull(diff);
-        Assert.Contains(diff.StatementChanges, c => c.Kind == DiffKind.Added);
-    }
-
-    [Fact]
-    public void Diff_Delete_Node_Produces_Removed_Change()
-    {
-        var lens = _fixture.BpLens;
-        var ir = ParseKS("Print(\"a\")\n");
-        var edits = new BpEditAction[] { new DeleteNode("v6-/top/stmt/0") };
-        var diff = lens.Diff(ir, edits);
-        Assert.NotNull(diff);
-        Assert.Contains(diff.StatementChanges, c => c.Kind == DiffKind.Removed);
+        Assert.True(diff.IsEmpty);
+        Assert.Empty(diff.StatementChanges);
     }
 
     [Fact]

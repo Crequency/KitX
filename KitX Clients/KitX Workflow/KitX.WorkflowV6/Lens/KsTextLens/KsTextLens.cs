@@ -56,7 +56,9 @@ public sealed class KsTextLens : ILens<string, string>
     /// </summary>
     public WorkflowDiff Diff(Workflow baseline, string delta)
     {
-        var newIr = Parse(delta, []);
+        // Re-parse against the baseline's helpers (helpers live only in the IR, not in
+        // KS text) and with the baseline as bpPrivileged (detached graphs survive).
+        var newIr = Parse(delta, baseline.HelperFunctions, bpPrivileged: baseline);
         return WorkflowDiffer.Compute(baseline, newIr);
     }
 

@@ -40,10 +40,17 @@ public static class ServiceCollectionExtensions
     /// </summary>
     public static IServiceCollection AddKitXWorkflowV6(this IServiceCollection services)
     {
-        // BuiltinFunctionRegistry — single reflection-discovered instance. Discovers
-        // the 37 v6 builtins: Print/Range/Compare/Add/Sub/Mul/Div/Mod/Len/StringConcat
-        // + Pause/ReadTextFile/WriteTextFile + 7 JSON functions + 9 dict functions
-        // + 3 plugin-call functions + 5 service-management functions.
+        // Core v6 builtins are registered as DI services (38 IBuiltinFunction singletons), so
+        // `sp.GetServices<IBuiltinFunction>()` is the complete builtin set — core plus host.
+        // Previously only host-registered builtins were visible there, and the registry
+        // reached the core ones through its own reflection discovery, which meant the DI
+        // view and the registry view disagreed about what a builtin is.
+        services.AddBuiltinFunctions(typeof(BuiltinFunctionRegistry).Assembly);
+
+        // BuiltinFunctionRegistry — singleton aggregate over every registered
+        // IBuiltinFunction. It no longer discovers on its own: the DI set above is the
+        // single source, so a host's AddBuiltinFunction<T>() registration is simply part of
+        // the same set (no double-discovery, and no "duplicate registration" throw).
         //
         // The registry is a DI singleton so other KitX systems can extend it: any
         // IBuiltinFunction registered via AddBuiltinFunction<T>() / AddBuiltinFunctions()
@@ -51,9 +58,15 @@ public static class ServiceCollectionExtensions
         // extension seam for host-side builtins (e.g. KitX.ToolKit's Ui*/DataStore*).
         services.AddSingleton(sp =>
         {
-            var registry = BuiltinFunctionRegistry.Discover(typeof(BuiltinFunctionRegistry).Assembly);
+            var registry = new BuiltinFunctionRegistry();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var fn in sp.GetServices<IBuiltinFunction>())
+            {
+                // Defensive: a host that calls AddKitXWorkflowV6 twice (or registers the
+                // same type twice) must not turn into an exception at resolution time.
+                if (!seen.Add(fn.Name)) continue;
                 registry.Register(fn);
+            }
             return registry;
         });
 
@@ -78,11 +91,11 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IExecutionBackend>(sp => sp.GetRequiredService<StructuredRoslynBackend>());
 
         // WorkflowV6Options — singleton configuration for the v6 service graph. Read by
-        // the default backend at startup to size the ScriptCompiler LRU cache. A host
-        // (the Dashboard) injects the config value by registering an instance after
-        // AddKitXWorkflowV6(); because AddSingleton uses Add (last-registered-wins),
-        // that override is retained.
-        services.AddSingleton<WorkflowV6Options>();
+        // the default backend at startup to size the ScriptCompiler LRU cache. TryAdd so a
+        // host that registered its own options instance BEFORE calling
+        // AddKitXWorkflowV6() is not silently replaced (AddSingleton would append a second
+        // registration and the last one wins).
+        services.TryAddSingleton<WorkflowV6Options>();
 
         // IExecutionGlobalsFactory — the external ExecutionGlobals extension seam. The
         // default factory keeps historical behaviour (base = ExecutionGlobals, plain
@@ -131,7 +144,19 @@ public static class ServiceCollectionExtensions
     /// </summary>
     public static IServiceCollection AddBuiltinFunctions(this IServiceCollection services, Assembly assembly)
     {
-        foreach (var type in assembly.GetTypes())
+        Type[] types;
+        try
+        {
+            types = assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException ex)
+        {
+            // A partially loadable assembly (one missing dependency) used to take the whole
+            // registration down; the types that did load are still worth registering.
+            types = ex.Types.Where(t => t is not null).ToArray()!;
+        }
+
+        foreach (var type in types)
         {
             if (!typeof(IBuiltinFunction).IsAssignableFrom(type)) continue;
             if (type.IsAbstract || type.IsInterface) continue;

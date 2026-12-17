@@ -25,10 +25,15 @@ public class BpGraphLensTests : IClassFixture<WorkflowTestFixture>
     }
 
     [Fact]
-    public void Project_Empty_IR_Empty_Blueprint()
+    public void Project_Empty_IR_Yields_Entry_Only()
     {
+        // Projection always emits the canvas Entry root, even for an empty body: the
+        // canvas (and the reverse translator's entry lookup) must not depend on whether
+        // any statement exists.
         var bp = _fixture.BpLens.Project(new Workflow());
-        Assert.Empty(bp.Nodes);
+        var entry = Assert.Single(bp.Nodes);
+        Assert.IsType<EntryNode>(entry);
+        Assert.Empty(bp.Connections);
     }
 
     [Fact]

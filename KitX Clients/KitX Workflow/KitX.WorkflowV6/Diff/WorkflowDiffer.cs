@@ -119,12 +119,9 @@ public static class WorkflowDiffer
         ImmutableArray<HelperFunction> newHelpers,
         List<DeclarationChange> changes)
     {
-        var oldByName = oldHelpers
-            .Where(h => !string.IsNullOrEmpty(h.Name))
-            .ToDictionary(h => h.Name!, StringComparer.Ordinal);
-        var newByName = newHelpers
-            .Where(h => !string.IsNullOrEmpty(h.Name))
-            .ToDictionary(h => h.Name!, StringComparer.Ordinal);
+        // Duplicate names are malformed but must not crash the differ: first occurrence wins.
+        var oldByName = FirstByName(oldHelpers);
+        var newByName = FirstByName(newHelpers);
 
         foreach (var (name, oldHelper) in oldByName)
         {
@@ -163,21 +160,22 @@ public static class WorkflowDiffer
         }
     }
 
+    private static Dictionary<string, HelperFunction> FirstByName(ImmutableArray<HelperFunction> helpers)
+    {
+        var map = new Dictionary<string, HelperFunction>(StringComparer.Ordinal);
+        foreach (var h in helpers)
+            if (!string.IsNullOrEmpty(h.Name))
+                map.TryAdd(h.Name, h);
+        return map;
+    }
+
     /// <summary>
-    /// Field-wise comparison for <see cref="HelperFunction"/> (a Contract class without
-    /// value semantics — reference equality would report every re-parse as Modified).
+    /// Field-wise comparison for <see cref="HelperFunction"/> — delegated to the single
+    /// shared rule (<see cref="HelperFunctionValue"/>) so Workflow.Equals, GetHashCode and
+    /// the differ cannot disagree about a helper change.
     /// </summary>
     private static bool HelperFunctionsEqual(HelperFunction a, HelperFunction b)
-    {
-        if (a.Name != b.Name || a.ReturnType != b.ReturnType || a.Code != b.Code) return false;
-        if (a.Parameters.Count != b.Parameters.Count) return false;
-        for (int i = 0; i < a.Parameters.Count; i++)
-        {
-            if (a.Parameters[i].Name != b.Parameters[i].Name) return false;
-            if (a.Parameters[i].Type != b.Parameters[i].Type) return false;
-        }
-        return true;
-    }
+        => HelperFunctionValue.Equals(a, b);
 
     /// <summary>
     /// Diffs one scope (an ordered list of statements). Emits changes for the scope's
@@ -346,11 +344,24 @@ public static class WorkflowDiffer
     private static IEnumerable<StatementChange> DiffSwitchArms(
         SwitchStatement o, SwitchStatement n, string basePath)
     {
-        int maxArms = Math.Max(o.Arms.Length, n.Arms.Length);
-        for (int i = 0; i < maxArms; i++)
+        // Arms are identified by their LABEL value, not by their ordinal: inserting or
+        // reordering a case must not diff every later arm as Modified+Added. Build the
+        // label → new-arm-index map once, then diff each baseline arm against its label
+        // counterpart; arms with no counterpart fall back to the same ordinal.
+        var newByLabel = new Dictionary<int, int>();
+        int labelCount = Math.Min(n.ArmLabels.Length, n.Arms.Length);
+        for (int i = 0; i < labelCount; i++)
+            newByLabel.TryAdd(n.ArmLabels[i], i);
+
+        for (int i = 0; i < o.Arms.Length; i++)
         {
-            var oldArm = i < o.Arms.Length ? o.Arms[i] : [];
-            var newArm = i < n.Arms.Length ? n.Arms[i] : [];
+            int newIndex = i;
+            if (i < o.ArmLabels.Length && newByLabel.TryGetValue(o.ArmLabels[i], out var mapped))
+                newIndex = mapped;
+            var oldArm = o.Arms[i];
+            var newArm = newIndex < n.Arms.Length ? n.Arms[newIndex] : [];
+            // Path stays index-based: BpRenderer/DebugCodegen assign scope paths by arm
+            // ordinal, so index-keyed paths are the ones renderers can locate.
             foreach (var c in DiffBodyEnumerable(oldArm, newArm, $"{basePath}/arm/{i}"))
                 yield return c;
         }
@@ -371,44 +382,82 @@ public static class WorkflowDiffer
     /// <summary>
     /// Computes the LCS over two fingerprint sequences. Returns the paired index lists
     /// (the indices that form the common subsequence in old and new respectively).
-    /// Standard dynamic-programming LCS, O(n*m) time and space.
+    /// Standard dynamic-programming LCS, O(n*m) time and space on the UNMATCHED middle
+    /// only: identical prefixes/suffixes are stripped first, so the common single-line
+    /// edit in a large body costs O(n) instead of allocating an (n+1)×(m+1) table.
     /// </summary>
     private static (List<int> oldIdx, List<int> newIdx) LongestCommonSubsequence(
         ImmutableArray<Statement> oldBody,
         ImmutableArray<Statement> newBody)
     {
         int n = oldBody.Length, m = newBody.Length;
-        // dp[i,j] = length of LCS of oldBody[0..i) and newBody[0..j)
-        var dp = new int[n + 1, m + 1];
-        for (int i = 1; i <= n; i++)
-        {
-            for (int j = 1; j <= m; j++)
-            {
-                if (oldBody[i - 1].Fingerprint.Equals(newBody[j - 1].Fingerprint))
-                    dp[i, j] = dp[i - 1, j - 1] + 1;
-                else
-                    dp[i, j] = Math.Max(dp[i - 1, j], dp[i, j - 1]);
-            }
-        }
-        // Backtrack to collect the LCS indices.
         var oldIdx = new List<int>();
         var newIdx = new List<int>();
-        int ii = n, jj = m;
-        while (ii > 0 && jj > 0)
+
+        // Common prefix and suffix are trivially part of every LCS.
+        int start = 0;
+        while (start < n && start < m
+               && oldBody[start].Fingerprint.Equals(newBody[start].Fingerprint))
         {
-            if (oldBody[ii - 1].Fingerprint.Equals(newBody[jj - 1].Fingerprint))
-            {
-                oldIdx.Add(ii - 1);
-                newIdx.Add(jj - 1);
-                ii--; jj--;
-            }
-            else if (dp[ii - 1, jj] >= dp[ii, jj - 1])
-                ii--;
-            else
-                jj--;
+            oldIdx.Add(start);
+            newIdx.Add(start);
+            start++;
         }
-        oldIdx.Reverse();
-        newIdx.Reverse();
+
+        int oldEnd = n - 1, newEnd = m - 1;
+        var suffixOld = new List<int>();
+        var suffixNew = new List<int>();
+        while (oldEnd >= start && newEnd >= start
+               && oldBody[oldEnd].Fingerprint.Equals(newBody[newEnd].Fingerprint))
+        {
+            suffixOld.Add(oldEnd);
+            suffixNew.Add(newEnd);
+            oldEnd--;
+            newEnd--;
+        }
+
+        int dpN = oldEnd - start + 1;
+        int dpM = newEnd - start + 1;
+        if (dpN > 0 && dpM > 0)
+        {
+            // dp[i,j] = length of LCS of old[start..start+i) and new[start..start+j)
+            var dp = new int[dpN + 1, dpM + 1];
+            for (int i = 1; i <= dpN; i++)
+            {
+                for (int j = 1; j <= dpM; j++)
+                {
+                    if (oldBody[start + i - 1].Fingerprint.Equals(newBody[start + j - 1].Fingerprint))
+                        dp[i, j] = dp[i - 1, j - 1] + 1;
+                    else
+                        dp[i, j] = Math.Max(dp[i - 1, j], dp[i, j - 1]);
+                }
+            }
+            int ii = dpN, jj = dpM;
+            var middleOld = new List<int>();
+            var middleNew = new List<int>();
+            while (ii > 0 && jj > 0)
+            {
+                if (oldBody[start + ii - 1].Fingerprint.Equals(newBody[start + jj - 1].Fingerprint))
+                {
+                    middleOld.Add(start + ii - 1);
+                    middleNew.Add(start + jj - 1);
+                    ii--; jj--;
+                }
+                else if (dp[ii - 1, jj] >= dp[ii, jj - 1])
+                    ii--;
+                else
+                    jj--;
+            }
+            middleOld.Reverse();
+            middleNew.Reverse();
+            oldIdx.AddRange(middleOld);
+            newIdx.AddRange(middleNew);
+        }
+
+        suffixOld.Reverse();
+        suffixNew.Reverse();
+        oldIdx.AddRange(suffixOld);
+        newIdx.AddRange(suffixNew);
         return (oldIdx, newIdx);
     }
 }

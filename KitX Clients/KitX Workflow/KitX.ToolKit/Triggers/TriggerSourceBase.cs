@@ -1,5 +1,5 @@
 using System.Text.Json;
-using KitX.ToolKit.Models;
+using KitX.ToolKit.Contract.Declaration;
 
 namespace KitX.ToolKit.Triggers;
 
@@ -8,7 +8,7 @@ namespace KitX.ToolKit.Triggers;
 /// the <see cref="Fired"/> event and a <see cref="Raise"/> helper that normalizes any
 /// payload to a <see cref="JsonElement"/>.
 /// </summary>
-public abstract class TriggerSourceBase : ITriggerSource
+internal abstract class TriggerSourceBase : ITriggerSource
 {
     protected TriggerSourceBase(string id, TriggerType type)
     {
@@ -43,7 +43,7 @@ public abstract class TriggerSourceBase : ITriggerSource
     /// <see langword="null"/> → JSON null; an existing <c>JsonElement</c>/<c>JsonDocument</c>
     /// is cloned (so the caller's buffer stays owned by the caller); anything else is
     /// serialized via the default options. Single shared implementation — also used by
-    /// <see cref="Bench.BenchScheduler"/> for its trigger-payload plumbing.
+    /// <see cref="Run.RunScheduler"/> for its trigger-payload plumbing.
     /// </summary>
     internal static JsonElement NormalizePayload(object? payload) => payload switch
     {

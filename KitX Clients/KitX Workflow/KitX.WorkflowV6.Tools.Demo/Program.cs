@@ -356,7 +356,9 @@ sb.AppendLine();
 try
 {
     var bp = bpLens.Project(ir);
-    var reversedIr = bpLens.Reverse(bp);
+    // Helpers live only in the IR, never in the BP graph: pass them through the reverse
+    // so the round-tripped IR keeps its helper functions (Reverse's helpers parameter).
+    var reversedIr = bpLens.Reverse(bp, helpers);
     var roundTripKs = lens.Project(reversedIr);
     sb.AppendLine($"- Nodes: {bp.Nodes.Count}, Connections: {bp.Connections.Count}, GroupComments: {bp.GroupComments.Count}");
     sb.AppendLine();
@@ -380,11 +382,10 @@ try
     // Path 3
     sb.AppendLine("## Path 3: BP → IR → Run (BP-First)");
     sb.AppendLine();
-    // Path 3: re-inject helpers into reversedIr (BP graph doesn't carry helper metadata)
-    var reversedIrWithHelpers = reversedIr with { HelperFunctions = [..helpers] };
+    // Path 3: reversedIr already carries the helpers (passed to Reverse above).
     try
     {
-        var bpFirstResult = backend.ExecuteAsync(reversedIrWithHelpers, lowering, CancellationToken.None).GetAwaiter().GetResult();
+        var bpFirstResult = backend.ExecuteAsync(reversedIr, lowering, CancellationToken.None).GetAwaiter().GetResult();
         sb.AppendLine("```");
         sb.AppendLine($"ExecutionTimeMs: {bpFirstResult.ExecutionTimeMs}");
         sb.AppendLine($"IsSuccess: {bpFirstResult.IsSuccess}");

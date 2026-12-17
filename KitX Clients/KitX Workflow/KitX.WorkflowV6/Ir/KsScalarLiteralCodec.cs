@@ -1,6 +1,8 @@
 namespace KitX.WorkflowV6.Ir;
 
+using System.Buffers;
 using System.Globalization;
+using System.Text;
 using KitX.WorkflowV6.Ir.Ast;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -47,14 +49,32 @@ internal static class KsScalarLiteralCodec
         _ => esc,
     };
 
+    /// <summary>Characters that force escaping inside a double-quoted literal.</summary>
+    private static readonly SearchValues<char> EscapedStringChars =
+        SearchValues.Create(['\\', '"', '\n', '\r', '\t', '\0']);
+
     /// <summary>Escapes a string value for inclusion inside double quotes (KS text and C# string semantics agree).</summary>
     public static string EscapeStringValue(string value)
-        => value.Replace("\\", "\\\\")
-                .Replace("\"", "\\\"")
-                .Replace("\n", "\\n")
-                .Replace("\r", "\\r")
-                .Replace("\t", "\\t")
-                .Replace("\0", "\\0");
+    {
+        // Fast path: the overwhelming majority of literals contain nothing to escape.
+        if (!value.AsSpan().ContainsAny(EscapedStringChars)) return value;
+
+        var sb = new StringBuilder(value.Length + 8);
+        foreach (var c in value)
+        {
+            switch (c)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                case '\0': sb.Append("\\0"); break;
+                default: sb.Append(c); break;
+            }
+        }
+        return sb.ToString();
+    }
 
     /// <summary>Escapes a char value for inclusion inside single quotes (must escape <c>'</c> and <c>\</c>).</summary>
     public static string EscapeCharValue(char value) => value switch
@@ -118,6 +138,11 @@ internal static class KsScalarLiteralCodec
     /// Parses BP pin text back into a scalar literal. Type order: null → bool → int →
     /// double → string. Invariant-culture throughout. This is the function-argument
     /// convention (single-character strings stay strings).
+    ///
+    /// Numeric recognition is EXACT: a candidate number is accepted only when re-encoding
+    /// it reproduces the input text. Without that check, <c>" 42 "</c> (leading/trailing
+    /// spaces are meaningful in BP pin text), <c>"NaN"</c> and <c>"Infinity"</c> — user
+    /// strings — were silently decoded as numbers and lost on the next round-trip.
     /// </summary>
     public static (KsLiteralKind Kind, object? Value) Decode(string? text)
     {
@@ -125,10 +150,19 @@ internal static class KsScalarLiteralCodec
             return (KsLiteralKind.Null, null);
         if (bool.TryParse(text, out var b))
             return (KsLiteralKind.Boolean, b);
-        if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var i))
+        if (text.Length > 0
+            && int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var i)
+            && i.ToString(CultureInfo.InvariantCulture) == text)
+        {
             return (KsLiteralKind.Integer, i);
-        if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+        }
+        if (text.Length > 0
+            && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
+            && double.IsFinite(d)
+            && FormatDouble(d) == text)
+        {
             return (KsLiteralKind.Double, d);
+        }
         return (KsLiteralKind.String, text);
     }
 

@@ -1,5 +1,5 @@
-using KitX.ToolKit.Models;
-using KitX.ToolKit.Validation;
+using KitX.ToolKit.Contract.Declaration;
+using KitX.ToolKit.Contract;
 
 namespace KitX.Host.Perf.Benchmarks;
 
@@ -63,16 +63,9 @@ public static class ConfigValidatorBenchmark
             {
                 Id = $"trg-ui-{i}",
                 Type = TriggerType.UIEvent,
-                Config = new TriggerConfig { Control = $"btn-{i}", Event = "Click" },
+                Config = new TriggerConfig { Event = "Click" },
                 Bindings = [new TriggerBinding { Workflow = $"wf-{i + 60}" }],
             });
-        }
-
-        var controls = new List<UiControl>();
-        for (var i = 0; i < 20; i++)
-        {
-            controls.Add(new UiControl { Type = "Button", Id = $"btn-{i}" });
-            controls.Add(new UiControl { Type = "Input", Id = $"input-{i}", Bind = $"panel/input-{i}/value" });
         }
 
         return new Toolkit
@@ -81,7 +74,6 @@ public static class ConfigValidatorBenchmark
             Meta = new ToolkitMeta { Name = "Perf Toolkit", Version = "1.0.0" },
             Workflows = workflows,
             Triggers = triggers,
-            UiPanel = new UiPanel { Controls = controls },
         };
     }
 }

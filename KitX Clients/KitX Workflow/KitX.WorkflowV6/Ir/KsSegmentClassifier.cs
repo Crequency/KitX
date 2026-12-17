@@ -1,4 +1,4 @@
-﻿namespace KitX.WorkflowV6.Ir;
+namespace KitX.WorkflowV6.Ir;
 
 using System.Collections.Generic;
 using KitX.WorkflowV6.Ir.Ast;
@@ -34,19 +34,28 @@ public static class KsSegmentClassifier
         Segment seg,
         Func<string, bool> isKnownBuiltin,
         IEnumerable<string> helperNames)
-    {
-        if (seg.Arguments.Length > 0) return false;
-        return IsTapTarget(seg.Target, isKnownBuiltin, helperNames);
-    }
+        => IsVariableTap(seg.Target, seg.Arguments.Length, isKnownBuiltin, helperNames);
 
     /// <summary>AST overload (condition pipelines parse into <see cref="KsPipelineSegment"/>).</summary>
     public static bool IsVariableTap(
         KsPipelineSegment seg,
         Func<string, bool> isKnownBuiltin,
         IEnumerable<string> helperNames)
+        => IsVariableTap(seg.Target, seg.Args.Length, isKnownBuiltin, helperNames);
+
+    /// <summary>
+    /// Shape-only overload: works for any segment representation (the IR <see cref="Segment"/>,
+    /// the AST <see cref="KsPipelineSegment"/>, or the BP renderer's private spec) from the
+    /// two facts the rule actually needs.
+    /// </summary>
+    public static bool IsVariableTap(
+        string target,
+        int argumentCount,
+        Func<string, bool> isKnownBuiltin,
+        IEnumerable<string> helperNames)
     {
-        if (seg.Args.Length > 0) return false;
-        return IsTapTarget(seg.Target, isKnownBuiltin, helperNames);
+        if (argumentCount > 0) return false;
+        return IsTapTarget(target, isKnownBuiltin, helperNames);
     }
 
     private static bool IsTapTarget(

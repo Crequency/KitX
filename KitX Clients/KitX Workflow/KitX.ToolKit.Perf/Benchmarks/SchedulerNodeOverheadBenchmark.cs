@@ -1,7 +1,8 @@
-using KitX.ToolKit.Bench;
-using KitX.ToolKit.Contracts;
+using KitX.ToolKit.Run;
+using KitX.ToolKit.Compile;
+using KitX.ToolKit.Contract;
 using KitX.ToolKit.Data;
-using KitX.ToolKit.Models;
+using KitX.ToolKit.Contract.Declaration;
 using KitX.ToolKit.Perf.Fakes;
 
 namespace KitX.ToolKit.Perf.Benchmarks;
@@ -17,18 +18,45 @@ public static class SchedulerNodeOverheadBenchmark
     private const int FillerKeyCount = 3000;
     private const int Rounds = 10;
 
+    /// <summary>
+    /// A storage root, required by the scheduler even though this benchmark never reads a file.
+    ///
+    /// <para>The chain's nodes are executed by <c>InstantExecutor</c>, which answers without
+    /// touching disk; the scheduler only resolves <c>{root}/{toolkitId}/{file}</c> and hands the
+    /// string on. Saying that explicitly beats the previous
+    /// <c>new ToolkitFileStore(Path.GetTempPath())</c>, which passed a whole store — load and save
+    /// included — where one root was needed.</para>
+    /// </summary>
+    private static readonly string StorageRoot =
+        Path.Combine(Path.GetTempPath(), "kitx-perf-root");
+
     public static List<string> Run()
     {
         var toolkit = BuildChainToolkit();
 
+        // Compiled once, outside the measured loop: this benchmark measures per-node completion
+        // overhead, and the compile step runs once per mount in production, not once per run.
+        var compiled = ToolkitCompiler.Compile(toolkit, out var diagnostics)
+            ?? throw new InvalidOperationException(
+                "benchmark toolkit did not compile: " + string.Join("; ", diagnostics.Select(d => d.Message)));
+
+        // Built once, outside the measured loop — this is the defect the row used to report.
+        //
+        // The round used to create a DataStore and preload 3,000 filler keys *inside* the timed body,
+        // then divide the elapsed time by 100 nodes. The number it printed as "per-node overhead"
+        // therefore contained one store construction and 3,000 writes per node — roughly 30 filler
+        // writes per node. The benchmark measured its own setup, and the row could not be compared
+        // with anything, least of all with a change to node overhead.
+        var store = new DataStore();
+        Preload(store, FillerKeyCount);
+        var executor = new InstantExecutor(store);
+
         var rows = new List<string>();
         var measurement = Benchmark.Measure(2, Rounds, () =>
         {
-            var store = new DataStore();
-            Preload(store, FillerKeyCount);
-            var executor = new InstantExecutor(store);
-            using var scheduler = new BenchScheduler(toolkit, executor, store,
-                new ToolkitFileStore(Path.GetTempPath()));
+            // One scheduler per round, because the scheduler is per-mount in production and holds the
+            // run table the round needs to be empty again. Everything else is shared state.
+            using var scheduler = new RunScheduler(compiled, executor, StorageRoot);
 
             var tcs = new TaskCompletionSource();
             scheduler.RunCompleted += (_, _) => tcs.TrySetResult();
@@ -38,7 +66,7 @@ public static class SchedulerNodeOverheadBenchmark
                 throw new TimeoutException("调度器 100 节点链未在 30s 内完成");
         }, perUnit: NodeCount);
 
-        rows.Add(measurement.Row("节点完成开销", "100 节点链 A1→A100 · 3k 键 · 每节点 5×1KB 输出 · 每节点"));
+        rows.Add(measurement.Row("节点完成开销", "100 节点链 A1→A100 · 3k 键(循环外) · 每节点 5×1KB 输出 · 每节点"));
         return rows;
     }
 

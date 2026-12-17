@@ -48,23 +48,29 @@ public sealed class WorkflowRunner : IWorkflowRunner
     {
         ArgumentNullException.ThrowIfNull(ir);
 
-        var applied = WorkflowOverrides.ApplyConstantOverrides(ir, constantOverrides);
+        // Overrides are NOT rewritten into the IR any more. Rewriting InitialValueExpression
+        // changed the compile hash, so every distinct payload (a trigger's $payload, a
+        // per-run constant) forced a fresh Roslyn compile of the whole workflow — 50–300 ms
+        // for work that is a field assignment at run time. The values now travel with the
+        // run context and the backend applies them to the generated instance after the
+        // cached compilation is instantiated.
+        //
+        // WorkflowOverrides.ApplyConstantOverrides stays public and unchanged for callers
+        // that genuinely want a different IR (e.g. the Dashboard editor previewing the
+        // overridden constants, or a test asserting the rewritten value).
 
-        // The Bench execution context (if any) is carried in the constant overrides;
+        // The ToolKit execution context (if any) is carried in the constant overrides;
         // extract it and hand it to the backend so it can inject the ExecutionGlobals
-        // properties for the host-side ToolKit builtins (Ui* family, BenchIn/BenchOut).
-        // All fields are null when running outside a ToolKit instance.
-        string? instanceId = null;
-        string? outputNamespace = null;
+        // properties for the host-side ToolKit builtins.
+        // All fields are null when running outside a mounted ToolKit.
+        string? toolkitId = null;
         if (constantOverrides is not null)
         {
-            if (constantOverrides.TryGetValue(ToolKitConstants.InstanceId, out var id))
-                instanceId = id;
-            if (constantOverrides.TryGetValue(ToolKitConstants.OutputNamespace, out var ns))
-                outputNamespace = ns;
+            if (constantOverrides.TryGetValue(ToolKitConstants.ToolkitId, out var id))
+                toolkitId = id;
         }
-        var toolkit = new Backend.HostRunContext(instanceId, outputNamespace, constantOverrides);
+        var toolkit = new Backend.HostRunContext(toolkitId, constantOverrides);
 
-        return _backend.ExecuteAsync(applied, lowering, ct, debugger, toolkit);
+        return _backend.ExecuteAsync(ir, lowering, ct, debugger, toolkit);
     }
 }

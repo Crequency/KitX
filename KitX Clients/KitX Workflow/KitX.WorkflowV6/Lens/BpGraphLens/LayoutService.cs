@@ -80,7 +80,7 @@ public sealed class LayoutService : ILayoutService
         if (rootRegion != null)
         {
             rootRegion.Measure();
-            rootRegion.Arrange(XOffset, YOffset, blueprint);
+            rootRegion.Arrange(XOffset, YOffset, blueprint, graph);
         }
 
         // Phase 5: Place data-only nodes (Const, Variable definitions) in sidebar.
@@ -222,7 +222,7 @@ public sealed class LayoutService : ILayoutService
         public double MeasuredWidth { get; protected set; }
         public double MeasuredHeight { get; protected set; }
         public abstract void Measure(double availableWidth = MaxRowWidth);
-        public abstract void Arrange(double x, double y, Blueprint bp);
+        public abstract void Arrange(double x, double y, Blueprint bp, GraphIndex graph);
     }
 
     /// <summary>
@@ -287,7 +287,7 @@ public sealed class LayoutService : ILayoutService
             }
         }
 
-        public override void Arrange(double x, double y, Blueprint bp)
+        public override void Arrange(double x, double y, Blueprint bp, GraphIndex graph)
         {
             double currentY = y;
 
@@ -296,7 +296,8 @@ public sealed class LayoutService : ILayoutService
                 double currentX = x;
                 foreach (var nodeId in row)
                 {
-                    var node = bp.Nodes.FirstOrDefault(n => n.Id == nodeId);
+                    // O(1) node lookup (was FirstOrDefault per node → O(N²) layout).
+                    var node = graph.GetNode(nodeId);
                     if (node != null)
                     {
                         node.X = currentX;
@@ -311,7 +312,7 @@ public sealed class LayoutService : ILayoutService
             {
                 double childX = x;
                 double childY = _rows.Count > 0 ? currentY : y;
-                Child.Arrange(childX, childY, bp);
+                Child.Arrange(childX, childY, bp, graph);
             }
         }
     }
@@ -394,9 +395,9 @@ public sealed class LayoutService : ILayoutService
                 + lowerBranchHeight;
         }
 
-        public override void Arrange(double x, double y, Blueprint bp)
+        public override void Arrange(double x, double y, Blueprint bp, GraphIndex graph)
         {
-            var forkNode = bp.Nodes.FirstOrDefault(n => n.Id == ForkNodeId);
+            var forkNode = graph.GetNode(ForkNodeId);
             if (forkNode == null) return;
 
             double branchBaseX = forkNode.X + forkNode.Width + ForkHGap;
@@ -423,9 +424,25 @@ public sealed class LayoutService : ILayoutService
                 }
             }
 
+            // The middle (straight-right) branch used to sit exactly at fork.Y. When the
+            // stacked upper branches are taller than ForkVGap they extend BELOW fork.Y
+            // and the middle branch was drawn on top of them. Push the middle branch (and
+            // therefore the lower group) below the upper stack.
+            double middleBranchHeight = 0;
+            for (int i = 0; i < Branches.Count; i++)
+            {
+                if (GetBranchDirection(i, Branches.Count) == 0
+                    && Branches[i] is { MeasuredHeight: > 0 } middle)
+                {
+                    middleBranchHeight = middle.MeasuredHeight;
+                    break;
+                }
+            }
+            double middleY = Math.Max(forkNode.Y, maxUpperBottom + ForkVGap);
+
             double currentUpperY = upperStartY;
             double currentLowerY = Math.Max(
-                forkNode.Y + forkNode.Height + ForkVGap,
+                middleY + middleBranchHeight + ForkVGap,
                 maxUpperBottom + ForkVGap);
 
             for (int i = 0; i < Branches.Count; i++)
@@ -437,14 +454,14 @@ public sealed class LayoutService : ILayoutService
                 switch (dir)
                 {
                     case -1:
-                        branch.Arrange(branchBaseX, currentUpperY, bp);
+                        branch.Arrange(branchBaseX, currentUpperY, bp, graph);
                         currentUpperY += branch.MeasuredHeight + VSpacing;
                         break;
                     case 0:
-                        branch.Arrange(branchBaseX, forkNode.Y, bp);
+                        branch.Arrange(branchBaseX, middleY, bp, graph);
                         break;
                     case 1:
-                        branch.Arrange(branchBaseX, currentLowerY, bp);
+                        branch.Arrange(branchBaseX, currentLowerY, bp, graph);
                         currentLowerY += branch.MeasuredHeight + VSpacing;
                         break;
                 }

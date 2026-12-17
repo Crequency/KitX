@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
-using KitX.ToolKit.Bench;
+using System.Text.Json;
+using KitX.ToolKit.Run;
 using KitX.ToolKit.Data;
 
 namespace KitX.ToolKit.Test.Xunit;
@@ -10,7 +11,7 @@ namespace KitX.ToolKit.Test.Xunit;
 /// DataStore namespace (so the harness "completion + data packet" is observable), can
 /// fail specific workflows, and can introduce an artificial delay.
 /// </summary>
-public sealed class RecordingExecutor : IWorkflowExecutor
+internal sealed class RecordingExecutor : IWorkflowExecutor
 {
     private readonly DataStore _dataStore;
     private readonly bool _writeOutput;
@@ -18,7 +19,7 @@ public sealed class RecordingExecutor : IWorkflowExecutor
     private readonly HashSet<string> _failWorkflows;
     private readonly TaskCompletionSource? _hold;
 
-    public RecordingExecutor(
+    internal RecordingExecutor(
         DataStore dataStore,
         bool writeOutput = true,
         TimeSpan? delay = null,
@@ -41,7 +42,7 @@ public sealed class RecordingExecutor : IWorkflowExecutor
     /// <summary>Blocks every execution until the source is set (used to sequence a run).</summary>
     public TaskCompletionSource? Hold => _hold;
 
-    public async Task<WorkflowExecutionResult> ExecuteAsync(
+    async Task<WorkflowExecutionResult> IWorkflowExecutor.ExecuteAsync(
         string workflowId,
         string irData,
         IReadOnlyDictionary<string, string?>? overrides,
@@ -63,16 +64,23 @@ public sealed class RecordingExecutor : IWorkflowExecutor
             return new WorkflowExecutionResult(workflowId, false, "injected failure", null);
         }
 
-        // Simulate the workflow producing data into its instance-scoped namespace.
-        if (_writeOutput &&
-            overrides is not null &&
-            overrides.TryGetValue(DataStoreScope.OutputNamespaceConstant, out var ns) &&
-            !string.IsNullOrEmpty(ns))
-        {
-            _dataStore.Set(DataStoreScope.ScopedKey(ns, "result"), $"done:{workflowId}");
-        }
+        // Simulate the workflow publishing a value on its output packet. This is the only
+        // transport a node has (design Q48): the executor returns what the body published, and the
+        // scheduler merges it. Writing into the store here would test the mechanism that was
+        // removed, not the one that replaced it.
+        //
+        // The property is named after the workflow, not something fixed like "result". A join has
+        // to fail when two branches publish the same name (design Q69), so a fixed name would make
+        // every AND-join in these tests illegal — the fixture would be testing the conflict rule
+        // instead of the join it was written for.
+        JsonElement? payload = _writeOutput
+            ? JsonSerializer.SerializeToElement(new Dictionary<string, string>
+            {
+                [workflowId] = $"done:{workflowId}",
+            })
+            : null;
 
-        return new WorkflowExecutionResult(workflowId, true, null, null);
+        return new WorkflowExecutionResult(workflowId, true, null, payload);
     }
 }
 

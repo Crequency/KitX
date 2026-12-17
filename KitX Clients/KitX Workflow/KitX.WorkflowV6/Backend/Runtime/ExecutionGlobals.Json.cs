@@ -24,10 +24,45 @@ public partial class ExecutionGlobals
         _ => JsonSerializer.SerializeToElement(value),
     };
 
+    /// <summary>
+    /// Parses text as JSON, but only when it can be JSON at all.
+    /// </summary>
+    /// <remarks>
+    /// Ordinary workflow strings ("hello", a file name, a plugin name) used to be handed
+    /// straight to the JSON reader and rejected by an exception per call — exception
+    /// construction is the single most expensive thing on this path. A first-character
+    /// check rejects the common case without touching the parser: JSON documents can only
+    /// start with an object, an array, a string, a digit/sign, or true/false/null.
+    /// </remarks>
     private static bool TryParseJson(string s, out JsonElement result)
     {
-        try { result = JsonSerializer.Deserialize<JsonElement>(s); return true; }
-        catch (JsonException) { result = default; return false; }
+        result = default;
+        var start = FirstNonWhitespace(s);
+        if (start < 0) return false;
+
+        var first = s[start];
+        var couldBeJson = first is '{' or '[' or '"' or '-' or '+' or '.'
+                          || (first >= '0' && first <= '9')
+                          || first is 't' or 'f' or 'n';
+        if (!couldBeJson) return false;
+
+        try
+        {
+            result = JsonSerializer.Deserialize<JsonElement>(s);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static int FirstNonWhitespace(string s)
+    {
+        for (var i = 0; i < s.Length; i++)
+            if (!char.IsWhiteSpace(s[i]))
+                return i;
+        return -1;
     }
 
     /// <summary>
@@ -47,13 +82,34 @@ public partial class ExecutionGlobals
                 foreach (var element in array.EnumerateArray())
                     yield return element;
                 break;
+            case JsonElement { ValueKind: JsonValueKind.Object } obj:
+                foreach (var property in obj.EnumerateObject())
+                    yield return property.Value;
+                break;
+            case JsonElement scalar:
+                yield return scalar;
+                break;
             case string text:
+            {
+                // A string that holds a JSON array is a collection of elements, not a
+                // collection of characters: `"[1,2,3]"` used to enumerate '[' , '1', ','
+                // ... which silently produced a char-by-char loop.
+                if (TryParseJson(text, out var parsed) && parsed.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var element in parsed.EnumerateArray())
+                        yield return element;
+                    break;
+                }
                 foreach (var ch in text)
                     yield return ch.ToString();
                 break;
+            }
             case System.Collections.IEnumerable enumerable:
                 foreach (var item in enumerable)
                     yield return item;
+                break;
+            default:
+                yield return source;
                 break;
         }
     }
@@ -84,18 +140,19 @@ public partial class ExecutionGlobals
         return je.ValueKind == JsonValueKind.True;
     }
 
-    /// <summary>JsonArrayAt: gets the element at a zero-based index from a JSON array.</summary>
+    /// <summary>
+    /// JsonArrayAt: gets the element at a zero-based index from a JSON array.
+    /// </summary>
+    /// <remarks>
+    /// Indexed access (<c>je[index]</c>) is O(1); the previous EnumerateArray() loop was a
+    /// full scan per access, so reading an N-element array element by element was O(N²).
+    /// </remarks>
     public JsonElement JsonArrayAt(object? json, int index)
     {
         var je = AsJsonElement(json);
-        if (je.ValueKind != JsonValueKind.Array) return default;
-        int i = 0;
-        foreach (var element in je.EnumerateArray())
-        {
-            if (i == index) return element;
-            i++;
-        }
-        return default;
+        if (je.ValueKind != JsonValueKind.Array || index < 0 || index >= je.GetArrayLength())
+            return default;
+        return je[index];
     }
 
     /// <summary>JsonObjectKeys: gets the key names of a JSON object as a JSON string array.</summary>
@@ -116,19 +173,33 @@ public partial class ExecutionGlobals
         => TryGetPropertyPath(AsJsonElement(json), path, out _);
 
     /// <summary>
-    /// Walks <paramref name="path"/> (dot-separated property names) from <paramref name="root"/>.
+    /// Walks a dot-separated property path from <paramref name="root"/>.
     /// Returns false (and leaves <paramref name="result"/> undefined) when any segment is
     /// missing or the traversal hits a non-object. Shared by <see cref="JsonGetField"/> and
     /// <see cref="JsonContains"/>.
     /// </summary>
-    private static bool TryGetPropertyPath(JsonElement root, string path, out JsonElement result)
+    /// <remarks>
+    /// Segments are sliced out of the path with <see cref="ReadOnlySpan{T}"/>: the previous
+    /// <c>path.Split('.')</c> allocated an array plus one string per segment on every
+    /// lookup, which is the hottest call in a JSON-walking workflow.
+    /// </remarks>
+    private static bool TryGetPropertyPath(JsonElement root, string? path, out JsonElement result)
     {
         result = root;
-        foreach (var part in path.Split('.'))
+        if (string.IsNullOrEmpty(path)) return true;
+
+        var remaining = path.AsSpan();
+        while (true)
         {
-            if (result.ValueKind != JsonValueKind.Object || !result.TryGetProperty(part, out result))
+            var dot = remaining.IndexOf('.');
+            var segment = dot < 0 ? remaining : remaining[..dot];
+
+            if (result.ValueKind != JsonValueKind.Object
+                || !result.TryGetProperty(segment, out result))
                 return false;
+
+            if (dot < 0) return true;
+            remaining = remaining[(dot + 1)..];
         }
-        return true;
     }
 }

@@ -6,6 +6,7 @@ using KitX.WorkflowV6.Builtin;
 using KitX.WorkflowV6.Ir;
 using KitX.WorkflowV6.Ir.Ast;
 using KitX.WorkflowV6.Ir.Statements;
+using Serilog;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // BpReverseTranslator — Blueprint → structured IR (the reverse of BpRenderer).
@@ -98,44 +99,51 @@ internal sealed class BpReverseTranslator
             if (node is ConstNode cn && cn.ConstName is not null)
             {
                 _nodeIdToCanonical[node.Id] = NodeId.Of(NodePath.DefConstOf(cn.ConstName));
-                ir = ir with
+                // Duplicate definition names are malformed but must not throw: first wins.
+                if (!ir.Constants.ContainsKey(cn.ConstName))
                 {
-                    Constants = ir.Constants.Add(cn.ConstName, new Constant
+                    ir = ir with
                     {
-                        Name = cn.ConstName,
-                        Type = cn.ConstType ?? "object",
-                        // The KS script keeps its declaration initialiser (DefaultValue);
-                        // the user value (ConstValue) is an override handled by the editor
-                        // layer, so it never rewrites the script text.
-                        InitialValueExpression = cn.DefaultValue,
-                        // Rebuild the structured dict initialiser from the JSON payload BpRenderer
-                        // stored in DefaultValue (Dict-Type design §3.3). Non-dict consts leave null.
-                        DictInitializer = IsDictTypeName(cn.ConstType) ? TryDeserializeDictInit(cn.DefaultValue) : null,
-                        // 1:1 comment restoration: definition node Comment → trailing,
-                        // anchored GroupComment → leading (mirrors statement ReadComments).
-                        LeadingComment = GroupCommentFor(node.Id),
-                        TrailingComment = cn.Comment is { Length: > 0 } ? cn.Comment : null,
-                    }),
-                };
+                        Constants = ir.Constants.Add(cn.ConstName, new Constant
+                        {
+                            Name = cn.ConstName,
+                            Type = cn.ConstType ?? "object",
+                            // The KS script keeps its declaration initialiser (DefaultValue);
+                            // the user value (ConstValue) is an override handled by the editor
+                            // layer, so it never rewrites the script text.
+                            InitialValueExpression = cn.DefaultValue,
+                            // Rebuild the structured dict initialiser from the JSON payload BpRenderer
+                            // stored in DefaultValue (Dict-Type design §3.3). Non-dict consts leave null.
+                            DictInitializer = IsDictTypeName(cn.ConstType) ? TryDeserializeDictInit(cn.DefaultValue) : null,
+                            // 1:1 comment restoration: definition node Comment → trailing,
+                            // anchored GroupComment → leading (mirrors statement ReadComments).
+                            LeadingComment = GroupCommentFor(node.Id),
+                            TrailingComment = cn.Comment is { Length: > 0 } ? cn.Comment : null,
+                        }),
+                    };
+                }
             }
             else if (node is VariableNode vn && vn.VarKind == VariableKind.PubVar && vn.VarName is not null)
             {
                 _nodeIdToCanonical[node.Id] = NodeId.Of(NodePath.DefVarOf(vn.VarName));
-                ir = ir with
+                if (!ir.GlobalVars.ContainsKey(vn.VarName))
                 {
-                    GlobalVars = ir.GlobalVars.Add(vn.VarName, new GlobalVar
+                    ir = ir with
                     {
-                        Name = vn.VarName,
-                        Type = vn.VarType ?? "object",
-                        // Same split as constants: DefaultValue → script initialiser; the
-                        // user value (VarInitialValue) is an editor-layer override. (This
-                        // also fixes the old bug where the scalar initialiser was dropped.)
-                        InitialValueExpression = vn.DefaultValue,
-                        DictInitializer = IsDictTypeName(vn.VarType) ? TryDeserializeDictInit(vn.DefaultValue) : null,
-                        LeadingComment = GroupCommentFor(node.Id),
-                        TrailingComment = vn.Comment is { Length: > 0 } ? vn.Comment : null,
-                    }),
-                };
+                        GlobalVars = ir.GlobalVars.Add(vn.VarName, new GlobalVar
+                        {
+                            Name = vn.VarName,
+                            Type = vn.VarType ?? "object",
+                            // Same split as constants: DefaultValue → script initialiser; the
+                            // user value (VarInitialValue) is an editor-layer override. (This
+                            // also fixes the old bug where the scalar initialiser was dropped.)
+                            InitialValueExpression = vn.DefaultValue,
+                            DictInitializer = IsDictTypeName(vn.VarType) ? TryDeserializeDictInit(vn.DefaultValue) : null,
+                            LeadingComment = GroupCommentFor(node.Id),
+                            TrailingComment = vn.Comment is { Length: > 0 } ? vn.Comment : null,
+                        }),
+                    };
+                }
             }
             else if (node is BuiltinFunctionNode fn
                      && fn.FunctionName == "DictNew"
@@ -317,28 +325,54 @@ internal sealed class BpReverseTranslator
     {
         var entries = ImmutableArray.CreateBuilder<KsDictEntry>();
         var parts = new List<string>();
-        for (int i = 0; ; i++)
+        // Scan ALL Key{i} pins, not "i = 0,1,2,... until a gap": a deleted middle entry on
+        // the canvas leaves Key0/Key2 and the old loop silently truncated Key2 (and every
+        // later entry) from the rebuilt declaration.
+        var keyIndexes = new SortedDictionary<int, BlueprintPin>();
+        foreach (var pin in fn.InputPins)
         {
-            var keyPin = fn.InputPins.Find(p => p.Name == $"Key{i}");
-            if (keyPin is null) break;
+            if (pin.Name.StartsWith("Key", StringComparison.Ordinal)
+                && int.TryParse(pin.Name.AsSpan(3), System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out var index))
+            {
+                keyIndexes.TryAdd(index, pin);
+            }
+        }
+        foreach (var (index, keyPin) in keyIndexes)
+        {
             var rawKey = keyPin.DefaultValue ?? string.Empty;
+            var valuePin = fn.InputPins.Find(p => p.Name == $"Value{index}");
+            var value = ParseDictValueText(valuePin?.DefaultValue);
             var key = new KsLiteral
             {
                 Kind = KsLiteralKind.String,
                 Value = rawKey,
-                // Identifier-style keys keep their bare form (`{a: 1}`); keys containing
-                // quotes/backslashes are re-wrapped with quotes and escapes so they
-                // survive re-parse (the Value above stays the raw string).
-                SourceText = rawKey.IndexOfAny(['"', '\\']) >= 0
-                    ? KsScalarLiteralCodec.EncodeStringLiteral(rawKey)
-                    : rawKey,
+                // A bare identifier key (`{a: 1}`) renders as-is. Anything that is not a
+                // legal bare identifier — spaces, colons, digits-first, quotes,
+                // backslashes, empty — must be quoted+escaped, otherwise the rebuilt KS
+                // re-parses into a different key or fails.
+                SourceText = IsBareDictKey(rawKey)
+                    ? rawKey
+                    : KsScalarLiteralCodec.EncodeStringLiteral(rawKey),
             };
-            var value = ParseDictValueText(fn.InputPins.Find(p => p.Name == $"Value{i}")?.DefaultValue);
             entries.Add(new KsDictEntry { Key = key, Value = value });
             parts.Add($"{key.SourceText}: {value.SourceText}");
         }
         var src = "{" + string.Join(", ", parts) + "}";
         return new KsDictLiteral { Entries = entries.ToImmutable(), SourceText = src };
+    }
+
+    /// <summary>
+    /// True when <paramref name="text"/> can be written as a bare dict key without
+    /// changing its value on re-parse: identifier shape, not a keyword.
+    /// </summary>
+    private static bool IsBareDictKey(string text)
+    {
+        if (text.Length == 0) return false;
+        if (!(char.IsLetter(text[0]) || text[0] == '_')) return false;
+        for (int i = 1; i < text.Length; i++)
+            if (!(char.IsLetterOrDigit(text[i]) || text[i] == '_')) return false;
+        return text is not ("true" or "false" or "null");
     }
 
     /// <summary>
@@ -544,6 +578,14 @@ internal sealed class BpReverseTranslator
         // Function → VarTap: var tap receives prev function's output (e.g. `func > counter`).
         if (prev is BuiltinFunctionNode prevFn2 && next is VariableNode vn2 && _graph.HasIncomingDataEdge(vn2))
             return _graph.HasIncomingDataFrom(vn2, prevFn2);
+
+        // Function-source → Read: a bare function source joined with following read
+        // sources (`Range(0, 5, 1), x > Foo`, or `(a > F), b > G`) has no read→read edge
+        // to the second source; the shared consumer is the only link. A function source
+        // that flows somewhere (outgoing data edge) is part of the same source list —
+        // without this the group split into a bogus standalone bare call.
+        if (prev is BuiltinFunctionNode prevSource && nextIsRead && _graph.HasOutgoingDataEdge(prevSource))
+            return true;
 
         // VarTap → Function / VarTap → VarTap: tap-mode var tap (has outgoing data edge)
         // acts as pass-through — its Value output may feed the next segment. This keeps
@@ -797,6 +839,12 @@ internal sealed class BpReverseTranslator
     {
         var args = ImmutableArray.CreateBuilder<KsNode>();
         bool hasLiteralArg = false;
+        // Pins with neither a wire nor a DefaultValue still occupy an argument POSITION.
+        // Dropping them (the old `else if (pin.DefaultValue is not null)` alone) shifted
+        // every later argument one slot left, so `F(1, <unset>, 3)` round-tripped as
+        // `F(1, 3)` — a silent value corruption. They are emitted as `null` and trailing
+        // ones are trimmed below (a trailing unset pin is exactly the old `F(1, 3)` case).
+        var pendingUnset = 0;
 
         foreach (var pin in fn.InputPins)
         {
@@ -807,13 +855,29 @@ internal sealed class BpReverseTranslator
 
             if (isWired)
             {
+                for (int p = 0; p < pendingUnset; p++)
+                {
+                    args.Add(MakeNullLiteral());
+                    hasLiteralArg = true;
+                }
+                pendingUnset = 0;
                 args.Add(new KsPlaceholder { SourceText = "_" });
             }
             else if (pin.DefaultValue is not null)
             {
+                for (int p = 0; p < pendingUnset; p++)
+                {
+                    args.Add(MakeNullLiteral());
+                    hasLiteralArg = true;
+                }
+                pendingUnset = 0;
                 var lit = ParseDefaultValue(pin.DefaultValue);
                 args.Add(lit);
                 hasLiteralArg = true;
+            }
+            else
+            {
+                pendingUnset++;
             }
         }
 
@@ -1041,7 +1105,11 @@ internal sealed class BpReverseTranslator
         {
             // Defensive fallback for malformed BP graphs (pin missing). Returns 'true'
             // so a degenerate graph still round-trips; the frontend's strong-constraint
-            // editing prevents this shape from being reachable in practice.
+            // editing prevents this shape from being reachable in practice. Logged so a
+            // silently wrong `true` condition is visible instead of being swallowed.
+            Log.Warning("[BpReverseTranslator] Node '{Node}' has no data input pin '{Pin}'; " +
+                "falling back to a literal `true` condition (malformed graph).",
+                node.Name ?? node.Id, pinName);
             return MakeBoolLiteral(true);
         }
 
@@ -1067,6 +1135,9 @@ internal sealed class BpReverseTranslator
             return ParseDefaultValue(pin.DefaultValue);
 
         // Defensive fallback for malformed BP graphs (default value missing) — see above.
+        Log.Warning("[BpReverseTranslator] Node '{Node}' pin '{Pin}' is neither wired nor " +
+            "carrying a default value; falling back to literal `true` (malformed graph).",
+            node.Name ?? node.Id, pinName);
         return MakeBoolLiteral(true);
     }
 
@@ -1116,21 +1187,27 @@ internal sealed class BpReverseTranslator
     private List<BlueprintNode> CollectSubgraphChain(BlueprintNode root)
     {
         var chain = new List<BlueprintNode>();
+        // A malformed/cyclic graph (node whose exec predecessor chain loops) used to spin
+        // here forever (unbounded list → OOM). Visiting each node at most once turns the
+        // cycle into a bounded, deterministic walk.
+        var visited = new HashSet<string>(StringComparer.Ordinal);
         BlueprintNode? current = root;
         while (current is not null)
         {
+            if (!visited.Add(current.Id)) break;
             chain.Add(current);
             BlueprintNode? pred = null;
-            foreach (var conn in _bp.Connections)
+            // Exec predecessors come from GraphIndex's reverse exec index (built once),
+            // not a full connection scan per visited node.
+            foreach (var inPin in current.InputPins)
             {
-                if (conn.TargetNodeId != current.Id) continue;
-                var src = _graph.GetNode(conn.SourceNodeId);
-                if (src is null) continue;
-                // The exec input of `current` (source node = predecessor on the exec chain).
-                var tgtPin = current.InputPins.Find(p => p.Id == conn.TargetPinId);
-                if (tgtPin is null || tgtPin.Type != PinType.Execution) continue;
-                pred = src;
-                break;
+                if (inPin.Type != PinType.Execution) continue;
+                var incoming = _graph.IncomingExecTo(current.Id, inPin.Id);
+                if (incoming is { Count: > 0 })
+                {
+                    pred = incoming[0].Source;
+                    break;
+                }
             }
             if (pred is null || !IsDataContinuous(pred, current)) break;
             current = pred;
@@ -1283,6 +1360,21 @@ internal sealed class BpReverseTranslator
         };
         seg.SourceText = $"{fn.FunctionName}({string.Join(", ", seg.Args.Select(a => a.SourceText))})";
         var srcArr = sources.ToImmutable();
+
+        // Multi-segment condition: the wired source is itself a KsPipeline (the upstream
+        // segments of the same chain). Splicing it keeps `a, b > Compare(...) > Not` ONE
+        // pipeline (what the parser builds) instead of nesting a pipeline inside a source
+        // (which also used to render its SourceText as empty → `if  > Compare(...)`).
+        if (srcArr.Length == 1 && srcArr[0] is KsPipeline upstream)
+        {
+            return new KsPipeline
+            {
+                Sources = upstream.Sources,
+                Segments = [.. upstream.Segments, seg],
+                SourceLine = upstream.SourceLine,
+            };
+        }
+
         return new KsPipeline
         {
             Sources = srcArr,
@@ -1320,11 +1412,19 @@ internal sealed class BpReverseTranslator
 
     private static KsLiteral ParseDefaultValue(string value)
     {
-        if (value is null) return MakeBoolLiteral(true);
+        if (value is null)
+        {
+            Log.Warning("[BpReverseTranslator] Missing pin default value; using literal `true` " +
+                "(malformed graph).");
+            return MakeBoolLiteral(true);
+        }
         var (kind, val) = KsScalarLiteralCodec.Decode(value);
         return new KsLiteral { Kind = kind, Value = val, SourceText = KsScalarLiteralCodec.Encode(new KsLiteral { Kind = kind, Value = val }) };
     }
 
     private static KsLiteral MakeBoolLiteral(bool value)
         => new() { Kind = KsLiteralKind.Boolean, Value = value, SourceText = value ? "true" : "false" };
+
+    private static KsLiteral MakeNullLiteral()
+        => new() { Kind = KsLiteralKind.Null, Value = null, SourceText = "null" };
 }

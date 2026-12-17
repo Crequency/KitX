@@ -23,9 +23,13 @@
     </AssemblyAttribute>
   </ItemGroup>
 
-  <!-- Match KitX.WorkflowIR: DI abstractions come via the shared framework. -->
+  <!--
+    DI abstractions only. The shared framework (Microsoft.AspNetCore.App) used to be
+    referenced just to reach IServiceCollection/ServiceDescriptor, which dragged the whole
+    ASP.NET Core surface into a library that has no HTTP dependency at all.
+  -->
   <ItemGroup>
-    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -39,7 +43,13 @@
       Pinned to match KitX.WorkflowIR so both libraries can coexist in the Dashboard bin directory
       without assembly-version binding redirects.
     -->
-    <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" Version="5.3.0" />
+    <!--
+      Plain Microsoft.CodeAnalysis.CSharp: ScriptCompiler only uses CSharpCompilation /
+      CSharpSyntaxTree. The Scripting package adds the whole C#-scripting host (global
+      statement parser, script options, submission chaining) which this generator never
+      touches — the generated source is a complete compilation unit.
+    -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.3.0" />
     <PackageReference Include="Serilog" Version="4.3.1" />
   </ItemGroup>
 

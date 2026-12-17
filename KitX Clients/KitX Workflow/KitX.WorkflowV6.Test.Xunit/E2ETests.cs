@@ -19,6 +19,17 @@ public class E2ETests : IClassFixture<WorkflowTestFixture>
     private readonly WorkflowTestFixture _fixture;
     public E2ETests(WorkflowTestFixture fixture) => _fixture = fixture;
 
+    /// <summary>
+    /// Escapes a value for embedding inside a KS double-quoted string literal.
+    /// </summary>
+    /// <remarks>
+    /// A Windows temp path is full of backslashes and KS honours C-style escapes, so a raw
+    /// interpolation of <c>C:\temp\x.txt</c> turned <c>\t</c> into a TAB and the workflow
+    /// addressed a path that does not exist — a file-IO test failing for a lexical reason.
+    /// </remarks>
+    private static string KsLiteral(string value)
+        => value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+
     private sealed class MockPluginHost : IPluginHost
     {
         public List<(string Plugin, string Method, object?[] Args)> NotifyCalls { get; } = [];
@@ -525,8 +536,8 @@ public class E2ETests : IClassFixture<WorkflowTestFixture>
         try
         {
             var src = $"""
-                WriteTextFile("{tempFile}", "hello world")
-                ReadTextFile("{tempFile}") > Print
+                WriteTextFile("{KsLiteral(tempFile)}", "hello world")
+                ReadTextFile("{KsLiteral(tempFile)}") > Print
                 """;
             var ir = _fixture.KsLens.Parse(src, []);
             var backend = _fixture.MakeBackend();

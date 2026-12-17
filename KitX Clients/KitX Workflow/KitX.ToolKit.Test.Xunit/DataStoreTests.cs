@@ -45,80 +45,6 @@ public class DataStoreTests
         Assert.Single(store.Keys());
     }
 
-    [Fact]
-    public async Task Wait_Blocks_Until_All_Keys_Ready_And_Returns_Object()
-    {
-        var store = Create();
-
-        var writer = Task.Run(() =>
-        {
-            Thread.Sleep(120);
-            store.Set("x", 10);
-            Thread.Sleep(120);
-            store.Set("y", 20);
-        });
-
-        var result = store.Wait(["x", "y"]);
-
-        await writer;
-        Assert.Equal(10, result.GetProperty("x").GetInt32());
-        Assert.Equal(20, result.GetProperty("y").GetInt32());
-    }
-
-    [Fact]
-    public void Wait_Returns_Immediately_When_Already_Ready()
-    {
-        var store = Create();
-        store.Set("k", "v");
-
-        var result = store.Wait(["k"]);
-
-        Assert.Equal("v", result.GetProperty("k").GetString());
-    }
-
-    [Fact]
-    public async Task WaitAny_Returns_On_First_Key()
-    {
-        var store = Create();
-
-        var writer = Task.Run(() =>
-        {
-            Thread.Sleep(100);
-            store.Set("a", 1);
-        });
-
-        var result = store.WaitAny(["a", "b"], TimeSpan.FromSeconds(5));
-
-        await writer;
-        Assert.True(result.TryGetProperty("a", out _));
-    }
-
-    [Fact]
-    public void Wait_TimesOut_Returns_Empty_Object()
-    {
-        var store = Create();
-        var result = store.Wait(["never"], TimeSpan.FromMilliseconds(50));
-        Assert.Empty(result.EnumerateObject());
-    }
-
-    [Fact]
-    public async Task Wait_Cancelled_Returns_Empty_Object_Promptly()
-    {
-        // C5: a cancelled run must unblock a never-satisfied Wait promptly (same empty-object
-        // semantics as a timeout, no exception) — far sooner than the 30s default timeout.
-        var store = Create();
-        using var cts = new CancellationTokenSource();
-        var sw = Stopwatch.StartNew();
-        var task = Task.Run(() => store.Wait(["never"], TimeSpan.FromSeconds(30), cts.Token));
-
-        await Task.Delay(100);
-        cts.Cancel();
-
-        var result = await task;
-        sw.Stop();
-        Assert.Empty(result.EnumerateObject());
-        Assert.True(sw.ElapsedMilliseconds < 5000, $"cancellation took {sw.ElapsedMilliseconds}ms");
-    }
 
     [Fact]
     public void Clear_Resets_All_Keys()
@@ -291,72 +217,45 @@ public class DataStoreTests
     }
 
     [Fact]
-    public async Task WaitAll_Two_Buckets_Only_Wakes_When_All_Set()
+    public void Prefix_With_One_Complete_Segment_Spans_Every_Bucket_Of_That_Namespace()
     {
+        // Regression: the inverted index buckets keys by their first two segments, so a prefix of
+        // "t1/" maps to a bucket literally named "t1/" which never exists. RemoveByPrefix and
+        // KeysByPrefix both returned nothing, which is how a whole-toolkit wipe silently no-ops.
         var store = Create();
-        var task = Task.Run(() => store.Wait(["a", "b"], TimeSpan.FromSeconds(5)));
+        store.Set("t1/status", 1);
+        store.Set("t1/workdir", 2);
+        store.Set("t1/panel/i1/p/log", 3);
+        store.Set("t10/status", 4);   // same textual prefix, different toolkit
+        store.Set("t2/status", 5);
 
-        await Task.Delay(100);
-        store.Set("a", 1);
-        await Task.Delay(100);
-        Assert.False(task.IsCompleted);
+        Assert.Equal(3, store.KeysByPrefix("t1/").Count);
 
-        store.Set("b", 2);
-        var result = await task;
-        Assert.Equal(1, result.GetProperty("a").GetInt32());
-        Assert.Equal(2, result.GetProperty("b").GetInt32());
+        var removed = store.RemoveByPrefix("t1/");
+
+        Assert.Equal(3, removed);
+        Assert.False(store.Contains("t1/status"));
+        Assert.False(store.Contains("t1/workdir"));
+        Assert.False(store.Contains("t1/panel/i1/p/log"));
+
+        // "t10/" is a different namespace and must survive a "t1/" sweep.
+        Assert.True(store.Contains("t10/status"));
+        Assert.True(store.Contains("t2/status"));
     }
 
     [Fact]
-    public async Task WaitAny_Wakes_On_Any_Key()
+    public void Prefix_With_Two_Complete_Segments_Still_Pins_One_Bucket()
     {
+        // The fast path every pre-S4 caller used must keep working.
         var store = Create();
-        var task = Task.Run(() => store.WaitAny(["a", "b"], TimeSpan.FromSeconds(5)));
+        store.Set("t1/i1/wf/a", 1);
+        store.Set("t1/i1/panel/b", 2);
+        store.Set("t1/i2/wf/c", 3);
 
-        await Task.Delay(100);
-        store.Set("b", 2);
-        var result = await task;
-        Assert.True(result.TryGetProperty("b", out _));
+        Assert.Equal(1, store.KeysByPrefix("t1/i1/wf").Count);
+        Assert.Equal(2, store.RemoveByPrefix("t1/i1"));
+
+        Assert.True(store.Contains("t1/i2/wf/c"));
     }
 
-    [Fact]
-    public async Task Set_Unrelated_Key_Does_Not_Wake_Waiter_On_Other_Key()
-    {
-        var store = Create();
-        var task = Task.Run(() => store.Wait(["x"], TimeSpan.FromMilliseconds(300)));
-
-        await Task.Delay(100);
-        store.Set("y", 1); // unrelated key
-        await Task.Delay(100);
-        Assert.False(task.IsCompleted);
-
-        var result = await task; // times out
-        Assert.Empty(result.EnumerateObject());
-    }
-
-    [Fact]
-    public async Task Clear_Releases_All_Waiters()
-    {
-        var store = Create();
-        var task = Task.Run(() => store.Wait(["never"], TimeSpan.FromSeconds(30)));
-
-        await Task.Delay(100);
-        store.Clear();
-        var result = await task;
-        Assert.Empty(result.EnumerateObject());
-    }
-
-    [Fact]
-    public async Task WaitAny_Cancelled_Returns_Empty_Object_Promptly()
-    {
-        var store = Create();
-        using var cts = new CancellationTokenSource();
-        var task = Task.Run(() => store.WaitAny(["never"], TimeSpan.FromSeconds(30), cts.Token));
-
-        await Task.Delay(100);
-        cts.Cancel();
-
-        var result = await task;
-        Assert.Empty(result.EnumerateObject());
-    }
 }
