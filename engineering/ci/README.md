@@ -2,7 +2,7 @@
 
 2026-12-17 · 责任人 `m0-ci-engineering`（M0 D + M0 §6）· 入口：[engineering/README.md](../README.md)
 
-> **状态（2026-12-18 更新）：M0 CI 已跑通（最近 run 50116666751 success；冷缓存首跑 50092983738、clean_rebuild 50093793865）；M1 Standard CI 已跑通（run 50116666868 success，三语言 40/40、comparison pass；HEAD 2d9b5891）。** M0 证据见 `records/m0-ci-engineering.md` §13–§15；M1 见 `records/m1-ci-engineering.md` §6。
+> **状态（2026-12-18）：M0 / M1 / M2 CI 已跑通；M3 Network CI 已写入（等待 M3 统一提交后首跑）。** M0 最新 50138391346 success（首跑 50092983738、clean_rebuild 50093793865）；M1 最新 50138391279 success（三语言 40/40；上一轮 50116666868）；M2 run 50138391687 success（36/36 smoke、108 passed / 1 ignored；commit 86ef0658）。M3 本地最终门禁 325 passed / 0 failed / 2 ignored、FFI 24、node+cli 32、fmt exit 0。证据见 `records/m0-ci-engineering.md`、`m1-ci-engineering.md`、`m2-ci-engineering.md`、`m3-ci-engineering.md`。
 
 ## 文件
 
@@ -20,6 +20,8 @@
 | `engineering/ci/m1-dotnet/global.json` | 作为 cwd 的 .NET SDK 选择：10.0.100 + latestFeature → 已装 10.0.x |
 | `.github/workflows/m2-kernel.yml` | M2 Kernel CI：workspace cargo check/test/build + acceptance smoke（windows-latest） |
 | `engineering/ci/Invoke-M2Acceptance.ps1` | M2 smoke：7 条 CLI 的 JSON/exit-code 断言 + logs/summary；临时 store |
+| `.github/workflows/m3-network.yml` | M3 Network CI：workspace gate（--all-targets）+ FFI test-support + fmt + loopback e2e（windows-latest） |
+| `engineering/ci/Test-M3GateResults.ps1` | 读 M3 gate 日志并断言 325+/0、FFI 24+、node+cli 32+、两个 loopback e2e 名与 Finished；写 gate-summary |
 
 日志默认写 `artifacts/ci/`；仓库 `.gitignore` 已忽略 `artifacts/`，不会污染工作树。
 
@@ -63,7 +65,26 @@
   - 证据：`artifacts/m2-kernel/logs/<nn-case>.stdout.log` / `.stderr.log`、`acceptance-summary.json`（status/checks/commands/storeDirectory/failures）与 `acceptance-summary.md`；脚本同时 append `$GITHUB_STEP_SUMMARY`；任一检查 fail → exit 1。
 - **最终工作树断言**：成功后 `git status --porcelain` 必须为空（target/artifacts 已忽略；store 在 runner temp），否则 fail。
 - **Artifact**：`m2-kernel-evidence-<run_id>-<run_attempt>`（`artifacts/m2-kernel`，`if: always()`，14 天）：context.txt、01-check.log、02-test.log、03-build.log、smoke stdout/stderr logs、acceptance-summary.{json,md}。
-- **本地验证（未重构建）**：PyYAML `m2-kernel.yml` OK（10 steps）；`Invoke-M2Acceptance.ps1` Parser 0 errors；复用已有 `target/debug/kitx.exe` + TEMP store 轻量实跑脚本 → **36/36 checks PASS、7 commands**（exit 0/0/0/0/0/8/2），acceptance-summary status=pass。**M2 workflow 尚未在 GitHub Actions 运行；本轮未 commit/push。**
+- **本地验证（未重构建）**：PyYAML `m2-kernel.yml` OK（10 steps）；`Invoke-M2Acceptance.ps1` Parser 0 errors；复用已有 `target/debug/kitx.exe` + TEMP store 轻量实跑脚本 → **36/36 checks PASS、7 commands**（exit 0/0/0/0/0/8/2），acceptance-summary status=pass。**M2 workflow 已跑通：run 50138391687 success（13 steps，36/36 checks，108 passed / 0 failed / 1 ignored；同 push 的 M0 50138391346 / M1 50138391279 success；commit 86ef0658）。**
+
+
+## M3 Network CI（`.github/workflows/m3-network.yml`）
+
+- **状态（2026-12-18）**：已写入，待 M3 统一提交后首跑。**Roadmap M3 尚未签收**（TLS/真 LAN/手机等缺口见 `records/m3-review-round6.md`）；本 workflow 只锁工程门禁和 loopback e2e 覆盖。M2 / M1 / M0 workflow 未改。
+- **触发**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m3-network-<ref>` 不取消。`M3_OUT_DIR=artifacts/m3-network`、`KITX_STANDARD`/`KITX_STANDARD_DIR` 指向 repo `standard`。
+- **Rust**：`rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy`；断言 `rustc --version` 匹配 `^rustc 1\.99\.0 `；`context.txt` 记录 commit/event/ref/runner_os/rustc/cargo。
+- **门禁步骤（cwd=repo root；各步 `$ErrorActionPreference='Continue'` + `2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/...` + 显式 `$LASTEXITCODE` → `exit $code`）**：
+  1. `cargo check --workspace --all-targets --locked -j 4` → `01-check.log`
+  2. `cargo test --workspace --locked -j 4 -- --test-threads=4` → `02-test.log`（本地最终门禁 325 passed / 0 failed / 2 ignored，55 批）
+  3. `cargo build --workspace --all-targets --locked -j 4` → `03-build-all.log`
+  4. `cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4` → `04-ffi-test.log`（24 passed）
+  5. `cargo fmt --all -- --check` → `05-fmt.log`（先建文件，成功空日志）
+  6. `cargo test -p kitx-node -p kitx-cli --locked -j 4 -- --test-threads=4` → `06-node-cli.log`（32 passed，0 failed）：包含真实 loopback TCP e2e `listener_granted_camera_call_and_resource_download_succeed`（node_m3_listener，127.0.0.1:0，granted camera call + resource download + digest）与 `cli_node_listen_accepts_ephemeral_loopback_handshake_and_signed_cancel`（kitx-cli node --listen 进程级握手 + signed cancel）；不依赖 KitX-Cloud。
+- **日志断言（`engineering/ci/Test-M3GateResults.ps1`）**：读 6 个 log，断言 workspace passed ≥325 且 failed=0（忽略数记录）、FFI passed ≥24 且 failed=0、node+cli passed ≥32 且 failed=0、两个 loopback e2e 测试行出现、01/03 log 含 cargo `Finished`、05-fmt.log 存在；写 `gate-summary.json` / `gate-summary.md`、append `$GITHUB_STEP_SUMMARY`，任一失败 exit 1。
+- **最终工作树断言**：成功后 `git status --porcelain` 必须为空（target/artifacts 已忽略）。
+- **Artifact**：`m3-network-evidence-<run_id>-<run_attempt>`（`artifacts/m3-network`，`if: always()`，14 天）：context.txt、01-check.log、02-test.log、03-build-all.log、04-ffi-test.log、05-fmt.log、06-node-cli.log、gate-summary.{json,md}。
+- **明确未在 CI 跑**：`runtime/account/examples/live_cap_ed25519.rs` / `live_cap_e2e.rs` 需私有 KitX-Cloud 的 `kitx-account.exe`/CAP 服务；TLS（CAP 仍明文 HTTP）、真实 LAN、手机/Flutter、CLI account e2e 仍开放。CI 绿 ≠ roadmap M3 签收。
+- **本地门禁（2026-12-18 06:42，BelowNormal、-j4、未另起重任务）**：`check exit0 (371ms)`；`cargo test --workspace` **325 passed / 0 failed / 2 ignored**（55 test-result 块，4.09s）；`build --all-targets exit0`（237ms）；`ffi --features test-support` **24 passed**（2.6s）；`fmt --check exit0`；补跑 `cargo test -p kitx-node -p kitx-cli` **32 passed**（914ms，两个 e2e 均 ok）。`Test-M3GateResults.ps1` 用这些真实 log 的副本自测 → 8/8 checks PASS（workspace 325/0/2，ffi 24，nodeCli 32）。最终源码覆盖到 06:37:03 mtime 的 live_cap_ed25519.rs（重跑 check/test/build 在其后）。**M3 workflow 未在 GitHub Actions 运行，未 commit/push。**
 
 
 ## 工作流步骤（`.github/workflows/m0-ci.yml`）

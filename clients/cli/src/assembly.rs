@@ -120,8 +120,20 @@ pub fn locate_standard_root() -> Option<PathBuf> {
     None
 }
 
+/// 组装完成的无头 Node 及其组合根句柄（M3 监听入口需要同一个 Kernel 与 governance Authorizer）。
+pub struct AssembledNode {
+    pub node: Node,
+    pub kernel: Arc<Kernel>,
+    pub governance: Arc<kitx_governance::Authorizer>,
+}
+
 /// 组装一个 ready 前的无头 Node（调用方负责 `node.start()`）。
 pub fn build_node(options: &HeadlessOptions) -> Result<Node, AssemblyError> {
+    Ok(build_assembled(options)?.node)
+}
+
+/// 组装无头 Node，并把组合根持有的 Kernel / governance Authorizer 一并返回（M3 listener 用）。
+pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, AssemblyError> {
     let standard_root = locate_standard_root().ok_or_else(|| {
         AssemblyError::new(
             "internal",
@@ -179,8 +191,8 @@ pub fn build_node(options: &HeadlessOptions) -> Result<Node, AssemblyError> {
         }
     }
     let grant_count = store.list().len();
-    let authorizer = Authorizer::new(Arc::clone(&store));
-    kernel.set_authorizer(Arc::new(GovernanceAuthorizer::new(Arc::new(authorizer))));
+    let governance = Arc::new(Authorizer::new(Arc::clone(&store)));
+    kernel.set_authorizer(Arc::new(GovernanceAuthorizer::new(Arc::clone(&governance))));
 
     // 默认主体用 kernel Principal 的 wire 形状（spec/06 §3 principal）。
     let kernel_default_principal = kernel_principal_from_governance(&default_principal);
@@ -239,7 +251,11 @@ pub fn build_node(options: &HeadlessOptions) -> Result<Node, AssemblyError> {
             provider_runtime,
         }));
     }
-    Ok(node)
+    Ok(AssembledNode {
+        node,
+        kernel: Arc::clone(&kernel),
+        governance,
+    })
 }
 
 fn read_manifest(path: &Path) -> Result<JsonValue, String> {

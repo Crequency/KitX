@@ -1,4 +1,4 @@
-//! KitX Node（M2）：无头、无 UI、无网络的本地 Node 外壳。
+//! KitX Node（M2/M3）：无头、无 UI 的本地 Node 外壳 + M3 网络监听入口 / Account Resolver。
 //!
 //! 分层（M2 起）：
 //! - `kitx-kernel`：能力目录/路由、Invocation 状态机、错误模型（`runtime/kernel`）；
@@ -11,7 +11,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod account;
 pub mod convert;
+pub mod listener;
 pub mod node;
 pub mod package;
 pub mod protocol;
@@ -20,6 +22,8 @@ pub mod time;
 pub mod ulid;
 pub mod wire;
 
+pub use account::{AccountResolver, ReplicaAccountResolver};
+pub use listener::{ListenerConfig, ListenerError, ListenerReport, ListenerSnapshot, NodeListener};
 pub use node::{
     CancelOutcome, Node, NodeBuilder, NodeConfig, NodeError, NodeState, PendingInvocation,
     ShutdownReport,

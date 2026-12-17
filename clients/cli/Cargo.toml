@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "KitX M2 命令行：kitx（能力/调用/状态/包/无头 Node）与 kitx-node（stdio NDJSON Node）"
+description = "KitX M2/M3 命令行：kitx（能力/调用/状态/包/账户/无头 Node + TCP 监听）与 kitx-node"
 
 [lib]
 name = "kitx_cli"
@@ -26,6 +26,10 @@ kitx-governance = { path = "../../runtime/governance", features = ["kernel-adapt
 kitx-provider-runtime = { path = "../../runtime/provider" }
 kitx-provider-kernel-adapter = { path = "../../runtime/provider/kernel-adapter" }
 kitx-packages = { path = "../../runtime/packages/kitx-packages" }
+kitx-identity = { path = "../../runtime/identity" }
+kitx-network = { path = "../../runtime/network" }
+kitx-remote = { path = "../../runtime/remote" }
+kitx-account = { path = "../../runtime/account" }
 
 [lints]
 workspace = true

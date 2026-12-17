@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "KitX Node（M2）：无头生命周期、并发调用、期限/取消与本地 stdio NDJSON 传输（协议 1）"
+description = "KitX Node（M2/M3）：无头生命周期、本地 stdio NDJSON、TCP 监听入口（KSH-1 + RemoteService）与 Account Resolver"
 
 [lib]
 name = "kitx_node"
@@ -13,6 +13,13 @@ path = "src/lib.rs"
 [dependencies]
 kitx-kernel = { path = "../kernel" }
 kitx-standard = { path = "../../sdk/rust" }
+kitx-network = { path = "../network" }
+kitx-remote = { path = "../remote" }
+kitx-account = { path = "../account" }
+
+[dev-dependencies]
+kitx-identity = { path = "../identity" }
+kitx-governance = { path = "../governance", features = ["kernel-adapter"] }
 
 [lints]
 workspace = true

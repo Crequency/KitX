@@ -1,0 +1,30 @@
+[package]
+name = "kitx-identity"
+version = "0.1.0-m3"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M3 device identity: NodeId fingerprint, Ed25519/X25519 device keys, issuer-signed DeviceCertificate and revocation interfaces."
+
+[lib]
+name = "kitx_identity"
+path = "src/lib.rs"
+
+# 根 Cargo.toml 由 M3 集成 owner 统一纳管；本 crate 暂不加入 workspace members。
+# 下列版本为本轮声明、尚未下载/编译（本轮轻量阶段禁止）。集成轮以 Cargo.lock 实际解析为准。
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = { version = "2.1", features = ["zeroize"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+serde_json = "1"
+sha2 = "0.10"
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+zeroize = "1.8"
+
+[features]
+default = []
+# 仅供测试/演示的内存 keystore；禁止在生产依赖中启用。
+test-support = []
+
+# tests/identity_m3.rs 由 cargo 自动发现；测试内使用自己的 TestKeyStore，
+# 不依赖 test-support feature（该 feature 只开放库内 MemoryKeyStore）。

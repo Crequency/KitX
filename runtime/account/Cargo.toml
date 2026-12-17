@@ -1,0 +1,21 @@
+[package]
+name = "kitx-account"
+version = "0.1.0-m3"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M3 account replica, LAP election proposal and bidirectional sync (in-memory; no crypto, no consensus guarantees)."
+
+[lib]
+name = "kitx_account"
+path = "src/lib.rs"
+
+# 根 Cargo.toml 由 M3 集成 owner 统一纳管；本 crate 暂不加入 workspace members。
+# 只依赖 M1 的 kitx-standard（JsonValue / KCJ / SHA-256），不引入第三方 crate、不实现密码学。
+[dependencies]
+kitx-standard = { path = "../../sdk/rust" }
+
+# 仅 examples/live_cap_ed25519.rs（真实 Ed25519 CAP 联调）使用：设备持有证明、证书验签、
+# 操作签名与吊销列表验签都复用 kitx-identity；库本体仍保持零密码学（不依赖 identity）。
+[dev-dependencies]
+kitx-identity = { path = "../identity" }

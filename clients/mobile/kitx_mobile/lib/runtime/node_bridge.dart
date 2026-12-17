@@ -1,13 +1,14 @@
 /// Transport-neutral boundary between the Flutter UI and the local KitX Node.
 ///
-/// This is the M0 skeleton only. It deliberately contains no FFI binding and
-/// no wire format: the native transport is still an M0/M2 decision. The final
-/// capability contracts and error model arrive with M1 bindings.
+/// This interface is transport-neutral and is kept unchanged in M3. The M3
+/// dart:ffi adapter lives beside it in `runtime/ffi/` and `runtime/node_ffi.dart`;
+/// it maps the C ABI v1 onto these types (see `runtime/README.md`).
 ///
 /// Two error families are kept separate on purpose:
-/// - [NodeContractError] carries the seven experimental wire error codes that
-///   are shared with the CLI and desktop clients. It is produced only from a
-///   Node error response, or as an explicitly annotated caller wait timeout.
+/// - [NodeContractError] carries the exact Node `error.code` string. The seven
+///   M0 experimental wire codes remain in [NodeContractError.knownWireCodes];
+///   from M3 the FFI adapter also forwards M1/M2 codes verbatim (for example
+///   `contract_mismatch`, `budget_exceeded`, `permission.denied`).
 /// - [NodeBridgeException] reports lifecycle/transport failures raised by the
 ///   bridge itself. These are not contract wire codes and must stay separate
 ///   in UI and logs.
@@ -112,12 +113,15 @@ enum NodeContractErrorOrigin {
   callerWaitTimeout,
 }
 
-/// M0 experimental contract error, keyed by its exact wire string.
+/// Contract error keyed by its exact wire string, e.g. `invalid_argument`.
 ///
-/// Keep [knownWireCodes] identical to
-/// `examples/hello-kitx/contract/manifests/error-codes.json`. Only the wire
-/// strings travel across the boundary; Rust type names are not part of the
-/// agreement. M1 replaces this model with generated bindings.
+/// [knownWireCodes] is the M0 seven-code subset (kept identical to
+/// `examples/hello-kitx/contract/manifests/error-codes.json`). Since M3 the
+/// FFI adapter forwards Node `error.code` verbatim, so [code] may also be one
+/// of the other M1 contract-layer codes (e.g. `contract_mismatch`,
+/// `budget_exceeded`, `idempotency_conflict`, `outcome_unknown`) or a layered
+/// code such as `permission.denied`. Do not reject a non-M0 code and do not
+/// rewrite its case. Only the wire string travels across the boundary.
 class NodeContractError {
   /// Creates an error for [code] with a human-readable [message].
   const NodeContractError({required this.code, required this.message, this.origin = NodeContractErrorOrigin.node});
@@ -246,7 +250,9 @@ class NodeInvocationResult {
 /// - complete every pending invocation with [NodeBridgeException] code
 ///   [NodeBridgeFailure.closed] when [close] runs.
 ///
-/// Adapter mapping for the draft FFI v1 contract:
+/// Adapter mapping for the FFI v1 contract (M3 adapter in `runtime/ffi/`):
+/// - the ABI's M3 additive `kitx_node_release_completion` is called after the
+///   copied payload is handed off; completion payload stays readable until then;
 /// - completion `ok=1` becomes [NodeInvocationStatus.succeeded] and `output`
 ///   holds the copied capability response object (for example `{'message': ...}`);
 /// - completion `ok=0` becomes [NodeInvocationStatus.failed] and

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use kitx_node::protocol::{self, CancelTarget, Request, StatusWire};
 use kitx_node::wire::{self, WireError};
-use kitx_node::Node;
+use kitx_node::{AccountResolver, Node};
 use kitx_standard::json::JsonValue;
 
 use crate::assembly::{self, HeadlessOptions};
@@ -26,7 +26,24 @@ pub const USAGE: &str = r#"kitx · KitX M2 命令行（无头 Node / 本地 IPC�
   kitx status --invocation-id <id> [选项]
   kitx ping [选项]
   kitx packages list|install <path>|remove <packageId> <version> [选项]
-  kitx node [--stdio] [选项]      启动 stdio NDJSON Node（等价于 kitx-node 二进制）
+  kitx account show|devices|changes|submit|sync|init [选项]   最小 Account Resolver（AccountReplica）
+  kitx node [--stdio] [--listen <addr>] [选项]   启动 stdio NDJSON Node；可选 TCP 监听入口
+
+node --listen 选项:
+  --listen <addr>              监听 KSH-1 会话（如 127.0.0.1:56895；127.0.0.1:0 由 OS 分配端口）
+  --identity-file <path>       identity bundle（issuerId/issuerRootPublicKey/keyMaterial/certificate）
+                               非 loopback 必填；loopback 缺省用临时测试身份（重启即变）
+  --peer-policy <p>            same-account（默认）| same-or-shared | any-verified
+  --revocations-url <base>     CAP 基础 URL（GET /v1/revocations?since= 的吊销源；后台刷新）
+  --revocations-token <t>      可选 Bearer（/v1/revocations 是公开端点，通常不需要）
+  --revocations-interval-ms <ms> 刷新间隔（缺省 min(maxRevocationAgeMs/2, 60000)）
+                               --identity-file 必须配 --revocations-url（含 loopback）；仅无 identity-file 的 loopback 临时身份用 local-fresh
+
+account 选项:
+  --state <file>               账户状态 JSON（也读 KITX_ACCOUNT_STATE）；init 时创建
+  --after <revision>           changes：只返回 revision 大于该值的 change
+  --url <base> --token <t>     sync：HttpAccountAuthority（CAP HTTP /v1/sync）
+  --issuer-id/--account-id/--node-id  init 新建副本时的 scope / 本机 NodeId
   kitx --help | --version
 
 连接选项（所有命令）:
@@ -150,6 +167,7 @@ pub fn run(args: Vec<String>) -> CliOutcome {
         "status" => run_status(&args[1..]),
         "ping" => run_ping(&args[1..]),
         "packages" => run_packages(&args[1..]),
+        "account" => run_account(&args[1..]),
         "node" => run_node(&args[1..]),
         other => CliOutcome::error(
             2,
@@ -1223,10 +1241,49 @@ fn render_packages_human(subcommand: &str, payload: &JsonValue) -> String {
 
 fn run_node(args: &[String]) -> CliOutcome {
     let mut common = CommonOptions::default();
+    let mut listen: Option<String> = None;
+    let mut identity_file: Option<PathBuf> = None;
+    let mut peer_policy: Option<String> = None;
+    let mut revocations_url: Option<String> = None;
+    let mut revocations_token: Option<String> = None;
+    let mut revocations_interval_ms: Option<u64> = None;
     let mut index = 0usize;
     while index < args.len() {
-        match args[index].as_str() {
+        let flag = args[index].as_str();
+        match flag {
             "--stdio" => index += 1,
+            "--listen" => match next_value(args, &mut index, flag) {
+                Ok(value) => listen = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--identity-file" => match next_value(args, &mut index, flag) {
+                Ok(value) => identity_file = Some(PathBuf::from(value)),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--peer-policy" => match next_value(args, &mut index, flag) {
+                Ok(value) => peer_policy = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--revocations-url" => match next_value(args, &mut index, flag) {
+                Ok(value) => revocations_url = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--revocations-token" => match next_value(args, &mut index, flag) {
+                Ok(value) => revocations_token = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--revocations-interval-ms" => {
+                match next_value(args, &mut index, flag) {
+                    Ok(value) => match value.parse::<u64>() {
+                        Ok(parsed) => revocations_interval_ms = Some(parsed),
+                        Err(_) => return CliOutcome::error(
+                            2,
+                            "error [invalid_argument]: --revocations-interval-ms 必须是非负整数\n",
+                        ),
+                    },
+                    Err(failure) => return render_failure(failure, false),
+                }
+            }
             "--help" | "-h" => return CliOutcome::help(),
             _ => match consume_common_flag(&mut common, args, &mut index) {
                 Ok(true) => {}
@@ -1241,8 +1298,8 @@ fn run_node(args: &[String]) -> CliOutcome {
         }
     }
     let options = headless_options(&common);
-    let node = match assembly::build_node(&options) {
-        Ok(node) => node,
+    let assembled = match assembly::build_assembled(&options) {
+        Ok(assembled) => assembled,
         Err(error) => {
             return CliOutcome::error(
                 error.exit_code,
@@ -1250,10 +1307,156 @@ fn run_node(args: &[String]) -> CliOutcome {
             );
         }
     };
+    let node = assembled.node;
     if let Err(error) = node.start() {
         return CliOutcome::error(70, format!("[kitx-cli] node unavailable: {error}\n"));
     }
-    match kitx_node::server::serve_stdio(node) {
+
+    // M3：可选 TCP 监听入口（KSH-1 握手 → NetworkTransport → 同一个 RemoteService）。
+    let mut listener: Option<kitx_node::NodeListener> = None;
+    let mut rev_refresher: Option<crate::revocation::RevocationRefresher> = None;
+    if let Some(addr_text) = &listen {
+        let addr: std::net::SocketAddr = match addr_text.parse() {
+            Ok(addr) => addr,
+            Err(_) => {
+                return CliOutcome::error(
+                    2,
+                    format!(
+                        "error [invalid_argument]: --listen 不是合法 socket 地址：{addr_text}\n"
+                    ),
+                );
+            }
+        };
+        let revocations_source: Option<std::sync::Arc<dyn crate::revocation::RevocationSource>> =
+            revocations_url.as_ref().map(|url| {
+                std::sync::Arc::new(crate::revocation::HttpRevocationSource::new(
+                    url.clone(),
+                    revocations_token.clone(),
+                )) as std::sync::Arc<dyn crate::revocation::RevocationSource>
+            });
+        if identity_file.is_some() && revocations_source.is_none() {
+            return CliOutcome::error(
+                2,
+                "error [invalid_argument]: --listen with --identity-file requires --revocations-url <CAP base URL> (pinned issuer signature verification); only the ephemeral loopback identity (no identity-file) uses local-fresh\n".to_string(),
+            );
+        }
+        let identity = match &identity_file {
+            Some(path) => crate::identity::load_identity_file(path, revocations_source.clone()),
+            None if addr.ip().is_loopback() => {
+                crate::identity::ephemeral_loopback_identity("node-listen")
+            }
+            None => Err("non-loopback --listen requires --identity-file".to_string()),
+        };
+        let identity = match identity {
+            Ok(identity) => identity,
+            Err(message) => {
+                return CliOutcome::error(2, format!("error [invalid_argument]: {message}\n"))
+            }
+        };
+        let node_id = identity.node_id.clone();
+        let adapter = std::sync::Arc::clone(&identity.adapter);
+        let oracle = std::sync::Arc::clone(&identity.oracle);
+        // trust check 需要 trait object；保持 oracle 具体类型供 has_source/refresher 使用。
+        let oracle_for_trust: std::sync::Arc<dyn kitx_identity::RevocationOracle + Send + Sync> =
+            oracle.clone();
+        let max_revocation_age_ms = identity.max_revocation_age_ms;
+        eprintln!(
+            "[kitx-cli] listen addr={} nodeId={} identity={}",
+            addr,
+            node_id,
+            if identity_file.is_some() {
+                "bundle"
+            } else {
+                "ephemeral-loopback"
+            }
+        );
+        let signer = match kitx_remote::IdentityAdapterEnvelopeSigner::new(std::sync::Arc::clone(
+            &adapter,
+        )) {
+            Ok(signer) => std::sync::Arc::new(signer),
+            Err(error) => {
+                return CliOutcome::error(70, format!("[kitx-cli] envelope signer: {error}\n"))
+            }
+        };
+        let verifier = std::sync::Arc::new(kitx_remote::IdentityEnvelopeVerifier);
+        let trust_check = std::sync::Arc::new(kitx_remote::IdentityAdapterTrustCheck::new(
+            std::sync::Arc::clone(&adapter),
+            std::sync::Arc::clone(&oracle_for_trust),
+            max_revocation_age_ms,
+        ));
+        let service = std::sync::Arc::new(kitx_remote::RemoteService::new(
+            node_id.clone(),
+            std::sync::Arc::clone(&assembled.kernel),
+            std::sync::Arc::clone(&assembled.governance),
+            signer,
+            verifier,
+            std::sync::Arc::new(kitx_remote::ResourceBytes::new()),
+            trust_check,
+        ));
+        let mut config = kitx_node::ListenerConfig::new(addr);
+        if let Some(policy_text) = &peer_policy {
+            match crate::identity::parse_peer_policy(policy_text) {
+                Some(policy) => config.handshake.peer_policy = policy,
+                None => {
+                    return CliOutcome::error(
+                        2,
+                        format!(
+                            "error [invalid_argument]: --peer-policy 取值无效：{policy_text}\n"
+                        ),
+                    );
+                }
+            }
+        }
+        let provider: std::sync::Arc<dyn kitx_network::IdentityProvider> =
+            std::sync::Arc::new(crate::identity::LearningIdentityProvider::new(
+                std::sync::Arc::clone(&adapter),
+                std::sync::Arc::clone(&oracle),
+            ));
+        match kitx_node::NodeListener::start(
+            config,
+            service,
+            provider,
+            std::sync::Arc::new(kitx_network::crypto::software::SoftwareCrypto::new()),
+            std::sync::Arc::new(kitx_network::SystemClock),
+        ) {
+            Ok(started) => {
+                eprintln!("[kitx-cli] listener bound on {}", started.local_addr());
+                listener = Some(started);
+                if oracle.has_source() {
+                    let interval = revocations_interval_ms.unwrap_or_else(|| {
+                        let half = (max_revocation_age_ms / 2).max(1_000);
+                        (half as u64).min(60_000)
+                    });
+                    rev_refresher = Some(crate::revocation::RevocationRefresher::start(
+                        std::sync::Arc::clone(&oracle),
+                        interval,
+                    ));
+                    eprintln!("[kitx-cli] revocation refresher started interval_ms={interval}");
+                } else {
+                    eprintln!("[kitx-cli] revocation oracle: local-fresh (loopback test mode; no external revocations)");
+                }
+            }
+            Err(error) => {
+                return CliOutcome::error(70, format!("[kitx-cli] listener failed: {error}\n"))
+            }
+        }
+    }
+
+    let serve = kitx_node::server::serve_stdio(node);
+    if let Some(mut refresher) = rev_refresher.take() {
+        refresher.stop();
+    }
+    if let Some(started) = &mut listener {
+        let report = started.shutdown();
+        eprintln!(
+            "[kitx-cli] listener closed accepted={} handshake_failures={} rejected={} closed_sessions={}",
+            report.accepted_sessions,
+            report.handshake_failures,
+            report.rejected_over_limit,
+            report.closed_sessions
+        );
+    }
+    match serve {
         Ok(()) => CliOutcome {
             exit_code: 0,
             stdout: String::new(),
@@ -1261,6 +1464,194 @@ fn run_node(args: &[String]) -> CliOutcome {
         },
         Err(error) => CliOutcome::error(70, format!("[kitx-cli] node unavailable: {error}\n")),
     }
+}
+
+// ---------------------------------------------------------------------------
+// account（最小 Account Resolver：AccountReplica + HttpAccountAuthority）
+// ---------------------------------------------------------------------------
+
+fn run_account(args: &[String]) -> CliOutcome {
+    let Some(subcommand) = args.first() else {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: 用法 kitx account show|devices|changes|submit|sync|init [选项]\n",
+        );
+    };
+    let sub = subcommand.as_str();
+    let mut as_json = false;
+    let mut state: Option<PathBuf> = None;
+    let mut after: Option<u64> = None;
+    let mut url: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut issuer_id: Option<String> = None;
+    let mut account_id: Option<String> = None;
+    let mut node_id: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut index = 1usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--json" => {
+                as_json = true;
+                index += 1;
+            }
+            "--state" => match next_value(args, &mut index, flag) {
+                Ok(value) => state = Some(PathBuf::from(value)),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--after" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.parse::<u64>() {
+                    Ok(parsed) => after = Some(parsed),
+                    Err(_) => {
+                        return CliOutcome::error(
+                            2,
+                            "error [invalid_argument]: --after 必须是非负整数\n",
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--url" => match next_value(args, &mut index, flag) {
+                Ok(value) => url = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--token" => match next_value(args, &mut index, flag) {
+                Ok(value) => token = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--issuer-id" => match next_value(args, &mut index, flag) {
+                Ok(value) => issuer_id = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--account-id" => match next_value(args, &mut index, flag) {
+                Ok(value) => account_id = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--node-id" => match next_value(args, &mut index, flag) {
+                Ok(value) => node_id = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--help" | "-h" => return CliOutcome::help(),
+            other if other.starts_with("--") => {
+                return CliOutcome::error(
+                    2,
+                    format!("error [invalid_argument]: 未知选项：{other}\n"),
+                );
+            }
+            other => {
+                positionals.push(other.to_string());
+                index += 1;
+            }
+        }
+    }
+    let state = state.or_else(|| {
+        std::env::var("KITX_ACCOUNT_STATE")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
+
+    let result = (|| -> Result<JsonValue, Failure> {
+        if sub == "init" {
+            let Some(state_path) = state else {
+                return Err(Failure::invalid_argument(
+                    "kitx account init 需要 --state <file>",
+                ));
+            };
+            let Some(issuer) = issuer_id else {
+                return Err(Failure::invalid_argument(
+                    "kitx account init 需要 --issuer-id <id>",
+                ));
+            };
+            let Some(account) = account_id else {
+                return Err(Failure::invalid_argument(
+                    "kitx account init 需要 --account-id <id>",
+                ));
+            };
+            let Some(node) = node_id else {
+                return Err(Failure::invalid_argument(
+                    "kitx account init 需要 --node-id <nodeId>",
+                ));
+            };
+            let scope = kitx_account::AccountScope::new(issuer, account);
+            let replica = kitx_account::AccountReplica::new(scope, node);
+            kitx_node::ReplicaAccountResolver::save_replica(&state_path, &replica)
+                .map_err(|error| Failure::from_wire(&error))?;
+            return Ok(wire::object(vec![
+                ("state", wire::string(&state_path.to_string_lossy())),
+                ("created", wire::boolean(true)),
+            ]));
+        }
+
+        let Some(state_path) = state else {
+            return Err(Failure::invalid_argument(
+                "kitx account 需要 --state <file>（或 KITX_ACCOUNT_STATE）",
+            ));
+        };
+        let replica = kitx_node::ReplicaAccountResolver::load_replica(&state_path)
+            .map_err(|error| Failure::from_wire(&error))?;
+
+        match sub {
+            "show" => kitx_node::ReplicaAccountResolver::new(replica)
+                .get_account()
+                .map_err(|error| Failure::from_wire(&error)),
+            "devices" => kitx_node::ReplicaAccountResolver::new(replica)
+                .get_devices()
+                .map_err(|error| Failure::from_wire(&error)),
+            "changes" => kitx_node::ReplicaAccountResolver::new(replica)
+                .get_changes(after)
+                .map_err(|error| Failure::from_wire(&error)),
+            "submit" => {
+                let Some(envelope_path) = positionals.first() else {
+                    return Err(Failure::invalid_argument(
+                        "用法：kitx account submit <envelope.json|-> --state <file>",
+                    ));
+                };
+                let envelope = read_input_json(envelope_path)?;
+                kitx_node::ReplicaAccountResolver::new(replica)
+                    .with_persist_path(state_path.to_string_lossy().to_string())
+                    .submit_operation(&envelope)
+                    .map_err(|error| Failure::from_wire(&error))
+            }
+            "sync" => {
+                let Some(url) = url else {
+                    return Err(Failure::invalid_argument(
+                        "kitx account sync 需要 --url <base>",
+                    ));
+                };
+                let token = token.unwrap_or_default();
+                let scope = replica.scope().clone();
+                let actor = replica.node_id().to_string();
+                let transport = kitx_account::StdHttpTransport::with_default_timeout();
+                let authority =
+                    kitx_account::HttpAccountAuthority::new(transport, url, scope, actor, token);
+                kitx_node::ReplicaAccountResolver::new(replica)
+                    .with_authority(Box::new(authority))
+                    .with_persist_path(state_path.to_string_lossy().to_string())
+                    .sync_now(now_unix_ms())
+                    .map_err(|error| Failure::from_wire(&error))
+            }
+            other => Err(Failure::invalid_argument(format!(
+                "未知 account 子命令：{other}"
+            ))),
+        }
+    })();
+
+    match result {
+        Ok(payload) => CliOutcome {
+            exit_code: 0,
+            stdout: format!("{}\n", wire::to_line(&payload)),
+            stderr: String::new(),
+        },
+        Err(failure) => render_failure(failure, as_json),
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// `kitx-node` 二进制（无参数调用）：等价于 `kitx node`。

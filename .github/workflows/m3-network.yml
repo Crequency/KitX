@@ -1,0 +1,163 @@
+name: M3 · Network
+
+# M3 network-stack CI: workspace gate with --all-targets, FFI test-support, fmt, and
+# real loopback e2e suites (kitx-node listener / kitx-cli node --listen).
+# Existing m0/m1/m2 workflows remain separate and untouched.
+# Docs: engineering/ci/README.md; record: records/m3-ci-engineering.md.
+# Not included here: live_cap_ed25519 (needs the private KitX-Cloud CAP service),
+# real LAN / phone / Flutter, TLS — those remain open roadmap M3 acceptance items.
+
+on:
+  push:
+    branches:
+      - "dev=main"
+  pull_request:
+    branches:
+      - "dev=main"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m3-network-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  network-gate:
+    name: Windows · M3 network gate + loopback e2e
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      M3_OUT_DIR: artifacts/m3-network
+      KITX_STANDARD: ${{ github.workspace }}/standard
+      KITX_STANDARD_DIR: ${{ github.workspace }}/standard
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          clean: true
+          persist-credentials: false
+
+      - name: Assert clean checkout
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Dirty checkout::checkout 后工作树不是干净的'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host "HEAD: $(git rev-parse HEAD)"
+
+      - name: Setup Rust 1.99.0 (pinned by rust-toolchain.toml)
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rustcVersion = (& rustc --version | Out-String).Trim()
+          $cargoVersion = (& cargo --version | Out-String).Trim()
+          Write-Host $rustcVersion
+          Write-Host $cargoVersion
+          if ($rustcVersion -notmatch '^rustc 1\.99\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustcVersion"; exit 1 }
+
+      - name: Record M3 CI context
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts/m3-network | Out-Null
+          $rustcVersion = (& rustc --version | Out-String).Trim()
+          $cargoVersion = (& cargo --version | Out-String).Trim()
+          $lines = @(
+            "commit=$env:GITHUB_SHA",
+            "event=$env:GITHUB_EVENT_NAME",
+            "ref=$env:GITHUB_REF",
+            "runner_os=$env:RUNNER_OS",
+            "rustc=$rustcVersion",
+            "cargo=$cargoVersion"
+          )
+          $lines | Set-Content -LiteralPath artifacts/m3-network/context.txt -Encoding utf8
+          $lines | ForEach-Object { Write-Host $_ }
+
+      - name: cargo check --workspace --all-targets --locked -j 4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path artifacts/m3-network/logs | Out-Null
+          cargo check --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/01-check.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo check exit=$code"
+          exit $code
+
+      - name: cargo test --workspace --locked -j 4 -- --test-threads=4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test --workspace --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/02-test.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo test exit=$code"
+          exit $code
+
+      - name: cargo build --workspace --all-targets --locked -j 4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo build --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/03-build-all.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo build --all-targets exit=$code"
+          exit $code
+
+      - name: cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/04-ffi-test.log
+          $code = $LASTEXITCODE
+          Write-Host "FFI test-support exit=$code"
+          exit $code
+
+      - name: cargo fmt --all -- --check
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path artifacts/m3-network/logs | Out-Null
+          $log = 'artifacts/m3-network/logs/05-fmt.log'
+          New-Item -ItemType File -Force -Path $log | Out-Null
+          cargo fmt --all -- --check 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "cargo fmt --check exit=$code"
+          exit $code
+
+      # Existing Rust integration tests that bind real loopback TCP on 127.0.0.1:0:
+      #   runtime/node/tests/node_m3_listener.rs  (4 tests: granted camera call + resource download + digest)
+      #   clients/cli/tests/node_listen_cli.rs   (1 test: CLI node --listen handshake + signed cancel)
+      # No KitX-Cloud / private service is required.
+      - name: M3 loopback e2e (kitx-node listener + kitx-cli node --listen)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-node -p kitx-cli --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/06-node-cli.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-node + kitx-cli loopback suite exit=$code"
+          exit $code
+
+      - name: Summarize and assert M3 gate logs
+        run: pwsh -NoProfile -File engineering/ci/Test-M3GateResults.ps1 -LogDirectory $env:M3_OUT_DIR/logs -OutputDirectory $env:M3_OUT_DIR
+
+      - name: Assert worktree stays clean after M3 run
+        if: success()
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Worktree polluted::M3 build/test left files in the worktree'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host 'Worktree clean: build output stayed ignored; logs are under ignored artifacts/m3-network.'
+
+      - name: Upload M3 network evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m3-network-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/m3-network
+          if-no-files-found: warn
+          retention-days: 14

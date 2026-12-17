@@ -1,0 +1,34 @@
+# KitX M3 Mobile Node · C ABI v1
+#
+# 普通 workspace 成员写法（由 M3 集成 owner 把 runtime/ffi 加入根 Cargo.toml members）。
+# 本 crate 是 FFI 边界，导出函数必须使用 unsafe；因此**不要**加 `[lints] workspace = true`
+# （根 workspace.lints 的 unsafe_code = forbid 不适用于 FFI 边界）。
+
+[package]
+name = "kitx-node-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "KitX M3 移动 Node：C ABI v1（cdylib/staticlib；Android/iOS 进程内嵌入）"
+
+[lib]
+name = "kitx_node_ffi"
+path = "src/lib.rs"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+kitx-node = { workspace = true }
+kitx-kernel = { workspace = true }
+kitx-standard = { workspace = true }
+
+# tests/abi_v1.rs 由 cargo test -p kitx-node-ffi --test abi_v1 自动发现。
+#
+# `test-support` 是显式、非默认的 test-only feature：启用时才会编译 test-only 的
+# slow/模拟相机 provider 与 AllowAllAuthorizer；config 的 `testSupport` 只有在这个 feature
+# 下才被接受。**不得在 release/发布/移动产物构建中启用**；lib.rs 用 compile_error! 拒绝
+# `--release --features test-support`。
+
+[features]
+default = []
+test-support = []

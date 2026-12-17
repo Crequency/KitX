@@ -7,5 +7,7 @@
 
 pub mod assembly;
 pub mod cli;
+pub mod identity;
 pub mod ipc;
 pub mod providers;
+pub mod revocation;
