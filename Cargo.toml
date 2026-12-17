@@ -1,0 +1,33 @@
+# KitX Relaunch M0 · Rust workspace
+#
+# 依赖方向：clients/cli → runtime/node → runtime/kernel；examples/hello-kitx/* 是 M0 样例，
+# 由 clients/cli 作为组合根接入，runtime 本身不依赖示例。
+
+[workspace]
+resolver = "2"
+members = [
+    "runtime/kernel",
+    "runtime/node",
+    "clients/cli",
+    "examples/hello-kitx/*",
+]
+exclude = [
+    "clients/desktop",
+    "clients/mobile",
+    "clients/website",
+]
+
+[workspace.package]
+version = "0.1.0-m0"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+kitx-kernel = { path = "runtime/kernel" }
+kitx-node = { path = "runtime/node" }
+hello-kitx-contract = { path = "examples/hello-kitx/contract" }
+hello-kitx-provider = { path = "examples/hello-kitx/provider" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

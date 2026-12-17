@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -24,6 +24,7 @@ using KitX.Core.Statistics;
 using KitX.Core.Contract.Tasks;
 using KitX.Dashboard.Names;
 using KitX.Dashboard.Options;
+using KitX.Dashboard.Node;
 using KitX.Dashboard.Services;
 using ReactiveUI;
 using Serilog;
@@ -340,6 +341,17 @@ public static class AppFramework
                 // because it stops one line later.
                 _viewServerHost?.Dispose();
                 _viewServerHost = null;
+
+                // M0: close the Rust Node connection so a child kitx-node sees stdin EOF,
+                // cancels in-flight calls and exits (runtime shutdown grace: 2s).
+                try
+                {
+                    await App.GetService<INodeClient>().DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(4));
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(ex, $"In {location}: failed to disconnect Node: {ex.Message}");
+                }
 
                 Log.CloseAndFlush();
 

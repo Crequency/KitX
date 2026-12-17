@@ -1,0 +1,18 @@
+[package]
+name = "hello-kitx-client"
+version = "0.1.0-m0"
+edition = "2021"
+publish = false
+description = "KitX Relaunch M0 · hello-kitx 示例调用端与参考 CLI（kitx-hello）"
+
+[lib]
+name = "hello_kitx_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kitx-hello"
+path = "src/bin/kitx-hello.rs"
+
+[dependencies]
+hello-kitx-contract = { path = "../contract" }
+hello-kitx-provider = { path = "../provider" }

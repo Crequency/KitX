@@ -1,0 +1,126 @@
+name: M0 · Clean-room CI
+
+# M0 D / §6 的最小 CI 骨架（尚未在 GitHub 上运行验证）。
+# 设计、假设与跨模块待接点：engineering/ci/README.md；进度：records/m0-ci-engineering.md。
+# Cheese 固定获取：engineering/ci/cheese.lock.json 已 ready（commit e8c56b78042b8cb628b5d23b1568120f82e189a6，version 0.1.0）。
+# Cheese workspace 配置：KitX/.cheese/workspace.json（已落盘；check 含 cargo fmt 与 cargo check）。
+# 初始只覆盖 windows-latest 一个宿主；三个桌面系统 / Android / iOS 待后续阶段逐一验证后加入。
+
+on:
+  push:
+    branches:
+      - "dev=main"
+  pull_request:
+    branches:
+      - "dev=main"
+  workflow_dispatch:
+    inputs:
+      clean_rebuild:
+        description: "主流水线成功后追加 cheese clean → build → test，验证清理复建"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m0-ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-clean-room:
+    name: Windows · clean-room
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CI_LOG_DIR: artifacts/ci
+    steps:
+      - name: Checkout (event ref; push 仅触发 dev=main)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          clean: true
+          persist-credentials: false
+
+      - name: Assert clean checkout
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Dirty checkout::checkout 后工作树不是干净的'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host "HEAD: $(git rev-parse HEAD)"
+          Write-Host "Ref: ${env:GITHUB_REF} · event: ${env:GITHUB_EVENT_NAME}"
+
+      - name: Record pre-run context
+        env:
+          CHEESE_TOOL_DIR: ${{ runner.temp }}/kitx-cheese-tool
+        run: pwsh -NoProfile -File engineering/ci/Write-CiContext.ps1 -Phase before -OutputDirectory $env:CI_LOG_DIR
+
+      - name: Setup .NET SDK 8.0.414 (Cheese pack; keep in sync with cheese.lock.json)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.414'
+
+      # Cheese 工具目录缓存：key 含 lock 哈希，不用 restore-keys，避免不同 commit / 旧版
+      # Cheese 被同名版本（0.1.0）误命中后跳过 pack。
+      - name: Restore Cheese tool cache (exact lock key only)
+        id: cache-cheese
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/kitx-cheese-tool
+          key: m0-ci-cheese-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('engineering/ci/cheese.lock.json', 'engineering/ci/Install-PinnedCheese.ps1', '.github/workflows/m0-ci.yml') }}
+
+      # 仅可丢弃、可重建的下载缓存（cargo registry/git、NuGet 全局包）。不缓存 target/ 或任何构建产物。
+      - name: Restore dependency download caches (non-authoritative)
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.nuget/packages
+          key: m0-ci-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.github/workflows/m0-ci.yml') }}
+          restore-keys: |
+            m0-ci-deps-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Acquire pinned Cheese (M0 A 待接点)
+        env:
+          CHEESE_SOURCE_DIR: ${{ runner.temp }}/kitx-cheese-src
+          CHEESE_TOOL_DIR: ${{ runner.temp }}/kitx-cheese-tool
+        run: pwsh -NoProfile -File engineering/ci/Install-PinnedCheese.ps1
+
+      - name: Run Cheese pipeline (bootstrap → restore → check → build → test)
+        env:
+          CI_CLEAN_REBUILD: ${{ github.event.inputs.clean_rebuild || 'false' }}
+          CI_CHEESE_CACHE_HIT: ${{ steps.cache-cheese.outputs.cache-hit }}
+          CI_DEPS_CACHE_HIT: ${{ steps.cache-deps.outputs.cache-hit }}
+        run: |
+          $pwshArgs = @('-NoProfile', '-File', 'engineering/ci/Invoke-CheesePipeline.ps1', '-LogDirectory', $env:CI_LOG_DIR)
+          if ($env:CI_CLEAN_REBUILD -eq 'true') { $pwshArgs += '-CleanRebuild' }
+          & pwsh @pwshArgs
+          exit $LASTEXITCODE
+
+      - name: Record post-run context
+        if: always()
+        env:
+          CI_CLEAN_REBUILD: ${{ github.event.inputs.clean_rebuild || 'false' }}
+          CI_CHEESE_CACHE_HIT: ${{ steps.cache-cheese.outputs.cache-hit }}
+          CI_DEPS_CACHE_HIT: ${{ steps.cache-deps.outputs.cache-hit }}
+          CHEESE_TOOL_DIR: ${{ runner.temp }}/kitx-cheese-tool
+        run: pwsh -NoProfile -File engineering/ci/Write-CiContext.ps1 -Phase after -OutputDirectory $env:CI_LOG_DIR
+
+      - name: Upload CI evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m0-ci-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/ci
+          if-no-files-found: warn
+          retention-days: 14

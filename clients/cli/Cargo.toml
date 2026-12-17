@@ -1,0 +1,28 @@
+[package]
+name = "kitx-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "KitX M0 命令行：kitx（调用/显示/退出码）与 kitx-node（stdio NDJSON 服务）"
+
+[lib]
+name = "kitx_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kitx"
+path = "src/bin/kitx.rs"
+
+[[bin]]
+name = "kitx-node"
+path = "src/bin/kitx-node.rs"
+
+[dependencies]
+kitx-kernel = { path = "../../runtime/kernel" }
+kitx-node = { path = "../../runtime/node" }
+hello-kitx-contract = { path = "../../examples/hello-kitx/contract" }
+hello-kitx-provider = { path = "../../examples/hello-kitx/provider" }
+
+[lints]
+workspace = true

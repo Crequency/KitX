@@ -9,6 +9,8 @@ analyzer:
   exclude:
     - test/**
     - lib/models/**
+    - build/**
+    - web/**
   language:
     strict-casts: true
 linter:

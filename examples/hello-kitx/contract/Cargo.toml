@@ -1,0 +1,12 @@
+[package]
+name = "hello-kitx-contract"
+version = "0.1.0-m0"
+edition = "2021"
+publish = false
+description = "KitX Relaunch M0 · hello-kitx 实验契约（临时；M1 由正式 IDL 与绑定生成替换）"
+
+[lib]
+name = "hello_kitx_contract"
+path = "src/lib.rs"
+
+[dependencies]

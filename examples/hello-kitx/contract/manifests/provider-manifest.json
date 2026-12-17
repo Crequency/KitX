@@ -1,0 +1,38 @@
+{
+  "schema": "kitx.experimental.provider/0",
+  "provider": {
+    "id": "kitx.example.hello-kitx",
+    "version": "0.1.0-m0",
+    "distribution": "in-repo"
+  },
+  "capabilities": [
+    {
+      "id": "kitx.example.greet",
+      "majorVersion": 1,
+      "testOnly": false,
+      "summary": "把姓名替换进问候语",
+      "parameters": ["name"],
+      "produces": ["message"]
+    },
+    {
+      "id": "kitx.example.greet.slow",
+      "majorVersion": 1,
+      "testOnly": true,
+      "summary": "可控长时样例：进入等待点后由调用方 release 或 cancel",
+      "parameters": ["name", "outcome(可选，release|fail)"],
+      "produces": ["message"]
+    },
+    {
+      "id": "kitx.example.greet.fail",
+      "majorVersion": 1,
+      "testOnly": true,
+      "summary": "执行阶段强制失败，用于结构化错误路径",
+      "parameters": ["name"],
+      "produces": []
+    }
+  ],
+  "removal": {
+    "how": "Host::remove(\"kitx.example.hello-kitx\") 或 CLI --without-provider",
+    "expected": "移除后调用 kitx.example.greet@1 必须得到 capability_unavailable（退出码 3）"
+  }
+}

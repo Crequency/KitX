@@ -13,6 +13,6 @@
   const module_wasm_utils = await import("./wasm/utils.min.js");
   const wasmUtils = new module_wasm_utils.default();
   if (!wasmUtils.checkWebAssemblySupport()) {
-    window.location.href = "./sub/wasmerr/index.html";
+    window.location.href = new URL("./sub/wasmerr/index.html", document.baseURI).href;
   }
 });

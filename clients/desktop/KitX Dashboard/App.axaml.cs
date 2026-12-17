@@ -17,6 +17,7 @@ using KitX.Core.Contract.Configuration;
 using KitX.Core.Contract.Device;
 using KitX.Core.Contract.Event;
 using KitX.Core.DI;
+using KitX.Dashboard.Node;
 using KitX.Dashboard.Services;
 using KitX.Dashboard.Utils;
 using KitX.WorkflowV6.Hosting;
@@ -94,6 +95,17 @@ public partial class App : Application
         });
 
         // Register Dashboard-specific services
+        // M0: the only desktop->Node boundary. When KITX_NODE_PATH is set, the stdio NDJSON
+        // client (m0-runtime receipt 2026-12-17) launches kitx-node as a child process;
+        // otherwise an explicit "not configured" stub is registered (it never fakes success).
+        services.AddSingleton<INodeClient>(_ =>
+        {
+            var nodeOptions = NodeClientOptions.FromEnvironment();
+            return nodeOptions is null
+                ? (INodeClient)new UnavailableNodeClient("未设置环境变量 KITX_NODE_PATH，无法定位 kitx-node。")
+                : new StdioNodeClient(nodeOptions);
+        });
+
         services.AddSingleton<IFileDialogService, FileDialogService>();
 
         // Shared cross-window observable data collections (replaces the retired

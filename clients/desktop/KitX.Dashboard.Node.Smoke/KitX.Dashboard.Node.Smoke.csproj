@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    M0 minimal verification path (Lead decision 2026-12-17).
+    The legacy Dashboard project still points at 9 archived ProjectReferences, so this
+    standalone net10.0 console links ONLY the dependency-free Node boundary sources and
+    needs no NuGet packages / no old Core, Workflow or Standard projects.
+    Do NOT add a ProjectReference to KitX.Dashboard.csproj here.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>KitX.Dashboard.Node.Smoke</RootNamespace>
+    <AssemblyName>KitX.Dashboard.Node.Smoke</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\KitX Dashboard\Node\NodeClientContracts.cs" Link="Node\NodeClientContracts.cs" />
+    <Compile Include="..\KitX Dashboard\Node\NodeApiModels.cs" Link="Node\NodeApiModels.cs" />
+    <Compile Include="..\KitX Dashboard\Node\NodeClientOptions.cs" Link="Node\NodeClientOptions.cs" />
+    <Compile Include="..\KitX Dashboard\Node\StdioNodeClient.cs" Link="Node\StdioNodeClient.cs" />
+    <Compile Include="..\KitX Dashboard\Node\UnavailableNodeClient.cs" Link="Node\UnavailableNodeClient.cs" />
+  </ItemGroup>
+
+</Project>

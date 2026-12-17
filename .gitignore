@@ -42,6 +42,14 @@ x86/
 bld/
 [Bb]in/
 [Oo]bj/
+
+# Rust bin targets live in src/bin/ (source, not build output).
+# The [Bb]in/ rule above is for build output; keep these source paths tracked.
+!clients/cli/src/bin/
+!clients/cli/src/bin/**
+!examples/hello-kitx/client/src/bin/
+!examples/hello-kitx/client/src/bin/**
+
 [Ll]og/
 [Ll]ogs/
 
