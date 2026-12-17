@@ -17,15 +17,15 @@
 | [engineering/ci/cheese.lock.json](ci/cheese.lock.json) | Cheese 固定获取清单（已回填：`commit e8c56b78…` / `version 0.1.0` / `status: ready`） |
 | [.cheese/workspace.json](../.cheese/workspace.json) | 正式的 Cheese workspace 配置（Lead 授权后落盘）：tools / restore / check（含 fmt）/ build / test / lockfiles / artifacts / clean |
 
-## 状态（2026-12-17）
+## 状态（2026-12-18）
 
 - **M0 CI 已写入并跑通；本模块未在本地执行编译/构建/测试。** m0-cheese 22:21–22:28 获 Lead 授权完成 Cheese 首次 build（0 警告 0 错误）、单测 25/25、安装冒烟 v2，并用最终 workspace 配置通过 `cheese bootstrap` 与 `check --dry-run`（详见 `records/m0-ci-engineering.md` §9）。
-- **Cheese 固定获取已就绪：** Lead 授权下 Cheese M0 已提交并推送至 `Crequency/Cheese` 的 `dev=launch-pad`（commit `e8c56b78042b8cb628b5d23b1568120f82e189a6`，短 `e8c56b7`，GPG 有效）；`engineering/ci/cheese.lock.json` 已回填 `status: ready`、`version: 0.1.0`。**无硬阻塞；M0 CI 已实跑通过。** 统一提交 `b4fdc929` 触发的 run 50091925670 首跑失败（预检查误用 `dotnet --version` 取到 11.0.101），修复 commit `4531db4e` 的 run 50092983738 success（五步 exit 0，28 tests passed，冷缓存）；手动 `clean_rebuild=true` 的 run 50093793865 success（8 步，暖缓存命中）。详见 `records/m0-ci-engineering.md` §13–§15。
+- **Cheese 固定获取已就绪：** Lead 授权下 Cheese M0 已提交并推送至 `Crequency/Cheese` 的 `dev=launch-pad`（commit `e8c56b78042b8cb628b5d23b1568120f82e189a6`，短 `e8c56b7`，GPG 有效）；`engineering/ci/cheese.lock.json` 已回填 `status: ready`、`version: 0.1.0`。**无硬阻塞；M0 CI 已实跑通过。** 统一提交 `b4fdc929` 触发的 run 50091925670 首跑失败（预检查误用 `dotnet --version` 取到 11.0.101），修复 commit `4531db4e` 的 run 50092983738 success（五步 exit 0，28 tests passed，冷缓存）；手动 `clean_rebuild=true` 的 run 50093793865 success（8 步，暖缓存命中）。详见 `records/m0-ci-engineering.md` §13–§15。 M1 统一提交后的 M0 run 50116666751 亦 success（head 2d9b5891）。
 - Cheese workspace 配置已按 Lead 授权落盘：[.cheese/workspace.json](../.cheese/workspace.json)（tools：rustup / rustc 1.99.0 / cargo 1.99.0；restore / check / build / test；check 含 `cargo fmt` 与 `cargo check`；lockfiles / artifacts / clean）。
 - 工具链已由 m0-runtime 落盘：`rust-toolchain.toml` 固定 Rust `1.99.0`，根 `Cargo.toml` / `Cargo.lock` / `.cargo/config.toml` 已存在，workspace members 已含 `examples/hello-kitx/*`。m0-runtime 已获授权完成首次 Rust 验证：build exit 0、test exit 0（28 passed / 0 failed）、fmt exit 0（见记录 §11）；M0 CI 已跑通。
 - `cargo fmt --all -- --check` 在 m0-hello-kitx 格式化后已通过（复测 exit 0）；check 已包含该步骤。
 - 入口、命令、退出码与缓存约定详见 [engineering/ci/README.md](ci/README.md)；逐项假设与待决策见该文件与 `records/m0-ci-engineering.md`。
-- **M1 Standard CI（2026-12-18 新增，尚未在 GitHub Actions 运行、未 commit/push）**：[.github/workflows/m1-standard.yml](../.github/workflows/m1-standard.yml) + `engineering/ci/Invoke-M1Conformance.ps1` + `engineering/ci/Compare-ConformanceReports.ps1` + `engineering/ci/m1-dotnet/global.json`。三语言各跑一次 kitx-conformance，逐 `{id,result,observed.code}` 与 summary 比对，不一致 exit 1。本地仅做语法检查与已有报告/已有构建产物的轻量自测；风险见 `records/m1-ci-engineering.md`。
+- **M1 Standard CI 已跑通（2026-12-18）**：[.github/workflows/m1-standard.yml](../.github/workflows/m1-standard.yml) + `engineering/ci/Invoke-M1Conformance.ps1` + `engineering/ci/Compare-ConformanceReports.ps1` + `engineering/ci/m1-dotnet/global.json`。三语言各跑一次 kitx-conformance，逐 `{id,result,observed.code}` 与 summary 比对，不一致 exit 1。首次 M1 run 50116093261 因 `.gitignore` 漏跟踪 `sdk/rust/src/bin/kitx-adapter.rs` 失败；修复 commit `2d9b5891` 后 **run 50116666868 success**（三语言 40/40、comparison pass、19 steps；artifact `m1-standard-evidence-50116666868-1`）。M0 run 50116666751 success；详见 `records/m1-ci-engineering.md` §6。
 
 ## 边界
 

@@ -2,7 +2,7 @@
 
 2026-12-17 · 责任人 `m0-ci-engineering`（M0 D + M0 §6）· 入口：[engineering/README.md](../README.md)
 
-> **状态（2026-12-18）：M0 CI 已跑通（run 50092983738、clean_rebuild run 50093793865）；M1 Standard CI 已写入但尚未在 GitHub Actions 运行。** M0 证据见 `records/m0-ci-engineering.md` §13–§15；M1 文件清单、假设与风险见 `records/m1-ci-engineering.md`。
+> **状态（2026-12-18 更新）：M0 CI 已跑通（最近 run 50116666751 success；冷缓存首跑 50092983738、clean_rebuild 50093793865）；M1 Standard CI 已跑通（run 50116666868 success，三语言 40/40、comparison pass；HEAD 2d9b5891）。** M0 证据见 `records/m0-ci-engineering.md` §13–§15；M1 见 `records/m1-ci-engineering.md` §6。
 
 ## 文件
 
@@ -36,7 +36,7 @@
 - **三次运行**：`pwsh -NoProfile -File engineering/ci/Invoke-M1Conformance.ps1 -OutputDirectory $env:M1_OUT_DIR` → 对 Rust / dotnet / dart 各调一次 `kitx-conformance run --standard <abs>/standard --adapter <abs adapter path> --out <report>`，不传 `--index`。产出 `artifacts/m1-standard/reports/{rust,dotnet,dart}.json`、`logs/*.log`、`runs.json`。runner 会给 adapter 子进程设 `KITX_STANDARD` / `KITX_STANDARD_DIR`（job env 也设了同样的绝对值作为兜底）；Windows 路径在 `--adapter` 串中统一转成 `/`。默认每用例超时 2000 ms（本地三份 AOT/exe 报告为 40/40，0.2–0.3 s）。
 - **比对**：`pwsh -NoProfile -File engineering/ci/Compare-ConformanceReports.ps1 -ReportDirectory "$env:M1_OUT_DIR/reports" -OutputDirectory $env:M1_OUT_DIR` → 校验 schema `kitx.conformance-report/1`、每份 summary 与 cases 一致、任一 failed>0 即 fail；逐 id 比较三份 `{id,result,observed.code}`（accepted=true 时缺失 code 归一为 null）与 `summary{total,passed,failed,skipped}`、`standardVersion` 必须一致；缺/多 id 也 fail。写 `artifacts/m1-standard/comparison.json`、`comparison.md`（并 append `$GITHUB_STEP_SUMMARY`）；失败 exit 1。
 - **Artifact**：`m1-standard-evidence-<run_id>-<run_attempt>`（`artifacts/m1-standard`，`if: always()`，14 天）；含 reports、logs、runs.json、comparison 与 `toolchain-versions.txt`。
-- **本地轻量验证（未重建）**：两个 PS 脚本 Parser 0 errors；PyYAML 解析 m0 / m1 workflow 通过（m1 15 steps）；Compare 对三份真实报告的临时副本 → exit 0，三语言 40/40 一致；改 dart 一例 `observed.code` → exit 1 且 differences=1；改 dotnet `summary.passed=39` → exit 1 且 problems=3；用已有 M1 构建产物跑 Invoke+Compare → 三 lane exit 0、40/40、comparison pass。**未运行本地重构建，未在 GitHub Actions 运行 M1 workflow。**
+- **本地轻量验证（未重建）**：两个 PS 脚本 Parser 0 errors；PyYAML 解析 m0 / m1 workflow 通过（m1 15 steps）；Compare 对三份真实报告的临时副本 → exit 0，三语言 40/40 一致；改 dart 一例 `observed.code` → exit 1 且 differences=1；改 dotnet `summary.passed=39` → exit 1 且 problems=3；用已有 M1 构建产物跑 Invoke+Compare → 三 lane exit 0、40/40、comparison pass。**本地未运行重构建；M1 workflow 已在 GitHub Actions 跑通：run 50116666868 success（三语言 40/40、comparison pass，19 steps）；首跑 50116093261 因 .gitignore 漏跟踪 sdk/rust/src/bin/kitx-adapter.rs 失败，修复 commit 2d9b5891 后通过。**
 
 
 ## 工作流步骤（`.github/workflows/m0-ci.yml`）
@@ -121,33 +121,33 @@ Lead 授权扩大写范围到 `.cheese/**` 后，正式配置落盘于仓库根�
 | artifacts | `target/debug/kitx*`（覆盖 kitx / kitx-node / kitx-hello 的 Windows `.exe` 与 Unix 无后缀） | m0-runtime 产物 |
 | clean | `target` | 只删登记产物目录 |
 
-已用 `ConvertFrom-Json` 校验 JSON、正则可编译（Cheese 用 `RegexOptions.Multiline` 匹配 expect），**m0-cheese 已只读核对无修改要求（22:13）**；并已用 v2 Cheese 在 KitX 根实测 `cheese bootstrap` exit 0（rustup 1.29.3 / rustc 1.99.0 / cargo 1.99.0 全部 [ok]）、`check --dry-run` exit 0（列出 3 工具 + 2 锁文件 + 2 个 check 步骤，未执行 cargo；m0-cheese §12）。**尚未执行非 dry-run 的 cargo check/build/test，也尚未被本 CI workflow 执行。**
+已用 `ConvertFrom-Json` 校验 JSON、正则可编译（Cheese 用 `RegexOptions.Multiline` 匹配 expect），**m0-cheese 已只读核对无修改要求（22:13）**；并已用 v2 Cheese 在 KitX 根实测 `cheese bootstrap` exit 0（rustup 1.29.3 / rustc 1.99.0 / cargo 1.99.0 全部 [ok]）、`check --dry-run` exit 0（列出 3 工具 + 2 锁文件 + 2 个 check 步骤，未执行 cargo；m0-cheese §12）。**M0 CI 已实跑该配置：run 50092983738 success（cheese bootstrap/restore/check/build/test 五步 exit 0；check 含 cargo fmt + cargo check；28 tests passed）。**
 
 ## 依赖接点与假设
 
 | # | 事项 | 当前口径 / 假设 | 责任方 | 状态 |
 |---|---|---|---|---|
-| A1 | Cheese 首次获取 | 按 `cheese.lock.json`：从 `https://github.com/Crequency/Cheese.git` 固定 commit `e8c56b78042b8cb628b5d23b1568120f82e189a6`（dev=launch-pad）浅取源码；调 `scripts/install-cheese.ps1 -Version 0.1.0 -ToolPath <dir>`（v2 脚本自行 build → pack --no-build → dotnet tool install/update，并校验 `cheese --version`）。无 Release 制品/校验和。 | m0-cheese / Lead（提交与推送） | **已就绪（22:31 后）**：Cheese M0 已提交并推送（GPG 有效），lock 已回填 `status: ready`；workflow 可越过 Acquire，但尚未实跑。 |
+| A1 | Cheese 首次获取 | 按 `cheese.lock.json`：从 `https://github.com/Crequency/Cheese.git` 固定 commit `e8c56b78042b8cb628b5d23b1568120f82e189a6`（dev=launch-pad）浅取源码；调 `scripts/install-cheese.ps1 -Version 0.1.0 -ToolPath <dir>`（v2 脚本自行 build → pack --no-build → dotnet tool install/update，并校验 `cheese --version`）。无 Release 制品/校验和。 | m0-cheese / Lead（提交与推送） | **已就绪（22:31 后）**：Cheese M0 已提交并推送（GPG 有效），lock 已回填 `status: ready`；已实跑：run 50092983738（冷缓存）、50093793865（clean_rebuild）、50116666751 均 success。 |
 | A2 | .NET SDK | workflow 用 `actions/setup-dotnet@v4` 固定 `8.0.414`；`Install-PinnedCheese.ps1` 用 `dotnet --list-sdks` 判断是否安装了满足清单（同 major.minor、patch ≥ `8.0.414`）的 SDK，实际使用的版本由 Cheese 根 `global.json` 决定（不能用 KitX 根的 `dotnet --version`，那里没有 global.json，会选中 runner 上最新的 11.x；首跑 run 50091925670 验证了这点并已修复）。 | m0-cheese / CI | 运行验证首跑发现并修复；改 `dotnetSdk` 需同步 workflow 与 lock |
-| A3 | Cheese CLI / 退出码 / 输出 | 见上“Cheese CLI 合同”，来自 m0-cheese 2026-12-17 回复；接口可能随其实现微调。m0-cheese 22:21–22:28 获 Lead 授权实测：build 0 警告 0 错误、单测 25/25、install v2 通过（`cheese --version`=`Cheese 0.1.0`）、KitX 根 `cheese bootstrap` exit 0、`check --dry-run` exit 0。 | m0-cheese | 已按其回复写死；Cheese 构建/单测/安装已由其自测通过；**本 workflow 未实跑，非 dry-run 的 cargo 步骤未跑** |
-| B1 | Rust 工作区 | 已落盘（22:01）：根 `Cargo.toml`（members 含 `examples/hello-kitx/*`）、`Cargo.lock`、`rust-toolchain.toml`（1.99.0）、`.cargo/config.toml`。CI 只通过 `cheese build` / `cheese test`，不直接调 cargo。 | m0-runtime / m0-hello-kitx | **m0-runtime 已本地验证（22:38 消息）**：build exit 0、test exit 0（28 passed / 0 failed）、fmt exit 0；本 workflow 未实跑 |
-| B2 | 验收是否显式 invoke | `cheese test` 已覆盖 hello-kitx 的验收用例与退出码；**不接**额外的 `kitx invoke` 步骤。需要时直接用 `target/debug/kitx-hello` 二进制。 | m0-hello-kitx | 已确认；未运行。 |
+| A3 | Cheese CLI / 退出码 / 输出 | 见上“Cheese CLI 合同”，来自 m0-cheese 2026-12-17 回复；接口可能随其实现微调。m0-cheese 22:21–22:28 获 Lead 授权实测：build 0 警告 0 错误、单测 25/25、install v2 通过（`cheese --version`=`Cheese 0.1.0`）、KitX 根 `cheese bootstrap` exit 0、`check --dry-run` exit 0。 | m0-cheese | 已按其回复写死；Cheese 构建/单测/安装已由其自测通过；**M0 CI 已实跑通过（run 50092983738，五步 exit 0，28 tests passed）** |
+| B1 | Rust 工作区 | 已落盘（22:01）：根 `Cargo.toml`（members 含 `examples/hello-kitx/*`）、`Cargo.lock`、`rust-toolchain.toml`（1.99.0）、`.cargo/config.toml`。CI 只通过 `cheese build` / `cheese test`，不直接调 cargo。 | m0-runtime / m0-hello-kitx | **m0-runtime 已本地验证（22:38 消息）**：build exit 0、test exit 0（28 passed / 0 failed）、fmt exit 0；M0 CI 已实跑通过（build exit 0，test 28 passed） |
+| B2 | 验收是否显式 invoke | `cheese test` 已覆盖 hello-kitx 的验收用例与退出码；**不接**额外的 `kitx invoke` 步骤。需要时直接用 `target/debug/kitx-hello` 二进制。 | m0-hello-kitx | 已确认；M0 CI 已运行（28 tests passed）。 |
 | B3 | 工具链版本固定 | `rust-toolchain.toml` 固定 Rust 1.99.0（含 rustfmt/clippy）、`Cargo.lock` 在根；.NET 8.0.414 由 workflow 固定；Flutter/Dart、平台 SDK 固定留待各端。 | m0-runtime / 各端 | Rust 工具链已落盘；其余未完成；当前 CI 只覆盖 Windows 的 Rust 示例构建链。 |
-| B4 | `.cheese/workspace.json` | Lead 授权写范围到 `.cheese/**`；正式配置已按 m0-runtime §8/§9 落盘于 `KitX/.cheese/workspace.json`（原 proposal 删除）。 | CI（落盘）/ m0-runtime | 已落盘；m0-cheese 只读核对无修改要求，且 `cheese bootstrap` / `check --dry-run` 实测通过（22:28） |
-| B5 | fmt 检查 | m0-hello-kitx 已格式化示例 .rs；我复测 `cargo fmt --all -- --check` exit 0（22:13/22:31），正式配置的 check 已包含该步骤和 `cargo check --workspace --all-targets --locked -j 4`。m0-runtime 22:38 消息确认 fmt 全仓库 exit 0。 | m0-hello-kitx / CI | fmt 已绿；`cargo check` 结果未单独报告（我未运行；CI 未实跑） |
-| B6 | Windows 链接环境风险 | m0-runtime 本机 VS18 14.52.37025 的 `lib\x64` 缺 `msvcrt.lib`，plain cargo 会 LNK1104；成功构建用了 `$env:LIB` 指向 14.44 的 x64 库 + Windows Kits 10.0.26100 ucrt/um。GitHub Windows runner 通常 VS 完整，CI 不加预置 workaround；若 CI 复现 LNK1104，再设等价 LIB 或修 VS。 | m0-runtime / CI | 已知本机风险；CI 未实跑验证 |
+| B4 | `.cheese/workspace.json` | Lead 授权写范围到 `.cheese/**`；正式配置已按 m0-runtime §8/§9 落盘于 `KitX/.cheese/workspace.json`（原 proposal 删除）。 | CI（落盘）/ m0-runtime | 已落盘；m0-cheese 只读核对无修改要求，且 `cheese bootstrap` / `check --dry-run` 实测通过（22:28）；M0 CI run 50092983738 实际执行五步 exit 0 |
+| B5 | fmt 检查 | m0-hello-kitx 已格式化示例 .rs；我复测 `cargo fmt --all -- --check` exit 0（22:13/22:31），正式配置的 check 已包含该步骤和 `cargo check --workspace --all-targets --locked -j 4`。m0-runtime 22:38 消息确认 fmt 全仓库 exit 0。 | m0-hello-kitx / CI | fmt 已绿；M0 CI run 50092983738 的 check 含 cargo check（0.73s，exit 0） |
+| B6 | Windows 链接环境风险 | m0-runtime 本机 VS18 14.52.37025 的 `lib\x64` 缺 `msvcrt.lib`，plain cargo 会 LNK1104；成功构建用了 `$env:LIB` 指向 14.44 的 x64 库 + Windows Kits 10.0.26100 ucrt/um。GitHub Windows runner 通常 VS 完整，CI 不加预置 workaround；若 CI 复现 LNK1104，再设等价 LIB 或修 VS。 | m0-runtime / CI | M0 CI Windows runner 上 build/test 成功（run 50092983738），未复现 LNK1104；本机 workaround 未进 CI |
 | A4 | 跨平台 | 初始只有 `windows-latest`。ubuntu/macOS、Android、iOS 运行环境暂未验证（iOS 需 macOS + Xcode）。 | Lead / 后续阶段 | 未验证；m0-cheese 已提供 `install-cheese.sh`，接入 Linux/macOS 时另加 job。 |
 | A5 | Cheese 完整命令集 | 默认只跑五步；`init` 与 `clean` 不在默认路径；`clean` 只通过 `workflow_dispatch` 的 `clean_rebuild=true` 追加验证。`cheese init` 的 CI 演练待有干净缺配置场景再定。 | m0-cheese / CI | 待验证。 |
 
 没有需要 CI 额外传入的样例路径/环境变量（m0-hello-kitx 确认示例零第三方依赖、不依赖 cwd）。
 
-## 验收步骤（重任务；待 Lead 统一调度，本模块未执行）
+## 验收步骤（runbook；已执行证据见“CI 首跑记录”与 records §13–§15）
 
 以下命令仅在依赖就绪且获统一调度后由单一执行者串行运行；本机执行时须限流、降优先级，不要与其它重任务并行。
 
-1. **前置**：Cheese M0 改动已提交到 Crequency/Cheese 远端，`cheese.lock.json` 已回填 commit `e8c56b7` 且 `status: ready`（已满足）；`KitX/.cheese/workspace.json` 已落盘（已满足）；runtime 根 `Cargo.toml` / `Cargo.lock` / `rust-toolchain.toml` 已落地（22:01 已存在）；`cargo fmt --all -- --check` 已通过并已含在 check（已满足）。`dev=main` 包含上述 CI 文件、`.cheese` 配置与依赖改动（需要用户/Lead 授权的提交与推送，本模块禁止 commit/push）。
+1. **前置**：Cheese M0 改动已提交到 Crequency/Cheese 远端，`cheese.lock.json` 已回填 commit `e8c56b7` 且 `status: ready`（已满足）；`KitX/.cheese/workspace.json` 已落盘（已满足）；runtime 根 `Cargo.toml` / `Cargo.lock` / `rust-toolchain.toml` 已落地（22:01 已存在）；`cargo fmt --all -- --check` 已通过并已含在 check（已满足）。`dev=main` 包含上述 CI 文件、`.cheese` 配置与依赖改动（已据此提交并推送：b4fdc929 / 4531db4e / a8009b55 / 2d9b5891）。
 2. **空缓存首跑**：GitHub → Actions → `M0 · Clean-room CI` → Run workflow（branch `dev=main`，`clean_rebuild=false`）。期待：成功；`result.json.status=success`、`exitCode=0`、`steps` 依次为 bootstrap/restore/check/build/test；`context-after.json.ci.cheeseToolCacheHit` 与 `dependencyCacheHit` 首跑为空/未命中；下载 `m0-ci-evidence-<run_id>-<run_attempt>` 检查五份 step 日志与版本记录。
-3. **清理复建**：再触发一次 `clean_rebuild=true`（或`gh workflow run m0-ci.yml --ref dev=main -f clean_rebuild=true`，待授权）。期待 8 个步骤均 exit 0：`… test → clean → build → test`；检查 `steps[5..7]` 与 `logs/06..08`。
+3. **清理复建**：再触发一次 `clean_rebuild=true`（或`gh workflow run m0-ci.yml --ref dev=main -f clean_rebuild=true`；已执行：run 50093793865 success）。期待 8 个步骤均 exit 0：`… test → clean → build → test`；检查 `steps[5..7]` 与 `logs/06..08`。
 4. **缓存失效可复现**：删除该 workflow 的 actions/cache 条目（或临时改动 workflow 使 hash 变化）后重跑；尚未命中时仍须成功。再重跑一次确认 tool cache 命中后仍成功（`cheese --version` 命中后 install 脚本 exit 0）。
 5. **失败退出码**：由测试责任人临时加入一条失败用例（或在允许的 PR 分支上模拟 Cheese 非 0），触发 CI；期待 job 失败，`result.json.failure.step` 指向出错步骤、`failure.exitCode` 等于 Cheese 的退出码（如步骤子进程非 0 → 4）、`logs/NN-<step>.log` 存在且 artifact 已上传；撤销试验后重跑恢复绿色。
 6. **后续**：按 §6 逐步覆盖 `ubuntu-latest` / `macos-latest`（iOS 的 Xcode 宿主另定）、Android；每新增宿主记录版本与结果。
@@ -181,9 +181,14 @@ Get-Help engineering/ci/Invoke-CheesePipeline.ps1 -Detailed
 - 构建产物仍忽略：`target/debug/kitx.exe` 命中 `target/`；`clients/desktop/KitX.Dashboard.Node.Smoke/bin/...` 命中 `clients/desktop/.gitignore` 的 `[Bb]in/`。
 - `git ls-files --others --ignored --exclude-standard` 审计：修前 1158 条（其中 `src/bin/` 3 条、`.rs` 3 条），修后 1155 条（`src/bin/` 0、`.rs` 0）。其余 source-like 忽略项均为构建产物/生成文件（target、build、obj、.dart_tool、Flutter 生成文件），未发现其它被误忽略的源码。
 - `git diff --check` 退出 0。不要用 `git add -f` 绕过；应修 `.gitignore`。
+- 2026-12-18 M1 补充：新增 `!sdk/rust/src/bin/`、`!sdk/rust/src/bin/**`（修复 commit `2d9b5891`）；M1 首跑因 `sdk/rust/src/bin/kitx-adapter.rs` 被忽略未入库而失败，修复后 M1 run 50116666868 success。
 
 ## CI 首跑记录
 
 - **run 50091925670**（[链接](https://github.com/Crequency/KitX/actions/runs/50091925670)，commit `b4fdc929ac85a1937f4f35c42dcae2187e950703`，push `dev=main`）：`Checkout` / `Assert clean checkout` / `Record pre-run context` / `Setup .NET SDK 8.0.414` / 两个 cache restore 步骤成功；**失败于 `Acquire pinned Cheese`**，后续 `Run Cheese pipeline` skipped；`Record post-run context` 与 `Upload CI evidence` 仍运行且成功。
 - 失败日志：`dotnet SDK 版本 11.0.101 不满足清单要求 >= 8.0.414（同一 major.minor 的 patch 级别）`。根因：GitHub runner 同时装有 8.0.414 与 11.0.101，KitX 根没有 `global.json`，`dotnet --version` 取到最新 11.0.101；而 `actions/setup-dotnet` 的 8.0.414 已成功安装，Cheese 源码根的 `global.json`（8.0.414 / latestPatch）在安装脚本内部会选中 8.0.x。这是我的预检查逻辑错误，不是 Cheese 安装失败。
 - 修复：`Install-PinnedCheese.ps1` 的 .NET 预检查改为 `dotnet --list-sdks`，只要存在同 major.minor 且 patch ≥ 8.0.414 的 SDK 即通过；记录给 `cheese-install.json` 的 `dotnetVersion` 为匹配到的 SDK 版本。已追加修复 commit 并重新推送触发 CI（见 records §13/§14）。
+
+- **修复后成功**：run 50092983738（[链接](https://github.com/Crequency/KitX/actions/runs/50092983738)，commit `4531db4e`）→ **success**；`result.json` 五步 exit 0（bootstrap 327ms、restore 264ms、check 1846ms、build 3738ms、test 2016ms），check 含 `cargo fmt --check` + `cargo check`，test 28 passed / 0 failed；Cheese 0.1.0、dotnet 8.0.428；两缓存空 = 冷缓存首跑；artifact `m0-ci-evidence-50092983738-1`。
+- **清理复建**（workflow_dispatch `clean_rebuild=true`）：run 50093793865 → **success**（[链接](https://github.com/Crequency/KitX/actions/runs/50093793865)），8 步 exit 0（含 clean 216ms → build 2183ms → test 2329ms），`cheeseToolCacheHit=true`、`dependencyCacheHit=true`。
+- **M1 统一提交后**：M0 **run 50116666751 → success**；M1 **run 50116666868 → success**（三语言 40/40、comparison pass、19 steps；见 `records/m1-ci-engineering.md` §6）。M1 首跑 50116093261 曾因 `.gitignore` 漏跟踪 `sdk/rust/src/bin/kitx-adapter.rs` 失败（修复 commit `2d9b5891`：新增 `!sdk/rust/src/bin/`、`!sdk/rust/src/bin/**` 并跟踪该源文件）。
