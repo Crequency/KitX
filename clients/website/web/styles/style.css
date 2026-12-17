@@ -1,0 +1,19 @@
+﻿.card {
+    background: #201b3d;
+    border-radius: 10px;
+    box-shadow: 0 4px 8px rgba(40, 39, 40, 0.1);
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    transition: all 0.5s ease-in-out;
+}
+
+.center {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+}

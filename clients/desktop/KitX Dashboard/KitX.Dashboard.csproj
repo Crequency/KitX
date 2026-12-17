@@ -1,0 +1,208 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>WinExe</OutputType>
+        <TargetFramework>net10.0</TargetFramework>
+        <Nullable>enable</Nullable>
+        <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+        <ApplicationIcon>Assets\KitX-Icon-256x.ico</ApplicationIcon>
+        <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+        <ApplicationManifest>app.manifest</ApplicationManifest>
+        <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
+        <RootNamespace>KitX.Dashboard</RootNamespace>
+    </PropertyGroup>
+
+    <!-- FT.3: expose internal VMs to the test project -->
+    <ItemGroup>
+        <InternalsVisibleTo Include="KitX.Dashboard.Test.Xunit" />
+        <!-- G 批测量基建：KitX.Host.Perf 直构 internal PanelHostViewModel 测 RefreshInstances 重建成本 -->
+        <InternalsVisibleTo Include="KitX.Host.Perf" />
+    </ItemGroup>
+
+    <PropertyGroup>
+        <AssemblyVersion>$(Version)</AssemblyVersion>
+        <FileVersion>$(Version)</FileVersion>
+        <Version>
+            3.24.10.$([System.DateTime]::UtcNow.Date.Subtract($([System.DateTime]::Parse("2020-10-01"))).TotalDays)
+        </Version>
+    </PropertyGroup>
+
+    <!-- Used to move dependencies to the `Libraries` directory to make the root directory tidier -->
+    <PropertyGroup>
+        <BeautySharedRuntimeMode>False</BeautySharedRuntimeMode>
+        <!-- Beauty into sub-directory, default is libs, quote with "" if contains space -->
+        <BeautyLibsDir Condition="$(BeautySharedRuntimeMode) == 'True'">../Libraries</BeautyLibsDir>
+        <BeautyLibsDir Condition="$(BeautySharedRuntimeMode) != 'True'">./Libraries</BeautyLibsDir>
+        <!-- Dlls that you don't want to be moved or can not be moved -->
+        <!-- <BeautyExcludes>dll1.dll;lib*;...</BeautyExcludes> -->
+        <!-- Dlls that end users never needed, so hide them -->
+        <!-- <BeautyHiddens>hostfxr;hostpolicy;*.deps.json;*.runtimeconfig*.json</BeautyHiddens> -->
+        <!-- Set to True if you want to disable -->
+        <DisableBeauty>False</DisableBeauty>
+        <!-- Set to True if you want to allow 3rd debuggers (like dnSpy) debugs the app -->
+        <BeautyEnableDebugging>False</BeautyEnableDebugging>
+        <!-- The patch can reduce the file count -->
+        <!-- Set to False if you want to disable -->
+        <!-- SCD Mode Feature Only -->
+        <BeautyUsePatch>True</BeautyUsePatch>
+        <!-- <BeautyAfterTasks></BeautyAfterTasks> -->
+        <!-- Valid values: Error|Detail|Info -->
+        <BeautyLogLevel>Info</BeautyLogLevel>
+        <!-- Set to a repo mirror if you have troble in connecting github -->
+        <!-- <BeautyGitCDN>https://gitee.com/liesauer/HostFXRPatcher</BeautyGitCDN> -->
+        <!-- <BeautyGitTree>master</BeautyGitTree> -->
+    </PropertyGroup>
+
+    <ItemGroup>
+        <AvaloniaXaml Remove="Languages\en-us.axaml" />
+        <AvaloniaXaml Remove="Languages\fr-fr.axaml" />
+        <AvaloniaXaml Remove="Languages\ja-jp.axaml" />
+        <AvaloniaXaml Remove="Languages\ko-kr.axaml" />
+        <AvaloniaXaml Remove="Languages\ru-ru.axaml" />
+        <AvaloniaXaml Remove="Languages\zh-cn.axaml" />
+        <AvaloniaXaml Remove="Languages\zh-tw.axaml" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <Content Include="Languages\*.axaml">
+            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        </Content>
+        <None Update="Assets\**\*.*">
+            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        </None>
+        <AvaloniaResource Include="Assets\**" />
+        <EmbeddedResource Include="Assets\**\*.ico">
+            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        </EmbeddedResource>
+        <Folder Include="Styles\" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <FrameworkReference Include="Microsoft.AspNetCore.App" Version="2.2.8" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Avalonia" Version="11.3.13" />
+        <PackageReference Include="Avalonia.AvaloniaEdit" Version="11.4.1" />
+        <PackageReference Include="Avalonia.Controls.ColorPicker" Version="11.3.13" />
+        <PackageReference Include="Avalonia.Desktop" Version="11.3.13" />
+        <PackageReference Include="Avalonia.Markup.Xaml.Loader" Version="11.3.13" />
+        <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.13" />
+        <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.13" />
+        <!--
+            Condition below is needed to remove Avalonia.Diagnostics package from build output in Release
+            configuration
+        -->
+        <PackageReference Condition="'$(Configuration)' == 'Debug'" Include="Avalonia.Diagnostics" Version="11.3.13" />
+        <PackageReference Include="AvaloniaEdit.TextMate" Version="11.4.1" />
+        <PackageReference Include="CommandLineParser" Version="2.9.1" />
+        <PackageReference Include="Deadpikle.AvaloniaProgressRing" Version="0.10.10" />
+        <PackageReference Include="FluentAvaloniaUI" Version="2.5.1" />
+        <PackageReference Include="LiteDB" Version="5.0.21" />
+        <PackageReference Include="LiveChartsCore.SkiaSharpView.Avalonia" Version="2.0.0" />
+        <PackageReference Include="Markdown.Avalonia" Version="11.0.3-a1" />
+        <PackageReference Include="Material.Icons.Avalonia" Version="2.4.1" />
+        <PackageReference Include="MessageBox.Avalonia" Version="3.3.1.1" />
+        <!-- NodifyM.Avalonia: consumed via ProjectReference to the Crequency fork's ava11 branch (see below),
+             which carries the box-select crash fix. NuGet fallback retained for builds without the source tree. -->
+        <PackageReference Include="NodifyM.Avalonia" Version="1.1.9" Condition="!Exists('..\..\..\Reference\NodifyM.Avalonia\NodifyM.Avalonia\NodifyM.Avalonia.csproj')" />
+        <PackageReference Include="nulastudio.NetBeauty" Version="2.1.2.1" Condition="$(Is2Publish) == 'True'" />
+        <PackageReference Include="ReactiveUI.Avalonia" Version="11.3.8" />
+        <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" Version="5.3.0" />
+        <PackageReference Include="Serilog" Version="4.3.1" />
+        <PackageReference Include="Serilog.Sinks.Console" Version="6.1.1" />
+        <PackageReference Include="Serilog.Sinks.File" Version="7.0.0" />
+        <PackageReference Include="SharpHook" Version="7.1.1" />
+        <PackageReference Include="Tmds.DBus.Protocol" Version="0.92.0" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Common.Activity" Version="1.1.6509.914" Condition="!Exists('..\..\..\Reference\Common.Activity\Common.Activity\Common.Activity.csproj')" />
+        <PackageReference Include="Common.BasicHelper" Version="1.3.584.228" Condition="!Exists('..\..\..\Reference\Common.BasicHelper\Common.BasicHelper\Common.BasicHelper.csproj')" />
+        <PackageReference Include="Common.Update.Checker" Version="1.0.1.3" Condition="!Exists('..\..\..\Reference\Common.Update\Common.Update.Checker\Common.Update.Checker.csproj')" />
+    <PackageReference Include="Csharpell.Core" Version="0.5.335.689" Condition="!Exists('..\..\..\Reference\Csharpell\Csharpell.Core\Csharpell.Core.csproj')" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\..\KitX Standard\KitX Core Contracts\KitX.Core.Contract\KitX.Core.Contract.csproj" />
+        <ProjectReference Include="..\..\KitX Core\KitX.Core\KitX.Core.csproj" />
+        <ProjectReference Include="..\..\KitX Workflow\KitX.WorkflowV6\KitX.WorkflowV6.csproj" />
+        <ProjectReference Include="..\..\KitX Workflow\KitX.ToolKit.Hosting\KitX.ToolKit.Hosting.csproj" />
+    <ProjectReference Include="..\..\KitX Workflow\KitX.ToolKit.Contract\KitX.ToolKit.Contract.csproj" />
+    <!--
+      The desktop hosts the View protocol's listening end. Not moved into KitX.Core: that project
+      references no ToolKit assembly at all, and ADR-0015 runs the dependency the other way.
+    -->
+    <ProjectReference Include="..\..\KitX Workflow\KitX.ToolKit.View.Server\KitX.ToolKit.View.Server.csproj" />
+    <!--
+      The surface editor previews the card this renderer draws, so it lays out against the
+      renderer's own metrics instead of a copy. A copy is what it had: 96px slots against the
+      renderer's 64, which made the canvas a picture of a card that no phone would ever show.
+    -->
+    <ProjectReference Include="..\..\KitX Workflow\KitX.ToolKit.View.Avalonia\KitX.ToolKit.View.Avalonia.csproj" />
+        <ProjectReference Include="..\KitX Dashboard Assets\KitX.Dashboard.Assets.csproj" />
+        <ProjectReference Include="..\KitX Dashboard Fonts\KitX.Dashboard.Fonts.csproj" />
+        <ProjectReference Include="..\Specific\KitX Dashboard Specific MsWindows\KitX.Dashboard.Specific.MsWindows.csproj" />
+        <ProjectReference Include="..\..\..\KitX Standard\KitX File Formats\KitX.FileFormats.CSharp\KitX.FileFormats.CSharp.csproj" />
+        <ProjectReference Include="..\..\..\KitX Standard\KitX Shared\KitX.Shared.CSharp\KitX.Shared.CSharp.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\..\..\Reference\Common.Activity\Common.Activity\Common.Activity.csproj" Condition="Exists('..\..\..\Reference\Common.Activity\Common.Activity\Common.Activity.csproj')" />
+        <ProjectReference Include="..\..\..\Reference\Common.BasicHelper\Common.BasicHelper\Common.BasicHelper.csproj" Condition="Exists('..\..\..\Reference\Common.BasicHelper\Common.BasicHelper\Common.BasicHelper.csproj')" />
+        <ProjectReference Include="..\..\..\Reference\Common.Update\Common.Update.Checker\Common.Update.Checker.csproj" Condition="Exists('..\..\..\Reference\Common.Update\Common.Update.Checker\Common.Update.Checker.csproj')" />
+    <ProjectReference Include="..\..\..\Reference\Csharpell\Csharpell.Core\Csharpell.Core.csproj" Condition="Exists('..\..\..\Reference\Csharpell\Csharpell.Core\Csharpell.Core.csproj')" />
+    <ProjectReference Include="..\..\..\Reference\NodifyM.Avalonia\NodifyM.Avalonia\NodifyM.Avalonia.csproj" Condition="Exists('..\..\..\Reference\NodifyM.Avalonia\NodifyM.Avalonia\NodifyM.Avalonia.csproj')" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <Compile Update="Views\AnnouncementsWindow.axaml.cs">
+            <DependentUpon>AnnouncementsWindow.axaml</DependentUpon>
+        </Compile>
+        <Compile Update="Views\Pages\DevicesPage.axaml.cs">
+            <DependentUpon>DevicesPage.axaml</DependentUpon>
+        </Compile>
+    </ItemGroup>
+
+    <!--
+        The language files are Content, not AvaloniaXaml (see the Remove block above), so nothing
+        compiles them. That is deliberate: they are loaded at run time by LanguageLoader. It also
+        means a malformed one is invisible until the application starts, and then it fails
+        silently. LanguageLoader's own fallback throws too, it logs "No supported language file
+        loaded", and every {DynamicResource Text_*} resolves to nothing. The whole UI loses its
+        words with no exception surfacing anywhere.
+
+        This target exists because that has already happened once (4cf1ce9: an unescaped '&' in
+        Text_Bench_UnmountAndEdit, in five of the seven files). XDocument parsing is the cheapest
+        thing that catches the only shape this defect takes, and it runs outside the Avalonia build
+        path precisely because the point is that these files are not in it.
+    -->
+    <ItemGroup>
+        <LanguageFile Include="$(MSBuildProjectDirectory)\Languages\*.axaml" />
+    </ItemGroup>
+
+    <Target Name="ValidateLanguageFiles" BeforeTargets="Build">
+        <!--
+            The count is not about the parse; it is about this target still being able to see
+            what it is supposed to check. The glob above is flat, so a file moved into a
+            subdirectory silently drops out of it and every remaining file still parses. The
+            check would go on passing while checking one file fewer, which is the same defect
+            this target was added to catch, one level up.
+
+            Seven is written down rather than derived, on purpose. Adding a language is allowed,
+            and it has to be an edit somebody sees: the eighth file turns this red once, and
+            whoever sees it answers "why eight". A number that updated itself would answer that
+            question without anyone reading it.
+        -->
+        <Error Condition="'@(LanguageFile->Count())' != '7'"
+               Text="Expected 7 language files under Languages\, found @(LanguageFile->Count()). If one moved into a subdirectory, the glob above no longer reaches it and nothing is being checked. If one was added, update this number." />
+
+        <!--
+            XmlPeek is the parse check: a failure surfaces as MSB3733 and stops the build, with
+            the same line and position the runtime loader would report. The Query pulls the root
+            node so that a well-formed file with no root is caught too.
+        -->
+        <XmlPeek XmlInputPath="%(LanguageFile.Identity)" Query="/*" />
+    </Target>
+
+    <!-- Obsolete files removed in Phase 6 cleanup -->
+</Project>
