@@ -49,6 +49,8 @@ bld/
 !clients/cli/src/bin/**
 !examples/hello-kitx/client/src/bin/
 !examples/hello-kitx/client/src/bin/**
+!sdk/rust/src/bin/
+!sdk/rust/src/bin/**
 
 [Ll]og/
 [Ll]ogs/
