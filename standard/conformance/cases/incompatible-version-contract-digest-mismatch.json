@@ -1,0 +1,26 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "incompatible/version/contract-digest-mismatch",
+  "kind": "incompatible",
+  "subject": "invocation",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 1,
+      "id": "r-v2",
+      "method": "invoke",
+      "params": {
+        "capability": "kitx.example.greet",
+        "major": 1,
+        "input": {
+          "name": "A"
+        },
+        "expectedContractDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      }
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "contract_mismatch"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "schema": "kitx.standard-version/1",
+  "standard": {
+    "name": "KitX Standard",
+    "version": "1.0.0-draft.1",
+    "major": 1,
+    "minor": 0,
+    "patch": 0,
+    "status": "draft"
+  },
+  "protocol": {
+    "wire": 1,
+    "encoding": "canonical-json",
+    "digest": "sha256-jcs"
+  },
+  "frozen": false,
+  "frozenAt": null,
+  "notes": [
+    "draft: 可被语言模块实施与提出修订；frozen 后按 spec/10 的兼容规则演进",
+    "protocol.wire 对应 M0 NDJSON 的 protocol=1，M1 不改变帧约定，只改变帧内的语义与形状"
+  ]
+}

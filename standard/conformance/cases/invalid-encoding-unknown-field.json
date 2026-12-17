@@ -1,0 +1,33 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/encoding/unknown-field",
+  "kind": "invalid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "a",
+        "type": {
+          "kind": "primitive",
+          "name": "Int32"
+        },
+        "required": true
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "a": 1,
+      "b": 2
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument",
+    "reason": "unknown_field"
+  },
+  "note": "closed record 拒绝未知字段（信封才允许忽略）"
+}

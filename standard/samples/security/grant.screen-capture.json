@@ -1,0 +1,34 @@
+{
+  "grantId": "grant-0001-screen",
+  "issuer": {
+    "kind": "local_user",
+    "id": "u-0001"
+  },
+  "subject": {
+    "kind": "device",
+    "id": "dev-0001"
+  },
+  "capabilities": [
+    "kitx.screen.capture@1",
+    "kitx.image.*@1"
+  ],
+  "resources": [
+    {
+      "kind": "display",
+      "pattern": "*"
+    },
+    {
+      "kind": "media",
+      "pattern": "image/*"
+    }
+  ],
+  "constraints": {
+    "expiresAt": "2027-06-30T00:00:00Z",
+    "maxCalls": 500,
+    "maxConcurrency": 1,
+    "maxBytes": 104857600,
+    "requireApproval": false
+  },
+  "delegable": false,
+  "delegationChain": []
+}

@@ -1,0 +1,32 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/digest/datetime-not-converted",
+  "kind": "valid",
+  "subject": "digest",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "uploadedAt",
+        "required": true,
+        "type": {
+          "kind": "primitive",
+          "name": "DateTime"
+        }
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "uploadedAt": "2026-12-18T00:00:00Z"
+    }
+  },
+  "expect": {
+    "accepted": true,
+    "canonical": "{\"uploadedAt\":\"2026-12-18T00:00:00Z\"}",
+    "digest": "sha256:455f53429dcdd12936f7d8466208e02ad7f7a48ed527f394ef35ee9d073aff26"
+  },
+  "note": "errata-3 回归：RFC 3339 字符串必须原样参与规范化，不得被任何实现转成日期对象（PowerShell ConvertFrom-Json 曾把日期串转 DateTime 导致 resize 契约摘要错误）"
+}

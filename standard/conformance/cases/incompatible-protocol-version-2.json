@@ -1,0 +1,26 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "incompatible/protocol/version-2",
+  "kind": "incompatible",
+  "subject": "invocation",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 2,
+      "id": "r-v3",
+      "method": "invoke",
+      "params": {
+        "capability": "kitx.example.greet",
+        "major": 1,
+        "input": {
+          "name": "A"
+        }
+      }
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "protocol.version_unsupported"
+  },
+  "note": "protocol 版本检查先于一切（spec/03 §7.1 0.4）：信封语法完全合法，但 protocol!=1 必须直接拒绝；subject 用 invocation 而非 encoding，因为它不是编码层判定"
+}

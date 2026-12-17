@@ -1,0 +1,31 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/encoding/int64-as-number",
+  "kind": "invalid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "big",
+        "type": {
+          "kind": "primitive",
+          "name": "Int64"
+        },
+        "required": true
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "big": 9007199254740992
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument",
+    "reason": "int64_must_be_string"
+  }
+}

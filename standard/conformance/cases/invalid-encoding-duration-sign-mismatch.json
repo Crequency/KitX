@@ -1,0 +1,35 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/encoding/duration-sign-mismatch",
+  "kind": "invalid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "d",
+        "required": true,
+        "type": {
+          "kind": "primitive",
+          "name": "Duration"
+        }
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "d": {
+        "seconds": "-3",
+        "nanos": 500000000
+      }
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument",
+    "reason": "duration_sign_mismatch"
+  },
+  "note": "errata-1：nanos 有符号；seconds 非零且 nanos 非零时必须同号（-3.5s 只能写作 seconds=-3/nanos=-500000000）"
+}

@@ -1,0 +1,13 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/invocation/result-succeeded",
+  "kind": "valid",
+  "subject": "result",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "ref": "samples/invocations/result.succeeded.json"
+  },
+  "expect": {
+    "accepted": true
+  }
+}

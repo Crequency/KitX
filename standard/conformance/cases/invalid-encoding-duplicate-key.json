@@ -1,0 +1,15 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/encoding/duplicate-key",
+  "kind": "invalid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "text": "{\"a\":1,\"a\":2}"
+  },
+  "expect": {
+    "accepted": false,
+    "code": "protocol.duplicate_key"
+  },
+  "note": "重复键必须拒绝，不能静默取最后一个"
+}

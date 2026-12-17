@@ -1,0 +1,24 @@
+{
+  "protocol": 1,
+  "id": "r-1",
+  "method": "invoke",
+  "params": {
+    "capability": "kitx.example.greet",
+    "major": 1,
+    "input": {
+      "name": "Dynesshely"
+    },
+    "principal": {
+      "kind": "local_user",
+      "id": "u-0001"
+    },
+    "timeoutMs": 5000,
+    "budget": {
+      "maxCalls": 0,
+      "maxDepth": 1
+    },
+    "binding": {
+      "policy": "compatible"
+    }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/digest/known-answer",
+  "kind": "valid",
+  "subject": "digest",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "message",
+        "type": {
+          "kind": "primitive",
+          "name": "String"
+        },
+        "required": true
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "message": "Hello, Dynesshely!"
+    }
+  },
+  "expect": {
+    "accepted": true,
+    "canonical": "{\"message\":\"Hello, Dynesshely!\"}",
+    "digest": "sha256:2b58efe8f8a3130bc93593660ef5dbd57aa8bfc9894609331cbf90917d289f7b"
+  },
+  "note": "KCJ 字节的 SHA-256 已知答案；用于校验收敛"
+}

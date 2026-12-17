@@ -1,0 +1,22 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/error/invalid-argument",
+  "kind": "valid",
+  "subject": "error",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "code": "invalid_argument",
+      "layer": "contract",
+      "retryable": false,
+      "message": "missing required parameter: name",
+      "details": {
+        "parameter": "name",
+        "reason": "missing"
+      }
+    }
+  },
+  "expect": {
+    "accepted": true
+  }
+}

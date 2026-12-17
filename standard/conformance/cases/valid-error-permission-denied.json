@@ -1,0 +1,24 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/error/permission-denied",
+  "kind": "valid",
+  "subject": "error",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "code": "permission.denied",
+      "layer": "permission",
+      "retryable": false,
+      "message": "no grant matches kitx.screen.capture@1",
+      "details": {
+        "missing": [
+          "screen.capture"
+        ]
+      }
+    }
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "非契约层码用 <layer>.<name>"
+}

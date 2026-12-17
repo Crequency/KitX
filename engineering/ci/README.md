@@ -2,7 +2,7 @@
 
 2026-12-17 · 责任人 `m0-ci-engineering`（M0 D + M0 §6）· 入口：[engineering/README.md](../README.md)
 
-> **状态：骨架已写入，未运行验证。** 没有运行过 GitHub Actions、编译、构建或测试；本机只做了脚本桩自检（见 `records/m0-ci-engineering.md`）。真实链路依赖下文“依赖接点与假设”。
+> **状态（2026-12-18）：M0 CI 已跑通（run 50092983738、clean_rebuild run 50093793865）；M1 Standard CI 已写入但尚未在 GitHub Actions 运行。** M0 证据见 `records/m0-ci-engineering.md` §13–§15；M1 文件清单、假设与风险见 `records/m1-ci-engineering.md`。
 
 ## 文件
 
@@ -14,8 +14,30 @@
 | `engineering/ci/Install-PinnedCheese.ps1` | 按 `cheese.lock.json` 浅取固定 commit 的 Cheese 源码并调用其 `scripts/install-cheese.ps1`，把工具目录放进 `GITHUB_PATH` |
 | `engineering/ci/cheese.lock.json` | Cheese 固定获取清单；已回填 `status: ready`、`commit: e8c56b78042b8cb628b5d23b1568120f82e189a6`（短 e8c56b7）、`version: 0.1.0` |
 | `.cheese/workspace.json`（仓库根） | 正式的 Cheese workspace 配置（Lead 授权后落盘）：tools / restore / check（含 fmt）/ build / test / lockfiles / artifacts / clean |
+| `.github/workflows/m1-standard.yml` | M1 Standard CI：Rust / C# / Dart 三语言 conformance 构建与比对（windows-latest） |
+| `engineering/ci/Invoke-M1Conformance.ps1` | 用 kitx-conformance 依次运行 Rust / C# / Dart 适配器，写 reports / logs / runs.json |
+| `engineering/ci/Compare-ConformanceReports.ps1` | 比对三份 `{id,result,observed.code}` 与 summary；不一致或任意 fail → exit 1 |
+| `engineering/ci/m1-dotnet/global.json` | 作为 cwd 的 .NET SDK 选择：10.0.100 + latestFeature → 已装 10.0.x |
 
 日志默认写 `artifacts/ci/`；仓库 `.gitignore` 已忽略 `artifacts/`，不会污染工作树。
+
+## M1 Standard CI（`.github/workflows/m1-standard.yml`）
+
+- **触发**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m1-standard-<ref>` 不取消。`m0-ci.yml` 未改。
+- **工具链**：Rust `1.99.0`（`rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy`；根 `rust-toolchain.toml` 固定）；.NET SDK 10（`actions/setup-dotnet@v4`，`dotnet-version: '10.0.x'`）；Dart `3.13.5`（`dart-lang/setup-dart@v1`，`sdk: '3.13.5'`）。2026-12-17 查 `releases-index.json` 显示 .NET latest SDK `10.0.405`；Dart archive 的 3.13.5 VERSION 存在（date 2026-09-29）。
+- **`engineering/ci/m1-dotnet/global.json` 的作用**：KitX 根没有 global.json；多 SDK 并存时 `dotnet --version` 会选 runner 最新（11.x，M0 首跑已见）。该文件 `{ "version": "10.0.100", "rollForward": "latestFeature", "allowPrerelease": false }` 让 .NET muxer 选中已装的 10.0.x；因此 “Record toolchain versions” 与 `dotnet build` 两步的 `working-directory` 均为 `engineering/ci/m1-dotnet`（build 传入 `$env:GITHUB_WORKSPACE/sdk/dotnet/...csproj` 绝对路径）。若版本断言不是 `^10\.` 则提前 exit 1。
+- **构建命令**（除注明外 cwd 为 repo root）：
+  - `cargo build --manifest-path sdk/rust/Cargo.toml --lib --bins -j 4 --release`
+  - `cargo build --manifest-path tools/kitx-conformance/Cargo.toml -j 4 --release`
+  - `cargo test --manifest-path sdk/rust/Cargo.toml -j 4 -- --test-threads=4`
+  - `dotnet build $env:GITHUB_WORKSPACE/sdk/dotnet/KitX.Conformance.Adapter/KitX.Conformance.Adapter.csproj -c Release -m:4`（cwd = `engineering/ci/m1-dotnet`）
+  - cwd = `sdk/dart`：`dart pub get` → `New-Item -ItemType Directory -Force build` → `dart compile exe tool/kitx_conformance_adapter.dart -o build/kitx_conformance_adapter.exe`（`dart compile exe` 不会自建 build 目录，本地曾报 Error 254）
+- **产物路径（Windows）**：`sdk/rust/target/release/kitx-adapter.exe`、`tools/kitx-conformance/target/release/kitx-conformance.exe`、`sdk/dotnet/KitX.Conformance.Adapter/bin/Release/net10.0/KitX.Conformance.Adapter.exe`、`sdk/dart/build/kitx_conformance_adapter.exe`。
+- **三次运行**：`pwsh -NoProfile -File engineering/ci/Invoke-M1Conformance.ps1 -OutputDirectory $env:M1_OUT_DIR` → 对 Rust / dotnet / dart 各调一次 `kitx-conformance run --standard <abs>/standard --adapter <abs adapter path> --out <report>`，不传 `--index`。产出 `artifacts/m1-standard/reports/{rust,dotnet,dart}.json`、`logs/*.log`、`runs.json`。runner 会给 adapter 子进程设 `KITX_STANDARD` / `KITX_STANDARD_DIR`（job env 也设了同样的绝对值作为兜底）；Windows 路径在 `--adapter` 串中统一转成 `/`。默认每用例超时 2000 ms（本地三份 AOT/exe 报告为 40/40，0.2–0.3 s）。
+- **比对**：`pwsh -NoProfile -File engineering/ci/Compare-ConformanceReports.ps1 -ReportDirectory "$env:M1_OUT_DIR/reports" -OutputDirectory $env:M1_OUT_DIR` → 校验 schema `kitx.conformance-report/1`、每份 summary 与 cases 一致、任一 failed>0 即 fail；逐 id 比较三份 `{id,result,observed.code}`（accepted=true 时缺失 code 归一为 null）与 `summary{total,passed,failed,skipped}`、`standardVersion` 必须一致；缺/多 id 也 fail。写 `artifacts/m1-standard/comparison.json`、`comparison.md`（并 append `$GITHUB_STEP_SUMMARY`）；失败 exit 1。
+- **Artifact**：`m1-standard-evidence-<run_id>-<run_attempt>`（`artifacts/m1-standard`，`if: always()`，14 天）；含 reports、logs、runs.json、comparison 与 `toolchain-versions.txt`。
+- **本地轻量验证（未重建）**：两个 PS 脚本 Parser 0 errors；PyYAML 解析 m0 / m1 workflow 通过（m1 15 steps）；Compare 对三份真实报告的临时副本 → exit 0，三语言 40/40 一致；改 dart 一例 `observed.code` → exit 1 且 differences=1；改 dotnet `summary.passed=39` → exit 1 且 problems=3；用已有 M1 构建产物跑 Invoke+Compare → 三 lane exit 0、40/40、comparison pass。**未运行本地重构建，未在 GitHub Actions 运行 M1 workflow。**
+
 
 ## 工作流步骤（`.github/workflows/m0-ci.yml`）
 

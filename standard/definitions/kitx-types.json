@@ -1,0 +1,689 @@
+{
+  "schema": "kitx.type-definitions/1",
+  "standard": "1.0.0-draft.1",
+  "description": "KTM 抽象类型表与各语言映射。绑定生成器的输入之一；人类可读版本见 spec/02。",
+  "primitives": [
+    {
+      "name": "Bool",
+      "wire": "json-boolean",
+      "literal": "true | false",
+      "languages": {
+        "rust": "bool",
+        "csharp": "bool",
+        "dart": "bool",
+        "typescript": "boolean"
+      },
+      "constraints": []
+    },
+    {
+      "name": "Int32",
+      "wire": "json-integer",
+      "range": [
+        -2147483648,
+        2147483647
+      ],
+      "form": "plain",
+      "languages": {
+        "rust": "i32",
+        "csharp": "int",
+        "dart": "int",
+        "typescript": "number"
+      },
+      "constraints": [
+        "minimum",
+        "maximum",
+        "multipleOf"
+      ]
+    },
+    {
+      "name": "Int64",
+      "wire": "json-string",
+      "form": "canonical-decimal",
+      "range": [
+        "-9223372036854775808",
+        "9223372036854775807"
+      ],
+      "languages": {
+        "rust": "i64",
+        "csharp": "long",
+        "dart": "int",
+        "typescript": "string"
+      },
+      "constraints": [
+        "minimum",
+        "maximum",
+        "multipleOf"
+      ]
+    },
+    {
+      "name": "UInt32",
+      "wire": "json-integer",
+      "range": [
+        0,
+        4294967295
+      ],
+      "form": "plain",
+      "languages": {
+        "rust": "u32",
+        "csharp": "uint",
+        "dart": "int",
+        "typescript": "number"
+      },
+      "constraints": [
+        "minimum",
+        "maximum",
+        "multipleOf"
+      ]
+    },
+    {
+      "name": "UInt64",
+      "wire": "json-string",
+      "form": "canonical-decimal",
+      "range": [
+        "0",
+        "18446744073709551615"
+      ],
+      "languages": {
+        "rust": "u64",
+        "csharp": "ulong",
+        "dart": "BigInt",
+        "typescript": "string"
+      },
+      "constraints": [
+        "minimum",
+        "maximum",
+        "multipleOf"
+      ],
+      "note": "Dart 的 int 是有符号 64 位，UInt64 必须用 BigInt"
+    },
+    {
+      "name": "Float32",
+      "wire": "json-number",
+      "form": "shortest-roundtrip-binary32",
+      "forbid": [
+        "NaN",
+        "Infinity",
+        "-0"
+      ],
+      "languages": {
+        "rust": "f32",
+        "csharp": "float",
+        "dart": "double",
+        "typescript": "number"
+      },
+      "constraints": [
+        "minimum",
+        "maximum"
+      ]
+    },
+    {
+      "name": "Float64",
+      "wire": "json-number",
+      "form": "shortest-roundtrip-binary64",
+      "forbid": [
+        "NaN",
+        "Infinity",
+        "-0"
+      ],
+      "languages": {
+        "rust": "f64",
+        "csharp": "double",
+        "dart": "double",
+        "typescript": "number"
+      },
+      "constraints": [
+        "minimum",
+        "maximum"
+      ]
+    },
+    {
+      "name": "Decimal",
+      "wire": "json-string",
+      "form": "fixed-point",
+      "languages": {
+        "rust": "KitxDecimal (string wrapper)",
+        "csharp": "decimal",
+        "dart": "KitxDecimal (string wrapper)",
+        "typescript": "string"
+      },
+      "constraints": [
+        "scale",
+        "precision",
+        "minimum",
+        "maximum",
+        "multipleOf"
+      ]
+    },
+    {
+      "name": "String",
+      "wire": "json-string",
+      "unit": "unicode-scalar",
+      "languages": {
+        "rust": "String",
+        "csharp": "string",
+        "dart": "String",
+        "typescript": "string"
+      },
+      "constraints": [
+        "minLength",
+        "maxLength",
+        "pattern"
+      ]
+    },
+    {
+      "name": "Bytes",
+      "wire": "json-string",
+      "form": "base64-standard-padding",
+      "languages": {
+        "rust": "Vec<u8>",
+        "csharp": "byte[]",
+        "dart": "Uint8List",
+        "typescript": "string"
+      },
+      "constraints": [
+        "minSize",
+        "maxSize",
+        "mediaType"
+      ]
+    },
+    {
+      "name": "DateTime",
+      "wire": "json-string",
+      "form": "rfc3339-utc-z",
+      "languages": {
+        "rust": "KitxDateTime",
+        "csharp": "DateTimeOffset",
+        "dart": "DateTime",
+        "typescript": "string"
+      },
+      "constraints": [
+        "granularity"
+      ]
+    },
+    {
+      "name": "Duration",
+      "wire": "json-object",
+      "shape": {
+        "seconds": "Int64",
+        "nanos": "Int32"
+      },
+      "rules": [
+        "|nanos| < 1000000000",
+        "nanos == 0 || sign(nanos) == sign(seconds)",
+        "nanos 为 0 时不得写成 -0"
+      ],
+      "languages": {
+        "rust": "KitxDuration",
+        "csharp": "TimeSpan",
+        "dart": "Duration",
+        "typescript": "{seconds:string,nanos:number}"
+      },
+      "constraints": []
+    },
+    {
+      "name": "Uuid",
+      "wire": "json-string",
+      "form": "lowercase-hyphenated",
+      "languages": {
+        "rust": "KitxUuid",
+        "csharp": "Guid",
+        "dart": "String",
+        "typescript": "string"
+      },
+      "constraints": []
+    },
+    {
+      "name": "Url",
+      "wire": "json-string",
+      "form": "absolute-uri-normalized",
+      "languages": {
+        "rust": "KitxUrl",
+        "csharp": "Uri",
+        "dart": "Uri",
+        "typescript": "string"
+      },
+      "constraints": [
+        "schemes"
+      ]
+    },
+    {
+      "name": "FsPath",
+      "wire": "json-string",
+      "form": "absolute-forward-slash",
+      "languages": {
+        "rust": "KitxPath",
+        "csharp": "string",
+        "dart": "String",
+        "typescript": "string"
+      },
+      "constraints": [
+        "scope"
+      ]
+    },
+    {
+      "name": "Json",
+      "wire": "any-json",
+      "restricted": true,
+      "languages": {
+        "rust": "JsonValue",
+        "csharp": "JsonElement",
+        "dart": "Object?",
+        "typescript": "unknown"
+      },
+      "constraints": [],
+      "note": "只允许出现在 ext/元数据"
+    }
+  ],
+  "constructors": [
+    {
+      "kind": "record",
+      "children": "fields[]",
+      "note": "closed 缺省 true；required 必须显式"
+    },
+    {
+      "kind": "enum",
+      "children": "values[]",
+      "note": "只增不改"
+    },
+    {
+      "kind": "union",
+      "children": "variants[]",
+      "note": "变体必须是 record；字段平铺；tag 缺省 kind"
+    },
+    {
+      "kind": "list",
+      "children": "items"
+    },
+    {
+      "kind": "map",
+      "children": "values",
+      "note": "键只能是 String"
+    },
+    {
+      "kind": "optional",
+      "children": "inner",
+      "note": "缺席 ≠ null"
+    },
+    {
+      "kind": "ref",
+      "children": "name"
+    },
+    {
+      "kind": "resourceRef",
+      "children": "constraints"
+    },
+    {
+      "kind": "json",
+      "children": "constraints"
+    }
+  ],
+  "reserved": [
+    {
+      "kind": "result",
+      "note": "M1 不实现：错误走带外通道"
+    },
+    {
+      "kind": "stream",
+      "note": "M3+：出现即 version_not_supported"
+    },
+    {
+      "kind": "handle",
+      "note": "M3+：出现即 version_not_supported"
+    }
+  ],
+  "core": [
+    {
+      "name": "kitx.core.ResourceRef",
+      "type": {
+        "kind": "record",
+        "closed": true,
+        "fields": [
+          {
+            "name": "owner",
+            "required": true,
+            "type": {
+              "kind": "record",
+              "closed": true,
+              "fields": [
+                {
+                  "name": "account",
+                  "required": true,
+                  "type": {
+                    "kind": "primitive",
+                    "name": "String"
+                  }
+                },
+                {
+                  "name": "device",
+                  "required": true,
+                  "type": {
+                    "kind": "primitive",
+                    "name": "String"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "fileId",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "Uuid"
+            }
+          },
+          {
+            "name": "revision",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "UInt64",
+              "constraints": {
+                "minimum": "1"
+              }
+            },
+            "description": "从 1 起递增；0 不是合法 revision（spec/08 §1）"
+          },
+          {
+            "name": "digest",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "String",
+              "constraints": {
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
+            }
+          },
+          {
+            "name": "size",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "UInt64"
+            }
+          },
+          {
+            "name": "mediaType",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "String",
+              "constraints": {
+                "maxLength": 255
+              }
+            }
+          },
+          {
+            "name": "immutable",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "Bool"
+            }
+          },
+          {
+            "name": "uploadedAt",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "DateTime"
+            }
+          },
+          {
+            "name": "expiresAt",
+            "required": false,
+            "type": {
+              "kind": "optional",
+              "inner": {
+                "kind": "primitive",
+                "name": "DateTime"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "kitx.core.Lease",
+      "type": {
+        "kind": "record",
+        "closed": true,
+        "fields": [
+          {
+            "name": "leaseId",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "String"
+            }
+          },
+          {
+            "name": "resource",
+            "required": true,
+            "type": {
+              "kind": "ref",
+              "name": "kitx.core.ResourceRef"
+            }
+          },
+          {
+            "name": "expiresAt",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "DateTime"
+            }
+          },
+          {
+            "name": "renewable",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "Bool"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "errors": {
+    "declarableInContract": [
+      "invalid_argument",
+      "execution_failed"
+    ],
+    "contractWire": [
+      {
+        "code": "invalid_argument",
+        "exitCode": 2,
+        "retryable": false
+      },
+      {
+        "code": "capability_unavailable",
+        "exitCode": 3,
+        "retryable": false
+      },
+      {
+        "code": "version_not_supported",
+        "exitCode": 4,
+        "retryable": false
+      },
+      {
+        "code": "contract_mismatch",
+        "exitCode": 4,
+        "retryable": false
+      },
+      {
+        "code": "execution_failed",
+        "exitCode": 5,
+        "retryable": false
+      },
+      {
+        "code": "budget_exceeded",
+        "exitCode": 5,
+        "retryable": false
+      },
+      {
+        "code": "cancelled",
+        "exitCode": 6,
+        "retryable": false
+      },
+      {
+        "code": "timed_out",
+        "exitCode": 7,
+        "retryable": false
+      },
+      {
+        "code": "idempotency_conflict",
+        "exitCode": 12,
+        "retryable": false
+      },
+      {
+        "code": "outcome_unknown",
+        "exitCode": 13,
+        "retryable": false
+      },
+      {
+        "code": "internal",
+        "exitCode": 70,
+        "retryable": false
+      }
+    ],
+    "layered": [
+      {
+        "code": "protocol.error",
+        "layer": "protocol",
+        "exitCode": 10,
+        "retryable": false
+      },
+      {
+        "code": "protocol.frame_too_large",
+        "layer": "protocol",
+        "exitCode": 10,
+        "retryable": false
+      },
+      {
+        "code": "protocol.duplicate_key",
+        "layer": "protocol",
+        "exitCode": 10,
+        "retryable": false
+      },
+      {
+        "code": "protocol.version_unsupported",
+        "layer": "protocol",
+        "exitCode": 10,
+        "retryable": false
+      },
+      {
+        "code": "transport.closed",
+        "layer": "transport",
+        "exitCode": 10,
+        "retryable": true
+      },
+      {
+        "code": "transport.timeout",
+        "layer": "transport",
+        "exitCode": 10,
+        "retryable": true
+      },
+      {
+        "code": "transport.unreachable",
+        "layer": "transport",
+        "exitCode": 10,
+        "retryable": true
+      },
+      {
+        "code": "lifecycle.not_ready",
+        "layer": "lifecycle",
+        "exitCode": 11,
+        "retryable": true
+      },
+      {
+        "code": "lifecycle.stopping",
+        "layer": "lifecycle",
+        "exitCode": 11,
+        "retryable": false
+      },
+      {
+        "code": "lifecycle.shutdown_timeout",
+        "layer": "lifecycle",
+        "exitCode": 11,
+        "retryable": false
+      },
+      {
+        "code": "lifecycle.unsupported_operation",
+        "layer": "lifecycle",
+        "exitCode": 11,
+        "retryable": false
+      },
+      {
+        "code": "permission.denied",
+        "layer": "permission",
+        "exitCode": 8,
+        "retryable": false
+      },
+      {
+        "code": "permission.revoked",
+        "layer": "permission",
+        "exitCode": 8,
+        "retryable": false
+      },
+      {
+        "code": "permission.scope_exceeded",
+        "layer": "permission",
+        "exitCode": 8,
+        "retryable": false
+      },
+      {
+        "code": "permission.approval_denied",
+        "layer": "permission",
+        "exitCode": 8,
+        "retryable": false
+      },
+      {
+        "code": "resource.not_found",
+        "layer": "resource",
+        "exitCode": 9,
+        "retryable": false
+      },
+      {
+        "code": "resource.expired",
+        "layer": "resource",
+        "exitCode": 9,
+        "retryable": false
+      },
+      {
+        "code": "resource.denied",
+        "layer": "resource",
+        "exitCode": 9,
+        "retryable": false
+      },
+      {
+        "code": "resource.unavailable",
+        "layer": "resource",
+        "exitCode": 9,
+        "retryable": true
+      },
+      {
+        "code": "resource.digest_mismatch",
+        "layer": "resource",
+        "exitCode": 9,
+        "retryable": true
+      }
+    ],
+    "note": "spec/07 是文字权威；本表是机器可读副本。contractWire 是契约层全部 wire 码（用于退出码映射），declarableInContract 才是契约文档 errors 的唯一合法集合（spec/04 §4）。"
+  },
+  "limits": {
+    "frameBytes": 4194304,
+    "depth": 32,
+    "recordFields": 256,
+    "listItems": 4096,
+    "mapEntries": 1024,
+    "stringBytes": 1048576,
+    "bytesDecoded": 2097152
+  },
+  "naming": {
+    "field": "^[a-z][a-zA-Z0-9]{0,63}$",
+    "enumValue": "^[a-z][a-z0-9_]{0,63}$",
+    "typeName": "^[A-Z][a-zA-Z0-9]{0,63}$"
+  }
+}

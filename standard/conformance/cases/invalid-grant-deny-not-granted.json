@@ -1,0 +1,50 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/grant/deny-not-granted",
+  "kind": "invalid",
+  "subject": "grant",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "grant": {
+        "grantId": "grant-t2",
+        "issuer": {
+          "kind": "local_user",
+          "id": "u-1"
+        },
+        "subject": {
+          "kind": "device",
+          "id": "dev-1"
+        },
+        "capabilities": [
+          "kitx.image.*@1"
+        ],
+        "resources": [
+          {
+            "kind": "media",
+            "pattern": "image/*"
+          }
+        ],
+        "constraints": {
+          "maxCalls": 10
+        },
+        "delegable": false
+      },
+      "request": {
+        "capability": "kitx.screen.capture",
+        "major": 1,
+        "resources": [
+          {
+            "kind": "display",
+            "pattern": "*"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "permission.denied"
+  },
+  "note": "能力不匹配 → deny，并给出缺的作用域"
+}

@@ -1,0 +1,13 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/invocation/request-canonical",
+  "kind": "valid",
+  "subject": "invocation",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "ref": "samples/invocations/request.greet.json"
+  },
+  "expect": {
+    "accepted": true
+  }
+}

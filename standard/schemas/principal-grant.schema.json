@@ -1,0 +1,182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitx.dev/standard/draft/principal-grant.schema.json",
+  "title": "KitX Principal 与 Grant",
+  "description": "spec/09。",
+  "$defs": {
+    "principalKind": {
+      "enum": [
+        "account",
+        "device",
+        "local_user",
+        "provider_instance",
+        "workflow_instance",
+        "agent_session"
+      ]
+    },
+    "principal": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/principalKind"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "accountId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "deviceId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "onBehalfOf": {
+          "$ref": "#/$defs/principal"
+        }
+      },
+      "additionalProperties": false
+    },
+    "resourcePattern": {
+      "type": "object",
+      "required": [
+        "kind",
+        "pattern"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "path",
+            "display",
+            "media",
+            "device",
+            "resource",
+            "network"
+          ]
+        },
+        "pattern": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      "additionalProperties": false
+    },
+    "constraints": {
+      "type": "object",
+      "properties": {
+        "expiresAt": {
+          "type": "string"
+        },
+        "maxCalls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxConcurrency": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "costUnits": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timeWindow": {
+          "type": "object",
+          "required": [
+            "from",
+            "to"
+          ],
+          "properties": {
+            "from": {
+              "type": "string",
+              "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+            },
+            "to": {
+              "type": "string",
+              "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+            },
+            "timeZone": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "requireApproval": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "grant": {
+      "type": "object",
+      "required": [
+        "grantId",
+        "issuer",
+        "subject",
+        "capabilities",
+        "resources",
+        "delegable"
+      ],
+      "properties": {
+        "grantId": {
+          "type": "string",
+          "pattern": "^grant-[A-Za-z0-9._-]{1,64}$"
+        },
+        "issuer": {
+          "$ref": "#/$defs/principal"
+        },
+        "subject": {
+          "$ref": "#/$defs/principal"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(\\*|[a-z]([a-z0-9-]*[a-z0-9])?)(\\.([a-z]([a-z0-9-]*[a-z0-9])?|\\*))*(@([1-9][0-9]*|\\*))?$"
+          },
+          "minItems": 1
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/resourcePattern"
+          }
+        },
+        "constraints": {
+          "$ref": "#/$defs/constraints"
+        },
+        "delegable": {
+          "type": "boolean"
+        },
+        "delegationChain": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "revokedAt": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/principal"
+    },
+    {
+      "$ref": "#/$defs/grant"
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/encoding/bad-json",
+  "kind": "invalid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "text": "{\"a\":1,"
+  },
+  "expect": {
+    "accepted": false,
+    "code": "protocol.error"
+  }
+}

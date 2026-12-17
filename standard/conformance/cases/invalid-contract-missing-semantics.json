@@ -1,0 +1,59 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/contract/missing-semantics",
+  "kind": "invalid",
+  "subject": "contract",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "schema": "kitx.capability-contract/1",
+      "capability": "kitx.example.broken",
+      "major": 1,
+      "minor": 0,
+      "status": "draft",
+      "summary": "缺 semantics 的契约",
+      "request": {
+        "kind": "record",
+        "closed": true,
+        "fields": [
+          {
+            "name": "x",
+            "type": {
+              "kind": "primitive",
+              "name": "Bool"
+            },
+            "required": true
+          }
+        ]
+      },
+      "response": {
+        "kind": "record",
+        "closed": true,
+        "fields": [
+          {
+            "name": "y",
+            "type": {
+              "kind": "primitive",
+              "name": "Bool"
+            },
+            "required": true
+          }
+        ]
+      },
+      "errors": [],
+      "examples": [
+        {
+          "name": "e1",
+          "request": {},
+          "response": {}
+        }
+      ],
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument"
+  },
+  "note": "semantics 是必填：不允许靠默认值猜副作用"
+}

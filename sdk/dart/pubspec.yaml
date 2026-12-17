@@ -1,0 +1,12 @@
+name: kitx_standard
+description: KitX Standard 1.0.0-draft.1 minimal Dart SDK (KTM validator, KCJ/JCS + SHA-256, conformance adapter).
+version: 1.0.0-draft.1
+publish_to: none
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+# 零外部依赖：JSON 解析、JCS 与 SHA-256 均在 lib/src/json.dart 内实现。
+dependencies:
+
+dev_dependencies:

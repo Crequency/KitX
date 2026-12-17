@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitx.dev/standard/draft/error.schema.json",
+  "title": "KitX 错误对象",
+  "description": "spec/07。契约层码为扁平 snake_case，其余层为 <layer>.<name>。",
+  "type": "object",
+  "required": [
+    "code",
+    "layer",
+    "retryable",
+    "message"
+  ],
+  "properties": {
+    "code": {
+      "type": "string",
+      "oneOf": [
+        {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "description": "契约层"
+        },
+        {
+          "pattern": "^(protocol|transport|lifecycle|permission|resource)\\.[a-z][a-z0-9_]*$",
+          "description": "非契约层"
+        }
+      ]
+    },
+    "layer": {
+      "enum": [
+        "contract",
+        "protocol",
+        "lifecycle",
+        "permission",
+        "resource",
+        "transport"
+      ]
+    },
+    "retryable": {
+      "type": "boolean"
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^[^\\r\\n]*$",
+      "description": "单行、英文、已脱敏"
+    },
+    "details": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "retryAfterMs": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": true
+}

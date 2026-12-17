@@ -1,0 +1,10 @@
+{
+  "kind": "agent_session",
+  "id": "as-000000000000000000000001AB",
+  "accountId": "acct-demo",
+  "deviceId": "dev-0001",
+  "onBehalfOf": {
+    "kind": "local_user",
+    "id": "u-0001"
+  }
+}

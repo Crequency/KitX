@@ -1,0 +1,694 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitx.dev/standard/draft/invocation.schema.json",
+  "title": "KitX Invocation 帧",
+  "description": "spec/06。信封是 open 对象；载荷受契约约束。",
+  "$defs": {
+    "protocol": {
+      "const": 1
+    },
+    "requestId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "capabilityId": {
+      "type": "string",
+      "pattern": "^kitx(\\.[a-z]([a-z0-9-]*[a-z0-9])?)+$"
+    },
+    "invocationId": {
+      "type": "string",
+      "pattern": "^inv-[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "traceId": {
+      "type": "string",
+      "pattern": "^tr-[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "durationObj": {
+      "type": "object",
+      "description": "Duration（spec/02 §4.2）。符号规则无法用 JSON Schema 表达，必须由实现额外校验：nanos == 0 || sign(nanos) == sign(seconds)。",
+      "required": [
+        "seconds",
+        "nanos"
+      ],
+      "properties": {
+        "seconds": {
+          "type": "string",
+          "description": "Int64 规范十进制字符串；不允许 -0。",
+          "pattern": "^(0|-?[1-9][0-9]{0,18})$"
+        },
+        "nanos": {
+          "type": "integer",
+          "description": "有符号纳秒，|nanos| < 1e9；seconds 非零且 nanos 非零时必须同号。",
+          "minimum": -999999999,
+          "maximum": 999999999
+        }
+      },
+      "additionalProperties": false
+    },
+    "budget": {
+      "type": "object",
+      "properties": {
+        "maxCalls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxDepth": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxBytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "costUnits": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "bindingRequest": {
+      "type": "object",
+      "properties": {
+        "policy": {
+          "enum": [
+            "pinned",
+            "compatible",
+            "dynamic"
+          ]
+        },
+        "providerId": {
+          "type": "string",
+          "pattern": "^kitx(\\.[a-z]([a-z0-9-]*[a-z0-9])?)+$"
+        },
+        "providerVersion": {
+          "type": "string"
+        },
+        "contractDigest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "principalKind": {
+      "enum": [
+        "account",
+        "device",
+        "local_user",
+        "provider_instance",
+        "workflow_instance",
+        "agent_session"
+      ]
+    },
+    "principal": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id"
+      ],
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/principalKind"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "accountId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "deviceId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "onBehalfOf": {
+          "$ref": "#/$defs/principal"
+        }
+      },
+      "additionalProperties": false
+    },
+    "invokeParams": {
+      "type": "object",
+      "required": [
+        "capability",
+        "major",
+        "input"
+      ],
+      "properties": {
+        "capability": {
+          "$ref": "#/$defs/capabilityId"
+        },
+        "major": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "input": {
+          "type": "object"
+        },
+        "principal": {
+          "$ref": "#/$defs/principal"
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "deadline": {
+          "type": "string"
+        },
+        "budget": {
+          "$ref": "#/$defs/budget"
+        },
+        "binding": {
+          "$ref": "#/$defs/bindingRequest"
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "expectedContractDigest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "traceId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "parentInvocationId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true,
+      "not": {
+        "required": [
+          "timeoutMs",
+          "deadline"
+        ]
+      }
+    },
+    "invokeRequest": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "id",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "method": {
+          "const": "invoke"
+        },
+        "params": {
+          "$ref": "#/$defs/invokeParams"
+        }
+      },
+      "additionalProperties": true
+    },
+    "cancelParams": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/requestId"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/invocationId"
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "requestId"
+          ]
+        },
+        {
+          "required": [
+            "invocationId"
+          ]
+        }
+      ]
+    },
+    "cancelRequest": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "id",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "method": {
+          "const": "cancel"
+        },
+        "params": {
+          "$ref": "#/$defs/cancelParams"
+        }
+      },
+      "additionalProperties": true
+    },
+    "statusParams": {
+      "type": "object",
+      "properties": {
+        "invocationId": {
+          "$ref": "#/$defs/invocationId"
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "invocationId"
+          ]
+        },
+        {
+          "required": [
+            "idempotencyKey"
+          ]
+        }
+      ]
+    },
+    "statusRequest": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "id",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "method": {
+          "const": "status"
+        },
+        "params": {
+          "$ref": "#/$defs/statusParams"
+        }
+      },
+      "additionalProperties": true
+    },
+    "approvalRequest": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "id",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "method": {
+          "const": "resolve_approval"
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "requestId",
+            "approved"
+          ],
+          "properties": {
+            "requestId": {
+              "$ref": "#/$defs/requestId"
+            },
+            "approved": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": true
+    },
+    "leaseRequest": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "id",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "method": {
+          "const": "resource.lease"
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "resource",
+            "ttlMs"
+          ],
+          "properties": {
+            "resource": {
+              "type": "object"
+            },
+            "ttlMs": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "holder": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": true
+    },
+    "releaseRequest": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "id",
+        "method",
+        "params"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "method": {
+          "const": "resource.release"
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "leaseId"
+          ],
+          "properties": {
+            "leaseId": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": true
+    },
+    "simpleRequest": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "id",
+        "method"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "method": {
+          "enum": [
+            "ping",
+            "shutdown"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "code",
+        "layer",
+        "retryable",
+        "message"
+      ]
+    },
+    "binding": {
+      "type": "object",
+      "required": [
+        "capability",
+        "major",
+        "contractDigest",
+        "providerId",
+        "providerVersion"
+      ],
+      "properties": {
+        "capability": {
+          "$ref": "#/$defs/capabilityId"
+        },
+        "major": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "contractDigest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "providerId": {
+          "type": "string"
+        },
+        "providerVersion": {
+          "type": "string"
+        },
+        "packageDigest": {
+          "type": "string"
+        },
+        "node": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": true
+    },
+    "timing": {
+      "type": "object",
+      "properties": {
+        "startedAt": {
+          "type": "string"
+        },
+        "endedAt": {
+          "type": "string"
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "invokeResult": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "id",
+        "invocationId",
+        "status",
+        "binding",
+        "replayed"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/invocationId"
+        },
+        "status": {
+          "enum": [
+            "succeeded",
+            "failed",
+            "cancelled",
+            "timed_out",
+            "unknown"
+          ]
+        },
+        "output": {
+          "type": "object"
+        },
+        "error": {
+          "$ref": "#/$defs/error"
+        },
+        "binding": {
+          "$ref": "#/$defs/binding"
+        },
+        "traceId": {
+          "type": "string"
+        },
+        "replayed": {
+          "type": "boolean"
+        },
+        "timing": {
+          "$ref": "#/$defs/timing"
+        }
+      },
+      "additionalProperties": true,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "succeeded"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "required": [
+              "output"
+            ]
+          },
+          "else": {
+            "required": [
+              "error"
+            ]
+          }
+        }
+      ]
+    },
+    "cancelResult": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "id",
+        "invocationId",
+        "cancelled"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "id": {
+          "$ref": "#/$defs/requestId"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/invocationId"
+        },
+        "cancelled": {
+          "type": "boolean"
+        },
+        "reason": {
+          "enum": [
+            "not_started",
+            "cancelled_by_provider",
+            "not_cancellable",
+            "already_completed",
+            "outcome_unknown",
+            "not_found"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "event": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "invocationId",
+        "event",
+        "seq"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/protocol"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/invocationId"
+        },
+        "event": {
+          "enum": [
+            "progress",
+            "approval_required",
+            "log"
+          ]
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "at": {
+          "type": "string"
+        },
+        "payload": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/invokeRequest"
+    },
+    {
+      "$ref": "#/$defs/cancelRequest"
+    },
+    {
+      "$ref": "#/$defs/statusRequest"
+    },
+    {
+      "$ref": "#/$defs/approvalRequest"
+    },
+    {
+      "$ref": "#/$defs/leaseRequest"
+    },
+    {
+      "$ref": "#/$defs/releaseRequest"
+    },
+    {
+      "$ref": "#/$defs/simpleRequest"
+    },
+    {
+      "$ref": "#/$defs/invokeResult"
+    },
+    {
+      "$ref": "#/$defs/cancelResult"
+    },
+    {
+      "$ref": "#/$defs/event"
+    }
+  ]
+}

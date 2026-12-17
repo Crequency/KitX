@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitx.dev/standard/draft/conformance-case.schema.json",
+  "title": "KitX 一致性用例",
+  "description": "spec/12。",
+  "type": "object",
+  "required": [
+    "schema",
+    "id",
+    "kind",
+    "subject",
+    "standard",
+    "input",
+    "expect"
+  ],
+  "properties": {
+    "schema": {
+      "const": "kitx.conformance-case/1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^(valid|invalid|incompatible)/[a-z][a-zA-Z]*/[a-z0-9][a-z0-9-]{0,63}$"
+    },
+    "kind": {
+      "enum": [
+        "valid",
+        "invalid",
+        "incompatible"
+      ]
+    },
+    "subject": {
+      "enum": [
+        "encoding",
+        "digest",
+        "contract",
+        "manifest",
+        "invocation",
+        "result",
+        "error",
+        "resourceRef",
+        "grant"
+      ]
+    },
+    "standard": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"
+    },
+    "type": {
+      "description": "可选：该用例要按哪个 KTM 类型校验输入（encoding 用例必需）。",
+      "$ref": "kitx-type.schema.json"
+    },
+    "input": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "value"
+          ],
+          "properties": {
+            "value": {}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "text"
+          ],
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "ref"
+          ],
+          "properties": {
+            "ref": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "expect": {
+      "type": "object",
+      "required": [
+        "accepted"
+      ],
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "code": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "canonical": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "accepted": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "code"
+        ]
+      }
+    },
+    "platforms": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "windows",
+          "linux",
+          "macos",
+          "android",
+          "ios"
+        ]
+      }
+    },
+    "retired": {
+      "type": "boolean"
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500
+    }
+  },
+  "additionalProperties": false
+}

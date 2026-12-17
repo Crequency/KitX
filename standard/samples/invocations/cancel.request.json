@@ -1,0 +1,8 @@
+{
+  "protocol": 1,
+  "id": "c-1",
+  "method": "cancel",
+  "params": {
+    "requestId": "r-1"
+  }
+}

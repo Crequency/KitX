@@ -1,0 +1,17 @@
+[package]
+name = "kitx-conformance"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M1 conformance runner: feeds cases to an adapter, compares expectations, writes report JSON."
+
+[[bin]]
+name = "kitx-conformance"
+path = "src/main.rs"
+
+# 独立 workspace（根 Cargo.toml 的 members 未包含 tools/），std + 本仓 sdk/rust 的 JSON 解析复用。
+[workspace]
+
+[dependencies]
+kitx-standard = { path = "../../sdk/rust" }

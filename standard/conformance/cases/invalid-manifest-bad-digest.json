@@ -1,0 +1,57 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/manifest/bad-digest",
+  "kind": "invalid",
+  "subject": "manifest",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "schema": "kitx.provider-manifest/1",
+      "provider": {
+        "id": "kitx.demo.bad",
+        "version": "1.0.0",
+        "publisher": {
+          "kind": "repository",
+          "id": "x"
+        },
+        "distribution": {
+          "kind": "in_repo"
+        }
+      },
+      "provides": [
+        {
+          "capability": "kitx.example.greet",
+          "major": 1,
+          "contractDigest": "sha256:zz"
+        }
+      ],
+      "requires": {
+        "capabilities": [],
+        "permissions": []
+      },
+      "runtime": {
+        "kind": "rust-native",
+        "adapterVersion": "1"
+      },
+      "platform": {
+        "os": [
+          "windows"
+        ],
+        "arch": [
+          "x86_64"
+        ]
+      },
+      "trust": {
+        "level": "isolated"
+      },
+      "limits": {
+        "maxConcurrency": 1
+      },
+      "flags": {}
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument"
+  }
+}

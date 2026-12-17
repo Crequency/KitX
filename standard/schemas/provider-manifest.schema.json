@@ -1,0 +1,310 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitx.dev/standard/draft/provider-manifest.schema.json",
+  "title": "KitX Provider Manifest",
+  "description": "spec/05。manifest 是 open 对象。",
+  "type": "object",
+  "required": [
+    "schema",
+    "provider",
+    "provides",
+    "requires",
+    "runtime",
+    "platform",
+    "trust",
+    "limits",
+    "flags"
+  ],
+  "properties": {
+    "schema": {
+      "const": "kitx.provider-manifest/1"
+    },
+    "provider": {
+      "type": "object",
+      "required": [
+        "id",
+        "version",
+        "publisher",
+        "distribution"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^kitx(\\.[a-z]([a-z0-9-]*[a-z0-9])?)+$"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"
+        },
+        "publisher": {
+          "type": "object",
+          "required": [
+            "kind",
+            "id"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "repository",
+                "account",
+                "organization",
+                "builtin"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "additionalProperties": false
+        },
+        "distribution": {
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "in_repo",
+                "kxp",
+                "builtin"
+              ]
+            },
+            "path": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "packageDigest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "provides": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "capability",
+          "major",
+          "contractDigest"
+        ],
+        "properties": {
+          "capability": {
+            "type": "string",
+            "pattern": "^kitx(\\.[a-z]([a-z0-9-]*[a-z0-9])?)+$"
+          },
+          "major": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minor": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "contractDigest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "requires": {
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^kitx(\\.[a-z]([a-z0-9-]*[a-z0-9])?)+@[1-9][0-9]*$"
+          }
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "scope"
+            ],
+            "properties": {
+              "scope": {
+                "type": "string"
+              },
+              "resource": {
+                "type": "string",
+                "maxLength": 512
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime": {
+      "type": "object",
+      "required": [
+        "kind",
+        "adapterVersion"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "rust-native",
+            "dotnet",
+            "python",
+            "wasm"
+          ]
+        },
+        "entry": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "adapterVersion": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "platform": {
+      "type": "object",
+      "required": [
+        "os",
+        "arch"
+      ],
+      "properties": {
+        "os": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "windows",
+              "linux",
+              "macos",
+              "android",
+              "ios"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "arch": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "x86_64",
+              "aarch64",
+              "x86",
+              "armv7"
+            ]
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "trust": {
+      "type": "object",
+      "required": [
+        "level"
+      ],
+      "properties": {
+        "level": {
+          "enum": [
+            "restricted",
+            "isolated",
+            "trusted"
+          ]
+        },
+        "justification": {
+          "type": "string",
+          "maxLength": 1024
+        }
+      },
+      "additionalProperties": false
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "maxConcurrency": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "memoryMiB": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cpuMs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "gpuMemoryMiB": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "lifecycle": {
+      "type": "object",
+      "properties": {
+        "startMode": {
+          "enum": [
+            "in_process",
+            "child_process"
+          ]
+        },
+        "readyTimeoutMs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "stopTimeoutMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "healthCheck": {
+          "type": "object",
+          "properties": {
+            "capability": {
+              "type": "string"
+            },
+            "intervalMs": {
+              "type": "integer",
+              "minimum": 100
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "flags": {
+      "type": "object",
+      "properties": {
+        "testOnly": {
+          "type": "boolean"
+        },
+        "deprecated": {
+          "type": "boolean"
+        },
+        "experimental": {
+          "type": "boolean"
+        },
+        "replacedBy": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": true
+}

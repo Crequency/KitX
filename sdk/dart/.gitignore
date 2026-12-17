@@ -1,0 +1,3 @@
+# Dart 本地构建产物（不纳入版本库）
+.dart_tool/
+build/

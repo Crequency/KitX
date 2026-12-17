@@ -1,0 +1,10 @@
+# 本轮未运行 dart analyze / flutter analyze（等 Lead 统一排期）。
+analyzer:
+  errors:
+    unused_element: ignore
+    unused_import: warning
+linter:
+  rules:
+    - avoid_print
+    - prefer_final_locals
+    - prefer_const_constructors

@@ -1,0 +1,24 @@
+{
+  "protocol": 1,
+  "id": "r-1",
+  "invocationId": "inv-000000000000000000000000AB",
+  "status": "succeeded",
+  "output": {
+    "message": "Hello, Dynesshely!"
+  },
+  "binding": {
+    "capability": "kitx.example.greet",
+    "major": 1,
+    "contractDigest": "sha256:9ce5af44123010a52228c7ec0d94ec74e918ebaea501be4a930d8eec2cce8f81",
+    "providerId": "kitx.example.hello-kitx",
+    "providerVersion": "0.1.0-m1",
+    "node": "node-local"
+  },
+  "traceId": "tr-0000000000000000000000000A",
+  "replayed": false,
+  "timing": {
+    "startedAt": "2026-12-18T00:00:00.000Z",
+    "endedAt": "2026-12-18T00:00:00.012Z",
+    "durationMs": 12
+  }
+}

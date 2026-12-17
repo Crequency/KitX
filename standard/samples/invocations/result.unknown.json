@@ -1,0 +1,23 @@
+{
+  "protocol": 1,
+  "id": "r-5",
+  "invocationId": "inv-000000000000000000000000AD",
+  "status": "unknown",
+  "error": {
+    "code": "outcome_unknown",
+    "layer": "contract",
+    "retryable": false,
+    "message": "deadline reached while the executor may have applied effects",
+    "details": {
+      "reason": "may_have_executed"
+    }
+  },
+  "binding": {
+    "capability": "kitx.image.resize",
+    "major": 1,
+    "contractDigest": "sha256:0cb4ee54a5c2d3ef3131fcce270183b2da4eeaee74536c315ffe4f00c6f2bc19",
+    "providerId": "kitx.contrib.image",
+    "providerVersion": "2.1.0"
+  },
+  "replayed": false
+}

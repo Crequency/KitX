@@ -1,0 +1,14 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/manifest/contrib-image",
+  "kind": "valid",
+  "subject": "manifest",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "ref": "samples/providers/kitx.contrib.image.provider.json"
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "异 runtime（dotnet）+ 包摘要 + 依赖声明"
+}

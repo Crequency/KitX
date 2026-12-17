@@ -1,0 +1,33 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/encoding/duration-object",
+  "kind": "valid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "d",
+        "type": {
+          "kind": "primitive",
+          "name": "Duration"
+        },
+        "required": true
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "d": {
+        "seconds": "-3",
+        "nanos": -500000000
+      }
+    }
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "Duration 是 {seconds,nanos}，不用 ISO 8601 文本"
+}

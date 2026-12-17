@@ -1,0 +1,7 @@
+{
+  "protocol": 1,
+  "id": "c-1",
+  "invocationId": "inv-000000000000000000000000AB",
+  "cancelled": true,
+  "reason": "not_started"
+}
