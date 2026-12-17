@@ -118,7 +118,7 @@ M0 的两种 invoke 形状归一后才进入状态机；归一逻辑属于传输
 | --- | --- | --- |
 | `status` | 是 | 终态名（`succeeded`/`failed`/`cancelled`/`timed_out`/`unknown`） |
 | `output` | `succeeded` 时必填 | 按契约 `response` 校验 |
-| `error` | 非 `succeeded` 时必填 | `spec/07` 的错误对象 |
+| `error` | 非 `succeeded` 时必填 | `spec/07` 的错误对象；`layer` 只能是 `contract`/`permission`/`resource`（`spec/07 §2`），`status` 与 `code` 的对应见 `spec/07 §7` |
 | `invocationId` | 是 | 全局唯一、不可解析（见 §4.1） |
 | `binding` | 是 | 实际绑定；审计与排障依赖它 |
 | `replayed` | 是 | 是否由幂等重放产生（未重新执行） |
@@ -134,6 +134,38 @@ M0 的两种 invoke 形状归一后才进入状态机；归一逻辑属于传输
 
 - `invocationId` 与 `traceId` 必须可排序（时间前缀）以便审计聚合，但调用方**不得**解析它们做业务判断。
 - M0 的 `call-0001` 形式**不再是** M1 的形态（不满足全局唯一），M2 起替换。
+
+### 4.2 绑定前失败（pre-binding）
+
+有些失败发生在**绑定实现之前**：能力不存在（`capability_unavailable`）、主版本不支持（`version_not_supported`）、或策略在解析实现前就拒绝（`permission.denied`）。它们没有"实际执行的 Provider"，但结果信封的形状必须保持稳定 —— `binding` 仍然是必填字段。
+
+**pre-binding 的合法表示**（errata E7）：
+
+| 字段 | 规则 |
+| --- | --- |
+| `binding.providerId` | 固定为 **`kitx.host.unbound`**（宿主保留身份；真实 Provider 不得使用该 id，`spec/05 §2`） |
+| `binding.providerVersion` | **宿主（Node）版本**，不是 Provider 版本；validator 不校验它与任何 manifest 的对应关系 |
+| `binding.contractDigest` | 契约已解析 → 该契约的**真实摘要**（与普通绑定同样校验）；契约未解析 → **全零哨兵** `sha256:` + 64 个 `0`（记 `NO_CONTRACT`），validator **不比对**本地契约摘要 |
+| `binding.capability` / `binding.major` | 调用方请求的那一组（不是"解析出来的"），用于三态解析（`spec/12 §2.2`） |
+
+约束（validator 必须**按表中顺序短路**判定：先判 `providerId`，再判摘要）：
+
+| # | 情形 | 检查 | 不符时 |
+| --- | --- | --- | --- |
+| 1 | `providerId == kitx.host.unbound` 且 `contractDigest == NO_CONTRACT` | 契约未解析：**不比对**本地契约；要求 `status=failed` 且 `error.code ∈ {capability_unavailable, version_not_supported} ∪ permission.*` | `invalid_argument` |
+| 2 | `providerId == kitx.host.unbound` 且 `contractDigest != NO_CONTRACT` | 契约已解析：摘要必须等于本地契约摘要 | `contract_mismatch` |
+| 3 | `providerId != kitx.host.unbound`（已绑定） | 摘要必须等于解析出的契约摘要 —— **包括摘要恰好是 `NO_CONTRACT` 的情况**（此时必然不符） | `contract_mismatch` |
+| 4 | 任意 `providerId == kitx.host.unbound` | `status` 不得为 `succeeded`（没有实现就不可能有权威成功） | `invalid_argument` |
+
+三条必须写进实现的理解（errata E7a —— 上一版把第 1 条写成了无条件的，导致"已绑定 Provider 给 NO_CONTRACT"会先被判成 `invalid_argument`）：
+
+- 第 1 条**只对 `providerId == kitx.host.unbound` 生效**。已绑定 Provider 出现 `NO_CONTRACT` 走第 3 条，判定是 `contract_mismatch`，不是 `invalid_argument`。
+- `NO_CONTRACT` 的语义是「**契约未解析**」，不是「摘要算不出来」或「摘要不匹配」。已绑定还保留它属于实现违约。
+- 任一 `providerId` 都适用第 4 条（pre-binding 的定义就是"还没有实现"）。
+
+机器常量：`KITX_HOST_UNBOUND = "kitx.host.unbound"`、`KITX_NO_CONTRACT_DIGEST = "sha256:" + 64×"0"`（`definitions/kitx-types.json` 的 `binding` 节是机器可读副本）。
+
+为什么不用"允许 `binding` 缺失"：结果信封若时而带、时而不带 `binding`，每个消费方都要写两套分支，且审计记录会出现"不知道是谁执行的"的空洞；用**显式的 unbound 身份 + 显式的 NO_CONTRACT 哨兵**，缺失语义就变成了可判定的值。
 
 ## 5. 幂等
 

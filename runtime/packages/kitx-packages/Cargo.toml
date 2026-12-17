@@ -1,0 +1,18 @@
+[package]
+name = "kitx-packages"
+version = "0.2.0-m2"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M2 minimal KXP v2 installer: deterministic tar container, manifest/digest validation, staged install/list/remove."
+
+[lib]
+name = "kitx_packages"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kitx-pack"
+path = "src/bin/kitx-pack.rs"
+
+[dependencies]
+kitx-standard = { path = "../../../sdk/rust" }

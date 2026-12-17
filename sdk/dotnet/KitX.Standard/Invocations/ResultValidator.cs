@@ -51,9 +51,10 @@ public static class ResultValidator
         "succeeded", "failed", "cancelled", "timed_out", "unknown",
     };
 
+    // spec/07 §2/§7（errata E6）：进入结果信封的 layer 只有 contract / permission / resource。
     private static readonly HashSet<string> ResultLayers = new(StringComparer.Ordinal)
     {
-        "contract", "permission", "resource", "lifecycle",
+        "contract", "permission", "resource",
     };
 
     public static InvocationResultFrame Validate(JsonValue frame, ContractRepository repository)
@@ -198,6 +199,29 @@ public static class ResultValidator
             ValidateStatusError(status, error);
         }
 
+        // errata E7：pre-binding 表示（spec/06 §4.2 / spec/12 §2.2）。
+        var isUnbound = string.Equals(providerId, KitxBinding.UnboundProviderId, StringComparison.Ordinal);
+        var isNoContract = string.Equals(bindingDigest, KitxBinding.NoContractDigest, StringComparison.Ordinal);
+
+        // spec/06 §4.2（E7a）：按表中顺序短路判定 —— 第 1 条只对 unbound + NO_CONTRACT 生效；
+        // 已绑定 Provider 给 NO_CONTRACT 不走这里，后面走摘要比对（第 3 条 → contract_mismatch）。
+        if (isUnbound && isNoContract)
+        {
+            // 第 1 条：契约未解析的 pre-binding —— 要求 status=failed 且 error.code ∈ {capability_unavailable, version_not_supported} ∪ permission.*。
+            if (!string.Equals(status, "failed", StringComparison.Ordinal))
+            {
+                throw KitxException.Invalid(null, "contractDigest=NO_CONTRACT requires status=failed");
+            }
+
+            var codeAllowed = error is not null &&
+                ((error.Code is "capability_unavailable" or "version_not_supported") ||
+                 error.Code.StartsWith("permission.", StringComparison.Ordinal));
+            if (!codeAllowed)
+            {
+                throw KitxException.Invalid(null, "contractDigest=NO_CONTRACT requires error.code in {capability_unavailable, version_not_supported} ∪ permission.*");
+            }
+        }
+
         CapabilityContract? contract = null;
         var lookup = repository.Lookup(effectiveCapability, effectiveMajor);
         switch (lookup.Status)
@@ -206,9 +230,13 @@ public static class ResultValidator
                 contract = lookup.Contract;
                 break;
             case ContractLookupStatus.MajorNotSupported:
-                throw KitxException.VersionNotSupported("major_not_supported", lookup.Message ?? "contract major is not supported");
+                // E7：同 capability 其它 major 存在 → 只接受 pre-binding 失败：failed + version_not_supported + unbound + NO_CONTRACT。
+                RequirePreBindingFailure(status, error, providerId, bindingDigest, "version_not_supported", "major_not_supported", lookup.Message);
+                break;
             case ContractLookupStatus.CapabilityUnknown:
-                throw KitxException.CapabilityUnavailable(lookup.Message ?? "capability is not available");
+                // E7：该 capability 不存在 → 只接受 pre-binding 失败：failed + capability_unavailable + unbound + NO_CONTRACT。
+                RequirePreBindingFailure(status, error, providerId, bindingDigest, "capability_unavailable", null, lookup.Message);
+                break;
             case ContractLookupStatus.RepositoryUnavailable:
                 throw new KitxException("internal", null, lookup.Message ?? "standard directory is not available");
             default:
@@ -217,9 +245,23 @@ public static class ResultValidator
 
         if (contract is not null)
         {
-            if (!string.Equals(bindingDigest, contract.Digest, StringComparison.Ordinal))
+            if (isUnbound && isNoContract)
             {
-                throw KitxException.ContractMismatch($"binding.contractDigest {bindingDigest} does not match {contract.Digest}");
+                // E7：契约未解析的 pre-binding 失败 —— 规则 1/2 已在上面检查，不比对契约摘要，也不校验 output。
+            }
+            else
+            {
+                // 规则 3 + 原规则：已解析契约的摘要必须与 binding.contractDigest 逐字一致（绑定 Provider 给 NO_CONTRACT 也走这里 → contract_mismatch）。
+                if (!string.Equals(bindingDigest, contract.Digest, StringComparison.Ordinal))
+                {
+                    throw KitxException.ContractMismatch($"binding.contractDigest {bindingDigest} does not match {contract.Digest}");
+                }
+            }
+
+            // 第 4 条：任意 providerId == kitx.host.unbound 都不得 succeeded（无论摘要是否为 NO_CONTRACT）。
+            if (isUnbound && string.Equals(status, "succeeded", StringComparison.Ordinal))
+            {
+                throw KitxException.Invalid(null, "providerId=kitx.host.unbound must not carry status=succeeded");
             }
 
             if (string.Equals(status, "succeeded", StringComparison.Ordinal))
@@ -285,6 +327,38 @@ public static class ResultValidator
 
                 return;
         }
+    }
+
+    /// <summary>
+    /// errata E7：三态解析里 MajorNotSupported / CapabilityUnknown 只接受 pre-binding 失败信封。
+    /// 不符合时按对应三态码拒绝（version_not_supported + major_not_supported / capability_unavailable）。
+    /// </summary>
+    private static void RequirePreBindingFailure(
+        string status,
+        KitxErrorObject? error,
+        string providerId,
+        string bindingDigest,
+        string requiredCode,
+        string? rejectionReason,
+        string? message)
+    {
+        var matches = string.Equals(status, "failed", StringComparison.Ordinal)
+            && error is not null
+            && string.Equals(error.Code, requiredCode, StringComparison.Ordinal)
+            && string.Equals(providerId, KitxBinding.UnboundProviderId, StringComparison.Ordinal)
+            && string.Equals(bindingDigest, KitxBinding.NoContractDigest, StringComparison.Ordinal);
+
+        if (matches)
+        {
+            return;
+        }
+
+        if (string.Equals(requiredCode, "version_not_supported", StringComparison.Ordinal))
+        {
+            throw KitxException.VersionNotSupported(rejectionReason, message ?? "contract major is not supported");
+        }
+
+        throw KitxException.CapabilityUnavailable(message ?? "capability is not available");
     }
 
     private static void RequireCode(KitxErrorObject error, string expected)

@@ -1,17 +1,25 @@
-# KitX Relaunch M0 · Rust workspace
+# KitX Relaunch M2 · Rust workspace
 #
-# 依赖方向：clients/cli → runtime/node → runtime/kernel；examples/hello-kitx/* 是 M0 样例，
-# 由 clients/cli 作为组合根接入，runtime 本身不依赖示例。
+# 依赖方向：clients/cli → runtime/node → runtime/kernel → kitx-standard（sdk/rust）；
+# provider 经 runtime/provider/kernel-adapter 适配为 kitx_kernel::Provider；governance 独立 crate
+# （可选 feature kernel-adapter）。examples/hello-kitx/* 是 M0 样例，由 clients/cli 作为组合根接入。
+# 成员/依赖由 m2-kernel-core（集成 owner）维护。
 
 [workspace]
 resolver = "2"
 members = [
     "runtime/kernel",
+    "runtime/governance",
+    "runtime/packages/kitx-packages",
+    "runtime/provider",
+    "runtime/provider/kernel-adapter",
+    "runtime/providers",
     "runtime/node",
     "clients/cli",
     "examples/hello-kitx/*",
 ]
 exclude = [
+    "sdk/rust",
     "clients/desktop",
     "clients/mobile",
     "clients/website",
@@ -24,7 +32,13 @@ rust-version = "1.99"
 publish = false
 
 [workspace.dependencies]
+kitx-standard = { path = "sdk/rust" }
 kitx-kernel = { path = "runtime/kernel" }
+kitx-governance = { path = "runtime/governance" }
+kitx-packages = { path = "runtime/packages/kitx-packages" }
+kitx-provider-runtime = { path = "runtime/provider" }
+kitx-builtin-providers = { path = "runtime/providers" }
+kitx-provider-kernel-adapter = { path = "runtime/provider/kernel-adapter" }
 kitx-node = { path = "runtime/node" }
 hello-kitx-contract = { path = "examples/hello-kitx/contract" }
 hello-kitx-provider = { path = "examples/hello-kitx/provider" }

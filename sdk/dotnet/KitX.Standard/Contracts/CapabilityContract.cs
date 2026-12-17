@@ -417,8 +417,18 @@ public sealed class CapabilityContract
                     throw KitxException.TypeMismatch($"{examplePath}.error must be an object");
                 }
 
-                EnsureOnly(errorValue, examplePath + ".error", "code", "layer", "message");
+                // example.error 是 open 对象：schema 只约束 code/layer/message 的类型，不禁止 retryable/details 等额外字段
+                // （errata 后新增的 kitx.system.info@1 失败样例带有 retryable/details）。
                 var code = RequireString(errorValue, "code", examplePath + ".error");
+                if (errorValue.GetProperty("layer") is { } errorLayer && errorLayer.Kind != JsonKind.String)
+                {
+                    throw KitxException.TypeMismatch($"{examplePath}.error.layer must be a string");
+                }
+
+                if (errorValue.GetProperty("message") is { } errorMessage && errorMessage.Kind != JsonKind.String)
+                {
+                    throw KitxException.TypeMismatch($"{examplePath}.error.message must be a string");
+                }
                 if (!KitxErrorCodes.IsKnown(code) && !errors.Contains(code, StringComparer.Ordinal))
                 {
                     throw KitxException.Invalid(null, $"{examplePath}.error.code '{code}' is not a known KitX error code");

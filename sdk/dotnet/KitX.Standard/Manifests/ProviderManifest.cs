@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using KitX.Standard.Contracts;
 using KitX.Standard.Errors;
+using KitX.Standard.Invocations;
 using KitX.Standard.Json;
 
 namespace KitX.Standard.Manifests;
@@ -68,6 +69,12 @@ public sealed class ProviderManifest
         if (!CapabilityPattern.IsMatch(providerId))
         {
             throw KitxException.Invalid(null, $"invalid provider id: {providerId}");
+        }
+
+        // spec/05 §2（errata E7）：kitx.host.unbound 是宿主保留身份，真实 Provider 的 manifest 不得使用。
+        if (string.Equals(providerId, KitxBinding.UnboundProviderId, StringComparison.Ordinal))
+        {
+            throw KitxException.Invalid(null, "provider.id must not use the host-reserved identity kitx.host.unbound");
         }
 
         var providerVersion = RequireString(provider, "version", "manifest.provider");

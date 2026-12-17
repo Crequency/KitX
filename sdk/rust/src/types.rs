@@ -99,7 +99,12 @@ fn check_int_field(v: &JsonValue, key: &str, min: i128, max: i128) -> Result<(),
     if let Some(x) = v.lookup(key) {
         let val = match x.as_integer() {
             Some(n) => n,
-            None => return Err(KitxError::type_mismatch(format!("{} must be an integer", key))),
+            None => {
+                return Err(KitxError::type_mismatch(format!(
+                    "{} must be an integer",
+                    key
+                )))
+            }
         };
         if val < min || val > max {
             return Err(KitxError::out_of_range(format!("{} out of range", key)));
@@ -115,10 +120,15 @@ pub fn validate_type_expr(t: &JsonValue) -> Result<(), KitxError> {
 
 fn validate_type_expr_depth(t: &JsonValue, depth: usize) -> Result<(), KitxError> {
     if depth > MAX_TYPE_DEPTH {
-        return Err(KitxError::invalid("limit_exceeded", "type expression nesting exceeds 32"));
+        return Err(KitxError::invalid(
+            "limit_exceeded",
+            "type expression nesting exceeds 32",
+        ));
     }
     if t.as_object().is_none() {
-        return Err(KitxError::type_mismatch("type expression must be an object"));
+        return Err(KitxError::type_mismatch(
+            "type expression must be an object",
+        ));
     }
     let kind = match t.lookup("kind").and_then(|v| v.as_str()) {
         Some(k) => k,
@@ -138,7 +148,10 @@ fn validate_type_expr_depth(t: &JsonValue, depth: usize) -> Result<(), KitxError
             check_allowed_keys(t, &["kind", "name", "description", "constraints"])?;
             let name = require_string(t, "name")?;
             if !PRIMITIVES.contains(&name) {
-                return Err(KitxError::type_mismatch(format!("unknown primitive: {}", name)));
+                return Err(KitxError::type_mismatch(format!(
+                    "unknown primitive: {}",
+                    name
+                )));
             }
             if let Some(d) = t.lookup("description") {
                 if d.as_str().is_none() {
@@ -160,7 +173,9 @@ fn validate_type_expr_depth(t: &JsonValue, depth: usize) -> Result<(), KitxError
         }
         "list" => {
             check_allowed_keys(t, &["kind", "items", "description", "constraints"])?;
-            let items = t.lookup("items").ok_or_else(|| KitxError::missing("items"))?;
+            let items = t
+                .lookup("items")
+                .ok_or_else(|| KitxError::missing("items"))?;
             validate_type_expr_depth(items, depth + 1)?;
             if let Some(c) = t.lookup("constraints") {
                 if c.as_object().is_none() {
@@ -173,7 +188,9 @@ fn validate_type_expr_depth(t: &JsonValue, depth: usize) -> Result<(), KitxError
         }
         "map" => {
             check_allowed_keys(t, &["kind", "values", "description", "constraints"])?;
-            let values = t.lookup("values").ok_or_else(|| KitxError::missing("values"))?;
+            let values = t
+                .lookup("values")
+                .ok_or_else(|| KitxError::missing("values"))?;
             validate_type_expr_depth(values, depth + 1)?;
             if let Some(c) = t.lookup("constraints") {
                 if c.as_object().is_none() {
@@ -185,9 +202,13 @@ fn validate_type_expr_depth(t: &JsonValue, depth: usize) -> Result<(), KitxError
         }
         "optional" => {
             check_allowed_keys(t, &["kind", "inner", "description"])?;
-            let inner = t.lookup("inner").ok_or_else(|| KitxError::missing("inner"))?;
+            let inner = t
+                .lookup("inner")
+                .ok_or_else(|| KitxError::missing("inner"))?;
             if inner.lookup("kind").and_then(|v| v.as_str()) == Some("optional") {
-                return Err(KitxError::type_mismatch("optional.inner must not be optional"));
+                return Err(KitxError::type_mismatch(
+                    "optional.inner must not be optional",
+                ));
             }
             validate_type_expr_depth(inner, depth + 1)
         }
@@ -216,10 +237,16 @@ fn validate_type_expr_depth(t: &JsonValue, depth: usize) -> Result<(), KitxError
                 check_allowed_keys(f, &["name", "type", "required", "description", "default"])?;
                 let fname = require_string(f, "name")?;
                 if !regex_lite::is_match("^[a-z][a-zA-Z0-9]{0,63}$", fname) {
-                    return Err(KitxError::type_mismatch(format!("invalid field name: {}", fname)));
+                    return Err(KitxError::type_mismatch(format!(
+                        "invalid field name: {}",
+                        fname
+                    )));
                 }
                 if names.iter().any(|n| n == fname) {
-                    return Err(KitxError::type_mismatch(format!("duplicate field name: {}", fname)));
+                    return Err(KitxError::type_mismatch(format!(
+                        "duplicate field name: {}",
+                        fname
+                    )));
                 }
                 names.push(fname.to_string());
                 let req = require_bool_field(f, "required")?;
@@ -278,7 +305,9 @@ fn validate_type_expr_depth(t: &JsonValue, depth: usize) -> Result<(), KitxError
                 None => return Err(KitxError::missing("variants")),
             };
             if variants.len() < 2 {
-                return Err(KitxError::type_mismatch("union requires at least 2 variants"));
+                return Err(KitxError::type_mismatch(
+                    "union requires at least 2 variants",
+                ));
             }
             let mut tags: Vec<String> = Vec::new();
             for var in variants.iter() {
@@ -294,7 +323,9 @@ fn validate_type_expr_depth(t: &JsonValue, depth: usize) -> Result<(), KitxError
                     return Err(KitxError::type_mismatch("duplicate union variant tag"));
                 }
                 tags.push(vtag.to_string());
-                let vt = var.lookup("type").ok_or_else(|| KitxError::missing("type"))?;
+                let vt = var
+                    .lookup("type")
+                    .ok_or_else(|| KitxError::missing("type"))?;
                 validate_type_expr_depth(vt, depth + 1)?;
                 let mut inner_kind = vt.lookup("kind").and_then(|v| v.as_str()).unwrap_or("");
                 if inner_kind == "optional" {
@@ -392,10 +423,15 @@ fn validate_plain_int(value: &JsonValue, min: i128, max: i128) -> Result<i128, K
     match value {
         JsonValue::Number(n) => {
             if n.is_negative_zero() {
-                return Err(KitxError::invalid("negative_zero", "negative zero is not allowed"));
+                return Err(KitxError::invalid(
+                    "negative_zero",
+                    "negative zero is not allowed",
+                ));
             }
             if !n.is_integer_form() {
-                return Err(KitxError::type_mismatch("expected a plain JSON integer literal"));
+                return Err(KitxError::type_mismatch(
+                    "expected a plain JSON integer literal",
+                ));
             }
             let v = n
                 .as_i128()
@@ -411,10 +447,15 @@ fn validate_plain_int(value: &JsonValue, min: i128, max: i128) -> Result<i128, K
 
 fn validate_int64_string(s: &str) -> Result<i64, KitxError> {
     if s == "-0" {
-        return Err(KitxError::invalid("negative_zero", "negative zero is not allowed"));
+        return Err(KitxError::invalid(
+            "negative_zero",
+            "negative zero is not allowed",
+        ));
     }
     if !regex_lite::is_match("^-?(0|[1-9][0-9]*)$", s) {
-        return Err(KitxError::type_mismatch("Int64 must be a canonical decimal string"));
+        return Err(KitxError::type_mismatch(
+            "Int64 must be a canonical decimal string",
+        ));
     }
     s.parse::<i64>()
         .map_err(|_| KitxError::out_of_range("Int64 out of range"))
@@ -422,10 +463,15 @@ fn validate_int64_string(s: &str) -> Result<i64, KitxError> {
 
 fn validate_uint64_string_value(s: &str) -> Result<u64, KitxError> {
     if s == "-0" {
-        return Err(KitxError::invalid("negative_zero", "negative zero is not allowed"));
+        return Err(KitxError::invalid(
+            "negative_zero",
+            "negative zero is not allowed",
+        ));
     }
     if !regex_lite::is_match("^(0|[1-9][0-9]*)$", s) {
-        return Err(KitxError::type_mismatch("UInt64 must be a canonical decimal string"));
+        return Err(KitxError::type_mismatch(
+            "UInt64 must be a canonical decimal string",
+        ));
     }
     s.parse::<u64>()
         .map_err(|_| KitxError::out_of_range("UInt64 out of range"))
@@ -437,7 +483,9 @@ fn validate_base64(s: &str) -> Result<usize, KitxError> {
         return Ok(0);
     }
     if bytes.len() % 4 != 0 {
-        return Err(KitxError::type_mismatch("Bytes must be padded standard base64"));
+        return Err(KitxError::type_mismatch(
+            "Bytes must be padded standard base64",
+        ));
     }
     let mut pad = 0usize;
     for (i, &b) in bytes.iter().enumerate() {
@@ -468,7 +516,11 @@ fn decimal_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             (false, s)
         };
         let mut parts = rest.splitn(2, '.');
-        let intp = parts.next().unwrap_or("0").trim_start_matches('0').to_string();
+        let intp = parts
+            .next()
+            .unwrap_or("0")
+            .trim_start_matches('0')
+            .to_string();
         let frac = parts.next().unwrap_or("").to_string();
         (neg, intp, frac)
     }
@@ -480,7 +532,11 @@ fn decimal_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         return Ordering::Equal;
     }
     if an != bn {
-        return if an { Ordering::Less } else { Ordering::Greater };
+        return if an {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
     }
     let mag = || -> Ordering {
         if ai.len() != bi.len() {
@@ -510,10 +566,15 @@ fn decimal_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 
 fn validate_decimal(s: &str, constraints: Option<&JsonValue>) -> Result<(), KitxError> {
     if s == "-0" || s == "-0.0" || s.starts_with("-0.") && s[3..].bytes().all(|c| c == b'0') {
-        return Err(KitxError::invalid("negative_zero", "negative zero is not allowed"));
+        return Err(KitxError::invalid(
+            "negative_zero",
+            "negative zero is not allowed",
+        ));
     }
     if !regex_lite::is_match("^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$", s) {
-        return Err(KitxError::type_mismatch("Decimal must be a canonical fixed-point string"));
+        return Err(KitxError::type_mismatch(
+            "Decimal must be a canonical fixed-point string",
+        ));
     }
     if let Some(c) = constraints {
         if let Some(scale) = int_constraint(c, "scale") {
@@ -522,7 +583,10 @@ fn validate_decimal(s: &str, constraints: Option<&JsonValue>) -> Result<(), Kitx
                 None => 0,
             };
             if frac != scale {
-                return Err(KitxError::invalid("constraint_violation", "Decimal fraction digits do not match scale"));
+                return Err(KitxError::invalid(
+                    "constraint_violation",
+                    "Decimal fraction digits do not match scale",
+                ));
             }
         }
         if let Some(prec) = int_constraint(c, "precision") {
@@ -532,9 +596,16 @@ fn validate_decimal(s: &str, constraints: Option<&JsonValue>) -> Result<(), Kitx
                 .filter(|ch| ch.is_ascii_digit())
                 .collect();
             let significant: String = digits.trim_start_matches('0').to_string();
-            let sig = if significant.is_empty() { 0 } else { significant.len() as i128 };
+            let sig = if significant.is_empty() {
+                0
+            } else {
+                significant.len() as i128
+            };
             if sig > prec {
-                return Err(KitxError::invalid("constraint_violation", "Decimal exceeds precision"));
+                return Err(KitxError::invalid(
+                    "constraint_violation",
+                    "Decimal exceeds precision",
+                ));
             }
         }
         if let Some(minv) = c.lookup("minimum").and_then(|v| v.as_str()) {
@@ -575,20 +646,31 @@ fn validate_duration(value: &JsonValue) -> Result<(), KitxError> {
     let nanos: i64 = match nanos_val {
         JsonValue::Number(n) => {
             if n.is_negative_zero() {
-                return Err(KitxError::invalid("negative_zero", "negative zero is not allowed"));
+                return Err(KitxError::invalid(
+                    "negative_zero",
+                    "negative zero is not allowed",
+                ));
             }
             if !n.is_integer_form() {
-                return Err(KitxError::type_mismatch("Duration.nanos must be a JSON integer"));
+                return Err(KitxError::type_mismatch(
+                    "Duration.nanos must be a JSON integer",
+                ));
             }
             let v = n
                 .as_i128()
                 .ok_or_else(|| KitxError::out_of_range("Duration.nanos out of range"))?;
             if v < -999_999_999 || v > 999_999_999 {
-                return Err(KitxError::out_of_range("Duration.nanos must be within +-999999999"));
+                return Err(KitxError::out_of_range(
+                    "Duration.nanos must be within +-999999999",
+                ));
             }
             v as i64
         }
-        _ => return Err(KitxError::type_mismatch("Duration.nanos must be a JSON integer")),
+        _ => {
+            return Err(KitxError::type_mismatch(
+                "Duration.nanos must be a JSON integer",
+            ))
+        }
     };
 
     if nanos != 0 && seconds != 0 {
@@ -612,7 +694,10 @@ pub fn validate_value(
     depth: usize,
 ) -> Result<(), KitxError> {
     if depth > MAX_TYPE_DEPTH {
-        return Err(KitxError::invalid("limit_exceeded", "value nesting exceeds 32"));
+        return Err(KitxError::invalid(
+            "limit_exceeded",
+            "value nesting exceeds 32",
+        ));
     }
     if value.is_null() {
         return Err(KitxError::null_not_allowed());
@@ -624,7 +709,9 @@ pub fn validate_value(
 
     match kind {
         "optional" => {
-            let inner = ty.lookup("inner").ok_or_else(|| KitxError::missing("inner"))?;
+            let inner = ty
+                .lookup("inner")
+                .ok_or_else(|| KitxError::missing("inner"))?;
             validate_value(inner, value, env, depth + 1)
         }
         "primitive" => {
@@ -703,12 +790,20 @@ pub fn validate_value(
                                 }
                             }
                         }
-                        if let Some(minv) = constraints.and_then(|c| c.lookup("minimum")).and_then(|m| m.as_number()).and_then(|n| n.as_f64()) {
+                        if let Some(minv) = constraints
+                            .and_then(|c| c.lookup("minimum"))
+                            .and_then(|m| m.as_number())
+                            .and_then(|n| n.as_f64())
+                        {
                             if v < minv {
                                 return Err(KitxError::out_of_range("value below minimum"));
                             }
                         }
-                        if let Some(maxv) = constraints.and_then(|c| c.lookup("maximum")).and_then(|m| m.as_number()).and_then(|n| n.as_f64()) {
+                        if let Some(maxv) = constraints
+                            .and_then(|c| c.lookup("maximum"))
+                            .and_then(|m| m.as_number())
+                            .and_then(|n| n.as_f64())
+                        {
                             if v > maxv {
                                 return Err(KitxError::out_of_range("value above maximum"));
                             }
@@ -727,12 +822,18 @@ pub fn validate_value(
                         if let Some(c) = constraints {
                             if let Some(minl) = int_constraint(c, "minLength") {
                                 if n < minl {
-                                    return Err(KitxError::invalid("constraint_violation", "string below minLength"));
+                                    return Err(KitxError::invalid(
+                                        "constraint_violation",
+                                        "string below minLength",
+                                    ));
                                 }
                             }
                             if let Some(maxl) = int_constraint(c, "maxLength") {
                                 if n > maxl {
-                                    return Err(KitxError::invalid("constraint_violation", "string above maxLength"));
+                                    return Err(KitxError::invalid(
+                                        "constraint_violation",
+                                        "string above maxLength",
+                                    ));
                                 }
                             }
                             if let Some(p) = c.lookup("pattern").and_then(|v| v.as_str()) {
@@ -752,17 +853,26 @@ pub fn validate_value(
                     JsonValue::String(s) => {
                         let decoded = validate_base64(s)?;
                         if decoded > 2 * 1024 * 1024 {
-                            return Err(KitxError::invalid("limit_exceeded", "Bytes exceeds 2 MiB"));
+                            return Err(KitxError::invalid(
+                                "limit_exceeded",
+                                "Bytes exceeds 2 MiB",
+                            ));
                         }
                         if let Some(c) = constraints {
                             if let Some(mins) = int_constraint(c, "minSize") {
                                 if (decoded as i128) < mins {
-                                    return Err(KitxError::invalid("constraint_violation", "Bytes below minSize"));
+                                    return Err(KitxError::invalid(
+                                        "constraint_violation",
+                                        "Bytes below minSize",
+                                    ));
                                 }
                             }
                             if let Some(maxs) = int_constraint(c, "maxSize") {
                                 if (decoded as i128) > maxs {
-                                    return Err(KitxError::invalid("constraint_violation", "Bytes above maxSize"));
+                                    return Err(KitxError::invalid(
+                                        "constraint_violation",
+                                        "Bytes above maxSize",
+                                    ));
                                 }
                             }
                         }
@@ -788,7 +898,9 @@ pub fn validate_value(
                         ) {
                             Ok(())
                         } else {
-                            Err(KitxError::type_mismatch("Uuid must be lowercase hyphenated"))
+                            Err(KitxError::type_mismatch(
+                                "Uuid must be lowercase hyphenated",
+                            ))
                         }
                     }
                     _ => Err(KitxError::type_mismatch("Uuid must be a string")),
@@ -805,7 +917,9 @@ pub fn validate_value(
                         if schemes_ok && s.contains(':') {
                             Ok(())
                         } else {
-                            Err(KitxError::type_mismatch("Url scheme not allowed or not absolute"))
+                            Err(KitxError::type_mismatch(
+                                "Url scheme not allowed or not absolute",
+                            ))
                         }
                     }
                     _ => Err(KitxError::type_mismatch("Url must be a string")),
@@ -826,18 +940,25 @@ pub fn validate_value(
                             if abs && !s.contains('\\') {
                                 Ok(())
                             } else {
-                                Err(KitxError::type_mismatch("FsPath(host) must be an absolute / path"))
+                                Err(KitxError::type_mismatch(
+                                    "FsPath(host) must be an absolute / path",
+                                ))
                             }
                         } else if s.starts_with("kitx-fs://") {
                             Ok(())
                         } else {
-                            Err(KitxError::type_mismatch("FsPath must start with kitx-fs://"))
+                            Err(KitxError::type_mismatch(
+                                "FsPath must start with kitx-fs://",
+                            ))
                         }
                     }
                     _ => Err(KitxError::type_mismatch("FsPath must be a string")),
                 },
                 "Json" => Ok(()),
-                other => Err(KitxError::type_mismatch(format!("unknown primitive: {}", other))),
+                other => Err(KitxError::type_mismatch(format!(
+                    "unknown primitive: {}",
+                    other
+                ))),
             }
         }
         "record" => match value {
@@ -846,7 +967,10 @@ pub fn validate_value(
                     Some(f) => f,
                     None => return Err(KitxError::type_mismatch("record type missing fields")),
                 };
-                let closed = ty.lookup("closed").and_then(|v| v.as_bool()).unwrap_or(true);
+                let closed = ty
+                    .lookup("closed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 let mut declared: Vec<&str> = Vec::new();
                 // 4.1 必填先于 4.2 未知字段；字段值校验放最后（阶段 5/6）
                 for f in fields.iter() {
@@ -855,7 +979,10 @@ pub fn validate_value(
                         None => continue,
                     };
                     declared.push(name);
-                    let required = f.lookup("required").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let required = f
+                        .lookup("required")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
                     if required && value.lookup(name).is_none() {
                         return Err(KitxError::missing(name));
                     }
@@ -912,7 +1039,10 @@ pub fn validate_value(
                     .map(|n| n as usize)
                     .unwrap_or(0);
                 if items.len() > max_items {
-                    return Err(KitxError::invalid("limit_exceeded", "list has too many items"));
+                    return Err(KitxError::invalid(
+                        "limit_exceeded",
+                        "list has too many items",
+                    ));
                 }
                 if items.len() < min_items {
                     return Err(KitxError::invalid(
@@ -920,7 +1050,9 @@ pub fn validate_value(
                         "list has too few items",
                     ));
                 }
-                let item_ty = ty.lookup("items").ok_or_else(|| KitxError::missing("items"))?;
+                let item_ty = ty
+                    .lookup("items")
+                    .ok_or_else(|| KitxError::missing("items"))?;
                 for item in items.iter() {
                     validate_value(item_ty, item, env, depth + 1)?;
                 }
@@ -937,9 +1069,14 @@ pub fn validate_value(
                     .map(|n| n as usize)
                     .unwrap_or(1024);
                 if pairs.len() > max_entries {
-                    return Err(KitxError::invalid("limit_exceeded", "map has too many entries"));
+                    return Err(KitxError::invalid(
+                        "limit_exceeded",
+                        "map has too many entries",
+                    ));
                 }
-                let val_ty = ty.lookup("values").ok_or_else(|| KitxError::missing("values"))?;
+                let val_ty = ty
+                    .lookup("values")
+                    .ok_or_else(|| KitxError::missing("values"))?;
                 for (k, v) in pairs.iter() {
                     if !regex_lite::is_match("^[A-Za-z0-9_.:@-]{1,128}$", k) {
                         return Err(KitxError::type_mismatch(format!("invalid map key: {}", k)));
@@ -1040,12 +1177,18 @@ pub fn validate_value(
                     Some(n) => n,
                     None => continue,
                 };
-                let required = f.lookup("required").and_then(|v| v.as_bool()).unwrap_or(false);
+                let required = f
+                    .lookup("required")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if required && value.lookup(name).is_none() {
                     return Err(KitxError::missing(name));
                 }
             }
-            let closed = vtype.lookup("closed").and_then(|v| v.as_bool()).unwrap_or(true);
+            let closed = vtype
+                .lookup("closed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             if closed {
                 for (k, _) in obj.iter() {
                     if k != tag && !declared.contains(&k.as_str()) {
@@ -1076,7 +1219,10 @@ pub fn validate_value(
             if name == "kitx.core.ResourceRef" {
                 return resource_ref::validate_resource_ref(value);
             }
-            Err(KitxError::type_mismatch(format!("unresolved ref: {}", name)))
+            Err(KitxError::type_mismatch(format!(
+                "unresolved ref: {}",
+                name
+            )))
         }
         "resourceRef" => {
             resource_ref::validate_resource_ref(value)?;

@@ -1,243 +1,573 @@
-//! M0 NDJSON 协议（桌面宿主用）。
+//! 协议 1 的请求帧解析与归一（stdio NDJSON）。
 //!
-//! stdio 上每行一个 JSON 对象；stdout 只出现协议帧，日志与调用记录走 stderr。
-//! 传输层错误（Node 未启动/管道断开/协议不合法）不属于 7 个契约错误码，
-//! 这里使用 `protocol_error` / `node_not_ready` 两个独立标识。
+//! 归一职责（spec/06 §3.1）：`capability@major` 内联别名 → `capability`+`major`；
+//! `params.params`（M0）→ `input`；其余可选字段原样保留给 Node 转成 Kernel 请求。
+//! 解析/形态错误在这里变成 `Rejection`（协议错误帧）；语义错误（未知能力、期限冲突、
+//! 契约不符…）不在这里判，交给 Kernel 产生标准结果信封。
 
-use std::fmt;
+use kitx_standard::json::JsonValue;
 
-use kitx_kernel::{parse_target, InvocationOutcome, JsonValue, PROTOCOL_VERSION};
+use crate::wire::{WireError, MAX_REQUEST_ID_CHARS};
 
-#[derive(Debug)]
-pub struct ProtocolError {
-    message: String,
+#[derive(Debug, Clone)]
+pub struct Rejection {
+    pub id: Option<String>,
+    pub error: WireError,
+    /// 依据 spec/10 §4：协议版本不认识时回包后关闭连接。
+    pub close_connection: bool,
 }
 
-impl ProtocolError {
-    pub fn new(message: impl Into<String>) -> Self {
+impl Rejection {
+    fn new(id: Option<String>, error: WireError) -> Self {
         Self {
-            message: message.into(),
+            id,
+            error,
+            close_connection: false,
+        }
+    }
+
+    fn closing(id: Option<String>, error: WireError) -> Self {
+        Self {
+            id,
+            error,
+            close_connection: true,
         }
     }
 }
 
-impl fmt::Display for ProtocolError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ProtocolError {}
-
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CancelTarget {
-    /// Node 分配的 `call-NNNN`。
-    InvocationId(String),
-    /// 桌面请求 id（invoke 帧的 `id`）。
     RequestId(String),
+    InvocationId(String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum ProtocolMethod {
-    Invoke {
-        capability: String,
-        major: u32,
-        input: JsonValue,
-    },
-    Cancel {
-        target: CancelTarget,
+#[derive(Debug, Clone)]
+pub struct InvokeWire {
+    pub capability: String,
+    pub major: u32,
+    pub input: JsonValue,
+    pub principal: Option<JsonValue>,
+    pub timeout_ms: Option<u64>,
+    pub deadline: Option<String>,
+    pub budget: Option<JsonValue>,
+    pub binding: Option<JsonValue>,
+    pub idempotency_key: Option<String>,
+    pub expected_contract_digest: Option<String>,
+    pub trace_id: Option<String>,
+    pub parent_invocation_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatusWire {
+    pub invocation_id: Option<String>,
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Request {
+    Invoke(InvokeWire),
+    Cancel(CancelTarget),
+    Status(StatusWire),
+    Capabilities {
+        include_test_only: bool,
     },
     Ping,
     Shutdown,
+    ResolveApproval {
+        request_id: String,
+        approved: bool,
+    },
+    /// package.list / package.install / package.remove（本地扩展；实现由 PackageHost 注入）。
+    Package {
+        method: String,
+        params: Option<JsonValue>,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProtocolRequest {
+#[derive(Debug, Clone)]
+pub struct Envelope {
     pub id: String,
-    pub method: ProtocolMethod,
+    pub request: Request,
 }
 
-pub fn parse_request(line: &str) -> Result<ProtocolRequest, ProtocolError> {
-    let value =
-        kitx_kernel::parse_json(line).map_err(|error| ProtocolError::new(error.to_string()))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| ProtocolError::new("协议帧必须是 JSON 对象"))?;
-    let id = object
+fn lookup<'a>(object: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
+    object
         .iter()
-        .find(|(key, _)| key == "id")
-        .and_then(|(_, value)| value.as_str())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| ProtocolError::new("协议帧缺少非空字符串字段 id"))?;
-    let method = object
-        .iter()
-        .find(|(key, _)| key == "method")
-        .and_then(|(_, value)| value.as_str())
-        .ok_or_else(|| ProtocolError::new("协议帧缺少字符串字段 method"))?;
-    let params = object
-        .iter()
-        .find(|(key, _)| key == "params")
-        .map(|(_, value)| value);
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
+}
 
-    let method = match method {
-        "invoke" => {
-            let params = params
-                .and_then(|value| value.as_object())
-                .ok_or_else(|| ProtocolError::new("invoke 缺少对象字段 params"))?;
-            let capability = params
-                .iter()
-                .find(|(key, _)| key == "capability")
-                .and_then(|(_, value)| value.as_str())
-                .ok_or_else(|| ProtocolError::new("invoke.params 缺少字符串字段 capability"))?;
-            let major_field = match params.iter().find(|(key, _)| key == "major") {
-                None => None,
-                Some((_, JsonValue::Integer(value)))
-                    if *value >= 0 && *value <= u32::MAX as i64 =>
-                {
-                    Some(*value as u32)
-                }
-                Some(_) => {
-                    return Err(ProtocolError::new(
-                        "invoke.params.major 必须是 u32 范围内的整数",
-                    ));
-                }
-            };
-            let (capability, major) = match major_field {
-                Some(major) => {
-                    if capability.contains('@') {
-                        return Err(ProtocolError::new(
-                            "capability 内嵌 @major 与独立 major 不能同时出现",
-                        ));
-                    }
-                    (capability.to_string(), major)
-                }
-                None => parse_target(capability)
-                    .map_err(|error| ProtocolError::new(error.to_string()))?,
-            };
-            let has_input = params.iter().any(|(key, _)| key == "input");
-            let has_params = params.iter().any(|(key, _)| key == "params");
-            if has_input && has_params {
-                return Err(ProtocolError::new(
-                    "invoke.params 的 input 与 params 只能给一个",
-                ));
-            }
-            let input = params
-                .iter()
-                .find(|(key, _)| key == "input" || key == "params")
-                .map(|(_, value)| value.clone())
-                .unwrap_or_else(JsonValue::object);
-            if input.as_object().is_none() {
-                return Err(ProtocolError::new("invoke.params.input/params 必须是对象"));
-            }
-            ProtocolMethod::Invoke {
-                capability,
-                major,
-                input,
-            }
+fn text<'a>(object: &'a [(String, JsonValue)], key: &str) -> Option<&'a str> {
+    lookup(object, key).and_then(JsonValue::as_str)
+}
+
+fn protocol_error(id: &str, message: &str) -> Rejection {
+    Rejection::new(
+        Some(id.to_string()),
+        WireError::protocol("protocol.error", message),
+    )
+}
+
+/// 解析一行请求；`Ok` 为已归一的请求，`Err` 为应回的协议错误帧。
+pub fn parse_request(line: &str) -> Result<Envelope, Rejection> {
+    let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
+    let value = match kitx_standard::json::parse_json(trimmed) {
+        Ok(value) => value,
+        Err(kitx_standard::json::ParseError::DuplicateKey(key)) => {
+            return Err(Rejection::new(
+                None,
+                WireError::protocol(
+                    "protocol.duplicate_key",
+                    format!("duplicate object key: {key}"),
+                ),
+            ));
         }
-        "cancel" => {
-            let params = params
-                .and_then(|value| value.as_object())
-                .ok_or_else(|| ProtocolError::new("cancel 缺少对象字段 params"))?;
-            let invocation_id = params
-                .iter()
-                .find(|(key, _)| key == "invocationId" || key == "invocation_id")
-                .and_then(|(_, value)| value.as_str())
-                .filter(|value| !value.is_empty());
-            let request_id = params
-                .iter()
-                .find(|(key, _)| key == "requestId" || key == "request_id" || key == "id")
-                .and_then(|(_, value)| value.as_str())
-                .filter(|value| !value.is_empty());
-            let target = match (invocation_id, request_id) {
-                (Some(_), Some(_)) => {
-                    return Err(ProtocolError::new(
-                        "cancel.params 的 invocationId 与 requestId 只能给一个",
-                    ));
-                }
-                (Some(invocation_id), None) => {
-                    CancelTarget::InvocationId(invocation_id.to_string())
-                }
-                (None, Some(request_id)) => CancelTarget::RequestId(request_id.to_string()),
-                (None, None) => {
-                    return Err(ProtocolError::new(
-                        "cancel.params 需要非空字符串 invocationId 或 requestId",
-                    ));
-                }
-            };
-            ProtocolMethod::Cancel { target }
+        Err(kitx_standard::json::ParseError::Limit(_)) => {
+            return Err(Rejection::new(
+                None,
+                WireError::protocol("protocol.error", "frame exceeds the JSON nesting limit"),
+            ));
         }
-        "ping" => ProtocolMethod::Ping,
-        "shutdown" => ProtocolMethod::Shutdown,
-        other => {
-            return Err(ProtocolError::new(format!("未知 method：{other}")));
+        Err(_) => {
+            return Err(Rejection::new(
+                None,
+                WireError::protocol("protocol.error", "frame is not valid JSON"),
+            ));
+        }
+    };
+    let object = match value.as_object() {
+        Some(object) => object,
+        None => {
+            return Err(Rejection::new(
+                None,
+                WireError::protocol("protocol.error", "frame root must be a JSON object"),
+            ));
         }
     };
 
-    Ok(ProtocolRequest { id, method })
-}
-
-pub fn ready_frame(node: &crate::Node) -> JsonValue {
-    JsonValue::object()
-        .with("event", JsonValue::String("ready".to_string()))
-        .with("protocol", JsonValue::Integer(PROTOCOL_VERSION as i64))
-        .with(
-            "nodeVersion",
-            JsonValue::String(node.node_version().to_string()),
-        )
-        .with(
-            "instanceId",
-            JsonValue::String(node.instance_id().to_string()),
-        )
-        .with(
-            "capabilities",
-            JsonValue::Integer(node.catalogue().len() as i64),
-        )
-}
-
-pub fn ok_frame(request_id: &str, result: JsonValue) -> JsonValue {
-    JsonValue::object()
-        .with("id", JsonValue::String(request_id.to_string()))
-        .with("ok", JsonValue::Bool(true))
-        .with("result", result)
-}
-
-pub fn error_frame(request_id: &str, code: &str, message: &str) -> JsonValue {
-    JsonValue::object()
-        .with("id", JsonValue::String(request_id.to_string()))
-        .with("ok", JsonValue::Bool(false))
-        .with(
-            "error",
-            JsonValue::object()
-                .with("code", JsonValue::String(code.to_string()))
-                .with("message", JsonValue::String(message.to_string()))
-                .with("retryable", JsonValue::Bool(false)),
-        )
-}
-
-pub fn outcome_frame(request_id: &str, outcome: &InvocationOutcome) -> JsonValue {
-    let mut frame = JsonValue::object()
-        .with("id", JsonValue::String(request_id.to_string()))
-        .with(
-            "invocationId",
-            JsonValue::String(outcome.invocation_id().to_string()),
-        );
-    match outcome.result() {
-        Ok(body) => {
-            frame = frame
-                .with("ok", JsonValue::Bool(true))
-                .with("result", body.clone());
+    // id 先尽力取出，用于后续错误帧的关联；不合法时不带 id。
+    let id = match text(object, "id") {
+        Some(id) if !id.is_empty() && id.chars().count() <= MAX_REQUEST_ID_CHARS => id.to_string(),
+        _ => {
+            return Err(Rejection::new(
+                None,
+                WireError::protocol(
+                    "protocol.error",
+                    "request id must be a string of 1..=128 characters",
+                ),
+            ));
         }
-        Err(error) => {
-            frame = frame.with("ok", JsonValue::Bool(false)).with(
-                "error",
-                JsonValue::object()
-                    .with("code", JsonValue::String(error.code().as_str().to_string()))
-                    .with("message", JsonValue::String(error.message().to_string()))
-                    .with("retryable", JsonValue::Bool(false)),
-            );
+    };
+
+    // 0.4 协议版本（spec/03 §7.1）：缺失是坏帧，其它值是版本不支持并关闭连接。
+    match lookup(object, "protocol") {
+        None => {
+            return Err(Rejection::closing(
+                Some(id),
+                WireError::protocol("protocol.error", "missing required field: protocol"),
+            ));
+        }
+        Some(value) => match value.as_integer() {
+            Some(1) => {}
+            Some(_) => {
+                return Err(Rejection::closing(
+                    Some(id),
+                    WireError::protocol(
+                        "protocol.version_unsupported",
+                        "protocol version is not supported; this node speaks protocol 1",
+                    ),
+                ));
+            }
+            None => {
+                return Err(Rejection::closing(
+                    Some(id),
+                    WireError::protocol("protocol.error", "protocol must be an integer"),
+                ));
+            }
+        },
+    }
+
+    let method = match text(object, "method") {
+        Some(method) if !method.is_empty() => method,
+        _ => return Err(protocol_error(&id, "missing required field: method")),
+    };
+    let params = lookup(object, "params");
+
+    let request = match method {
+        "invoke" => parse_invoke(&id, params)?,
+        "cancel" => parse_cancel(&id, params)?,
+        "status" => parse_status(&id, params)?,
+        "capabilities" => parse_capabilities(&id, params)?,
+        "ping" => Request::Ping,
+        "shutdown" => Request::Shutdown,
+        "resolve_approval" => parse_resolve_approval(&id, params)?,
+        "package.list" | "package.install" | "package.remove" => {
+            if let Some(value) = params {
+                if value.as_object().is_none() {
+                    return Err(protocol_error(
+                        &id,
+                        "package methods require an object field params",
+                    ));
+                }
+            }
+            Request::Package {
+                method: method.to_string(),
+                params: params.cloned(),
+            }
+        }
+        _ => return Err(protocol_error(&id, "unknown method")),
+    };
+
+    Ok(Envelope { id, request })
+}
+
+fn params_object<'a>(
+    id: &str,
+    params: Option<&'a JsonValue>,
+    method: &str,
+) -> Result<&'a [(String, JsonValue)], Rejection> {
+    match params.and_then(JsonValue::as_object) {
+        Some(object) => Ok(object.as_slice()),
+        None => Err(protocol_error(
+            id,
+            &format!("method {method} requires an object field params"),
+        )),
+    }
+}
+
+fn parse_invoke(id: &str, params: Option<&JsonValue>) -> Result<Request, Rejection> {
+    let object = params_object(id, params, "invoke")?;
+    let capability_raw = match text(object, "capability") {
+        Some(value) if !value.is_empty() => value,
+        _ => {
+            return Err(protocol_error(
+                id,
+                "invoke.params.capability must be a non-empty string",
+            ))
+        }
+    };
+
+    // 0.6 内联 @major 别名：与显式 major 同时出现必须一致。
+    let explicit_major = match lookup(object, "major") {
+        None => None,
+        Some(value) => match value.as_integer() {
+            Some(major) if major >= 1 && major <= u32::MAX as i128 => Some(major as u32),
+            _ => {
+                return Err(protocol_error(
+                    id,
+                    "invoke.params.major must be a positive integer",
+                ));
+            }
+        },
+    };
+    let (capability, major) = match capability_raw.rsplit_once('@') {
+        Some((base, suffix)) => {
+            if base.is_empty() || base.contains('@') || suffix.is_empty() {
+                return Err(protocol_error(
+                    id,
+                    "invoke.params.capability has an invalid @major alias",
+                ));
+            }
+            if !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(protocol_error(
+                    id,
+                    "invoke.params.capability has an invalid @major alias",
+                ));
+            }
+            let alias_major: u32 = match suffix.parse() {
+                Ok(major) if major >= 1 => major,
+                _ => {
+                    return Err(protocol_error(
+                        id,
+                        "invoke.params.capability has an invalid @major alias",
+                    ));
+                }
+            };
+            if let Some(explicit) = explicit_major {
+                if explicit != alias_major {
+                    return Err(protocol_error(
+                        id,
+                        "capability @major conflicts with params.major",
+                    ));
+                }
+            }
+            (base.to_string(), alias_major)
+        }
+        None => match explicit_major {
+            Some(major) => (capability_raw.to_string(), major),
+            None => {
+                return Err(protocol_error(
+                    id,
+                    "invoke.params.major is required when capability has no @major alias",
+                ));
+            }
+        },
+    };
+
+    // input 别名归一：input 优先；两者同时出现拒绝。缺省空对象（v1 便利，等价于空 input）。
+    let input = match (lookup(object, "input"), lookup(object, "params")) {
+        (Some(_), Some(_)) => {
+            return Err(protocol_error(
+                id,
+                "invoke.params.input and invoke.params.params must not both be present",
+            ));
+        }
+        (Some(value), None) => value.clone(),
+        (None, Some(value)) => value.clone(),
+        (None, None) => JsonValue::Object(Vec::new()),
+    };
+    if input.as_object().is_none() {
+        return Err(protocol_error(
+            id,
+            "invoke.params.input must be a JSON object",
+        ));
+    }
+
+    let timeout_ms = match lookup(object, "timeoutMs") {
+        None => None,
+        Some(value) => match value.as_integer() {
+            Some(value) if value >= 0 && value <= u64::MAX as i128 => Some(value as u64),
+            _ => {
+                return Err(protocol_error(
+                    id,
+                    "invoke.params.timeoutMs must be a non-negative integer",
+                ));
+            }
+        },
+    };
+
+    let deadline = match lookup(object, "deadline") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(text) => Some(text.to_string()),
+            None => {
+                return Err(protocol_error(
+                    id,
+                    "invoke.params.deadline must be a string",
+                ))
+            }
+        },
+    };
+
+    let budget = optional_object(id, object, "budget")?;
+    let binding = optional_object(id, object, "binding")?;
+    let principal = optional_object(id, object, "principal")?;
+    let idempotency_key = optional_string(id, object, "idempotencyKey")?;
+    let expected_contract_digest = optional_string(id, object, "expectedContractDigest")?;
+    let trace_id = optional_string(id, object, "traceId")?;
+    if let Some(trace) = &trace_id {
+        if trace.chars().count() > 128 {
+            return Err(protocol_error(
+                id,
+                "invoke.params.traceId must be at most 128 characters",
+            ));
         }
     }
-    frame
+    let parent_invocation_id = optional_string(id, object, "parentInvocationId")?;
+
+    Ok(Request::Invoke(InvokeWire {
+        capability,
+        major,
+        input,
+        principal,
+        timeout_ms,
+        deadline,
+        budget,
+        binding,
+        idempotency_key,
+        expected_contract_digest,
+        trace_id,
+        parent_invocation_id,
+    }))
+}
+
+fn optional_object(
+    id: &str,
+    object: &[(String, JsonValue)],
+    key: &str,
+) -> Result<Option<JsonValue>, Rejection> {
+    match lookup(object, key) {
+        None => Ok(None),
+        Some(value) if value.as_object().is_some() => Ok(Some(value.clone())),
+        Some(_) => Err(protocol_error(
+            id,
+            &format!("invoke.params.{key} must be a JSON object"),
+        )),
+    }
+}
+
+fn optional_string(
+    id: &str,
+    object: &[(String, JsonValue)],
+    key: &str,
+) -> Result<Option<String>, Rejection> {
+    match lookup(object, key) {
+        None => Ok(None),
+        Some(value) => match value.as_str() {
+            Some(text) => Ok(Some(text.to_string())),
+            None => Err(protocol_error(
+                id,
+                &format!("invoke.params.{key} must be a string"),
+            )),
+        },
+    }
+}
+
+fn parse_cancel(id: &str, params: Option<&JsonValue>) -> Result<Request, Rejection> {
+    let object = params_object(id, params, "cancel")?;
+    let request_id = text(object, "requestId").filter(|value| !value.is_empty());
+    let invocation_id = text(object, "invocationId").filter(|value| !value.is_empty());
+    match (request_id, invocation_id) {
+        (Some(_), Some(_)) => Err(protocol_error(
+            id,
+            "cancel.params.requestId and cancel.params.invocationId are mutually exclusive",
+        )),
+        (Some(request_id), None) => Ok(Request::Cancel(CancelTarget::RequestId(
+            request_id.to_string(),
+        ))),
+        (None, Some(invocation_id)) => Ok(Request::Cancel(CancelTarget::InvocationId(
+            invocation_id.to_string(),
+        ))),
+        (None, None) => Err(protocol_error(
+            id,
+            "cancel.params requires exactly one of requestId or invocationId",
+        )),
+    }
+}
+
+fn parse_status(id: &str, params: Option<&JsonValue>) -> Result<Request, Rejection> {
+    let object = params_object(id, params, "status")?;
+    let invocation_id = text(object, "invocationId").filter(|value| !value.is_empty());
+    let idempotency_key = text(object, "idempotencyKey").filter(|value| !value.is_empty());
+    match (invocation_id, idempotency_key) {
+        (Some(_), Some(_)) => Err(protocol_error(
+            id,
+            "status.params.invocationId and status.params.idempotencyKey are mutually exclusive",
+        )),
+        (Some(invocation_id), None) => Ok(Request::Status(StatusWire {
+            invocation_id: Some(invocation_id.to_string()),
+            idempotency_key: None,
+        })),
+        (None, Some(key)) => Ok(Request::Status(StatusWire {
+            invocation_id: None,
+            idempotency_key: Some(key.to_string()),
+        })),
+        (None, None) => Err(protocol_error(
+            id,
+            "status.params requires exactly one of invocationId or idempotencyKey",
+        )),
+    }
+}
+
+fn parse_capabilities(id: &str, params: Option<&JsonValue>) -> Result<Request, Rejection> {
+    match params {
+        None => Ok(Request::Capabilities {
+            include_test_only: false,
+        }),
+        Some(value) => {
+            let object = match value.as_object() {
+                Some(object) => object,
+                None => {
+                    return Err(protocol_error(
+                        id,
+                        "capabilities.params must be a JSON object",
+                    ))
+                }
+            };
+            match lookup(object, "includeTestOnly") {
+                None => Ok(Request::Capabilities {
+                    include_test_only: false,
+                }),
+                Some(value) => match value.as_bool() {
+                    Some(flag) => Ok(Request::Capabilities {
+                        include_test_only: flag,
+                    }),
+                    None => Err(protocol_error(
+                        id,
+                        "capabilities.params.includeTestOnly must be a boolean",
+                    )),
+                },
+            }
+        }
+    }
+}
+
+fn parse_resolve_approval(id: &str, params: Option<&JsonValue>) -> Result<Request, Rejection> {
+    let object = params_object(id, params, "resolve_approval")?;
+    let request_id = match text(object, "requestId") {
+        Some(value) if !value.is_empty() => value.to_string(),
+        _ => {
+            return Err(protocol_error(
+                id,
+                "resolve_approval.params.requestId is required",
+            ))
+        }
+    };
+    let approved = match lookup(object, "approved").and_then(JsonValue::as_bool) {
+        Some(flag) => flag,
+        None => {
+            return Err(protocol_error(
+                id,
+                "resolve_approval.params.approved must be a boolean",
+            ))
+        }
+    };
+    Ok(Request::ResolveApproval {
+        request_id,
+        approved,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Envelope, Rejection> {
+        parse_request(text)
+    }
+
+    #[test]
+    fn accepts_canonical_invoke() {
+        let envelope = parse(r#"{"protocol":1,"id":"r-1","method":"invoke","params":{"capability":"kitx.system.info","major":1,"input":{}}}"#).unwrap();
+        assert_eq!(envelope.id, "r-1");
+        match envelope.request {
+            Request::Invoke(invoke) => {
+                assert_eq!(invoke.capability, "kitx.system.info");
+                assert_eq!(invoke.major, 1);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn accepts_m0_aliases() {
+        let envelope = parse(r#"{"protocol":1,"id":"r-1","method":"invoke","params":{"capability":"kitx.system.info@1","params":{}}}"#).unwrap();
+        match envelope.request {
+            Request::Invoke(invoke) => {
+                assert_eq!(invoke.capability, "kitx.system.info");
+                assert_eq!(invoke.major, 1);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_conflicting_aliases_and_missing_protocol() {
+        let both = parse(
+            r#"{"protocol":1,"id":"r-1","method":"invoke","params":{"capability":"kitx.system.info","major":1,"input":{},"params":{}}}"#,
+        );
+        assert_eq!(both.unwrap_err().error.code, "protocol.error");
+        let missing = parse(r#"{"id":"r-1","method":"ping"}"#);
+        assert_eq!(missing.unwrap_err().error.code, "protocol.error");
+        let wrong = parse(r#"{"protocol":2,"id":"r-1","method":"ping"}"#);
+        let rejection = wrong.unwrap_err();
+        assert_eq!(rejection.error.code, "protocol.version_unsupported");
+        assert!(rejection.close_connection);
+    }
+
+    #[test]
+    fn duplicate_key_is_a_protocol_code() {
+        let duplicate = parse(r#"{"protocol":1,"id":"r-1","method":"ping","id":"r-2"}"#);
+        assert_eq!(duplicate.unwrap_err().error.code, "protocol.duplicate_key");
+    }
 }

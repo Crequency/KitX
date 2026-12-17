@@ -1,6 +1,6 @@
 # KitX Standard M1 · Rust 参考实现（`kitx_standard`）
 
-> 状态：**已按 Lead 授权编译并运行：release 构建 exit 0；conformance 40/40 pass；cargo test 6/6 pass；未 commit**（见 `records/m1-rust-reference.md` §9）。标准基线 `1.0.0-draft.1`，含 40 条 conformance 用例（errata 后）。
+> 状态：**47-case 版本（含 errata E6/E7）已复跑：release 构建 exit 0；conformance 47/47 pass（exit 0）；cargo test 10/10 pass（exit 0）；未 commit**（见 `records/m1-rust-reference.md` §11；首轮 40-case §9、E6/E7 改动 §10）。标准基线 `1.0.0-draft.1`，现 47 条 conformance 用例（21 valid / 22 invalid / 4 incompatible）。
 > 本目录是 `m1-rust-reference` 的指定写范围；未改 `standard/**`。
 
 ## 1. 内容
@@ -40,21 +40,21 @@ src/bin/kitx-adapter.rs     可执行入口：kitx-adapter [--standard <dir>]
 - 输出每行 `{"caseId","accepted"[,"code","reason"[,"canonical","digest"]]}`：`accepted=false` 必填 `code`（有 `details.reason` 则给 `reason`）；`subject ∈ {encoding,digest}` 且 accepted 时给 `canonical`（KCJ，无尾随换行）；`subject=digest` 给 `digest`。
 - EOF 后退出 0；诊断只走 stderr。
 
-## 3. 覆盖（40 用例）
+## 3. 覆盖（47 用例，errata E6/E7 后）
 
-| subject | 用例数（errata 后 40 条） | 实现入口 |
+| subject | 用例数（errata E6/E7 后 47 条） | 实现入口 |
 | --- | --- | --- |
 | encoding | 14（5 valid / 9 invalid） | `adapter::encode_subject` + `types::validate_value` + `kcj::canonicalize` |
 | digest | 2 valid | `adapter::digest_subject` + `kcj::digest_canonical` |
 | contract | 4（2 valid / 1 invalid / 1 incompatible） | `contract::validate_contract_document` |
 | manifest | 3（2 valid / 1 invalid） | `manifest::validate_manifest` |
 | invocation | 9（1 valid / 5 invalid / 3 incompatible） | `invocation::validate_invocation_request` |
-| result | 1 valid | `invocation::validate_invocation_result` |
+| result | 8（5 valid / 3 invalid） | `invocation::validate_invocation_result` |
 | error | 3（2 valid / 1 invalid） | `error_object::validate_error_object` |
 | resourceRef | 2（1 valid / 1 invalid） | `resource_ref::validate_resource_ref` |
 | grant | 2（1 valid / 1 invalid） | `grant::evaluate_grant_subject` |
 
-> 计数以磁盘上的 `standard/conformance/cases/*.json`（errata 后 40 条）为准：valid 17 / invalid 19 / incompatible 4。
+> 计数以磁盘上的 `standard/conformance/cases/*.json`（errata E6/E7 后 47 条）为准：valid 21 / invalid 22 / incompatible 4。
 
 ## 4. 校验顺序与口径（按 errata 后的 `spec/03 §7`）
 
@@ -62,10 +62,12 @@ src/bin/kitx-adapter.rs     可执行入口：kitx-adapter [--standard <dir>]
 2. 根非对象（帧层 encoding、运行期帧）→ `protocol.error`。`protocol != 1` → `protocol.version_unsupported`（invocation/result 最先判）。
 3. 别名冲突：`params.input` 与 `params.params` 同时出现、或内联 `@major` 与独立 `major` 不一致 → `protocol.error`；`timeoutMs` 与 `deadline` 同给 → `invalid_argument`。
 4. 契约三态（只对 `subject ∈ {invocation,result}`；`contract` 直接校验文档，不外部解析）：精确 `<cap>@<major>.contract.json` 存在 → 解析校验；否则同 capability 其它 major 存在 → `version_not_supported` + `reason="major_not_supported"`；完全不存在 → `capability_unavailable`。
-5. `result` 的契约来源：顶层 `capability`+`major` 优先，缺失回落 `binding.capability`/`binding.major`；并校验 `binding.contractDigest` 与契约摘要一致（不符 → `contract_mismatch`）。
+5. `result` 的契约来源：顶层 `capability`+`major` 优先，缺失回落 `binding.capability`/`binding.major`。**errata E6**：`status`↔`error.code` 一一映射（`cancelled→cancelled`、`timed_out→timed_out`、`outcome_unknown→unknown`；其余 contract 层码与 `permission.*`/`resource.*`→`failed`）；`protocol.*`/`transport.*`/`lifecycle.*` 不得进入结果信封 → `invalid_argument`。**errata E7**：`binding.providerId=="kitx.host.unbound"` 为 pre-binding；`contractDigest=="sha256:"+64×"0"`（NO_CONTRACT）时不比对本地摘要，且要求 `unbound` + `status=failed` + `error.code∈{capability_unavailable,version_not_supported}∪permission.*`；unbound 不得 `succeeded`；已绑定 provider 必须摘要一致（零摘要 → `contract_mismatch`）；精确契约缺失时只接受对应三态码的 pre-binding 失败形状（`version_not_supported` / `capability_unavailable`），否则以三态码拒绝。
 6. 类型层：**保留类型**（stream/handle/result）先于 schema/digest（`version_not_supported` + `stream_not_supported`/`handle_not_supported`/`result_not_supported`）；`null` 在值校验最前 → `invalid_argument/null_not_allowed`；记录先查必填（`missing`）再查未知字段（`unknown_field`），最后才校验字段值（枚举/范围/约束）。
 7. reason 采用 spec/07 §6.1 errata 词表：`unknown_type_kind`、`unknown_enum_value`、`union_tag_invalid`、`constraint_violation`、`negative_zero`、`major_not_supported` 等。
 8. `contract.errors` 只允许 `invalid_argument` / `execution_failed`（Lead 裁决）；`ResourceRef.revision` 从 1 起（`"0"` → `out_of_range`）；`Duration.nanos` 有符号 Int32，`nanos == 0 || sign(nanos) == sign(seconds)`（不符 → `duration_sign_mismatch`）。
+9. `manifest`：`provider.id == kitx.host.unbound` 为宿主保留身份（spec/05 §2），真实 Provider 必须拒绝 → `invalid_argument`。
+10. 常量与规则来源：`definitions/kitx-types.json` 的 `binding.unboundProviderId` / `binding.noContractDigest`，对应 `invocation::KITX_HOST_UNBOUND` / `invocation::KITX_NO_CONTRACT_DIGEST`。
 
 ## 5. 已知边界 / 未实现（诚实清单）
 

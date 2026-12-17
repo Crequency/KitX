@@ -1,0 +1,20 @@
+[package]
+name = "kitx-governance"
+version = "0.1.0-m2"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M2 governance: Principal/Grant authorization, audit, and ResourceRef lifecycle (spec 08/09)."
+
+[lib]
+name = "kitx_governance"
+path = "src/lib.rs"
+
+[dependencies]
+kitx-kernel = { path = "../kernel", optional = true }
+
+[features]
+default = []
+kernel-adapter = ["dep:kitx-kernel"]
+# 由根 workspace 的 members 成员关系管理；本 crate 不声明 [workspace]，
+# 以便 m2-kernel-core 将 "runtime/governance" 加入根 Cargo.toml。

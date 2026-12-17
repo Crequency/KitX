@@ -50,7 +50,10 @@ fn validate_uint64_string(s: &str, field: &str, min_one: bool) -> Result<(), Kit
         let all_digits = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
         if all_digits {
             // 前导零或其他数字形态：用范围错误表达（值域/规范形态不确定）。
-            return Err(KitxError::out_of_range(format!("{} is not a canonical UInt64", field)));
+            return Err(KitxError::out_of_range(format!(
+                "{} is not a canonical UInt64",
+                field
+            )));
         }
         return Err(KitxError::type_mismatch(format!(
             "{} must be a canonical UInt64 string",
@@ -58,7 +61,10 @@ fn validate_uint64_string(s: &str, field: &str, min_one: bool) -> Result<(), Kit
         )));
     }
     if s.parse::<u64>().is_err() {
-        return Err(KitxError::out_of_range(format!("{} out of UInt64 range", field)));
+        return Err(KitxError::out_of_range(format!(
+            "{} out of UInt64 range",
+            field
+        )));
     }
     Ok(())
 }
@@ -67,11 +73,14 @@ pub fn validate_media_type(s: &str) -> Result<(), KitxError> {
     if s.chars().count() > 255 {
         return Err(KitxError::out_of_range("mediaType exceeds 255 characters"));
     }
-    let pat = "^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}(;[a-zA-Z0-9=._-]+)*$";
+    let pat =
+        "^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}(;[a-zA-Z0-9=._-]+)*$";
     if regex_lite::is_match(pat, s) {
         Ok(())
     } else {
-        Err(KitxError::type_mismatch("mediaType must be a lowercase type/subtype"))
+        Err(KitxError::type_mismatch(
+            "mediaType must be a lowercase type/subtype",
+        ))
     }
 }
 
@@ -98,7 +107,9 @@ pub fn validate_resource_ref(v: &JsonValue) -> Result<(), KitxError> {
         }
     }
 
-    let owner = v.lookup("owner").ok_or_else(|| KitxError::missing("owner"))?;
+    let owner = v
+        .lookup("owner")
+        .ok_or_else(|| KitxError::missing("owner"))?;
     let opairs = owner
         .as_object()
         .ok_or_else(|| KitxError::type_mismatch("owner must be an object"))?;
@@ -110,7 +121,9 @@ pub fn validate_resource_ref(v: &JsonValue) -> Result<(), KitxError> {
     let account = require_str(owner, "account")?;
     let device = require_str(owner, "device")?;
     if !regex_lite::is_match("^acct-[A-Za-z0-9._-]{1,64}$", account) {
-        return Err(KitxError::type_mismatch("owner.account must match acct-..."));
+        return Err(KitxError::type_mismatch(
+            "owner.account must match acct-...",
+        ));
     }
     if !regex_lite::is_match("^dev-[A-Za-z0-9._-]{1,64}$", device) {
         return Err(KitxError::type_mismatch("owner.device must match dev-..."));
@@ -121,7 +134,9 @@ pub fn validate_resource_ref(v: &JsonValue) -> Result<(), KitxError> {
         "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
         file_id,
     ) {
-        return Err(KitxError::type_mismatch("fileId must be a lowercase hyphenated UUID"));
+        return Err(KitxError::type_mismatch(
+            "fileId must be a lowercase hyphenated UUID",
+        ));
     }
 
     let revision = require_str(v, "revision")?;
@@ -129,7 +144,9 @@ pub fn validate_resource_ref(v: &JsonValue) -> Result<(), KitxError> {
 
     let digest = require_str(v, "digest")?;
     if !regex_lite::is_match("^sha256:[0-9a-f]{64}$", digest) {
-        return Err(KitxError::type_mismatch("digest must be sha256:<64 lowercase hex>"));
+        return Err(KitxError::type_mismatch(
+            "digest must be sha256:<64 lowercase hex>",
+        ));
     }
 
     let size = require_str(v, "size")?;
@@ -160,7 +177,9 @@ pub fn validate_resource_ref(v: &JsonValue) -> Result<(), KitxError> {
                 _ => false,
             };
             if !ok {
-                return Err(KitxError::type_mismatch("storage.kind must be node|object|disk"));
+                return Err(KitxError::type_mismatch(
+                    "storage.kind must be node|object|disk",
+                ));
             }
         }
         if let Some(id) = storage.lookup("id") {
@@ -175,7 +194,9 @@ pub fn validate_resource_ref(v: &JsonValue) -> Result<(), KitxError> {
 /// kitx-tmpfs://<owner.account>/<owner.device>/<fileId>@<revision>
 pub fn derive_uri(v: &JsonValue) -> Result<String, KitxError> {
     validate_resource_ref(v)?;
-    let owner = v.lookup("owner").ok_or_else(|| KitxError::missing("owner"))?;
+    let owner = v
+        .lookup("owner")
+        .ok_or_else(|| KitxError::missing("owner"))?;
     let account = require_str(owner, "account")?;
     let device = require_str(owner, "device")?;
     let file_id = require_str(v, "fileId")?;

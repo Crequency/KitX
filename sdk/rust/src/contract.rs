@@ -9,8 +9,18 @@ use crate::regex_lite;
 use crate::types::{self, TypeEnv};
 
 const REQUIRED_TOP: &[&str] = &[
-    "schema", "capability", "major", "minor", "status", "summary", "request", "response",
-    "errors", "semantics", "examples", "digest",
+    "schema",
+    "capability",
+    "major",
+    "minor",
+    "status",
+    "summary",
+    "request",
+    "response",
+    "errors",
+    "semantics",
+    "examples",
+    "digest",
 ];
 
 fn get_str<'a>(v: &'a JsonValue, key: &str) -> Result<&'a str, KitxError> {
@@ -68,7 +78,9 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
         ));
     }
     if doc.as_object().is_none() {
-        return Err(KitxError::type_mismatch("contract document must be an object"));
+        return Err(KitxError::type_mismatch(
+            "contract document must be an object",
+        ));
     }
     for key in REQUIRED_TOP {
         if !doc.has(key) {
@@ -78,7 +90,9 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
 
     let schema = get_str(doc, "schema")?;
     if schema != "kitx.capability-contract/1" {
-        return Err(KitxError::type_mismatch("schema must be kitx.capability-contract/1"));
+        return Err(KitxError::type_mismatch(
+            "schema must be kitx.capability-contract/1",
+        ));
     }
     let capability = get_str(doc, "capability")?;
     if !regex_lite::is_match("^kitx(\\.[a-z]([a-z0-9-]*[a-z0-9])?)+$", capability) {
@@ -112,13 +126,17 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
             .as_str()
             .ok_or_else(|| KitxError::type_mismatch("description must be a string"))?;
         if s.chars().count() > 8192 {
-            return Err(KitxError::out_of_range("description exceeds 8192 characters"));
+            return Err(KitxError::out_of_range(
+                "description exceeds 8192 characters",
+            ));
         }
     }
 
     // request / response
     for root_key in ["request", "response"] {
-        let root = doc.lookup(root_key).ok_or_else(|| KitxError::missing(root_key))?;
+        let root = doc
+            .lookup(root_key)
+            .ok_or_else(|| KitxError::missing(root_key))?;
         types::validate_type_expr(root)?;
         if root.lookup("kind").and_then(|v| v.as_str()) != Some("record") {
             return Err(KitxError::type_mismatch(format!(
@@ -146,7 +164,9 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
             if named.iter().any(|(n, _)| n == name) {
                 return Err(KitxError::type_mismatch("duplicate type name"));
             }
-            let tt = item.lookup("type").ok_or_else(|| KitxError::missing("type"))?;
+            let tt = item
+                .lookup("type")
+                .ok_or_else(|| KitxError::missing("type"))?;
             types::validate_type_expr(tt)?;
             named.push((name.to_string(), tt.clone()));
         }
@@ -167,7 +187,10 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
             return Err(KitxError::new(
                 "invalid_argument",
                 None,
-                format!("contract errors may only declare invalid_argument/execution_failed: {}", code),
+                format!(
+                    "contract errors may only declare invalid_argument/execution_failed: {}",
+                    code
+                ),
             ));
         }
         if err_seen.iter().any(|x| x == code) {
@@ -184,34 +207,50 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
         return Err(KitxError::type_mismatch("semantics must be an object"));
     }
     let sem_enums: &[(&str, &[&str])] = &[
-        ("effects", &["pure", "reads", "writes", "external", "destructive"][..]),
+        (
+            "effects",
+            &["pure", "reads", "writes", "external", "destructive"][..],
+        ),
         ("idempotency", &["natural", "caller_key", "none"][..]),
         ("cancellation", &["immediate", "cooperative", "none"][..]),
-        ("concurrency", &["any", "single_per_subject", "single_per_resource"][..]),
+        (
+            "concurrency",
+            &["any", "single_per_subject", "single_per_resource"][..],
+        ),
         ("approval", &["never", "optional", "required"][..]),
         ("cost", &["free", "metered"][..]),
         ("restore", &["none", "snapshot", "trash", "compensate"][..]),
     ];
     for (key, allowed) in sem_enums.iter() {
         if let Some(v) = sem.lookup(key) {
-            let s = v
-                .as_str()
-                .ok_or_else(|| KitxError::type_mismatch(format!("semantics.{} must be a string", key)))?;
+            let s = v.as_str().ok_or_else(|| {
+                KitxError::type_mismatch(format!("semantics.{} must be a string", key))
+            })?;
             if !allowed.contains(&s) {
-                return Err(KitxError::type_mismatch(format!("invalid semantics.{}", key)));
+                return Err(KitxError::type_mismatch(format!(
+                    "invalid semantics.{}",
+                    key
+                )));
             }
         }
     }
     if let Some(v) = sem.lookup("deterministic") {
         if v.as_bool().is_none() {
-            return Err(KitxError::type_mismatch("semantics.deterministic must be a boolean"));
+            return Err(KitxError::type_mismatch(
+                "semantics.deterministic must be a boolean",
+            ));
         }
     }
     for key in ["defaultDeadlineMs", "maxDeadlineMs"] {
         if let Some(v) = sem.lookup(key) {
             match v.as_integer() {
                 Some(n) if n >= 1 => {}
-                Some(_) => return Err(KitxError::out_of_range(format!("semantics.{} must be >= 1", key))),
+                Some(_) => {
+                    return Err(KitxError::out_of_range(format!(
+                        "semantics.{} must be >= 1",
+                        key
+                    )))
+                }
                 None => {
                     return Err(KitxError::type_mismatch(format!(
                         "semantics.{} must be an integer",
@@ -229,7 +268,9 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
             .ok_or_else(|| KitxError::type_mismatch("permissions must be an array"))?;
         for p in arr.iter() {
             if p.as_object().is_none() {
-                return Err(KitxError::type_mismatch("permission item must be an object"));
+                return Err(KitxError::type_mismatch(
+                    "permission item must be an object",
+                ));
             }
             forbid_unknown_keys(p, &["scope", "resource", "reason"])?;
             let scope = get_str(p, "scope")?;
@@ -237,17 +278,17 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
                 return Err(KitxError::type_mismatch("invalid permission scope"));
             }
             if let Some(r) = p.lookup("resource") {
-                let s = r
-                    .as_str()
-                    .ok_or_else(|| KitxError::type_mismatch("permission.resource must be a string"))?;
+                let s = r.as_str().ok_or_else(|| {
+                    KitxError::type_mismatch("permission.resource must be a string")
+                })?;
                 if s.chars().count() > 512 {
                     return Err(KitxError::out_of_range("permission.resource too long"));
                 }
             }
             if let Some(r) = p.lookup("reason") {
-                let s = r
-                    .as_str()
-                    .ok_or_else(|| KitxError::type_mismatch("permission.reason must be a string"))?;
+                let s = r.as_str().ok_or_else(|| {
+                    KitxError::type_mismatch("permission.reason must be a string")
+                })?;
                 if s.chars().count() > 200 {
                     return Err(KitxError::out_of_range("permission.reason too long"));
                 }
@@ -279,14 +320,20 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
             }
             if let Some(im) = r.lookup("immutable") {
                 if im.as_bool().is_none() {
-                    return Err(KitxError::type_mismatch("resource.immutable must be a boolean"));
+                    return Err(KitxError::type_mismatch(
+                        "resource.immutable must be a boolean",
+                    ));
                 }
             }
             if let Some(ttl) = r.lookup("ttlMs") {
                 match ttl.as_integer() {
                     Some(n) if n >= 0 => {}
                     Some(_) => return Err(KitxError::out_of_range("resource.ttlMs must be >= 0")),
-                    None => return Err(KitxError::type_mismatch("resource.ttlMs must be an integer")),
+                    None => {
+                        return Err(KitxError::type_mismatch(
+                            "resource.ttlMs must be an integer",
+                        ))
+                    }
                 }
             }
         }
@@ -298,7 +345,9 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
         .and_then(|v| v.as_array())
         .ok_or_else(|| KitxError::type_mismatch("examples must be an array"))?;
     if examples.len() < 2 {
-        return Err(KitxError::type_mismatch("examples must contain at least 2 entries"));
+        return Err(KitxError::type_mismatch(
+            "examples must contain at least 2 entries",
+        ));
     }
     let mut has_success = false;
     let mut has_failure = false;
@@ -311,8 +360,14 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
         if !regex_lite::is_match("^[a-z0-9][a-z0-9-]{0,63}$", name) {
             return Err(KitxError::type_mismatch("invalid example name"));
         }
-        if ex.lookup("request").map(|v| v.as_object().is_none()).unwrap_or(true) {
-            return Err(KitxError::type_mismatch("example.request must be an object"));
+        if ex
+            .lookup("request")
+            .map(|v| v.as_object().is_none())
+            .unwrap_or(true)
+        {
+            return Err(KitxError::type_mismatch(
+                "example.request must be an object",
+            ));
         }
         let has_response = ex.lookup("response").is_some();
         let has_error = ex.lookup("error").is_some();
@@ -322,8 +377,14 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
             ));
         }
         if has_response {
-            if ex.lookup("response").map(|v| v.as_object().is_none()).unwrap_or(true) {
-                return Err(KitxError::type_mismatch("example.response must be an object"));
+            if ex
+                .lookup("response")
+                .map(|v| v.as_object().is_none())
+                .unwrap_or(true)
+            {
+                return Err(KitxError::type_mismatch(
+                    "example.response must be an object",
+                ));
             }
             has_success = true;
         }
@@ -356,7 +417,9 @@ pub fn validate_contract_document(doc: &JsonValue) -> Result<(), KitxError> {
     // digest
     let digest = get_str(doc, "digest")?;
     if !regex_lite::is_match("^sha256:[0-9a-f]{64}$", digest) {
-        return Err(KitxError::type_mismatch("digest must be sha256:<64 lowercase hex>"));
+        return Err(KitxError::type_mismatch(
+            "digest must be sha256:<64 lowercase hex>",
+        ));
     }
 
     // examples 按声明的 request/response 类型校验（成功样例）
@@ -495,7 +558,9 @@ impl Standard {
 
 /// 便于宿主：给定契约文档取摘要。
 pub fn contract_digest(doc: &JsonValue) -> Option<String> {
-    doc.lookup("digest").and_then(|v| v.as_str()).map(|s| s.to_string())
+    doc.lookup("digest")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 /// 显式占位以表明 Path 被用到（供未来扩展）。

@@ -8,7 +8,10 @@
 pub enum Atom {
     Literal(char),
     Any,
-    Class { negated: bool, ranges: Vec<(char, char)> },
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
     Start,
     End,
     Group(Vec<Vec<Term>>),
@@ -219,7 +222,9 @@ impl RxParser {
     fn parse_hex_n(&mut self, n: usize) -> Result<char, String> {
         let mut v: u32 = 0;
         for _ in 0..n {
-            let c = self.next().ok_or_else(|| "truncated hex escape".to_string())?;
+            let c = self
+                .next()
+                .ok_or_else(|| "truncated hex escape".to_string())?;
             let d = c.to_digit(16).ok_or_else(|| "bad hex escape".to_string())?;
             v = (v << 4) | d;
         }

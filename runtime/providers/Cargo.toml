@@ -1,0 +1,18 @@
+[package]
+name = "kitx-builtin-providers"
+version = "0.1.0-m2"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M2 内建 Provider：kitx.system.info@1（内建）与 M1 形状示例 kitx.example.greet@1（由 KXP 安装后绑定）"
+
+[lib]
+name = "kitx_builtin_providers"
+path = "src/lib.rs"
+
+[dependencies]
+kitx-provider-runtime = { path = "../provider" }
+kitx-standard = { path = "../../sdk/rust" }
+
+[lints.rust]
+unsafe_code = "forbid"

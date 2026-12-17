@@ -14,6 +14,15 @@ final RegExp _invocationIdPattern = RegExp(r'^inv-[0-9A-HJKMNP-TV-Z]{26}$');
 final RegExp _sha256Pattern = RegExp(r'^sha256:[0-9a-f]{64}$');
 final RegExp _providerIdPattern = RegExp(r'^kitx(\.[a-z]([a-z0-9-]*[a-z0-9])?)+$');
 
+/// spec/06 §4.2（errata E7）的 pre-binding 机器常量；与 definitions/kitx-types.json 的 binding 节一致。
+const String kitxHostUnboundProviderId = 'kitx.host.unbound';
+const String kitxNoContractDigest = 'sha256:0000000000000000000000000000000000000000000000000000000000000000';
+
+bool kitxIsNoContractDigest(String value) => value == kitxNoContractDigest;
+
+bool _isNoContractAllowedCode(String code) =>
+    code == 'capability_unavailable' || code == 'version_not_supported' || code.startsWith('permission.');
+
 void _checkProtocolVersion(JsonNode doc) {
   final p = doc.getField('protocol');
   if (p == null) {
@@ -362,7 +371,22 @@ void validateInvocationFrame(JsonNode doc, ContractRepository contracts) {
   _validateNonInvokeMethod(doc, methodText);
 }
 
-void _validateBindingResult(JsonNode binding, CapabilityContract contract) {
+class _ResultBindingInfo {
+  final String capability;
+  final int major;
+  final String contractDigest;
+  final String providerId;
+
+  const _ResultBindingInfo({
+    required this.capability,
+    required this.major,
+    required this.contractDigest,
+    required this.providerId,
+  });
+}
+
+/// result.binding 的结构校验（digest 比对在结果信封层按 E7 规则执行）。
+_ResultBindingInfo _validateBindingResult(JsonNode binding) {
   if (!binding.isObject) throw kitxTypeMismatch('result.binding must be an object');
   for (final name in const ['capability', 'major', 'contractDigest', 'providerId', 'providerVersion']) {
     if (!binding.hasField(name)) {
@@ -397,18 +421,21 @@ void _validateBindingResult(JsonNode binding, CapabilityContract contract) {
   if (node != null && (!node.isString || node.text!.length > 128)) {
     throw kitxTypeMismatch('result.binding.node must be a string <= 128');
   }
-  // 0.10：实际绑定摘要必须与解析出的契约摘要逐字一致。
-  if (digest.text != contract.digest) {
-    throw kitxContractMismatch('binding.contractDigest does not match the resolved contract');
-  }
+  return _ResultBindingInfo(
+    capability: cap.text!,
+    major: int.parse(majorNode.text!),
+    contractDigest: digest.text!,
+    providerId: providerId.text!,
+  );
 }
 
-/// subject=result：结果信封校验。三态解析来源：顶层 capability+major 优先，缺失回落 binding.*。
+/// subject=result：结果信封校验。
+/// 检查顺序：protocol → 信封基础字段 → spec/07 §7 的 status↔error.code↔layer 映射 →
+/// spec/06 §4.2（E7）的 pre-binding / NO_CONTRACT / 契约三态 → output 的 KTM 校验。
 void validateResultEnvelope(JsonNode doc, ContractRepository contracts) {
   if (!doc.isObject) throw kitxProtocol('protocol.error', null, 'frame root must be an object');
   _checkProtocolVersion(doc);
 
-  // 先看 id/method 等基本外观？协议检查已经先行；其余按信封要求。
   final id = doc.getField('id');
   if (id == null) throw kitxMissing('result.id is required', field: 'id');
   if (!id.isString || id.text!.isEmpty || id.text!.length > 128) {
@@ -418,10 +445,11 @@ void validateResultEnvelope(JsonNode doc, ContractRepository contracts) {
   final bindingNode = doc.getField('binding');
   if (bindingNode == null) throw kitxMissing('result.binding is required', field: 'binding');
   if (!bindingNode.isObject) throw kitxTypeMismatch('result.binding must be an object');
+  final binding = _validateBindingResult(bindingNode);
 
-  // 契约定位：顶层 capability + major 优先。
-  String? cap;
-  int? major;
+  // 契约定位：顶层 capability + major 优先，缺失回落 binding.*（binding 本身必填）。
+  var cap = binding.capability;
+  var major = binding.major;
   final topCap = doc.getField('capability');
   final topMajor = doc.getField('major');
   if (topCap != null && topMajor != null) {
@@ -433,24 +461,7 @@ void validateResultEnvelope(JsonNode doc, ContractRepository contracts) {
     }
     cap = topCap.text!;
     major = int.parse(topMajor.text!);
-  } else {
-    final bCap = bindingNode.getField('capability');
-    final bMajor = bindingNode.getField('major');
-    if (bCap == null || bMajor == null) {
-      throw kitxMissing('result requires capability and major (top-level or in binding)', field: 'capability');
-    }
-    if (!bCap.isString || !_capabilityIdPattern.hasMatch(bCap.text!)) {
-      throw kitxTypeMismatch('result.binding.capability is invalid');
-    }
-    if (!_isIntNode(bMajor) || (int.tryParse(bMajor.text!) ?? 0) < 1) {
-      throw kitxTypeMismatch('result.binding.major must be a positive integer');
-    }
-    cap = bCap.text!;
-    major = int.parse(bMajor.text!);
   }
-
-  final contract = contracts.resolve(cap, major);
-  _validateBindingResult(bindingNode, contract);
 
   final invocationId = doc.getField('invocationId');
   if (invocationId == null) throw kitxMissing('result.invocationId is required', field: 'invocationId');
@@ -469,31 +480,104 @@ void validateResultEnvelope(JsonNode doc, ContractRepository contracts) {
 
   final errorNode = doc.getField('error');
   final outputNode = doc.getField('output');
+  JsonNode? succeededOutput;
+  String? errorCode;
   if (status == 'succeeded') {
     if (errorNode != null) {
       throw kitxInvalid('constraint_violation', 'a succeeded result must not carry error');
     }
     if (outputNode == null) throw kitxMissing('a succeeded result requires output', field: 'output');
     if (!outputNode.isObject) throw kitxTypeMismatch('result.output must be an object');
-    validateKtmValue(contract.response, outputNode, registry: contract.registry, path: 'result.output');
+    succeededOutput = outputNode;
   } else {
     if (errorNode == null) throw kitxMissing('a non-succeeded result requires error', field: 'error');
-    final code = validateKitxErrorObject(errorNode);
+    errorCode = validateKitxErrorObject(errorNode);
     final layer = errorNode.getField('layer')!.text!;
-    if (layer != 'contract') {
-      throw kitxTypeMismatch('result.error.layer must be contract');
+    // protocol / transport / lifecycle 永不进入结果信封；failed 仅允许 contract/permission/resource。
+    if (!const {'contract', 'permission', 'resource'}.contains(layer)) {
+      throw kitxInvalid('constraint_violation', 'result.error.layer must be contract/permission/resource');
     }
-    if (status == 'unknown' && code != 'outcome_unknown') {
-      throw kitxInvalid('constraint_violation', 'status=unknown requires error.code=outcome_unknown');
+    if (status == 'failed') {
+      if (const {'cancelled', 'timed_out', 'outcome_unknown'}.contains(errorCode)) {
+        throw kitxInvalid('constraint_violation', 'status=failed cannot carry cancelled/timed_out/outcome_unknown');
+      }
+    } else if (status == 'cancelled') {
+      if (errorCode != 'cancelled') {
+        throw kitxInvalid('constraint_violation', 'status=cancelled requires error.code=cancelled');
+      }
+    } else if (status == 'timed_out') {
+      if (errorCode != 'timed_out') {
+        throw kitxInvalid('constraint_violation', 'status=timed_out requires error.code=timed_out');
+      }
+    } else if (status == 'unknown') {
+      if (errorCode != 'outcome_unknown') {
+        throw kitxInvalid('constraint_violation', 'status=unknown requires error.code=outcome_unknown');
+      }
     }
-    if (status == 'cancelled' && code != 'cancelled') {
-      throw kitxInvalid('constraint_violation', 'status=cancelled requires error.code=cancelled');
+  }
+
+  // E7：pre-binding 永远不可能有权威成功结果（先于三态解析判定）。
+  if (binding.providerId == kitxHostUnboundProviderId && status == 'succeeded') {
+    throw kitxInvalid('constraint_violation', 'pre-binding result must not be succeeded');
+  }
+
+  CapabilityContract? contract = contracts.lookupExact(cap, major);
+  KitxException? resolutionError;
+  if (contract == null) {
+    try {
+      contract = contracts.resolve(cap, major);
+    } on KitxException catch (e) {
+      if (e.code == 'version_not_supported' || e.code == 'capability_unavailable') {
+        resolutionError = e;
+      } else {
+        rethrow;
+      }
     }
-    if (status == 'timed_out' && code != 'timed_out') {
-      throw kitxInvalid('constraint_violation', 'status=timed_out requires error.code=timed_out');
+  }
+
+  final unbound = binding.providerId == kitxHostUnboundProviderId;
+  final noContract = kitxIsNoContractDigest(binding.contractDigest);
+
+  // E7：NO_CONTRACT 只属于 kitx.host.unbound。已绑定 Provider 给零摘要 → contract_mismatch
+  //（无论本地契约是否存在；invalid/result/unbound-zero-digest-bound-provider 即此情形）。
+  if (!unbound && noContract) {
+    throw kitxContractMismatch('NO_CONTRACT digest is only legal for kitx.host.unbound');
+  }
+
+  if (contract != null) {
+    if (unbound && noContract) {
+      // 契约未解析的 pre-binding：不比对本地摘要，但状态与码受限。
+      if (status != 'failed' || errorCode == null || !_isNoContractAllowedCode(errorCode)) {
+        throw kitxInvalid(
+          'constraint_violation',
+          'NO_CONTRACT requires status=failed and error.code in {capability_unavailable,version_not_supported} or permission.*',
+        );
+      }
+    } else if (binding.contractDigest != contract.digest) {
+      throw kitxContractMismatch('binding.contractDigest does not match the resolved contract');
     }
-    if (status == 'failed' && const {'cancelled', 'timed_out', 'outcome_unknown'}.contains(code)) {
-      throw kitxInvalid('constraint_violation', 'status=failed cannot carry cancelled/timed_out/outcome_unknown');
+    if (status == 'succeeded') {
+      final out = succeededOutput;
+      if (out == null) throw kitxMissing('a succeeded result requires output', field: 'output');
+      validateKtmValue(contract.response, out, registry: contract.registry, path: 'result.output');
+    }
+  } else {
+    // 契约不存在：唯一合法的 result 是该三态对应的 pre-binding 失败信封。
+    final expectedCode = resolutionError?.code;
+    final legalUnboundFailure = expectedCode != null &&
+        unbound &&
+        noContract &&
+        status == 'failed' &&
+        errorCode == expectedCode;
+    if (!legalUnboundFailure) {
+      if (expectedCode != null) {
+        throw KitxException(
+          expectedCode,
+          reason: resolutionError!.reason,
+          message: 'result cannot be accepted for this capability/major',
+        );
+      }
+      throw kitxCapabilityUnavailable('capability is not available: ' + cap + '@' + major.toString());
     }
   }
 

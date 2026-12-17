@@ -1,0 +1,38 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/result/failed-permission-denied",
+  "kind": "valid",
+  "subject": "result",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 1,
+      "id": "r-r1",
+      "invocationId": "inv-000000000000000000000000B1",
+      "status": "failed",
+      "error": {
+        "code": "permission.denied",
+        "layer": "permission",
+        "retryable": false,
+        "message": "no grant matches kitx.image.resize@1",
+        "details": {
+          "missing": [
+            "resource.read"
+          ]
+        }
+      },
+      "binding": {
+        "capability": "kitx.image.resize",
+        "major": 1,
+        "contractDigest": "sha256:0cb4ee54a5c2d3ef3131fcce270183b2da4eeaee74536c315ffe4f00c6f2bc19",
+        "providerId": "kitx.contrib.image",
+        "providerVersion": "2.1.0"
+      },
+      "replayed": false
+    }
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "errata E6：failed 允许 permission 层；绑定后的授权拒绝是正常结果，不是非法信封"
+}

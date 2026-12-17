@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "KitX Node：Kernel 之上负责组装、生命周期、并发调用与 NDJSON 传输（M0 最小实现）"
+description = "KitX Node（M2）：无头生命周期、并发调用、期限/取消与本地 stdio NDJSON 传输（协议 1）"
 
 [lib]
 name = "kitx_node"
@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 kitx-kernel = { path = "../kernel" }
+kitx-standard = { path = "../../sdk/rust" }
 
 [lints]
 workspace = true

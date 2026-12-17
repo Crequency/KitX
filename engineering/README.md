@@ -10,6 +10,7 @@
 |---|---|
 | [.github/workflows/m0-ci.yml](../.github/workflows/m0-ci.yml) | M0 最小 CI：`dev=main` 的 clean checkout → Cheese `bootstrap/restore/check/build/test` → 证据上传（已跑通） |
 | [.github/workflows/m1-standard.yml](../.github/workflows/m1-standard.yml) | M1 Standard CI：Rust / C# / Dart 三语言 conformance 构建、运行与比对（windows-latest；见 [ci/README.md](ci/README.md)） |
+| [.github/workflows/m2-kernel.yml](../.github/workflows/m2-kernel.yml) | M2 Kernel CI：workspace cargo check/test/build + M2 acceptance smoke（临时 store；windows-latest；见 [ci/README.md](ci/README.md)） |
 | [engineering/ci/README.md](ci/README.md) | CI 约定、退出码、缓存、证据、跨模块待接点与验收步骤 |
 | [engineering/ci/Invoke-CheesePipeline.ps1](ci/Invoke-CheesePipeline.ps1) | 顺序执行 Cheese 命令，固定日志与 result.json，原样传递失败退出码 |
 | [engineering/ci/Write-CiContext.ps1](ci/Write-CiContext.ps1) | 记录源提交、系统、工具链版本等上下文（运行前 / 运行后各一次） |
@@ -32,3 +33,5 @@
 - 初始仅覆盖 `windows-latest` 一个宿主；三个桌面系统、Android 与 iOS 在各自环境验证后由后续变更扩展。
 - 不引用旧 `Reference/`、旧部署流程或旧 NuGet 版 Cheese；CI 不做部署、发布、commit 或 push。
 - 不缓存构建产物；缓存只做可重建下载内容的加速，缓存完全失效也必须能复现。
+
+- **M2 Kernel CI 已写入（2026-12-18，未 commit/push，尚未在 GitHub Actions 运行）**：`.github/workflows/m2-kernel.yml` + `engineering/ci/Invoke-M2Acceptance.ps1`。cargo check/test/build（98 passed / 0 failed / 1 ignored 的既有集成编译证据）后运行 7 条 M2 smoke（capabilities → system.info → KXP install → greet → permission.denied exit 8 → invalid_argument exit 2），临时 store 在 RUNNER_TEMP；本地复用已有 kitx.exe 轻量实跑 36/36 checks PASS。详见 `records/m2-ci-engineering.md`。

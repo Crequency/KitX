@@ -31,22 +31,72 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitx-builtin-providers"
+version = "0.1.0-m2"
+dependencies = [
+ "kitx-provider-runtime",
+ "kitx-standard",
+]
+
+[[package]]
 name = "kitx-cli"
 version = "0.1.0-m0"
 dependencies = [
- "hello-kitx-contract",
- "hello-kitx-provider",
+ "kitx-governance",
  "kitx-kernel",
  "kitx-node",
+ "kitx-packages",
+ "kitx-provider-kernel-adapter",
+ "kitx-provider-runtime",
+ "kitx-standard",
+]
+
+[[package]]
+name = "kitx-governance"
+version = "0.1.0-m2"
+dependencies = [
+ "kitx-kernel",
 ]
 
 [[package]]
 name = "kitx-kernel"
 version = "0.1.0-m0"
+dependencies = [
+ "kitx-standard",
+]
 
 [[package]]
 name = "kitx-node"
 version = "0.1.0-m0"
 dependencies = [
  "kitx-kernel",
+ "kitx-standard",
 ]
+
+[[package]]
+name = "kitx-packages"
+version = "0.2.0-m2"
+dependencies = [
+ "kitx-standard",
+]
+
+[[package]]
+name = "kitx-provider-kernel-adapter"
+version = "0.1.0-m2"
+dependencies = [
+ "kitx-builtin-providers",
+ "kitx-kernel",
+ "kitx-provider-runtime",
+ "kitx-standard",
+]
+
+[[package]]
+name = "kitx-provider-runtime"
+version = "0.1.0-m2"
+dependencies = [
+ "kitx-standard",
+]
+
+[[package]]
+name = "kitx-standard"
+version = "1.0.0-draft.1"

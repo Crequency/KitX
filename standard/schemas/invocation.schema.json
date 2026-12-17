@@ -481,12 +481,15 @@
           "minimum": 1
         },
         "contractDigest": {
+          "description": "绑定时必须是契约真实摘要；pre-binding 且契约未解析时用全零哨兵 sha256:000…0（NO_CONTRACT，spec/06 §4.2）。",
           "$ref": "#/$defs/sha256"
         },
         "providerId": {
+          "description": "pre-binding 用保留身份 kitx.host.unbound；真实 Provider 不得使用该 id。",
           "type": "string"
         },
         "providerVersion": {
+          "description": "pre-binding 时是宿主（Node）版本，不是 Provider 版本。",
           "type": "string"
         },
         "packageDigest": {
@@ -585,6 +588,115 @@
             "required": [
               "error"
             ]
+          }
+        },
+        {
+          "description": "status=failed: error.layer 只能是 contract/permission/resource，且码不得是 cancelled/timed_out/outcome_unknown（spec/07 §7）",
+          "if": {
+            "properties": {
+              "status": {
+                "const": "failed"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "error": {
+                "properties": {
+                  "layer": {
+                    "enum": [
+                      "contract",
+                      "permission",
+                      "resource"
+                    ]
+                  },
+                  "code": {
+                    "not": {
+                      "enum": [
+                        "cancelled",
+                        "timed_out",
+                        "outcome_unknown"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "description": "status=cancelled ⇔ error.code=cancelled",
+          "if": {
+            "properties": {
+              "status": {
+                "const": "cancelled"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "error": {
+                "properties": {
+                  "code": {
+                    "const": "cancelled"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "description": "status=timed_out ⇔ error.code=timed_out",
+          "if": {
+            "properties": {
+              "status": {
+                "const": "timed_out"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "error": {
+                "properties": {
+                  "code": {
+                    "const": "timed_out"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "description": "status=unknown ⇔ error.code=outcome_unknown",
+          "if": {
+            "properties": {
+              "status": {
+                "const": "unknown"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "error": {
+                "properties": {
+                  "code": {
+                    "const": "outcome_unknown"
+                  }
+                }
+              }
+            }
           }
         }
       ]

@@ -1,18 +1,32 @@
-//! KitX Node（M0 最小实现）。
+//! KitX Node（M2）：无头、无 UI、无网络的本地 Node 外壳。
 //!
-//! 分层：
-//! - `kitx-kernel`：只认识调用接口、注册表与路由；
-//! - `kitx-node`（本 crate）：组装 Provider、生命周期、并发调用、取消、关闭与 NDJSON 传输；
-//! - `clients/cli`：参数解析、显示与退出码，以及 M0 的 hello-kitx Provider 适配。
+//! 分层（M2 起）：
+//! - `kitx-kernel`：能力目录/路由、Invocation 状态机、错误模型（`runtime/kernel`）；
+//! - `kitx-node`（本 crate）：生命周期、并发线程、requestId→invocationId 映射、
+//!   期限看门狗、取消、关闭，以及 stdio NDJSON 本地 IPC（协议 1）；
+//! - `clients/cli`：组合根（Kernel + provider runtime + governance + packages）与 CLI。
 //!
-//! Node 不做业务判断，不依赖 UI。M0 先提供进程内调用（CLI）与 stdio NDJSON 服务（桌面宿主）。
+//! Node 自己不做业务判断、不直接认识任何 Provider 或 UI；Provider 通过 `kitx_kernel::Provider`
+//! 注册进 Kernel，由组合根负责。
 
 #![forbid(unsafe_code)]
 
+pub mod convert;
 pub mod node;
+pub mod package;
 pub mod protocol;
 pub mod server;
+pub mod time;
+pub mod ulid;
+pub mod wire;
 
 pub use node::{
-    Node, NodeBuilder, NodeConfig, NodeError, NodeState, PendingInvocation, ShutdownReport,
+    CancelOutcome, Node, NodeBuilder, NodeConfig, NodeError, NodeState, PendingInvocation,
+    ShutdownReport,
 };
+pub use package::{NoPackageHost, PackageHost};
+
+/// 本地 IPC 协议版本（与 `standard/spec/10-versioning.md` 的 protocol 一致）。
+pub const PROTOCOL_VERSION: u64 = wire::PROTOCOL_VERSION;
+/// 本实现所实施的标准版本。
+pub const STANDARD_VERSION: &str = wire::STANDARD_VERSION;

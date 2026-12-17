@@ -32,12 +32,14 @@
 | --- | --- | --- | --- | --- |
 | `contract` | Provider 或宿主（在调用语义内） | 结果信封 `error` | 是 | 参数非法、执行失败、取消、超时 |
 | `protocol` | 宿主传输层 | 协议错误帧 | 否（没有属于该调用的结果） | 坏 JSON、超大帧、重复键 |
-| `lifecycle` | 宿主生命周期 | 协议错误帧或调用结果 | 视情况 | Node 未就绪、关停超时 |
+| `lifecycle` | 宿主生命周期 | 协议错误帧 | 否 | Node 未就绪、关停超时 |
 | `permission` | 宿主授权层 | 调用结果 | 是 | 无 Grant、Grant 已撤销 |
 | `resource` | 宿主资源层 | 调用结果 | 是 | 资源过期、摘要不符 |
 | `transport` | 宿主会话层 | 协议错误帧 | 否 | 连接关闭、不可达 |
 
 **关键分工**：`protocol`/`transport` 级失败**不是**契约错误 —— 它们不进入 `spec/04` 的 `errors` 列表，客户端也不得把它们当"能力返回的错误"上报。M0 ffi 草案的同一原则继续有效。
+
+**进入结果信封的 `layer` 只有三个**：`contract`、`permission`、`resource`（errata E6）。`protocol`/`transport`/`lifecycle` 没有"这一次调用"的权威结论，只能走协议错误帧；把它们的码塞进 `result.error` 是非法的，validator 必须拒绝（`spec/07 §7`、`spec/06 §4.2`）。
 
 ## 3. 契约层错误码（扁平 snake_case）
 
@@ -159,9 +161,20 @@
 ```
 
 - `status` 与 `error` 必须一致：`succeeded` 时不得有 `error`；`failed`/`cancelled`/`timed_out`/`unknown` 必须有 `error`。
-- `status=unknown` 时 `error.code` 必须是 `outcome_unknown`。
-- `status=cancelled` → `cancelled`；`status=timed_out` → `timed_out`。
-- `status=failed` 可以是任何非取消/非超时的 `contract` 层码（含 `internal`）。
+- **`status` 与 `error.code` 一一对应**（errata E6；不允许"failed 但码是取消"这类组合）：
+
+| `error.code` | `error.layer` | `status` |
+| --- | --- | --- |
+| `cancelled` | `contract` | `cancelled` |
+| `timed_out` | `contract` | `timed_out` |
+| `outcome_unknown` | `contract` | `unknown` |
+| `invalid_argument` / `capability_unavailable` / `version_not_supported` / `contract_mismatch` / `execution_failed` / `budget_exceeded` / `idempotency_conflict` / `internal` | `contract` | `failed` |
+| `permission.*`（`denied`/`revoked`/`scope_exceeded`/`approval_denied`） | `permission` | `failed` |
+| `resource.*`（`not_found`/`expired`/`denied`/`unavailable`/`digest_mismatch`） | `resource` | `failed` |
+
+- **`status=failed` 的 `error.layer` 可以是 `contract`、`permission`、`resource` 三者之一**（这是 errata E6 之前被误写成"只能是 contract 层"的地方）。`cancelled`/`timed_out`/`unknown` 三个状态的码固定在 `contract` 层。
+- `error.layer` 与 `error.code` 必须同源：扁平 snake_case 的 `contract` 层码；`permission.` 前缀的只能是 `permission` 层；`resource.` 前缀的只能是 `resource` 层。
+- 仍非法的组合（validator 必须拒绝）：`failed` + `cancelled`/`timed_out`/`outcome_unknown`；`cancelled`/`timed_out`/`unknown` 配别的码；`layer` 与 `code` 前缀不符；`protocol.*`/`transport.*`/`lifecycle.*` 出现在结果信封里。
 
 ## 8. 退出码（CLI 与脚本）
 

@@ -1,0 +1,28 @@
+//! kitx-packages · M2 最小 KXP v2 安装库。
+//!
+//! 只做四件事：读确定性 ustar 归档、校验包 manifest 与每个文件摘要、
+//! 校验包内 standard `kitx.provider-manifest/1`、把已验证内容落到内容寻址的安装目录。
+//! 设计说明见 `runtime/packages/README.md`，接口与验收见 `records/m2-kxp-install.md`。
+
+#![forbid(unsafe_code)]
+
+pub mod archive;
+pub mod digest;
+pub mod error;
+pub mod jsonutil;
+pub mod manifest;
+pub mod semver;
+pub mod signature;
+pub mod store;
+
+pub use archive::{read_tar, ArchiveEntry, ArchiveLimits};
+pub use error::PackageError;
+pub use manifest::{validate_package_manifest, PackageManifest};
+pub use signature::{SignaturePolicy, SignatureReport};
+pub use store::{
+    CapabilityRef, InstallResult, InstalledPackage, InstalledProvider, PackageStore, RemoveResult,
+    VerifiedPackage,
+};
+
+/// KXP 安装库在 M2 的语义版本（不是包格式版本）。
+pub const CRATE_VERSION: &str = "0.2.0-m2";

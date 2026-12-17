@@ -58,7 +58,7 @@ conformance/
    | subject | `capability`/`major` 来源 |
    | --- | --- |
    | `invocation` | `input.value.params.capability` / `params.major` |
-   | `result` | 信封顶层 `capability`+`major` 优先；缺失时（当前 40 条用例全部如此）取 `result.binding.capability` / `result.binding.major` |
+   | `result` | 信封顶层 `capability`+`major` 优先；缺失时（当前 47 条用例全部如此）取 `result.binding.capability` / `result.binding.major` |
 
    解析目标固定为 `<standard>/samples/contracts/<capability>@<major>.contract.json`，判定三态：
 
@@ -72,7 +72,24 @@ conformance/
 
    **`subject=contract` 不走三态解析**：输入文档**本身**就是被校验对象，适配器不得去 `samples/contracts/` 找同名文件，也不得因为「找不到」判 `capability_unavailable`。契约文档按 `spec/03 §7.3` 的顺序校验（保留类型 → schema → 摘要 → 语义）。因此 `invalid/contract/missing-semantics`（内联 `kitx.example.broken`）判 `invalid_argument`、`incompatible/version/reserved-stream`（内联 `kitx.example.streamy`）判 `version_not_supported`，与用例期望一致。这条算法同时解释了为什么 `kitx.example.greet@2` 是 `version_not_supported`（`@1` 存在）而 `kitx.example.absent@1` 是 `capability_unavailable`（该能力从未存在）。
 
-   对 `result` 用例，还必须校验 `result.binding.contractDigest` 与解析出的契约摘要**逐字一致**；不一致 → `contract_mismatch`（不是 `invalid_argument`）。
+   对 `result` 用例，`binding` 的校验规则（errata E7 / E7a；**按表中顺序短路**，先判 `providerId` 再判摘要）：
+
+   | 情形 | 规则 | 拒绝码 |
+   | --- | --- | --- |
+   | `providerId != kitx.host.unbound` | `binding.contractDigest` 必须等于解析出的契约摘要 | `contract_mismatch` |
+   | `providerId == kitx.host.unbound` 且 `contractDigest != NO_CONTRACT` | 同上（契约已解析，校验真实摘要） | `contract_mismatch` |
+   | `providerId == kitx.host.unbound` 且 `contractDigest == NO_CONTRACT` | 不比对契约；要求 `status=failed` 且 `error.code ∈ {capability_unavailable, version_not_supported} ∪ permission.*` | `invalid_argument` |
+   | 任意 `providerId == kitx.host.unbound` | `status` 不得为 `succeeded` | `invalid_argument` |
+
+   三态解析与 `result` 期望的关系：**`accepted` 问的是"这个结果信封本身是否合法"，不是"契约是否存在"**。
+
+   | 三态 | 合法的 `result` |
+   | --- | --- |
+   | 有契约 | 走上面的 digest 规则；五个终态都可，但要满足 `spec/07 §7` 的状态↔码映射 |
+   | 同 capability 其它 major 存在 | 只能是 pre-binding 失败：`status=failed`、`error.code=version_not_supported`、`providerId=kitx.host.unbound`、`contractDigest=NO_CONTRACT` |
+   | 该 capability 不存在 | 同上但 `error.code=capability_unavailable` |
+
+   不符合上表的 `result` 用例按对应三态码拒绝（`version_not_supported` / `capability_unavailable`）。
 
    对 `subject=invocation`/`result`，**`protocol` 版本检查先于一切**：`protocol != 1` → `protocol.version_unsupported`（`spec/03 §7.1 0.4`）。
 
@@ -138,7 +155,7 @@ pass  ⇔  verdict.accepted == expect.accepted
 2. **非法输入**：坏 JSON、重复键、类型不符、未知字段、超限、null、非 UTC 时间、错摘要。
 3. **不兼容版本**：错误主版本、契约摘要不符、保留类型、协议版本不符。
 
-每条都要有至少一个用例；M1 基线共 **40** 条（`valid` 17 / `invalid` 19 / `incompatible` 4，见 `conformance/cases/`），M2 由生成器补齐到每个字段边界。
+每条都要有至少一个用例；基线共 **47** 条（`valid` 21 / `invalid` 22 / `incompatible` 4，见 `conformance/cases/`），M2 由生成器补齐到每个字段边界。
 
 ## 7. 与 CI 的接法（M2）
 

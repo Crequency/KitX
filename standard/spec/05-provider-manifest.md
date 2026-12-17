@@ -44,6 +44,7 @@ Manifest 是 `open` 对象：读取方必须忽略未知字段。
 | `distribution.packageDigest` | 否 | `kxp` 时必须给出包摘要（`spec/03 §4`） |
 
 - 同一 `provider.id` 的**不同主版本可以共存**（迁移期），但同一 `capability@major` 在同一 Node 上只允许一个**激活**实现（其余为备用候选）。
+- **`kitx.host.unbound` 是宿主保留身份，任何真实 Provider 都不得使用**（它只出现在 pre-binding 的结果 `binding` 里，见 `spec/06 §4.2`）；manifest 校验遇到该 id 必须拒绝。
 - `builtin` 的 Provider 由 Node 自带，不受安装/卸载流程管理，但仍需走同一 manifest 校验路径。
 
 ## 3. provides

@@ -18,6 +18,30 @@ const CAP_PATTERN: &str = "^kitx(\\.[a-z]([a-z0-9-]*[a-z0-9])?)+$";
 const SHA_PATTERN: &str = "^sha256:[0-9a-f]{64}$";
 const INVOCATION_ID_PATTERN: &str = "^inv-[0-9A-HJKMNP-TV-Z]{26}$";
 
+/// 宿主保留的 pre-binding 身份（spec/06 §4.2，errata E7）。
+pub const KITX_HOST_UNBOUND: &str = "kitx.host.unbound";
+/// pre-binding 且契约未解析时的全零哨兵摘要（sha256: + 64 个 0）。
+pub const KITX_NO_CONTRACT_DIGEST: &str =
+    "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+/// spec/07 §7 的唯一映射：error.code -> 结果信封 status。
+/// protocol/transport/lifecycle 不得进入结果信封（返回 None）。
+fn expected_status_for_error_code(code: &str) -> Option<&'static str> {
+    match code {
+        "cancelled" => return Some("cancelled"),
+        "timed_out" => return Some("timed_out"),
+        "outcome_unknown" => return Some("unknown"),
+        _ => {}
+    }
+    match lookup_code(code) {
+        Some(info) => match info.layer {
+            "contract" | "permission" | "resource" => Some("failed"),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
 fn gs<'a>(v: &'a JsonValue, key: &str) -> Result<&'a str, KitxError> {
     match v.lookup(key) {
         None => Err(KitxError::missing(key)),
@@ -85,7 +109,12 @@ fn validate_principal(v: &JsonValue) -> Result<(), KitxError> {
     let kind = gs(v, "kind")?;
     if !matches!(
         kind,
-        "account" | "device" | "local_user" | "provider_instance" | "workflow_instance" | "agent_session"
+        "account"
+            | "device"
+            | "local_user"
+            | "provider_instance"
+            | "workflow_instance"
+            | "agent_session"
     ) {
         return Err(KitxError::type_mismatch("invalid principal.kind"));
     }
@@ -93,9 +122,9 @@ fn validate_principal(v: &JsonValue) -> Result<(), KitxError> {
     check_str_len(id, 1, 128, "principal.id")?;
     for k in ["accountId", "deviceId"] {
         if let Some(x) = v.lookup(k) {
-            let s = x
-                .as_str()
-                .ok_or_else(|| KitxError::type_mismatch(format!("principal.{} must be a string", k)))?;
+            let s = x.as_str().ok_or_else(|| {
+                KitxError::type_mismatch(format!("principal.{} must be a string", k))
+            })?;
             check_str_len(s, 0, 128, k)?;
         }
     }
@@ -106,7 +135,9 @@ fn validate_principal(v: &JsonValue) -> Result<(), KitxError> {
 }
 
 fn params_of(v: &JsonValue) -> Result<&JsonValue, KitxError> {
-    let p = v.lookup("params").ok_or_else(|| KitxError::missing("params"))?;
+    let p = v
+        .lookup("params")
+        .ok_or_else(|| KitxError::missing("params"))?;
     if p.as_object().is_none() {
         return Err(KitxError::type_mismatch("params must be an object"));
     }
@@ -117,7 +148,9 @@ fn params_of(v: &JsonValue) -> Result<&JsonValue, KitxError> {
 /// resource.release / ping / shutdown）。
 pub fn validate_invocation_request(v: &JsonValue, standard: &Standard) -> Result<(), KitxError> {
     if v.as_object().is_none() {
-        return Err(KitxError::type_mismatch("invocation request must be an object"));
+        return Err(KitxError::type_mismatch(
+            "invocation request must be an object",
+        ));
     }
     check_protocol(v)?;
     let id = gs(v, "id")?;
@@ -131,7 +164,10 @@ pub fn validate_invocation_request(v: &JsonValue, standard: &Standard) -> Result
         "resource.lease" => validate_lease(v),
         "resource.release" => validate_release(v),
         "ping" | "shutdown" => Ok(()),
-        other => Err(KitxError::type_mismatch(format!("unknown method: {}", other))),
+        other => Err(KitxError::type_mismatch(format!(
+            "unknown method: {}",
+            other
+        ))),
     }
 }
 
@@ -207,7 +243,9 @@ fn validate_lease(v: &JsonValue) -> Result<(), KitxError> {
         .lookup("resource")
         .ok_or_else(|| KitxError::missing("resource"))?;
     if res.as_object().is_none() {
-        return Err(KitxError::type_mismatch("params.resource must be an object"));
+        return Err(KitxError::type_mismatch(
+            "params.resource must be an object",
+        ));
     }
     resource_ref::validate_resource_ref(res)?;
     match params.lookup("ttlMs") {
@@ -342,8 +380,18 @@ fn validate_invoke(v: &JsonValue, standard: &Standard) -> Result<(), KitxError> 
             if let Some(x) = b.lookup(k) {
                 match x.as_integer() {
                     Some(n) if n >= minv => {}
-                    Some(_) => return Err(KitxError::out_of_range(format!("budget.{} out of range", k))),
-                    None => return Err(KitxError::type_mismatch(format!("budget.{} must be an integer", k))),
+                    Some(_) => {
+                        return Err(KitxError::out_of_range(format!(
+                            "budget.{} out of range",
+                            k
+                        )))
+                    }
+                    None => {
+                        return Err(KitxError::type_mismatch(format!(
+                            "budget.{} must be an integer",
+                            k
+                        )))
+                    }
                 }
             }
         }
@@ -352,7 +400,10 @@ fn validate_invoke(v: &JsonValue, standard: &Standard) -> Result<(), KitxError> 
         if bd.as_object().is_none() {
             return Err(KitxError::type_mismatch("binding must be an object"));
         }
-        keys(bd, &["policy", "providerId", "providerVersion", "contractDigest"])?;
+        keys(
+            bd,
+            &["policy", "providerId", "providerVersion", "contractDigest"],
+        )?;
         if let Some(p) = bd.lookup("policy") {
             match p.as_str() {
                 Some("pinned") | Some("compatible") | Some("dynamic") => {}
@@ -369,13 +420,15 @@ fn validate_invoke(v: &JsonValue, standard: &Standard) -> Result<(), KitxError> 
         }
         if let Some(p) = bd.lookup("providerVersion") {
             if p.as_str().is_none() {
-                return Err(KitxError::type_mismatch("binding.providerVersion must be a string"));
+                return Err(KitxError::type_mismatch(
+                    "binding.providerVersion must be a string",
+                ));
             }
         }
         if let Some(p) = bd.lookup("contractDigest") {
-            let s = p
-                .as_str()
-                .ok_or_else(|| KitxError::type_mismatch("binding.contractDigest must be a string"))?;
+            let s = p.as_str().ok_or_else(|| {
+                KitxError::type_mismatch("binding.contractDigest must be a string")
+            })?;
             if !regex_lite::is_match(SHA_PATTERN, s) {
                 return Err(KitxError::type_mismatch("invalid binding.contractDigest"));
             }
@@ -404,7 +457,9 @@ fn validate_invoke(v: &JsonValue, standard: &Standard) -> Result<(), KitxError> 
     if let Some(x) = params.lookup("parentInvocationId") {
         if !x.is_null() {
             if x.as_str().is_none() {
-                return Err(KitxError::type_mismatch("parentInvocationId must be a string or null"));
+                return Err(KitxError::type_mismatch(
+                    "parentInvocationId must be a string or null",
+                ));
             }
         }
     }
@@ -416,7 +471,10 @@ fn validate_invoke(v: &JsonValue, standard: &Standard) -> Result<(), KitxError> 
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if let Some(exp) = params.lookup("expectedContractDigest").and_then(|v| v.as_str()) {
+    if let Some(exp) = params
+        .lookup("expectedContractDigest")
+        .and_then(|v| v.as_str())
+    {
         if exp != actual_digest.as_str() {
             return Err(KitxError::new(
                 "contract_mismatch",
@@ -474,7 +532,9 @@ fn validate_invoke(v: &JsonValue, standard: &Standard) -> Result<(), KitxError> 
 /// 结果信封（spec/06 §4、spec/07 §7）。
 pub fn validate_invocation_result(v: &JsonValue, standard: &Standard) -> Result<(), KitxError> {
     if v.as_object().is_none() {
-        return Err(KitxError::type_mismatch("invocation result must be an object"));
+        return Err(KitxError::type_mismatch(
+            "invocation result must be an object",
+        ));
     }
     check_protocol(v)?;
     let id = gs(v, "id")?;
@@ -484,7 +544,10 @@ pub fn validate_invocation_result(v: &JsonValue, standard: &Standard) -> Result<
         return Err(KitxError::type_mismatch("invalid invocationId"));
     }
     let status = gs(v, "status")?;
-    if !matches!(status, "succeeded" | "failed" | "cancelled" | "timed_out" | "unknown") {
+    if !matches!(
+        status,
+        "succeeded" | "failed" | "cancelled" | "timed_out" | "unknown"
+    ) {
         return Err(KitxError::type_mismatch("invalid status"));
     }
     if !v.has("replayed") {
@@ -500,7 +563,13 @@ pub fn validate_invocation_result(v: &JsonValue, standard: &Standard) -> Result<
     if binding.as_object().is_none() {
         return Err(KitxError::type_mismatch("binding must be an object"));
     }
-    for k in ["capability", "major", "contractDigest", "providerId", "providerVersion"] {
+    for k in [
+        "capability",
+        "major",
+        "contractDigest",
+        "providerId",
+        "providerVersion",
+    ] {
         if !binding.has(k) {
             return Err(KitxError::missing(k));
         }
@@ -518,11 +587,13 @@ pub fn validate_invocation_result(v: &JsonValue, standard: &Standard) -> Result<
     if !regex_lite::is_match(SHA_PATTERN, bdigest) {
         return Err(KitxError::type_mismatch("invalid binding.contractDigest"));
     }
-    let _ = gs(binding, "providerId")?;
+    let bprovider = gs(binding, "providerId")?;
     let _ = gs(binding, "providerVersion")?;
     if let Some(x) = binding.lookup("packageDigest") {
         if x.as_str().is_none() {
-            return Err(KitxError::type_mismatch("binding.packageDigest must be a string"));
+            return Err(KitxError::type_mismatch(
+                "binding.packageDigest must be a string",
+            ));
         }
     }
     if let Some(x) = binding.lookup("node") {
@@ -545,7 +616,10 @@ pub fn validate_invocation_result(v: &JsonValue, standard: &Standard) -> Result<
         for k in ["startedAt", "endedAt"] {
             if let Some(x) = tm.lookup(k) {
                 if x.as_str().is_none() {
-                    return Err(KitxError::type_mismatch(format!("timing.{} must be a string", k)));
+                    return Err(KitxError::type_mismatch(format!(
+                        "timing.{} must be a string",
+                        k
+                    )));
                 }
             }
         }
@@ -553,7 +627,11 @@ pub fn validate_invocation_result(v: &JsonValue, standard: &Standard) -> Result<
             match dur.as_integer() {
                 Some(n) if n >= 0 => {}
                 Some(_) => return Err(KitxError::out_of_range("timing.durationMs must be >= 0")),
-                None => return Err(KitxError::type_mismatch("timing.durationMs must be an integer")),
+                None => {
+                    return Err(KitxError::type_mismatch(
+                        "timing.durationMs must be an integer",
+                    ))
+                }
             }
         }
     }
@@ -590,70 +668,105 @@ pub fn validate_invocation_result(v: &JsonValue, standard: &Standard) -> Result<
         (bcap.to_string(), bmajor)
     };
 
-    // status 与 error/output 一致性（spec/07 §7）
+    // status 与 error/output 一致性（spec/07 §7，errata E6 唯一映射）
+    //   cancelled -> cancelled；timed_out -> timed_out；outcome_unknown -> unknown；
+    //   其余 contract/permission/resource 层码 -> failed；protocol/transport/lifecycle 不得进入结果信封。
+    let mut result_code: &str = "";
     if status == "succeeded" {
         if v.lookup("error").is_some() {
             return Err(KitxError::invalid_plain(
                 "succeeded result must not carry error",
             ));
         }
-        let output = v.lookup("output").ok_or_else(|| KitxError::missing("output"))?;
+        let output = v
+            .lookup("output")
+            .ok_or_else(|| KitxError::missing("output"))?;
         if output.as_object().is_none() {
             return Err(KitxError::type_mismatch("output must be an object"));
         }
     } else {
-        let err = v.lookup("error").ok_or_else(|| KitxError::missing("error"))?;
+        let err = v
+            .lookup("error")
+            .ok_or_else(|| KitxError::missing("error"))?;
         error_object::validate_error_object(err)?;
         let code = err.lookup("code").and_then(|x| x.as_str()).unwrap_or("");
-        match status {
-            "unknown" => {
-                if code != "outcome_unknown" {
-                    return Err(KitxError::invalid_plain(
-                        "status unknown requires error.code outcome_unknown",
-                    ));
-                }
+        match expected_status_for_error_code(code) {
+            Some(expected) if expected == status => {}
+            Some(expected) => {
+                return Err(KitxError::invalid_plain(format!(
+                    "status {} does not match error.code {} (expected {})",
+                    status, code, expected
+                )));
             }
-            "cancelled" => {
-                if code != "cancelled" {
-                    return Err(KitxError::invalid_plain(
-                        "status cancelled requires error.code cancelled",
-                    ));
-                }
+            None => {
+                return Err(KitxError::invalid_plain(format!(
+                    "error.code {} is not allowed in a result envelope",
+                    code
+                )));
             }
-            "timed_out" => {
-                if code != "timed_out" {
-                    return Err(KitxError::invalid_plain(
-                        "status timed_out requires error.code timed_out",
-                    ));
-                }
-            }
-            "failed" => {
-                if code == "cancelled" || code == "timed_out" || code == "outcome_unknown" {
-                    return Err(KitxError::invalid_plain(
-                        "failed status cannot carry cancelled/timed_out/outcome_unknown",
-                    ));
-                }
-                match lookup_code(code) {
-                    Some(info) if info.layer == "contract" => {}
-                    _ => {
-                        return Err(KitxError::invalid_plain(
-                            "failed status requires a contract-layer error code",
-                        ))
-                    }
-                }
-            }
-            _ => {}
+        }
+        result_code = code;
+    }
+
+    let unbound = bprovider == KITX_HOST_UNBOUND;
+    let no_contract = bdigest == KITX_NO_CONTRACT_DIGEST;
+
+    // pre-binding 约束（spec/06 §4.2，spec/12 §2.2 errata E7）
+    if unbound && status == "succeeded" {
+        return Err(KitxError::invalid_plain(
+            "pre-binding result (kitx.host.unbound) must not be succeeded",
+        ));
+    }
+    // NO_CONTRACT 的允许码规则只在 unbound（pre-binding）时适用；
+    // 已绑定 Provider 给零摘要 -> 落到下方摘要比对 -> contract_mismatch（errata E7 用例）。
+    if unbound && no_contract {
+        let allowed_code = result_code == "capability_unavailable"
+            || result_code == "version_not_supported"
+            || result_code.starts_with("permission.");
+        if status != "failed" || !allowed_code {
+            return Err(KitxError::invalid_plain(
+                "NO_CONTRACT is only allowed with status=failed and error.code in {capability_unavailable, version_not_supported} or permission.*",
+            ));
         }
     }
 
-    // 解析契约并校验 binding.contractDigest（不符 -> contract_mismatch）
+    // 精确契约不存在：三态只接受对应的 pre-binding 失败，否则按三态码拒绝。
+    if !standard.has_contract(&cap, major) {
+        if standard.has_capability_any_major(&cap) {
+            let is_legal_shape = unbound
+                && no_contract
+                && status == "failed"
+                && result_code == "version_not_supported";
+            if is_legal_shape {
+                return Ok(());
+            }
+            return Err(KitxError::new(
+                "version_not_supported",
+                Some("major_not_supported"),
+                "result does not match the legal pre-binding shape for an unsupported major",
+            ));
+        }
+        let is_legal_shape =
+            unbound && no_contract && status == "failed" && result_code == "capability_unavailable";
+        if is_legal_shape {
+            return Ok(());
+        }
+        return Err(KitxError::new(
+            "capability_unavailable",
+            None,
+            "result does not match the legal pre-binding shape for an unknown capability",
+        ));
+    }
+
+    // 契约存在：按 errata E7 的 digest 规则（unbound + NO_CONTRACT 时不比对）。
     let contract = standard.load_contract(&cap, major)?;
     let actual_digest = contract
         .lookup("digest")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if bdigest != actual_digest.as_str() {
+    let skip_digest_compare = unbound && no_contract;
+    if !skip_digest_compare && bdigest != actual_digest.as_str() {
         return Err(KitxError::new(
             "contract_mismatch",
             None,

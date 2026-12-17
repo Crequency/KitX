@@ -1,0 +1,334 @@
+# runtime/packages · KXP v2 安装（M2）
+
+> 状态：**M2 轻量实现阶段已写码，尚未编译/测试**（本轮禁编译；命令列在 §13）。
+> 责任人：`m2-kxp-install`。记录：仓库外 relaunch 记录 `m2-kxp-install.md`（不随仓库分发）。
+> standard 未改；本文的全部 KXP v2 容器 / 包 manifest / 错误码是 M2 的**最小实现草案**，需后续纳入 standard。
+
+## 1. 范围
+
+本目录提供一个零第三方依赖（仅 path 依赖 `sdk/rust` 的 `kitx-standard`）的 Rust 库与 CLI：
+
+| 路径 | 内容 |
+| --- | --- |
+| `kitx-packages/` | library `kitx_packages` + binary `kitx-pack`（根 Cargo workspace 成员；m2-kernel-core 集成） |
+| `examples/hello-kitx-0.2.0-m2.kxp` | 可直接安装的示例 KXP v2 包（确定性 ustar，10 240 B） |
+| `examples/hello-kitx-0.2.0-m2/` | 该归档解包后的可读镜像（与归档逐字节一致） |
+| `../../tools/kitx-pack/build_example_package.py` | 重新生成示例包 / 重算摘要的轻量脚本（Python 标准库） |
+| `../../tools/kitx-pack/README.md` | 生成脚本与 CLI 的速查 |
+
+M2 只做：容器读取、包 manifest 校验、文件摘要校验、包内 Provider manifest 校验、签名状态识别、
+安全解包、安装到指定目录、列已安装、移除；**不**执行包内任何脚本，**不**动态加载 Provider 代码。
+
+```text
+runtime/packages/
+  README.md
+  kitx-packages/
+    Cargo.toml                     根 workspace 成员（无 [workspace]）；依赖 kitx-standard = path("../../../sdk/rust")
+    src/lib.rs error.rs jsonutil.rs digest.rs semver.rs archive.rs manifest.rs signature.rs store.rs
+    src/bin/kitx-pack.rs           CLI: install / verify / list / remove
+    tests/kxp_install.rs           集成测试（下轮运行）
+  examples/
+    hello-kitx-0.2.0-m2.kxp
+    hello-kitx-0.2.0-m2/
+      manifest.json
+      providers/kitx.example.hello-kitx/0.2.0-m2/provider-manifest.json
+      providers/kitx.example.hello-kitx/0.2.0-m2/README.md
+```
+
+## 2. KXP v2 最小容器（M2 草案）
+
+- 一个 `.kxp` 文件 = **确定性 POSIX ustar tar**，**不压缩**。不存在压缩层炸弹；总大小按 tar 头声明在读取前检查。
+- 只允许**普通文件**条目（typeflag `b'0'` 或 NUL）。目录条目、symlink/hardlink、设备、FIFO、PAX/GNU 扩展一律拒绝
+  （`lifecycle.package_invalid` / `details.reason="archive_entry_type"` 或 `archive_format`）。
+- 头必须是 POSIX ustar（`magic="ustar"`）；校验 tar 头 checksum、八进制字段、大小与 512 对齐；结束后剩余字节必须全 0。
+- `manifest.json` 必须在归档根，且是首个概念上的包清单；`files[]` 必须**恰好**列出归档里除 `manifest.json` 以外的全部文件
+  （缺一个、多一个、重复（大小写不敏感）都拒绝）。
+- 包内 Provider manifest 路径固定为 `providers/<provider-id>/<provider-version>/provider-manifest.json`。
+- 其他文件可位于任意安全相对路径（如 `providers/.../`、`schemas/`、`assets/`、`signatures/`），均需列入 `files[]`。
+- tar 条目的 mode/uid/gid/mtime 不参与信任：安装写盘时只按 `files[]` 的路径与字节；不保留可执行位。
+- 生成器侧固定 `mtime=0, uid=gid=0, mode=0644, uname=gname=""`；归档 10 240 B（tar 记录填充）。
+
+### 路径安全（`archive::validate_relative_path`）
+
+对归档条目名与 `files[]/providers[].manifest/signatures[].path` 都校验，不满足即拒绝，不做“清洗后接受”：
+
+- 非空、≤240 字节、≤16 段、每段 ≤100 字节；只允许 `/` 分隔；不允许开头/结尾 `/`、`//`、`.`、`..` 段。
+- 不允许反斜杠 `\`、盘符/ADS 的 `:`、`< > " | ? *`、任何控制字符（含 NUL、DEL）。
+- 段不得以 `.` 或空格结尾（Windows 别名）；拒绝 Windows 保留设备名 CON/PRN/AUX/NUL/COM0–9/LPT0–9（大小写不敏感，含扩展名）。
+- `files[]` 另做小写化后的重名检查（防大小写不敏感文件系统覆盖）。
+
+### 上限（`ArchiveLimits::default()`）
+
+| 项 | 默认上限 |
+| --- | --- |
+| 归档总字节 | 32 MiB（`max_archive_bytes`） |
+| 条目数 | 2048（`max_entries`） |
+| 单文件字节 | 8 MiB（`max_file_bytes`） |
+| 解包总字节（tar 声明） | 32 MiB（`max_total_bytes`） |
+| `files[]` 条数 | 4096 |
+| manifest 声明的文件总大小硬上限 | 64 MiB |
+| `providers[]` 条数 / `signatures[]` 条数 | 64 / 16 |
+
+超限返回 `lifecycle.package_invalid`，`details.reason="limit_exceeded"`。可用 `PackageStore::with_limits` 收紧；`files[]` 硬上限不受其影响。
+
+## 3. 包 manifest（M2 新拟 `kitx.kxp-manifest/2`）
+
+顶层为 open 对象（未知字段忽略，符合 standard/spec/03 “信封开”）。已定义字段：
+
+```jsonc
+{
+  "schema": "kitx.kxp-manifest/2",
+  "format": "kitx.package/v2",
+  "package": {
+    "id": "kitx.example.hello-kitx",            // ^kitx(\.[a-z]([a-z0-9-]*[a-z0-9])?)+$
+    "version": "0.2.0-m2",                      // SemVer 2.0.0
+    "publisher": { "kind": "repository", "id": "crequency/kitx" },
+    "releasedAt": "2026-12-18",                 // YYYY-MM-DD
+    "changelog": "..."                          // 可选，≤4000 字符
+  },
+  "compatibility": {
+    "standardVersion": "1.0.0-draft.1",        // 最低标准版本；host 必须同 major 且 >= 它
+    "protocol": 1,                              // 必须等于宿主 VERSION.json 的 protocol.wire
+    "nodeVersion": ">=0.1.0"                    // 可选，M2 仅保存并校验 ≤64 字符，不求值
+  },
+  "providers": [                               // 1..=64；包的 Provider 组件摘要（详情以各 provider manifest 为准）
+    {
+      "id": "kitx.example.hello-kitx",
+      "version": "0.2.0-m2",
+      "manifest": "providers/kitx.example.hello-kitx/0.2.0-m2/provider-manifest.json",
+      "runtime": "rust-native",                // 与 provider manifest runtime.kind 一致
+      "platform": { "os": ["windows"], "arch": ["x86_64"] },
+      "provides": [ { "capability": "kitx.example.greet", "major": 1, "contractDigest": "sha256:..." } ]
+    }
+  ],
+  "permissions": [],                           // 可选：包级权限摘要（形状校验，不参与授权）
+  "files": [                                   // 除 manifest.json 外全部归档文件；path 唯一（大小写不敏感）、sha256/size 必填
+    { "path": "providers/.../provider-manifest.json", "sha256": "sha256:...", "size": 1295 }
+  ],
+  "signatures": [],                            // 可选数组（≤16）：ed25519 引用（M2 不验签，见 §6）
+  "packageDigest": "sha256:...",               // identity digest（见 §4）
+  "digest": "sha256:..."                       // manifestDigest（见 §4）
+}
+```
+
+包内每个 Provider 仍用 standard 的 `kitx.provider-manifest/1`（不新造 Provider 字段）：
+`sdk/rust::manifest::validate_manifest(doc, &Standard)` 负责 schema/枚举/必填/contractDigest 与本地契约库比对；
+本库另核对：`provider.id/version`、`runtime.kind`、`platform.os/arch`、`provides`（capability,major,contractDigest）与包 manifest 摘要一致，
+以及 `provider.distribution.kind=="kxp"`、`provider.distribution.packageDigest == packageDigest`。
+
+## 4. 摘要（M2 临时解释，待标准后续修订）
+
+算法统一复用 `sdk/rust` 的 `kcj::document_digest`：`sha256:` + 小写 hex(SHA-256(UTF-8(KCJ(文档去掉顶层 digest))))。
+
+| 名字 | 输入（字节域） | 写入位置 |
+| --- | --- | --- |
+| **packageDigest** | identity 投影 = 仅取 `{schema, format, package, compatibility}` 四个顶层字段（原值，不做其他裁剪）组成的对象 | 包 manifest 顶层 `packageDigest`；同时每个 provider manifest 的 `provider.distribution.packageDigest` 必须逐字相等 |
+| **manifestDigest** | 完整包 manifest（即 `manifest.json` 解析后的对象）去掉其顶层 `digest` 字段 | 包 manifest 顶层 `digest` |
+| **文件摘要** | 每个归档条目的**原始字节** | `files[].sha256` + `files[].size` |
+
+为什么两个摘要：standard/spec/05 要求 `distribution.kind=kxp` 的 provider manifest 必填 `packageDigest`，
+而 spec/03 的文档摘要会覆盖整个 manifest（包括 `files[]` 中 provider manifest 的哈希）——若 packageDigest 也覆盖这些，
+就出现 `provider manifest 含 packageDigest` ↔ `packageDigest 含 provider manifest 哈希` 的无解自指。
+M2 的裁决（Lead 已认可）：`packageDigest` 只覆盖 identity 投影（不含 files / providers / 两个摘要字段），
+`digest`（manifestDigest）覆盖完整 manifest（含 files 与 providers）。安装器**同时**校验两者与所有文件摘要。
+**这是 M2 的临时解释；standard 的“包摘要”字节域尚未定义，交 Lead 后续纳入规范。**
+
+摘要自洽顺序（`manifest.rs`）：先校验结构，再 `document_digest(doc)` 对比 `digest`，再 `package_identity_digest(doc)` 对比 `packageDigest`，
+再校验 signature.signedDigest == digest（仅结构，不做密码学验证）。`signedDigest` 若存在必须填 manifestDigest。
+
+## 5. 校验顺序（`PackageStore::verify_inner`）
+
+1. `read_tar`：结构/路径/上限/去重/checksum。
+2. 取根 `manifest.json`（UTF-8、严格 JSON；重复键/ BOM 由 sdk `parse_json` 拒绝）；`validate_package_manifest`：
+   schema/format、字段形状、provider 摘要、files 形状、semver、两摘要自洽、签名引用形状。
+3. 标准兼容：`host_satisfies_standard(compatibility.standardVersion, host)`（同 major 且 host ≥ 声明；宿主版本读 `standard/VERSION.json`）；
+   不满足 → `lifecycle.package_unsupported_version`（reason `standard_version_not_supported`）；`protocol` 不等 → 同码 reason `protocol_not_supported`。
+4. **全量文件校验** `verify_file_set`：归档条目数 == `files.len()+1`；每个文件 size、sha256 逐字核对；不允许未声明文件；
+   失败 `lifecycle.package_digest_mismatch`（reason `file_size` / `file_digest`）。
+5. 每个 provider manifest：解析 → `check_provider_summary` → sdk `validate_manifest`（contractDigest 必须与 `standard/samples/contracts/` 的契约一致；
+   契约缺失/主版本缺失 → `lifecycle.package_invalid` reason `contract_unavailable`；摘要不符 → `lifecycle.package_digest_mismatch` reason `contract_digest_mismatch`）。
+6. 签名状态 & 策略（见 §6）。任何拒绝都发生在写盘之前。
+
+## 6. 签名 / Ed25519 边界（M2 不验签）
+
+- 仓库内没有 Ed25519/SHA-512 依赖；本轮不新增依赖、不下载工具链。**M2 未实现密码学验签。**
+- 只做签名引用的**存在/结构**识别：`signatures[]` 项必须 `algorithm=="ed25519"`、`keyId` 1..=128 字符、`signedDigest` 为 sha256 且等于 manifestDigest、
+  `path` 在 `signatures/` 下并列入 `files[]`；`signatures/` 下的文件也计入 `artifacts`。
+- `SignatureReport { status, verified, artifacts }`：`status` 只可能是 `"absent"` 或 `"present-unverified"`；**`verified` 恒为 `false`**。
+  `signature::ed25519_verification_implemented()` 返回 `false`。不要把 present-unverified 说成已验签。
+- `SignaturePolicy::AllowUnsigned`（默认，M2）：可安装未签名包 / 带签包，但照实报 absent / present-unverified，并带 warning。
+- `SignaturePolicy::RequireSignature`（CLI `--require-signature`）：M2 一律 `lifecycle.package_signature_required`（reason `signature_unverified`）拒装——即使带签名文件也不放行。
+- M3 计划：引入审计过的 Ed25519 实现（如 ed25519-dalek 2.x `verify_strict`）或 RFC 8032 参考实现 + 官方 test vectors；
+  建立发布者公钥/信任根注册表、密钥轮换/吊销、签名覆盖 `signedDigest`＝manifestDigest 的绑定；把 `verified` 置 true 前必须通过密码学验证与测试向量。
+  预估：零依赖手写 SHA-512 + 字段算术 + 点解压 + 标量乘约 500–700 行且需向量测试，不建议本轮冒险；用审计 crate 更稳。
+
+## 7. 安装存储布局与原子性
+
+```text
+<store_root>/
+  packages/
+    <packageId>/
+      <64hex manifestDigest>/
+        manifest.json                   # 归档原字节
+        providers/...                   # files[] 的原始字节（已全量校验）
+        .kitx/install-receipt.json      # schema=kitx.install-receipt/1
+  .staging/
+    <pid>-<nanos>.partial/              # 写盘中的临时目录（失败会清理）
+```
+
+- 目录主键：`packageId` + `manifestDigest` 的 64 位 hex；同 id 不同版本/不同摘要可并存（旧版本不覆盖）。
+- 安装：所有校验通过 → 写 staging → 写 receipt → `fs::rename(staging, final)` 原子改名到内容寻址目录。
+- 幂等：目标目录已存在就读取 receipt 并返回 `alreadyInstalled:true`（不覆盖）；Win rename 竞态下同样按已安装处理。
+- `list()` 只扫描 `packages/<id>/<hex>/.kitx/install-receipt.json`；`list()` 不要求 standard root。
+- `remove()` 支持 `manifestDigest=None` 时按 version 找唯一一份；多份摘要同 version → `lifecycle.package_conflict`（reason `ambiguous_version`）；找不到 → `lifecycle.package_not_found`。
+- `remove` 只删本次 store 的目录与空 id 目录；不检查是否有 Node 正在使用该 Provider（调用方协调）。
+- **限制**：没有跨进程 store 锁（staging 名含 pid+nanos，rename 原子；同一包并发安装会落到同一个最终目录并按幂等处理）；`list()` 若遇到损坏的 receipt 会报错（`receipt_invalid`/`receipt_missing`）。
+
+安装回执 `install-receipt.json`：
+```json
+{ "schema": "kitx.install-receipt/1", "packageId": "...", "version": "...", "manifestDigest": "sha256:...", "packageDigest": "sha256:...",
+  "installedAt": 1766070000, "providers": [ { "id": "...", "version": "...", "manifestPath": "providers/.../provider-manifest.json",
+  "manifestSha256": "sha256:...", "capabilities": [ { "id": "kitx.example.greet@1", "capability": "kitx.example.greet", "major": 1, "contractDigest": "sha256:..." } ] } ],
+  "signature": { "status": "absent", "verified": false, "artifacts": [] } }
+```
+回执不单独签名/认证；它是安装器自己写的内容（内部不含授权信息）。list 信任 store 目录，不重新做全量校验。
+
+## 8. 错误（`PackageError`）
+
+`PackageError { code: &'static str, reason: &'static str, message: String }`；`layer()` 固定 `"lifecycle"`，`retryable()` 恒 false。
+`to_json_value()` → standard/spec/07 错误对象：`{code, layer:"lifecycle", retryable:false, message, details:{reason}}`；`to_json_string()` 同理。
+message 是英文单行稳定短语，不含路径/主机名/凭据；细分原因在 `details.reason`。
+
+| code（M2 新拟宿主层码） | 触发 | 常见 reason |
+| --- | --- | --- |
+| `lifecycle.package_invalid` | 容器/路径/上限/包 manifest/provider manifest 形状/契约缺失 | `archive_format` `archive_entry_type` `archive_checksum` `archive_truncated` `archive_duplicate_path` `unsafe_path` `limit_exceeded` `manifest_schema` `manifest_missing` `file_table` `provider_manifest_invalid` `contract_unavailable` `standard_unavailable` `invalid_argument` `signature_digest` 等 |
+| `lifecycle.package_digest_mismatch` | 摘要/大小/契约摘要不符 | `manifest_digest` `package_digest` `file_size` `file_digest` `contract_digest_mismatch` |
+| `lifecycle.package_unsupported_version` | format/标准/protocol/runtime 不兼容 | `format_not_supported` `standard_version_not_supported` `protocol_not_supported` `runtime_unsupported` |
+| `lifecycle.package_signature_required` | RequireSignature 策略（M2 无法验签） | `signature_unverified` |
+| `lifecycle.package_not_found` | remove 找不到目标 | `install_not_found` |
+| `lifecycle.package_conflict` | version 多摘要未指定 digest | `ambiguous_version` |
+| `lifecycle.package_io_error` | 文件系统 I/O | `io_error` |
+
+这些是 M2 新拟的宿主层码（standard §7 允许新增宿主层码，但 `layer` 枚举里还没有 package 层）；需 Lead/standard 后续确认。
+
+## 9. Rust API（`kitx_packages`）
+
+```rust
+use kitx_packages::{PackageStore, SignaturePolicy, ArchiveLimits};
+
+let store = PackageStore::open(store_root, standard_root)?;      // Result<PackageStore, PackageError>
+let store = store.with_signature_policy(SignaturePolicy::RequireSignature); // 可选 builder
+let store = store.with_limits(ArchiveLimits::default());         // 可选 builder
+let store = PackageStore::open_store(store_root);                // 仅 list/remove；不需要 standard
+let store = store.with_standard(standard_root)?;                 // 之后可 install/verify
+
+let verified: VerifiedPackage = store.verify_bytes(&archive_bytes)?; // 只校验，不写盘
+let result: InstallResult = store.install_bytes(&archive_bytes)?;
+let result: InstallResult = store.install_path(Path::new("x.kxp"))?;
+let all: Vec<InstalledPackage> = store.list()?;
+let removed: RemoveResult = store.remove("kitx.example.hello-kitx", "0.2.0-m2", None)?;
+let dir: PathBuf = store.package_dir("kitx.example.hello-kitx", "sha256:<64hex>")?;
+```
+
+所有结果类型都有 `to_json_value()`；`InstallResult` 另有 `to_json_string()`。`PackageError` 字段 pub（`code`/`reason`/`message`），并有 `layer()`、`retryable()`、`to_json_value()`。
+
+主要类型字段（camelCase 为 JSON 名）：
+
+- `InstallResult { package_id, version, manifest_digest, package_digest, install_dir, already_installed, providers: Vec<InstalledProvider>, signature: SignatureReport, warnings: Vec<String> }`
+- `InstalledProvider { id, version, manifest_path, manifest_sha256, capabilities: Vec<CapabilityRef> }`；`CapabilityRef { capability, major, contract_digest }` + `id() -> "cap@major"`
+- `InstalledPackage { package_id, version, manifest_digest, package_digest, install_dir, installed_at, providers, signature }`
+- `VerifiedPackage { package_id, version, manifest_digest, package_digest, providers, signature, warnings }`
+- `RemoveResult { removed, package_id, version, manifest_digest }`
+- `SignatureReport { status: "absent" | "present-unverified", verified: false, artifacts: Vec<String> }`
+
+## 10. `kitx-pack` CLI
+
+```powershell
+cargo build -p kitx-packages -j 4
+# 产物（根 workspace）：target/debug/kitx-pack.exe
+
+kitx-pack verify  runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --standard standard --json
+kitx-pack install runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --store .kitx-store --standard standard --json
+kitx-pack list    --store .kitx-store --json
+kitx-pack remove  kitx.example.hello-kitx 0.2.0-m2 --store .kitx-store --json
+kitx-pack install ... --store .kitx-store --standard standard --require-signature   # M2 必然拒装（exit 8）
+```
+
+`--standard` 缺省取 `KITX_STANDARD` 环境变量，否则 `./standard`。`--json` 成功时 stdout 输出结果 JSON；失败时 stdout 输出 `{ok:false,error:<PackageError JSON>}`。
+退出码：0 成功；2 用法 / `lifecycle.package_invalid`；4 unsupported version；5 digest mismatch 或 conflict；8 signature required；9 not found；70 I/O。
+
+JSON 成功形状（与 IPC 复用）：
+- install → `InstallResult` 对象（`packageId, version, manifestDigest, packageDigest, installDir, alreadyInstalled, providers[], signature{status,verified,artifacts}, warnings[]`）
+- verify → `VerifiedPackage` 对象（无 installDir/alreadyInstalled）
+- list → `{ "packages": [InstalledPackage...] }`
+- remove → `{ "removed": true, "packageId", "version", "manifestDigest" }`
+
+## 11. 与 Node / CLI 的 install 入口对接（已与 m2-ipc-cli 对齐）
+
+建议本地 IPC / CLI 增加三个方法（m2-ipc-cli 写入 `runtime/node/PROTOCOL.md`）：
+
+| method | params | result |
+| --- | --- | --- |
+| `package.install` | `{ "path": "<本地 .kxp 路径>", "requireSignature"?: false }`（可选 `bytesBase64`，Node 若能解码可走 `install_bytes`；二选一） | `InstallResult` JSON |
+| `package.list` | 无 / `{}` | `{ "packages": [InstalledPackage...] }` |
+| `package.remove` | `{ "packageId": "...", "version": "...", "manifestDigest"?: "sha256:..." }` | `RemoveResult` JSON |
+
+- 失败时把 `PackageError::to_json_value()` 原样作为 ErrorFrame 的 `error`（`code` 为 `lifecycle.package_*`，`details.reason`）。
+- `requireSignature:true` ⇒ `SignaturePolicy::RequireSignature`；M2 任何包（无论有无签名）都会 `lifecycle.package_signature_required`。默认 false/省略 = AllowUnsigned。
+- Node 侧 store 目录自行配置（测试建议隔离在临时目录：`--store <temp>/kxp-store`）；Node 需要提供 `--standard` 所指标准目录（含 VERSION.json 与 samples/contracts）。
+- **发现/注册**：安装后 `InstallResult.providers[]` 给 `id/version/manifestPath/manifestSha256/capabilities[]`；`installDir.join(manifestPath)` 即 standard provider manifest 文件。
+  由 provider-runtime / Node 决定如何把它注册进能力目录（本库不依赖 kernel/node）。Node 重启后可 `PackageStore::list()` 重新得到全部 installDir + providers。
+  M2 示例的 `runtime.kind=rust-native, entry=hello_kitx_provider` 指宿主已编译的 hello-kitx 实现，**不做动态 .so/.dll 加载**；Provider Runtime 需按 provider id / entry 做绑定。
+- `PackageStore` 不依赖 Node 的管理目录；所有路径由调用方显式传 store_root / standard_root。
+
+## 12. 示例包 `hello-kitx-0.2.0-m2.kxp`
+
+| 字段 | 值 |
+| --- | --- |
+| packageId / version | `kitx.example.hello-kitx` / `0.2.0-m2` |
+| provider | `kitx.example.hello-kitx` `0.2.0-m2`（runtime rust-native，entry hello_kitx_provider，trust isolated） |
+| capability | `kitx.example.greet@1`，contractDigest `sha256:9ce5af44123010a52228c7ec0d94ec74e918ebaea501be4a930d8eec2cce8f81` |
+| packageDigest（identity） | `sha256:f86a70fa835644d227287a29dd117848c3c037cfbde38246cae7779bde9ee1eb` |
+| digest（manifestDigest） | `sha256:c01fbadcfb7c4c0ee3411cc7551aba2b1c0e30a7acd002ca3282298df1e7781e` |
+| 归档 | `hello-kitx-0.2.0-m2.kxp`，10 240 B |
+| 签名 | 无（`signatures: []`，`signature.status="absent"`，`verified=false`） |
+
+归档内文件（`files[]` 顺序）：
+
+| path | size | sha256 |
+| --- | --- | --- |
+| `providers/kitx.example.hello-kitx/0.2.0-m2/README.md` | 1182 | `sha256:9631415c244c287864d67d6ee6d285c12aa78d74092ce72cfa6bd939797b908a` |
+| `providers/kitx.example.hello-kitx/0.2.0-m2/provider-manifest.json` | 1295 | `sha256:62a180f065638f70ed2aeceb783984ed776643ac4f51a61b74507f234fdfe16b` |
+
+`manifest.json` 自身 1731 B（摘要见上）；tar 顺序：manifest.json → README.md → provider-manifest.json。
+重新生成：`python tools/kitx-pack/build_example_package.py`（脚本会重写 examples 下镜像与归档并打印摘要）。
+
+## 13. 待验证 / 排期命令（本轮未运行）
+
+```powershell
+# 轻量（先跑）：库单元+集成测试，限流 4 线程、BelowNormal
+(Get-Process -Id $PID).PriorityClass = 'BelowNormal'
+cargo test -p kitx-packages -j 4 -- --test-threads=4
+
+# CLI 验收（构建后）：
+cargo build -p kitx-packages -j 4
+$exe = 'target/debug/kitx-pack.exe'
+& $exe verify  runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --standard standard --json
+& $exe install runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --store "$env:TEMP\kitx-kxp-store" --standard standard --json
+& $exe list    --store "$env:TEMP\kitx-kxp-store" --json
+& $exe install runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --store "$env:TEMP\kitx-kxp-store2" --standard standard --require-signature --json   # 期望 exit 8
+& $exe remove  kitx.example.hello-kitx 0.2.0-m2 --store "$env:TEMP\kitx-kxp-store" --json
+```
+
+## 14. 已知缺口 / 交 Lead
+
+1. **standard 未定义 KXP v2 容器 / 包 manifest / 包摘要字节域**：本文 §2–§4 为 M2 临时草案；`packageDigest` 双摘要解释待标准后续修订（Lead 已认可 M2 临时解释）。
+2. **M2 不验签**：仅有存在/结构识别与 `verified=false`；`--require-signature` 一律拒装；M3 补 Ed25519 + 信任根/吊销。
+3. **未支持包自带自定义契约**：`provides[].contractDigest` 必须能在 `standard_root/samples/contracts/` 找到并吻合；包内 `contracts/` 或 `schemas/` 只作为文件摘要校验的普通文件，不会注册为契约。`schemas/` 的自定义契约解析留 M3。
+4. **不做 Provider 动态加载/注册/授权**：安装只落地与校验；Provider Runtime 负责把 manifest 变成可调用实现。示例的 rust-native 需宿主编译期绑定（hello-kitx 目前是 M0/M1 示例实现）。
+5. **不执行任何安装脚本**：归档里没有脚本执行入口；未来也不得自动执行未声明的安装脚本。
+6. `compatibility.nodeVersion` 只做形状校验不求值；`standardVersion` 是“最低版本 + 同 major”口径。`cross-platform` 平台/arch 是否匹配当前 Node 不在安装阶段拒绝（由 Provider Runtime 加载时判断），仅校验摘要一致。
+7. 无跨进程 store 锁、无回执认证、无垃圾回收（孤儿 staging 目录需手工清理）；`list` 遇到损坏回执会报错。
+8. `providers[].provides[].minor`（provider manifest 可选的契约次版本）未进入摘要比对；比对的是 capability/major/contractDigest。
+9. M2 新拟宿主层错误码 `lifecycle.package_*` 与 `details.reason` 词汇未进 standard；交 Lead 决定是否纳入（否则只作本地约定）。
+10. 未在真实 Windows/Linux 上跑过（本轮禁编译/测试）；测试与 CLI 命令已列 §13 待排期。

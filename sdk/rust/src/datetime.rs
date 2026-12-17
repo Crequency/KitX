@@ -36,10 +36,14 @@ fn days_in_month(y: u32, m: u32) -> u32 {
 pub fn validate_datetime(s: &str, granularity: Option<&str>) -> Result<(), KitxError> {
     let b = s.as_bytes();
     if !s.is_ascii() || b.len() < 20 {
-        return Err(KitxError::type_mismatch("datetime must be an ASCII RFC 3339 UTC string"));
+        return Err(KitxError::type_mismatch(
+            "datetime must be an ASCII RFC 3339 UTC string",
+        ));
     }
     if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
-        return Err(KitxError::type_mismatch("datetime shape is not YYYY-MM-DDTHH:MM:SS"));
+        return Err(KitxError::type_mismatch(
+            "datetime shape is not YYYY-MM-DDTHH:MM:SS",
+        ));
     }
     let year = match digits(b, 0..4) {
         Some(v) => v,
@@ -73,19 +77,35 @@ pub fn validate_datetime(s: &str, granularity: Option<&str>) -> Result<(), KitxE
         let rest = &tail[1..];
         let n = rest.bytes().take_while(|c| c.is_ascii_digit()).count();
         if n == 0 || n > 9 {
-            return Err(KitxError::type_mismatch("datetime fractional seconds must be 1..9 digits"));
+            return Err(KitxError::type_mismatch(
+                "datetime fractional seconds must be 1..9 digits",
+            ));
         }
         frac_digits = n;
         let after = &rest[n..];
         if after != "Z" {
-            if after.starts_with('+') || after.starts_with('-') || after.starts_with('z') || after.is_empty() {
-                return Err(KitxError::invalid("not_utc", "datetime must be UTC with trailing Z"));
+            if after.starts_with('+')
+                || after.starts_with('-')
+                || after.starts_with('z')
+                || after.is_empty()
+            {
+                return Err(KitxError::invalid(
+                    "not_utc",
+                    "datetime must be UTC with trailing Z",
+                ));
             }
             return Err(KitxError::type_mismatch("datetime must end with Z"));
         }
     } else if tail != "Z" {
-        if tail.starts_with('+') || tail.starts_with('-') || tail.starts_with('z') || tail.is_empty() {
-            return Err(KitxError::invalid("not_utc", "datetime must be UTC with trailing Z"));
+        if tail.starts_with('+')
+            || tail.starts_with('-')
+            || tail.starts_with('z')
+            || tail.is_empty()
+        {
+            return Err(KitxError::invalid(
+                "not_utc",
+                "datetime must be UTC with trailing Z",
+            ));
         }
         return Err(KitxError::type_mismatch("datetime must end with Z"));
     }

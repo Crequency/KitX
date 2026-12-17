@@ -16,9 +16,9 @@ Error / ResourceRef / Principal+Grant 校验，以及 `conformance/runner-contra
 | `dart analyze` | 0 | No issues found |
 | `dart run tool/self_check.dart --standard <standard>` | 0 | self-check OK |
 | `dart run tool/generate_bindings.dart --standard <standard>` | 0 | 2 份契约绑定生成；二次生成文件哈希不变（幂等） |
-| Rust runner（AOT 适配器，默认 2s 超时） | 0 | **total 40 / passed 40 / failed 0 / skipped 0** |
+| Rust runner（AOT 适配器，默认 2s 超时，errata E6/E7 后） | 0 | **total 47 / passed 47 / failed 0 / skipped 0** |
 
-最终报告在工作区 `.meta` 目录（与仓库 `KitX/` 同级）：`.meta/crequency/kitx/relaunch/records/logs/m1-dart-conformance-report.json`
+最终报告在工作区 `.meta` 目录（与仓库 `KitX/` 同级）：`.meta/crequency/kitx/relaunch/records/logs/m1-dart-conformance-report-47.json`
 （adapter = `sdk/dart/build/kitx_conformance_adapter.exe`，standardVersion = `1.0.0-draft.1`）。
 
 ## 目录
@@ -67,7 +67,7 @@ dart compile exe tool/kitx_conformance_adapter.dart -o build/kitx_conformance_ad
 tools\kitx-conformance\target\release\kitx-conformance.exe run `
   --standard standard `
   --adapter "sdk\dart\build\kitx_conformance_adapter.exe" `
-  --out "..\.meta\crequency\kitx\relaunch\records\logs\m1-dart-conformance-report.json"
+  --out "..\.meta\crequency\kitx\relaunch\records\logs\m1-dart-conformance-report-47.json"
 ```
 
 适配器协议：stdin 每行一个 NDJSON（`caseId`/`subject`/`input`/可选 `type`）；`input.kind` 只接受 `value` 与 `text`

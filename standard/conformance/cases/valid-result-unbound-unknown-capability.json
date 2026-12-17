@@ -1,0 +1,33 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/result/unbound-unknown-capability",
+  "kind": "valid",
+  "subject": "result",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 1,
+      "id": "r-r3",
+      "invocationId": "inv-000000000000000000000000B1",
+      "status": "failed",
+      "error": {
+        "code": "capability_unavailable",
+        "layer": "contract",
+        "retryable": false,
+        "message": "capability unavailable: kitx.example.absent@1"
+      },
+      "binding": {
+        "capability": "kitx.example.absent",
+        "major": 1,
+        "contractDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "providerId": "kitx.host.unbound",
+        "providerVersion": "0.2.0-m2"
+      },
+      "replayed": false
+    }
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "errata E7：绑定前失败用 kitx.host.unbound + NO_CONTRACT；三态=能力不存在，信封本身合法"
+}

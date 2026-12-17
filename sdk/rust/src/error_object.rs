@@ -28,7 +28,11 @@ pub fn validate_error_object(v: &JsonValue) -> Result<(), KitxError> {
     }
     let retryable = match v.lookup("retryable").and_then(|x| x.as_bool()) {
         Some(b) => b,
-        None => return Err(KitxError::type_mismatch("error.retryable must be a boolean")),
+        None => {
+            return Err(KitxError::type_mismatch(
+                "error.retryable must be a boolean",
+            ))
+        }
     };
     let message = match v.lookup("message").and_then(|x| x.as_str()) {
         Some(s) => s,
@@ -36,10 +40,14 @@ pub fn validate_error_object(v: &JsonValue) -> Result<(), KitxError> {
     };
     let mlen = message.chars().count();
     if mlen < 1 || mlen > 512 {
-        return Err(KitxError::out_of_range("error.message length must be 1..=512"));
+        return Err(KitxError::out_of_range(
+            "error.message length must be 1..=512",
+        ));
     }
     if message.contains('\n') || message.contains('\r') {
-        return Err(KitxError::type_mismatch("error.message must be a single line"));
+        return Err(KitxError::type_mismatch(
+            "error.message must be a single line",
+        ));
     }
     if let Some(details) = v.lookup("details") {
         if details.as_object().is_none() {
@@ -56,7 +64,12 @@ pub fn validate_error_object(v: &JsonValue) -> Result<(), KitxError> {
 
     let info = match lookup_code(code) {
         Some(i) => i,
-        None => return Err(KitxError::invalid_plain(format!("unknown error code: {}", code))),
+        None => {
+            return Err(KitxError::invalid_plain(format!(
+                "unknown error code: {}",
+                code
+            )))
+        }
     };
     if info.layer != layer {
         return Err(KitxError::invalid_plain(format!(

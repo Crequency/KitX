@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "KitX M0 命令行：kitx（调用/显示/退出码）与 kitx-node（stdio NDJSON 服务）"
+description = "KitX M2 命令行：kitx（能力/调用/状态/包/无头 Node）与 kitx-node（stdio NDJSON Node）"
 
 [lib]
 name = "kitx_cli"
@@ -21,8 +21,11 @@ path = "src/bin/kitx-node.rs"
 [dependencies]
 kitx-kernel = { path = "../../runtime/kernel" }
 kitx-node = { path = "../../runtime/node" }
-hello-kitx-contract = { path = "../../examples/hello-kitx/contract" }
-hello-kitx-provider = { path = "../../examples/hello-kitx/provider" }
+kitx-standard = { path = "../../sdk/rust" }
+kitx-governance = { path = "../../runtime/governance", features = ["kernel-adapter"] }
+kitx-provider-runtime = { path = "../../runtime/provider" }
+kitx-provider-kernel-adapter = { path = "../../runtime/provider/kernel-adapter" }
+kitx-packages = { path = "../../runtime/packages/kitx-packages" }
 
 [lints]
 workspace = true

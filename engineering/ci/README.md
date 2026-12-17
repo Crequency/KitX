@@ -18,6 +18,8 @@
 | `engineering/ci/Invoke-M1Conformance.ps1` | 用 kitx-conformance 依次运行 Rust / C# / Dart 适配器，写 reports / logs / runs.json |
 | `engineering/ci/Compare-ConformanceReports.ps1` | 比对三份 `{id,result,observed.code}` 与 summary；不一致或任意 fail → exit 1 |
 | `engineering/ci/m1-dotnet/global.json` | 作为 cwd 的 .NET SDK 选择：10.0.100 + latestFeature → 已装 10.0.x |
+| `.github/workflows/m2-kernel.yml` | M2 Kernel CI：workspace cargo check/test/build + acceptance smoke（windows-latest） |
+| `engineering/ci/Invoke-M2Acceptance.ps1` | M2 smoke：7 条 CLI 的 JSON/exit-code 断言 + logs/summary；临时 store |
 
 日志默认写 `artifacts/ci/`；仓库 `.gitignore` 已忽略 `artifacts/`，不会污染工作树。
 
@@ -37,6 +39,31 @@
 - **比对**：`pwsh -NoProfile -File engineering/ci/Compare-ConformanceReports.ps1 -ReportDirectory "$env:M1_OUT_DIR/reports" -OutputDirectory $env:M1_OUT_DIR` → 校验 schema `kitx.conformance-report/1`、每份 summary 与 cases 一致、任一 failed>0 即 fail；逐 id 比较三份 `{id,result,observed.code}`（accepted=true 时缺失 code 归一为 null）与 `summary{total,passed,failed,skipped}`、`standardVersion` 必须一致；缺/多 id 也 fail。写 `artifacts/m1-standard/comparison.json`、`comparison.md`（并 append `$GITHUB_STEP_SUMMARY`）；失败 exit 1。
 - **Artifact**：`m1-standard-evidence-<run_id>-<run_attempt>`（`artifacts/m1-standard`，`if: always()`，14 天）；含 reports、logs、runs.json、comparison 与 `toolchain-versions.txt`。
 - **本地轻量验证（未重建）**：两个 PS 脚本 Parser 0 errors；PyYAML 解析 m0 / m1 workflow 通过（m1 15 steps）；Compare 对三份真实报告的临时副本 → exit 0，三语言 40/40 一致；改 dart 一例 `observed.code` → exit 1 且 differences=1；改 dotnet `summary.passed=39` → exit 1 且 problems=3；用已有 M1 构建产物跑 Invoke+Compare → 三 lane exit 0、40/40、comparison pass。**本地未运行重构建；M1 workflow 已在 GitHub Actions 跑通：run 50116666868 success（三语言 40/40、comparison pass，19 steps）；首跑 50116093261 因 .gitignore 漏跟踪 sdk/rust/src/bin/kitx-adapter.rs 失败，修复 commit 2d9b5891 后通过。**
+
+
+## M2 Kernel CI（`.github/workflows/m2-kernel.yml`）
+
+- **触发**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m2-kernel-<ref>` 不取消。`m0-ci.yml` / `m1-standard.yml` 未改。
+- **Rust + 上下文**：`rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy`（根 `rust-toolchain.toml` 固定）；断言 `rustc --version` 为 `^rustc 1\.99\.0 `；写 `artifacts/m2-kernel/context.txt`（commit/event/ref/runner_os/rustc/cargo）。
+- **构建 / 测试（cwd = repo root；stdout+stderr 各写 `artifacts/m2-kernel/logs/0{1,2,3}-{check,test,build}.log`）**：
+  - `cargo check --workspace --all-targets --locked -j 4`
+  - `cargo test --workspace --locked -j 4 -- --test-threads=4`（Lead 的 M2 集成编译轮结果：98 passed / 0 failed / 1 ignored；workflow 只看 exit 0，不硬编码测试数）
+  - `cargo build --workspace --locked -j 4` → `target/debug/kitx.exe`
+  - 每条命令用 `$ErrorActionPreference='Continue'` + `Tee-Object` 记录日志，再显式取 `$LASTEXITCODE` 并 `exit $code`；失败阻断。
+- **M2 acceptance smoke**：`pwsh -NoProfile -File engineering/ci/Invoke-M2Acceptance.ps1 -OutputDirectory $env:M2_OUT_DIR -WorkRoot $env:RUNNER_TEMP`。
+  - 每次运行创建独立 `<RUNNER_TEMP>/kitx-m2-acceptance-<guid>/store`，脚本拒绝 repo 内的 store；所有 capabilities / invoke 的 `--store` 都传这个临时目录（`packages install` 也传）。不读默认 store、不写 repo。`KITX_STANDARD`/`KITX_STANDARD_DIR` 在 job env 与脚本内都指向 repo `standard`。
+  - 7 条 CLI、36 个断言（断言失败仍尽量跑完其余场景，最后 exit 1）：
+    1. `capabilities --identity tester --store <tmp> --json` → 0：`kitx.system.info@1` 存在且 available=true、providerId=`kitx.builtin.system`；安装前 greet 不可用。
+    2. `invoke kitx.system.info@1 --identity tester --store <tmp> --json` → 0：status=succeeded；output `os=windows`、`arch=x86_64`、`pointerWidthBits=64`、`byteOrder=little`、`cpuCount>0`；binding capability/major/providerId 正确。
+    3. `packages install runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --store <tmp> --json` → 0：packageId `kitx.example.hello-kitx`、version `0.2.0-m2`、alreadyInstalled=false、providers 含该 provider、installDir 在 temp store 下、signature.status=absent。
+    4. `capabilities --identity tester --store <tmp> --json`（安装后）→ 0：`kitx.example.greet@1` available=true、providerId=`kitx.example.hello-kitx`。
+    5. `invoke kitx.example.greet@1 --name Dynesshely --identity tester --store <tmp> --json` → 0：status=succeeded、`output.message == "Hello, Dynesshely!"`、binding=`kitx.example.hello-kitx`。
+    6. `invoke kitx.system.info@1 --identity tester --grant none --store <tmp> --json` → **8**：status=failed；error.code `permission.denied`、layer `permission`、details.missing 含 `kitx.system.info@1`。
+    7. `invoke kitx.example.greet@1 --input {} --identity tester --store <tmp> --json` → **2**：status=failed；error.code `invalid_argument`、layer `contract`、details.reason `missing`、message 含 `missing required field: name`。
+  - 证据：`artifacts/m2-kernel/logs/<nn-case>.stdout.log` / `.stderr.log`、`acceptance-summary.json`（status/checks/commands/storeDirectory/failures）与 `acceptance-summary.md`；脚本同时 append `$GITHUB_STEP_SUMMARY`；任一检查 fail → exit 1。
+- **最终工作树断言**：成功后 `git status --porcelain` 必须为空（target/artifacts 已忽略；store 在 runner temp），否则 fail。
+- **Artifact**：`m2-kernel-evidence-<run_id>-<run_attempt>`（`artifacts/m2-kernel`，`if: always()`，14 天）：context.txt、01-check.log、02-test.log、03-build.log、smoke stdout/stderr logs、acceptance-summary.{json,md}。
+- **本地验证（未重构建）**：PyYAML `m2-kernel.yml` OK（10 steps）；`Invoke-M2Acceptance.ps1` Parser 0 errors；复用已有 `target/debug/kitx.exe` + TEMP store 轻量实跑脚本 → **36/36 checks PASS、7 commands**（exit 0/0/0/0/0/8/2），acceptance-summary status=pass。**M2 workflow 尚未在 GitHub Actions 运行；本轮未 commit/push。**
 
 
 ## 工作流步骤（`.github/workflows/m0-ci.yml`）

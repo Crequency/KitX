@@ -43,7 +43,10 @@ fn parse_text(text: &str) -> Result<JsonValue, KitxError> {
 
 fn message_value(input: &JsonValue) -> Result<JsonValue, KitxError> {
     if input.as_object().is_none() {
-        return Err(KitxError::protocol("protocol.error", "input must be an object"));
+        return Err(KitxError::protocol(
+            "protocol.error",
+            "input must be an object",
+        ));
     }
     let kind = input.lookup("kind").and_then(|v| v.as_str());
     match kind {
@@ -81,10 +84,7 @@ fn message_value(input: &JsonValue) -> Result<JsonValue, KitxError> {
     }
 }
 
-fn encode_subject(
-    type_opt: Option<&JsonValue>,
-    value: &JsonValue,
-) -> Result<Outcome, KitxError> {
+fn encode_subject(type_opt: Option<&JsonValue>, value: &JsonValue) -> Result<Outcome, KitxError> {
     match type_opt {
         Some(ty) => {
             types::validate_type_expr(ty)?;
@@ -99,7 +99,10 @@ fn encode_subject(
         None => {
             // 无 type 的 encoding = 帧层用例：根必须是对象；protocol 若存在必须为 1。
             if value.as_object().is_none() {
-                return Err(KitxError::protocol("protocol.error", "root must be an object"));
+                return Err(KitxError::protocol(
+                    "protocol.error",
+                    "root must be an object",
+                ));
             }
             if let Some(p) = value.lookup("protocol") {
                 match p.as_integer() {
@@ -122,10 +125,7 @@ fn encode_subject(
     }
 }
 
-fn digest_subject(
-    type_opt: Option<&JsonValue>,
-    value: &JsonValue,
-) -> Result<Outcome, KitxError> {
+fn digest_subject(type_opt: Option<&JsonValue>, value: &JsonValue) -> Result<Outcome, KitxError> {
     if let Some(ty) = type_opt {
         types::validate_type_expr(ty)?;
         let env = TypeEnv::new();
@@ -218,9 +218,7 @@ pub fn handle_line(line: &str, standard: &Standard) -> JsonValue {
         .to_string();
     let subject = match msg.lookup("subject").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
-        None => {
-            return err_response(&case_id, &KitxError::invalid_plain("missing subject"))
-        }
+        None => return err_response(&case_id, &KitxError::invalid_plain("missing subject")),
     };
     let input = match msg.lookup("input") {
         Some(i) => i,

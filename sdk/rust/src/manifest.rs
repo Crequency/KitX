@@ -34,8 +34,18 @@ fn int_ge(v: &JsonValue, key: &str, min: i128) -> Result<(), KitxError> {
     if let Some(x) = v.lookup(key) {
         match x.as_integer() {
             Some(n) if n >= min => {}
-            Some(_) => return Err(KitxError::out_of_range(format!("{} must be >= {}", key, min))),
-            None => return Err(KitxError::type_mismatch(format!("{} must be an integer", key))),
+            Some(_) => {
+                return Err(KitxError::out_of_range(format!(
+                    "{} must be >= {}",
+                    key, min
+                )))
+            }
+            None => {
+                return Err(KitxError::type_mismatch(format!(
+                    "{} must be an integer",
+                    key
+                )))
+            }
         }
     }
     Ok(())
@@ -58,11 +68,15 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
         }
     }
     if gs(doc, "schema")? != "kitx.provider-manifest/1" {
-        return Err(KitxError::type_mismatch("schema must be kitx.provider-manifest/1"));
+        return Err(KitxError::type_mismatch(
+            "schema must be kitx.provider-manifest/1",
+        ));
     }
 
     // provider
-    let provider = doc.lookup("provider").ok_or_else(|| KitxError::missing("provider"))?;
+    let provider = doc
+        .lookup("provider")
+        .ok_or_else(|| KitxError::missing("provider"))?;
     if provider.as_object().is_none() {
         return Err(KitxError::type_mismatch("provider must be an object"));
     }
@@ -71,9 +85,17 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
     if !regex_lite::is_match(CAP_PATTERN, pid) {
         return Err(KitxError::type_mismatch("invalid provider.id"));
     }
+    // spec/05 §2：kitx.host.unbound 是宿主保留身份，任何真实 Provider 都不得使用（errata E7）。
+    if pid == crate::invocation::KITX_HOST_UNBOUND {
+        return Err(KitxError::invalid_plain(
+            "provider.id kitx.host.unbound is reserved for the host (pre-binding only)",
+        ));
+    }
     let pver = gs(provider, "version")?;
     if !regex_lite::is_match(SEMVER_PATTERN, pver) {
-        return Err(KitxError::type_mismatch("provider.version must be SemVer 2.0.0"));
+        return Err(KitxError::type_mismatch(
+            "provider.version must be SemVer 2.0.0",
+        ));
     }
     let publisher = provider
         .lookup("publisher")
@@ -89,7 +111,9 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
     let pubid = gs(publisher, "id")?;
     let pubid_len = pubid.chars().count();
     if pubid_len < 1 || pubid_len > 128 {
-        return Err(KitxError::out_of_range("publisher.id length must be 1..=128"));
+        return Err(KitxError::out_of_range(
+            "publisher.id length must be 1..=128",
+        ));
     }
     let dist = provider
         .lookup("distribution")
@@ -111,11 +135,13 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
         }
     }
     if let Some(d) = dist.lookup("packageDigest") {
-        let s = d
-            .as_str()
-            .ok_or_else(|| KitxError::type_mismatch("distribution.packageDigest must be a string"))?;
+        let s = d.as_str().ok_or_else(|| {
+            KitxError::type_mismatch("distribution.packageDigest must be a string")
+        })?;
         if !regex_lite::is_match(SHA_PATTERN, s) {
-            return Err(KitxError::type_mismatch("invalid distribution.packageDigest"));
+            return Err(KitxError::type_mismatch(
+                "invalid distribution.packageDigest",
+            ));
         }
     } else if dkind == "kxp" {
         return Err(KitxError::missing("distribution.packageDigest"));
@@ -147,7 +173,11 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
         if let Some(mn) = p.lookup("minor") {
             match mn.as_integer() {
                 Some(n) if n >= 0 => {}
-                _ => return Err(KitxError::type_mismatch("provides.minor must be a non-negative integer")),
+                _ => {
+                    return Err(KitxError::type_mismatch(
+                        "provides.minor must be a non-negative integer",
+                    ))
+                }
             }
         }
         let cd = gs(p, "contractDigest")?;
@@ -162,7 +192,9 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
     }
 
     // requires
-    let req = doc.lookup("requires").ok_or_else(|| KitxError::missing("requires"))?;
+    let req = doc
+        .lookup("requires")
+        .ok_or_else(|| KitxError::missing("requires"))?;
     if req.as_object().is_none() {
         return Err(KitxError::type_mismatch("requires must be an object"));
     }
@@ -172,11 +204,13 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
             .as_array()
             .ok_or_else(|| KitxError::type_mismatch("requires.capabilities must be an array"))?;
         for c in arr.iter() {
-            let s = c
-                .as_str()
-                .ok_or_else(|| KitxError::type_mismatch("requires.capabilities items must be strings"))?;
+            let s = c.as_str().ok_or_else(|| {
+                KitxError::type_mismatch("requires.capabilities items must be strings")
+            })?;
             if !regex_lite::is_match("^kitx(\\.[a-z]([a-z0-9-]*[a-z0-9])?)+@[1-9][0-9]*$", s) {
-                return Err(KitxError::type_mismatch("invalid requires.capabilities item"));
+                return Err(KitxError::type_mismatch(
+                    "invalid requires.capabilities item",
+                ));
             }
         }
     }
@@ -186,23 +220,29 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
             .ok_or_else(|| KitxError::type_mismatch("requires.permissions must be an array"))?;
         for p in arr.iter() {
             if p.as_object().is_none() {
-                return Err(KitxError::type_mismatch("requires.permissions item must be an object"));
+                return Err(KitxError::type_mismatch(
+                    "requires.permissions item must be an object",
+                ));
             }
             keys(p, &["scope", "resource"])?;
             let _ = gs(p, "scope")?;
             if let Some(r) = p.lookup("resource") {
-                let s = r
-                    .as_str()
-                    .ok_or_else(|| KitxError::type_mismatch("requires.permissions.resource must be a string"))?;
+                let s = r.as_str().ok_or_else(|| {
+                    KitxError::type_mismatch("requires.permissions.resource must be a string")
+                })?;
                 if s.chars().count() > 512 {
-                    return Err(KitxError::out_of_range("requires.permissions.resource too long"));
+                    return Err(KitxError::out_of_range(
+                        "requires.permissions.resource too long",
+                    ));
                 }
             }
         }
     }
 
     // runtime
-    let runtime = doc.lookup("runtime").ok_or_else(|| KitxError::missing("runtime"))?;
+    let runtime = doc
+        .lookup("runtime")
+        .ok_or_else(|| KitxError::missing("runtime"))?;
     if runtime.as_object().is_none() {
         return Err(KitxError::type_mismatch("runtime must be an object"));
     }
@@ -225,7 +265,9 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
     }
 
     // platform
-    let platform = doc.lookup("platform").ok_or_else(|| KitxError::missing("platform"))?;
+    let platform = doc
+        .lookup("platform")
+        .ok_or_else(|| KitxError::missing("platform"))?;
     if platform.as_object().is_none() {
         return Err(KitxError::type_mismatch("platform must be an object"));
     }
@@ -239,7 +281,10 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
             None => return Err(KitxError::missing(key)),
         };
         if arr.is_empty() {
-            return Err(KitxError::type_mismatch(format!("platform.{} must not be empty", key)));
+            return Err(KitxError::type_mismatch(format!(
+                "platform.{} must not be empty",
+                key
+            )));
         }
         let mut seen: Vec<&str> = Vec::new();
         for item in arr.iter() {
@@ -248,17 +293,25 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
                 None => return Err(KitxError::type_mismatch("platform entries must be strings")),
             };
             if !allowed.contains(&s) {
-                return Err(KitxError::type_mismatch(format!("invalid platform.{} value", key)));
+                return Err(KitxError::type_mismatch(format!(
+                    "invalid platform.{} value",
+                    key
+                )));
             }
             if seen.contains(&s) {
-                return Err(KitxError::type_mismatch(format!("duplicate platform.{} value", key)));
+                return Err(KitxError::type_mismatch(format!(
+                    "duplicate platform.{} value",
+                    key
+                )));
             }
             seen.push(s);
         }
     }
 
     // trust
-    let trust = doc.lookup("trust").ok_or_else(|| KitxError::missing("trust"))?;
+    let trust = doc
+        .lookup("trust")
+        .ok_or_else(|| KitxError::missing("trust"))?;
     if trust.as_object().is_none() {
         return Err(KitxError::type_mismatch("trust must be an object"));
     }
@@ -277,11 +330,16 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
     }
 
     // limits
-    let limits = doc.lookup("limits").ok_or_else(|| KitxError::missing("limits"))?;
+    let limits = doc
+        .lookup("limits")
+        .ok_or_else(|| KitxError::missing("limits"))?;
     if limits.as_object().is_none() {
         return Err(KitxError::type_mismatch("limits must be an object"));
     }
-    keys(limits, &["maxConcurrency", "memoryMiB", "cpuMs", "gpuMemoryMiB"])?;
+    keys(
+        limits,
+        &["maxConcurrency", "memoryMiB", "cpuMs", "gpuMemoryMiB"],
+    )?;
     for k in ["maxConcurrency", "memoryMiB", "cpuMs", "gpuMemoryMiB"] {
         int_ge(limits, k, 1)?;
     }
@@ -291,7 +349,15 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
         if lc.as_object().is_none() {
             return Err(KitxError::type_mismatch("lifecycle must be an object"));
         }
-        keys(lc, &["startMode", "readyTimeoutMs", "stopTimeoutMs", "healthCheck"])?;
+        keys(
+            lc,
+            &[
+                "startMode",
+                "readyTimeoutMs",
+                "stopTimeoutMs",
+                "healthCheck",
+            ],
+        )?;
         if let Some(sm) = lc.lookup("startMode") {
             if sm.as_str() != Some("in_process") && sm.as_str() != Some("child_process") {
                 return Err(KitxError::type_mismatch("invalid lifecycle.startMode"));
@@ -301,11 +367,15 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
         int_ge(lc, "stopTimeoutMs", 0)?;
         if let Some(hc) = lc.lookup("healthCheck") {
             if hc.as_object().is_none() {
-                return Err(KitxError::type_mismatch("lifecycle.healthCheck must be an object"));
+                return Err(KitxError::type_mismatch(
+                    "lifecycle.healthCheck must be an object",
+                ));
             }
             if let Some(c) = hc.lookup("capability") {
                 if c.as_str().is_none() {
-                    return Err(KitxError::type_mismatch("healthCheck.capability must be a string"));
+                    return Err(KitxError::type_mismatch(
+                        "healthCheck.capability must be a string",
+                    ));
                 }
             }
             int_ge(hc, "intervalMs", 100)?;
@@ -313,15 +383,23 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
     }
 
     // flags
-    let flags = doc.lookup("flags").ok_or_else(|| KitxError::missing("flags"))?;
+    let flags = doc
+        .lookup("flags")
+        .ok_or_else(|| KitxError::missing("flags"))?;
     if flags.as_object().is_none() {
         return Err(KitxError::type_mismatch("flags must be an object"));
     }
-    keys(flags, &["testOnly", "deprecated", "experimental", "replacedBy"])?;
+    keys(
+        flags,
+        &["testOnly", "deprecated", "experimental", "replacedBy"],
+    )?;
     for k in ["testOnly", "deprecated", "experimental"] {
         if let Some(v) = flags.lookup(k) {
             if v.as_bool().is_none() {
-                return Err(KitxError::type_mismatch(format!("flags.{} must be a boolean", k)));
+                return Err(KitxError::type_mismatch(format!(
+                    "flags.{} must be a boolean",
+                    k
+                )));
             }
         }
     }
@@ -336,7 +414,10 @@ pub fn validate_manifest(doc: &JsonValue, standard: &Standard) -> Result<(), Kit
 
     // provides[].contractDigest 与本地契约库一致（spec/05 §9 step 3）
     for p in provides.iter() {
-        let cap = p.lookup("capability").and_then(|v| v.as_str()).unwrap_or("");
+        let cap = p
+            .lookup("capability")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let major = p.lookup("major").and_then(|v| v.as_integer()).unwrap_or(0);
         let declared = p
             .lookup("contractDigest")

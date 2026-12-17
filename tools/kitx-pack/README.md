@@ -1,0 +1,39 @@
+# tools/kitx-pack · M2 KXP v2 示例打包与 CLI 入口
+
+这个目录不是新的 Rust crate：`kitx-pack` 二进制住在 `runtime/packages/kitx-packages`（`src/bin/kitx-pack.rs`，
+根 workspace 的 `cargo build -p kitx-packages` 后得到根 `target/debug/kitx-pack(.exe)`）。
+本目录只放示例包生成脚本与速查。
+
+| 文件 | 作用 |
+| --- | --- |
+| `build_example_package.py` | 用 Python 标准库生成 `runtime/packages/examples/hello-kitx-0.2.0-m2/` 与 `.kxp` 归档，重算摘要 |
+| `README.md` | 本文件 |
+
+## 重新生成示例包
+
+```powershell
+python tools/kitx-pack/build_example_package.py
+```
+
+脚本输出 `packageDigest` / `digest` / 每个文件的 sha256 与 size，并把归档写成确定性 POSIX ustar（固定 mtime=0、uid/gid=0、mode=0644、按路径稳定排序）。
+这是纯文本计算（hashlib/json/tarfile），不是测试/编译。
+
+## 安装 / 验证 / 列表 / 移除（构建后）
+
+```powershell
+cargo build -p kitx-packages -j 4
+$exe = "target/debug/kitx-pack.exe"
+& $exe verify  runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --standard standard --json
+& $exe install runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --store "$env:TEMP\kitx-kxp-store" --standard standard --json
+& $exe list    --store "$env:TEMP\kitx-kxp-store" --json
+& $exe remove  kitx.example.hello-kitx 0.2.0-m2 --store "$env:TEMP\kitx-kxp-store" --json
+```
+
+CLI 选项、JSON 形状、错误码与安全边界见 `runtime/packages/README.md`。
+与 Node/CLI 的 `package.install` / `package.list` / `package.remove` 对接形状见同一 README §11。
+
+## 注意
+
+- M2 **不做 Ed25519 验签**：示例包 `signatures: []`，安装结果 `signature.status="absent"`、`verified=false`。
+- `--require-signature` 在 M2 一律拒装（exit 8）。
+- 不要用通用 tar 工具重新打包（目录条目、PAX 头、非确定性元数据都会被安装器拒绝或改变摘要）。请用 `build_example_package.py` 或同 profile 的生成器。

@@ -21,7 +21,10 @@ impl Number {
 
     /// 是否为纯整数字面量（没有小数点、没有指数）。
     pub fn is_integer_form(&self) -> bool {
-        !self.raw.bytes().any(|b| b == b'.' || b == b'e' || b == b'E')
+        !self
+            .raw
+            .bytes()
+            .any(|b| b == b'.' || b == b'e' || b == b'E')
     }
 
     /// -0 / -0.0 / -0e3 这类负零字面量。
@@ -170,9 +173,10 @@ impl ParseError {
                 "protocol.duplicate_key",
                 format!("duplicate object key: {}", k),
             ),
-            ParseError::Limit(what) => {
-                crate::error::KitxError::invalid("limit_exceeded", format!("limit exceeded: {}", what))
-            }
+            ParseError::Limit(what) => crate::error::KitxError::invalid(
+                "limit_exceeded",
+                format!("limit exceeded: {}", what),
+            ),
         }
     }
 }
@@ -194,7 +198,9 @@ pub fn parse_json(text: &str) -> Result<JsonValue, ParseError> {
     let v = p.parse_value(0)?;
     p.skip_ws();
     if p.pos != p.chars.len() {
-        return Err(ParseError::Syntax("trailing content after JSON value".to_string()));
+        return Err(ParseError::Syntax(
+            "trailing content after JSON value".to_string(),
+        ));
     }
     Ok(v)
 }
@@ -225,7 +231,10 @@ impl Parser {
     fn expect_literal(&mut self, lit: &str) -> Result<(), ParseError> {
         for expected in lit.chars() {
             if self.next() != Some(expected) {
-                return Err(ParseError::Syntax(format!("invalid literal, expected {}", lit)));
+                return Err(ParseError::Syntax(format!(
+                    "invalid literal, expected {}",
+                    lit
+                )));
             }
         }
         Ok(())
@@ -372,11 +381,15 @@ impl Parser {
                             let u = self.parse_hex4()?;
                             if (0xD800..=0xDBFF).contains(&u) {
                                 if self.next() != Some('\\') || self.next() != Some('u') {
-                                    return Err(ParseError::Syntax("lone high surrogate".to_string()));
+                                    return Err(ParseError::Syntax(
+                                        "lone high surrogate".to_string(),
+                                    ));
                                 }
                                 let lo = self.parse_hex4()?;
                                 if !(0xDC00..=0xDFFF).contains(&lo) {
-                                    return Err(ParseError::Syntax("invalid low surrogate".to_string()));
+                                    return Err(ParseError::Syntax(
+                                        "invalid low surrogate".to_string(),
+                                    ));
                                 }
                                 let cp = 0x10000u32
                                     + (((u as u32) - 0xD800) << 10)

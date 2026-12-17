@@ -38,19 +38,29 @@ fn validate_principal(v: &JsonValue) -> Result<(), KitxError> {
     let kind = gs(v, "kind")?;
     if !matches!(
         kind,
-        "account" | "device" | "local_user" | "provider_instance" | "workflow_instance" | "agent_session"
+        "account"
+            | "device"
+            | "local_user"
+            | "provider_instance"
+            | "workflow_instance"
+            | "agent_session"
     ) {
         return Err(KitxError::type_mismatch("invalid principal.kind"));
     }
     let id = gs(v, "id")?;
     let n = id.chars().count();
     if n < 1 || n > 128 {
-        return Err(KitxError::out_of_range("principal.id length must be 1..=128"));
+        return Err(KitxError::out_of_range(
+            "principal.id length must be 1..=128",
+        ));
     }
     for k in ["accountId", "deviceId"] {
         if let Some(x) = v.lookup(k) {
             if x.as_str().is_none() {
-                return Err(KitxError::type_mismatch(format!("principal.{} must be a string", k)));
+                return Err(KitxError::type_mismatch(format!(
+                    "principal.{} must be a string",
+                    k
+                )));
             }
         }
     }
@@ -83,9 +93,13 @@ pub fn validate_grant(g: &JsonValue) -> Result<(), KitxError> {
     if !regex_lite::is_match("^grant-[A-Za-z0-9._-]{1,64}$", gid) {
         return Err(KitxError::type_mismatch("invalid grantId"));
     }
-    let issuer = g.lookup("issuer").ok_or_else(|| KitxError::missing("issuer"))?;
+    let issuer = g
+        .lookup("issuer")
+        .ok_or_else(|| KitxError::missing("issuer"))?;
     validate_principal(issuer)?;
-    let subject = g.lookup("subject").ok_or_else(|| KitxError::missing("subject"))?;
+    let subject = g
+        .lookup("subject")
+        .ok_or_else(|| KitxError::missing("subject"))?;
     validate_principal(subject)?;
     let caps = g
         .lookup("capabilities")
@@ -108,17 +122,24 @@ pub fn validate_grant(g: &JsonValue) -> Result<(), KitxError> {
         .ok_or_else(|| KitxError::missing("resources"))?;
     for r in resources.iter() {
         if r.as_object().is_none() {
-            return Err(KitxError::type_mismatch("resource pattern must be an object"));
+            return Err(KitxError::type_mismatch(
+                "resource pattern must be an object",
+            ));
         }
         keys(r, &["kind", "pattern"])?;
         let kind = gs(r, "kind")?;
-        if !matches!(kind, "path" | "display" | "media" | "device" | "resource" | "network") {
+        if !matches!(
+            kind,
+            "path" | "display" | "media" | "device" | "resource" | "network"
+        ) {
             return Err(KitxError::type_mismatch("invalid resource pattern kind"));
         }
         let pat = gs(r, "pattern")?;
         let n = pat.chars().count();
         if n < 1 || n > 512 {
-            return Err(KitxError::out_of_range("resource pattern length must be 1..=512"));
+            return Err(KitxError::out_of_range(
+                "resource pattern length must be 1..=512",
+            ));
         }
     }
     if let Some(c) = g.lookup("constraints") {
@@ -139,7 +160,9 @@ pub fn validate_grant(g: &JsonValue) -> Result<(), KitxError> {
         )?;
         if let Some(e) = c.lookup("expiresAt") {
             if e.as_str().is_none() {
-                return Err(KitxError::type_mismatch("constraints.expiresAt must be a string"));
+                return Err(KitxError::type_mismatch(
+                    "constraints.expiresAt must be a string",
+                ));
             }
         }
         for (k, minv) in [
@@ -151,8 +174,18 @@ pub fn validate_grant(g: &JsonValue) -> Result<(), KitxError> {
             if let Some(x) = c.lookup(k) {
                 match x.as_integer() {
                     Some(n) if n >= minv => {}
-                    Some(_) => return Err(KitxError::out_of_range(format!("constraints.{} out of range", k))),
-                    None => return Err(KitxError::type_mismatch(format!("constraints.{} must be an integer", k))),
+                    Some(_) => {
+                        return Err(KitxError::out_of_range(format!(
+                            "constraints.{} out of range",
+                            k
+                        )))
+                    }
+                    None => {
+                        return Err(KitxError::type_mismatch(format!(
+                            "constraints.{} must be an integer",
+                            k
+                        )))
+                    }
                 }
             }
         }
@@ -169,13 +202,17 @@ pub fn validate_grant(g: &JsonValue) -> Result<(), KitxError> {
             }
             if let Some(tz) = tw.lookup("timeZone") {
                 if tz.as_str().is_none() {
-                    return Err(KitxError::type_mismatch("timeWindow.timeZone must be a string"));
+                    return Err(KitxError::type_mismatch(
+                        "timeWindow.timeZone must be a string",
+                    ));
                 }
             }
         }
         if let Some(x) = c.lookup("requireApproval") {
             if x.as_bool().is_none() {
-                return Err(KitxError::type_mismatch("requireApproval must be a boolean"));
+                return Err(KitxError::type_mismatch(
+                    "requireApproval must be a boolean",
+                ));
             }
         }
     }
@@ -188,7 +225,9 @@ pub fn validate_grant(g: &JsonValue) -> Result<(), KitxError> {
             .ok_or_else(|| KitxError::type_mismatch("delegationChain must be an array"))?;
         for x in arr.iter() {
             if x.as_str().is_none() {
-                return Err(KitxError::type_mismatch("delegationChain items must be strings"));
+                return Err(KitxError::type_mismatch(
+                    "delegationChain items must be strings",
+                ));
             }
         }
     }
@@ -235,13 +274,25 @@ pub fn capability_pattern_matches(pattern: &str, capability: &str, major: i64) -
 
 /// grant 资源模式是否覆盖请求的资源模式。
 pub fn resource_covers(grant_res: &JsonValue, req_res: &JsonValue) -> bool {
-    let gk = grant_res.lookup("kind").and_then(|v| v.as_str()).unwrap_or("");
-    let rk = req_res.lookup("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let gk = grant_res
+        .lookup("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let rk = req_res
+        .lookup("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if gk != rk {
         return false;
     }
-    let gp = grant_res.lookup("pattern").and_then(|v| v.as_str()).unwrap_or("");
-    let rp = req_res.lookup("pattern").and_then(|v| v.as_str()).unwrap_or("");
+    let gp = grant_res
+        .lookup("pattern")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let rp = req_res
+        .lookup("pattern")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if gp == "*" || gp == rp {
         return true;
     }
@@ -287,7 +338,13 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 fn parse_utc_secs(s: &str) -> Option<i64> {
     let b = s.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let num = |a: usize, z: usize| -> Option<i64> { s.get(a..z)?.parse::<i64>().ok() };
@@ -326,7 +383,9 @@ fn validate_grant_request(req: &JsonValue) -> Result<(), KitxError> {
         .ok_or_else(|| KitxError::missing("resources"))?;
     for r in resources.iter() {
         if r.as_object().is_none() {
-            return Err(KitxError::type_mismatch("request resource must be an object"));
+            return Err(KitxError::type_mismatch(
+                "request resource must be an object",
+            ));
         }
         keys(r, &["kind", "pattern"])?;
         let _ = gs(r, "kind")?;
@@ -363,8 +422,14 @@ pub fn evaluate_grant(grant: &JsonValue, request: &JsonValue) -> Result<(), Kitx
     }
 
     // 步骤 3：能力匹配
-    let cap = request.lookup("capability").and_then(|v| v.as_str()).unwrap_or("");
-    let major = request.lookup("major").and_then(|v| v.as_integer()).unwrap_or(0) as i64;
+    let cap = request
+        .lookup("capability")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let major = request
+        .lookup("major")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(0) as i64;
     let caps = grant
         .lookup("capabilities")
         .and_then(|v| v.as_array())
@@ -413,7 +478,10 @@ pub fn evaluate_grant(grant: &JsonValue, request: &JsonValue) -> Result<(), Kitx
     }
 
     // 步骤 5：约束（只能检查可纯函数判定的时间窗；次数/并发/字节/费用无用量输入）
-    if let Some(tw) = grant.lookup("constraints").and_then(|c| c.lookup("timeWindow")) {
+    if let Some(tw) = grant
+        .lookup("constraints")
+        .and_then(|c| c.lookup("timeWindow"))
+    {
         let tz_ok = match tw.lookup("timeZone").and_then(|v| v.as_str()) {
             None => true,
             Some("UTC") | Some("Etc/UTC") => true,
@@ -421,8 +489,12 @@ pub fn evaluate_grant(grant: &JsonValue, request: &JsonValue) -> Result<(), Kitx
         };
         if tz_ok {
             if let (Some(from), Some(to)) = (
-                tw.lookup("from").and_then(|v| v.as_str()).and_then(parse_time_to_minutes),
-                tw.lookup("to").and_then(|v| v.as_str()).and_then(parse_time_to_minutes),
+                tw.lookup("from")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_time_to_minutes),
+                tw.lookup("to")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_time_to_minutes),
             ) {
                 let now = (now_secs().rem_euclid(86400) / 60) as u32;
                 let inside = if from <= to {
@@ -447,7 +519,9 @@ pub fn evaluate_grant(grant: &JsonValue, request: &JsonValue) -> Result<(), Kitx
 /// subject=grant 的 input.value：{grant, request:{capability,major,resources}}。
 pub fn evaluate_grant_subject(value: &JsonValue) -> Result<(), KitxError> {
     if value.as_object().is_none() {
-        return Err(KitxError::type_mismatch("grant subject input must be an object"));
+        return Err(KitxError::type_mismatch(
+            "grant subject input must be an object",
+        ));
     }
     let grant = value
         .lookup("grant")

@@ -1,0 +1,222 @@
+# KitX Node · 本地 IPC 协议（stdio NDJSON）
+
+> 适用：M2 Kernel（标准 `1.0.0-draft.1`，协议 `1`）。本文件是 `runtime/node` 的传输层契约；
+> 能力调用的语义、错误码与结果信封以 `standard/spec/06-invocation.md`、`standard/spec/07-error-model.md` 为准。
+> 本文只补充「本地 stdio 传输怎么把那些帧装进去」。
+
+## 1. 传输
+
+- 进程：`kitx-node --stdio`（或等价子命令 `kitx node`）。无 UI、无网络、无桌面会话依赖；只用标准输入输出。
+- 编码：UTF-8，无 BOM，每行一个 JSON 对象（NDJSON）；行结束 `\n`（读到 `\r\n` 时容错去掉 `\r`）。
+- **stdout 只出现协议帧**；日志、`[kitx-record]` 调用记录、诊断一律走 **stderr**。
+- 帧大小上限 **4 MiB（4 × 1024 × 1024 字节，不含行结束符）**。超限的帧不解析，回 `protocol.frame_too_large`。
+- 宿主可以在 `ready` 之前写请求；Node 在进入 `ready` 后按序处理（与 M0 行为一致）。
+- 同一连接内 `id` 在途期间不得重复；重复时回 `protocol.error`（`details.reason="duplicate_request_id"`，不进入契约错误）。
+- 节点可以**乱序**回帧（长调用不阻塞后续 invoke/cancel）；宿主应以 `id` 关联 invoke 的结果，以 `invocationId` 关联事件与取消。
+- stdin EOF 视为宿主结束：取消在途调用，尽力收尾，退出码 0。
+- 收到 `shutdown` 并回包后：停止受理新请求，取消在途调用，等待收尾后退出。
+
+### 1.1 帧大小与解析错误
+
+| 情形 | 回包 `error.code` | 连接 |
+| --- | --- | --- |
+| 行不是合法 JSON / 根不是对象 / 缺 `method` | `protocol.error` | 继续 |
+| 同一对象出现重复键 | `protocol.duplicate_key` | 继续（该帧不执行） |
+| 缺失或非 1 的 `protocol` | `protocol.error`（缺失）/ `protocol.version_unsupported`（其它值） | **关闭连接**（spec/10 §4） |
+| 帧超过 4 MiB | `protocol.frame_too_large` | 继续 |
+| 缺 `id`、`id` 非字符串或长度 >128 | `protocol.error`（`id` 省略） | 继续 |
+| `method` 未知 | `protocol.error` | 继续 |
+
+## 2. 帧类型一览
+
+| 帧 | 方向 | 形状 |
+| --- | --- | --- |
+| `ready` | Node → 宿主，启动后第一帧 | 见 §2.1 |
+| `InvokeResult` | Node → 宿主，回答 `invoke` | spec/06 §4 的完整结果信封（原样 + `protocol`、`id`） |
+| `CancelResult` | Node → 宿主，回答 `cancel` | spec/06 §6 的取消响应 |
+| `ControlResult` | Node → 宿主，回答 `capabilities`/`ping`/`shutdown`/`status` | `{protocol,id,result}` |
+| `ErrorFrame` | Node → 宿主 | `{protocol:1, id?, error}`，`error` 用 spec/07 §1 的错误对象 |
+| `Event` | Node → 宿主（保留） | spec/06 §8：`{protocol,invocationId,event,seq,at,payload}`；M2 未产生，接收方必须容忍 |
+
+### 2.1 `ready`
+
+```json
+{"protocol":1,"event":"ready","standardVersion":"1.0.0-draft.1","nodeVersion":"0.1.0-m2",
+ "instanceId":"node-01J...","capabilities":2,
+ "principal":{"kind":"local_user","id":"u-test-..."},
+ "grants":1,"isolatedTestIdentity":true}
+```
+
+- `protocol`、`event`、`standardVersion`、`nodeVersion`、`instanceId`、`capabilities`（能力条数）是 spec/10 §4 要求；其余为本地传输附加字段（信封 open）。
+- `principal` 是本连接的缺省主体；`isolatedTestIdentity` 为真时表示这是隔离测试身份（见 §5）。
+- `instanceId` 形如 `node-<26 位 ULID 形状>`，每次启动生成，不持久。
+
+### 2.2 `ErrorFrame`
+
+```json
+{"protocol":1,"id":"r-4","error":{"code":"protocol.error","layer":"protocol",
+ "retryable":false,"message":"frame method is missing","details":{"reason":"missing"}}}
+```
+
+- `error` 的 `code`/`layer`/`retryable` 必须符合 spec/07；`message` 单行、英文、稳定短语，不含路径/主机名/凭据/用户数据。
+- 无法从请求中取到合法 `id` 时省略 `id` 字段（不写 null）。
+- 协议级失败不产生 `invocationId`，也不产生 `[kitx-record]` 调用记录。
+
+### 2.3 `ControlResult`
+
+```json
+{"protocol":1,"id":"c-1","result":{...}}
+```
+
+- 只用于 `capabilities` / `ping` / `shutdown` / `status`。`invoke` 永远回 spec/06 §4 的扁平结果信封；`cancel` 回 spec/06 §6 的扁平取消响应。
+- 不出现 `status` 字段（那是 invoke 的终态字段，不要混用）。
+
+## 3. 请求
+
+所有请求都有：
+
+```json
+{"protocol":1,"id":"req-1","method":"invoke","params":{...}}
+```
+
+- `protocol`：**必须**为 1。缺失 → `protocol.error`；其它值 → `protocol.version_unsupported` 并关闭连接。
+- `id`：调用方生成的关联串，1–128 字符，不可解析；Node 原样带回。
+- `method`：`invoke` / `cancel` / `status` / `capabilities` / `ping` / `shutdown` / `resolve_approval`（后者 M2 不支持，回 `lifecycle.unsupported_operation`）。
+
+### 3.1 `invoke`
+
+`params` 即 spec/06 §3 的 invoke 参数（完整字段表以该规范为准）：
+
+| 字段 | 必填 | 本地传输说明 |
+| --- | --- | --- |
+| `capability` | 是 | 不含 `@major` 的能力 id；**v1 迁移别名**：可写成 `capability@major`，此时 `major` 可省或必须一致 |
+| `major` | 是 | 正整数（≥1） |
+| `input` | 是 | JSON 对象，按契约 `request` 校验；**v1 迁移别名**：`params.params` = `input`（M0 桌面字段），同时给 `input` 与 `params` → `protocol.error` |
+| `principal` | 否 | 缺省 = 连接主体（`ready.principal`） |
+| `timeoutMs` / `deadline` | 否 | 二选一；**同给即拒** → 结果 `invalid_argument`（不是协议错误） |
+| `budget` | 否 | 见 spec/06 §7.2 |
+| `binding` | 否 | `{policy, providerId?, providerVersion?, contractDigest?}` |
+| `idempotencyKey` | 否 | 1–128 字符；是否允许由契约 `idempotency` 决定 |
+| `expectedContractDigest` | 否 | 不符 → `contract_mismatch` |
+| `traceId` | 否 | 缺省由 Node 生成 `tr-<ULID>` |
+| `parentInvocationId` | 否 | 子调用填写 |
+
+未知的**信封**字段忽略（open）；`input` 内未知字段由契约校验拒绝。
+
+回包是 spec/06 §4 的完整 `InvokeResult`，并带 `protocol` 与 `id`：
+
+```json
+{"protocol":1,"id":"req-1","invocationId":"inv-01J...","status":"succeeded",
+ "output":{"...":"..."},
+ "binding":{"capability":"kitx.system.info","major":1,"contractDigest":"sha256:...",
+            "providerId":"kitx.builtin.system","providerVersion":"0.1.0-m2","node":"node-01J..."},
+ "traceId":"tr-01J...","replayed":false,
+ "timing":{"startedAt":"2026-12-18T00:00:00.000Z","endedAt":"2026-12-18T00:00:00.003Z","durationMs":3}}
+```
+
+- `status` ∈ `succeeded` / `failed` / `cancelled` / `timed_out` / `unknown`；`succeeded` 必有 `output`，其余必有 `error`。
+- `binding` 必填；能力/版本不可用等**绑定前失败**的 `binding` 取值由 Kernel 统一给出（见 §7 与记录）。
+- `invocationId` 一律 `inv-<26 位 Crockford Base32>`，由 Node 生成（M0 的 `call-NNNN` 不再产生）。
+
+### 3.2 `cancel`
+
+```json
+{"protocol":1,"id":"c-1","method":"cancel","params":{"requestId":"req-1"}}
+{"protocol":1,"id":"c-2","method":"cancel","params":{"invocationId":"inv-01J..."}}
+```
+
+- `requestId` 与 `invocationId` **二选一**；同给/都不给 → `protocol.error`。
+- 在受理 invoke 时就建立 `requestId → invocationId` 映射，因此 **cancel 可以早于结果帧**，不需要 started 帧。
+- 响应（spec/06 §6）：`{"protocol":1,"id":"c-1","invocationId":"inv-...","cancelled":true,"reason":"not_started"}`。
+- `reason` ∈ `not_started` / `cancelled_by_provider` / `not_cancellable` / `already_completed` / `outcome_unknown` / `not_found`；重复取消幂等，返回与首次一致的 `cancelled` 值与 `reason`。
+- 找不到在途调用：`cancelled=false, reason="not_found"`（不是错误帧）；此时若只知道 requestId，`invocationId` 字段省略（标准 schema 的已知缺口，记入记录）。
+- 取消是请求：只有执行方确认才报告 `cancelled` 终态；完成优先。
+
+### 3.3 `capabilities`
+
+```json
+{"protocol":1,"id":"c-1","method":"capabilities","params":{"includeTestOnly":false}}
+```
+
+- `params` 可省；`includeTestOnly` 缺省 `false`（`flags.testOnly` 的能力默认不展示）。
+- 回包：
+
+```json
+{"protocol":1,"id":"c-1","result":{
+  "standardVersion":"1.0.0-draft.1","nodeVersion":"0.1.0-m2","instanceId":"node-01J...",
+  "capabilities":[
+    {"capability":"kitx.system.info","major":1,"id":"kitx.system.info@1",
+     "summary":"Return basic information about the running Node.",
+     "contractDigest":"sha256:...","providerId":"kitx.builtin.system",
+     "providerVersion":"0.1.0-m2","permissions":[],"testOnly":false,
+     "deprecated":false,"experimental":false}
+  ]}}
+```
+
+- 顺序稳定：按 `(capability, major)` 升序。
+- `testOnly`/`deprecated`/`experimental`/`permissions` 信息来自 manifest/契约；未知时省略对应字段，不编造。
+
+### 3.4 `status`（对账）
+
+```json
+{"protocol":1,"id":"s-1","method":"status","params":{"idempotencyKey":"greet-20261218-001"}}
+```
+
+- `params`: `idempotencyKey` 或 `invocationId`，二选一。
+- 回包 `ControlResult.result`：`{"found":true,"status":"succeeded","output":...,"binding":...}` 或 `{"found":false}`（spec/06 §10）。
+- M2 若宿主未提供对账表，回 `ErrorFrame` `lifecycle.unsupported_operation`（不伪造 `found=false`）。
+
+### 3.5 `ping` / `shutdown` / `resolve_approval`
+
+```json
+{"protocol":1,"id":"p-1","method":"ping"}
+→ {"protocol":1,"id":"p-1","result":{"pong":true,"state":"ready","nodeVersion":"0.1.0-m2","instanceId":"node-01J..."}}
+
+{"protocol":1,"id":"s-1","method":"shutdown"}
+→ {"protocol":1,"id":"s-1","result":{"shuttingDown":true}}  然后进程取消在途并退出
+```
+
+- `resolve_approval` 在 M2 不支持：回 `ErrorFrame` `lifecycle.unsupported_operation`。
+
+## 4. 最小会话示例
+
+```text
+← {"protocol":1,"event":"ready","standardVersion":"1.0.0-draft.1","nodeVersion":"0.1.0-m2","instanceId":"node-01J...","capabilities":2,"principal":{"kind":"local_user","id":"u-test-..."},"isolatedTestIdentity":true}
+→ {"protocol":1,"id":"q1","method":"capabilities"}
+← {"protocol":1,"id":"q1","result":{"standardVersion":"1.0.0-draft.1","capabilities":[{"capability":"kitx.system.info","major":1,"id":"kitx.system.info@1",...}],...}}
+→ {"protocol":1,"id":"q2","method":"invoke","params":{"capability":"kitx.system.info","major":1,"input":{}}}
+← {"protocol":1,"id":"q2","invocationId":"inv-01J...","status":"succeeded","output":{...},"binding":{...},"replayed":false,...}
+→ {"protocol":1,"id":"q3","method":"cancel","params":{"requestId":"long-1"}}
+← {"protocol":1,"id":"q3","invocationId":"inv-01J...","cancelled":false,"reason":"not_found"}
+→ {"protocol":1,"id":"q4","method":"shutdown"}
+← {"protocol":1,"id":"q4","result":{"shuttingDown":true}}
+```
+
+## 5. 隔离测试身份
+
+- 无账户 / 无 UI 的 headless Node 使用**隔离测试身份**（见 `runtime/node/README.md` 的启动参数与 `identity.rs`）。
+- 该身份不是登录账号，不读用户目录凭据，不触网；状态目录由调用方显式给出（`--state-dir`），默认在进程内内存态（退出即清空）。
+- 缺省主体是 `local_user`，id 形如 `u-test-<16 hex>`，只用于本机隔离测试；不得用于 M3 跨设备账户身份。
+- 具体身份与 Grant 语法以 `runtime/governance` 的接口为准；本层只负责把连接主体放进 `principal`，并在 `invoke` 时允许调用方显式覆盖（须由授权层判定）。
+
+## 6. 与 M0 NDJSON 的差异（迁移表）
+
+| M0 | M2（协议 1） |
+| --- | --- |
+| 请求没有 `protocol` | **必须** `"protocol":1`；缺失 `protocol.error` |
+| 结果 `{id, ok:true, result:{...}}` / `{id, ok:false, error:{...}}` | spec/06 §4 扁平结果信封（`invocationId`,`status`,`output`|`error`,`binding`,`replayed`） |
+| `call-NNNN` | `inv-<ULID>` |
+| 错误 `{code,message,retryable:false}` | spec/07 错误对象（`code`,`layer`,`retryable`,`message`,`details?`） |
+| `cancel` → `{id, ok:true, result:{cancelled,...}}` | spec/06 §6 扁平 `{protocol,id,invocationId,cancelled,reason}` |
+| `ping`/`shutdown` → `ok/result` | `ControlResult` `{protocol,id,result}` |
+| 7 个 wire code + `protocol_error`/`node_not_ready` | spec/07 全部码：契约 11 + 分层 `protocol.*`/`lifecycle.*`/`permission.*`/`resource.*`/`transport.*` |
+| `capability:"x@1"` + `input` 别名 | v1 **继续接受**；同时给 `major`/`params` 冲突则拒绝 |
+| 没有 capabilities 方法 | 新增 `capabilities` / `status` |
+
+## 7. 已知标准缺口（本轮不改 standard，交 Lead 裁决）
+
+1. **绑定前失败的 `binding`**：`invokeResult` schema 把 `binding` 列为必填并要求 `contractDigest`/`providerId`/`providerVersion`，但 `capability_unavailable`/`version_not_supported` 没有可绑定的实现。建议允许 `binding:null` 或省略（或提供 `binding:{}`）。本层暂按 Kernel 统一返回的 binding 原样透传；若 Kernel 无法给出，Node 在结果里写 `binding:{}` 并记入风险。
+2. **`cancel` 的 `not_found` 响应**：schema 要求 `invocationId`，但 `requestId` 未知时没有可填的值。本层在未知时省略该字段（见 §3.2）。
+3. **`protocol.error` 的细分**：M1 没有为「重复在途 requestId / 方法参数形状错」定义独立 reason。本层用 `details.reason="duplicate_request_id"` 等补充，仅作诊断，不进跨语言一致性判定。
+4. **`capabilities` 方法没有标准 schema**：本协议 §3.3 是本地传输的定义，字段是建议性的（信封 open）。
+5. **`shutdown` 没有标准响应形状**：本协议用 `ControlResult {shuttingDown:true}`。

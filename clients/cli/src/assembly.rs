@@ -1,0 +1,512 @@
+//! CLI 的组合根（M2）：把 Kernel、标准契约、内置 Provider、Governance 授权器接起来。
+//!
+//! - 契约事实源：`standard/`（`KITX_STANDARD` / `KITX_STANDARD_DIR`，否则从 cwd/exe 向上找 `standard/VERSION.json`）。
+//! - Provider：通过 `kitx-provider-kernel-adapter` 的 `register_builtins(&kernel, &standard)` 注册内建
+//!   `kitx.system.info@1`；已安装的 KXP Provider 由 `PackageStore` 清单绑定后注册（见 `providers.rs`）。
+//! - 授权：**始终安装** governance 的 `kernel_adapter::GovernanceAuthorizer`（真实走 governance 判定；
+//!   feature `kernel-adapter`，不在本模块重复实现）。未显式给 `--identity` 时默认主体 `u-local`
+//!   没有任何 Grant，带权限要求的契约会被拒绝。
+//! - 隔离测试身份：`--identity <label>` → `IsolatedIdentity`（`u-kitx-test-<label>`）+ 测试 Grant。
+//!   默认给该身份 `*` 能力模式；`--grant <pattern>` 可重复给出以收窄（用于验证权限拒绝）。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use kitx_governance::kernel_adapter::GovernanceAuthorizer;
+use kitx_governance::{
+    Authorizer, Grant, GrantStore, IsolatedIdentity, Principal as GovernancePrincipal,
+};
+use kitx_kernel::{Kernel, Principal as KernelPrincipal};
+use kitx_node::wire::{self, WireError};
+use kitx_node::{Node, NodeConfig, PackageHost};
+use kitx_standard::json::JsonValue;
+
+/// 组合根失败：码、消息、CLI 退出码。
+#[derive(Clone, Debug)]
+pub struct AssemblyError {
+    pub code: String,
+    pub message: String,
+    pub exit_code: i32,
+}
+
+impl AssemblyError {
+    fn new(code: &str, message: impl Into<String>) -> Self {
+        let exit_code = kitx_standard::error::exit_code_for(code)
+            .map(i32::from)
+            .unwrap_or(70);
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+            exit_code,
+        }
+    }
+}
+
+impl std::fmt::Display for AssemblyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+/// 无头 Node 的组装选项（来自 CLI flags）；`Default` = 不带身份、带内置 Provider。
+#[derive(Clone, Debug, Default)]
+pub struct HeadlessOptions {
+    /// 隔离测试身份 label（`--identity`）。None = 缺省未授权主体 `u-local`。
+    pub identity: Option<String>,
+    /// 隔离测试身份的能力模式（空 → 默认 `*`）。`none` 表示不预置任何 Grant。
+    pub grant_patterns: Vec<String>,
+    /// 不注册任何内置/示例 Provider（M0 `--without-provider` 迁移；验证 capability_unavailable）。
+    pub without_providers: bool,
+    /// 隔离状态目录（可选；包存储默认放 `<state-dir>/kxp-store`）。
+    pub state_dir: Option<PathBuf>,
+    /// 显式包 store 根（可选；覆盖 state_dir 推导）。
+    pub store_dir: Option<PathBuf>,
+}
+
+impl HeadlessOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 包管理宿主使用的 store 根：store_dir → 环境变量 → state_dir/kxp-store。
+    pub fn resolved_store_root(&self) -> Option<PathBuf> {
+        if let Some(store) = &self.store_dir {
+            return Some(store.clone());
+        }
+        for key in ["KITX_STORE_DIR", "KITX_PACKAGE_STORE"] {
+            if let Ok(value) = std::env::var(key) {
+                if !value.is_empty() {
+                    return Some(PathBuf::from(value));
+                }
+            }
+        }
+        self.state_dir.as_ref().map(|dir| dir.join("kxp-store"))
+    }
+}
+
+/// 定位标准目录（含 `VERSION.json` 与 `samples/contracts/`）。
+pub fn locate_standard_root() -> Option<PathBuf> {
+    for key in ["KITX_STANDARD", "KITX_STANDARD_DIR"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                let candidate = PathBuf::from(value);
+                if candidate.join("VERSION.json").is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let mut starts: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        starts.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            starts.push(dir.to_path_buf());
+        }
+    }
+    for start in starts {
+        let mut cursor: Option<&Path> = Some(start.as_path());
+        while let Some(path) = cursor {
+            let standard = path.join("standard");
+            if standard.join("VERSION.json").is_file()
+                && standard.join("samples").join("contracts").is_dir()
+            {
+                return Some(standard);
+            }
+            cursor = path.parent();
+        }
+    }
+    None
+}
+
+/// 组装一个 ready 前的无头 Node（调用方负责 `node.start()`）。
+pub fn build_node(options: &HeadlessOptions) -> Result<Node, AssemblyError> {
+    let standard_root = locate_standard_root().ok_or_else(|| {
+        AssemblyError::new(
+            "internal",
+            "standard directory not found (set KITX_STANDARD or run from the repository root)",
+        )
+    })?;
+    let standard = kitx_standard::contract::Standard::new(standard_root.clone());
+    let instance_id = kitx_node::ulid::new_instance_id();
+    let kernel = Kernel::new(&instance_id);
+
+    kernel
+        .load_standard_contracts(&standard)
+        .map_err(|error| AssemblyError::new(error.code().as_str(), error.message().to_string()))?;
+
+    let provider_runtime = if !options.without_providers {
+        Some(
+            crate::providers::register_builtins(&kernel, &standard).map_err(|error| {
+                AssemblyError::new(error.code().as_str(), error.message().to_string())
+            })?,
+        )
+    } else {
+        None
+    };
+
+    // ---- 授权：始终安装 governance 适配器（不默认 AllowAll） ----
+    let store = Arc::new(GrantStore::new());
+    let mut default_principal = GovernancePrincipal::local_user("u-local");
+    let mut isolated_test_identity = false;
+    if let Some(label) = &options.identity {
+        let identity = IsolatedIdentity::new(label);
+        default_principal = identity.principal().clone();
+        isolated_test_identity = true;
+        let patterns: Vec<String> = if options.grant_patterns.is_empty() {
+            vec!["*".to_string()]
+        } else {
+            options
+                .grant_patterns
+                .iter()
+                .filter(|pattern| pattern.as_str() != "none")
+                .cloned()
+                .collect()
+        };
+        if !patterns.is_empty() {
+            let grant_id = format!("grant-test-{}", identity.label());
+            let grant = Grant::new(
+                grant_id,
+                identity.principal().clone(),
+                identity.principal().clone(),
+                patterns,
+                Vec::new(),
+            );
+            store.insert(grant).map_err(|error| {
+                AssemblyError::new(error.code_str(), error.message().to_string())
+            })?;
+        }
+    }
+    let grant_count = store.list().len();
+    let authorizer = Authorizer::new(Arc::clone(&store));
+    kernel.set_authorizer(Arc::new(GovernanceAuthorizer::new(Arc::new(authorizer))));
+
+    // 默认主体用 kernel Principal 的 wire 形状（spec/06 §3 principal）。
+    let kernel_default_principal = kernel_principal_from_governance(&default_principal);
+    let config = NodeConfig {
+        node_version: env!("CARGO_PKG_VERSION").to_string(),
+        instance_id,
+        default_principal: kernel_default_principal.to_json(),
+        isolated_test_identity,
+        grant_count: Some(grant_count),
+    };
+
+    let kernel = Arc::new(kernel);
+    let node = Node::new(Arc::clone(&kernel), config);
+    let store_root = options.resolved_store_root();
+
+    // 启动重放：把包存储里已安装的 Provider 逐个绑定并注册进 Kernel（持久化 store 重启可用）。
+    if let (Some(runtime), Some(root)) = (&provider_runtime, &store_root) {
+        match kitx_packages::PackageStore::open(root.clone(), standard_root.clone()) {
+            Ok(store) => match store.list() {
+                Ok(packages) => {
+                    for package in packages {
+                        for provider in &package.providers {
+                            let manifest_path = package.install_dir.join(&provider.manifest_path);
+                            match read_manifest(&manifest_path) {
+                                Ok(manifest) => {
+                                    if let Err(error) = crate::providers::register_installed_manifest(&kernel, runtime, &manifest) {
+                                        eprintln!(
+                                            "[kitx-cli] installed provider {} skipped: {}",
+                                            provider.id,
+                                            error.message()
+                                        );
+                                    }
+                                }
+                                Err(message) => eprintln!(
+                                    "[kitx-cli] installed provider {} manifest unreadable: {message}",
+                                    provider.id
+                                ),
+                            }
+                        }
+                    }
+                }
+                Err(error) => eprintln!(
+                    "[kitx-cli] installed package list failed: {}",
+                    error.message
+                ),
+            },
+            Err(error) => eprintln!("[kitx-cli] package store unavailable: {}", error.message),
+        }
+    }
+
+    if let Some(store_root) = store_root {
+        node.set_package_host(Arc::new(StorePackageHost {
+            store_root,
+            standard_root,
+            kernel: Arc::clone(&kernel),
+            provider_runtime,
+        }));
+    }
+    Ok(node)
+}
+
+fn read_manifest(path: &Path) -> Result<JsonValue, String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("read failed: {error}"))?;
+    kitx_standard::json::parse_json(&text).map_err(|error| format!("invalid JSON: {error}"))
+}
+
+fn kernel_principal_from_governance(principal: &GovernancePrincipal) -> KernelPrincipal {
+    let kind = kitx_kernel::PrincipalKind::parse(principal.kind.as_str())
+        .unwrap_or(kitx_kernel::PrincipalKind::LocalUser);
+    let mut converted = KernelPrincipal::new(kind, principal.id.clone());
+    converted.account_id = principal.account_id.clone();
+    converted.device_id = principal.device_id.clone();
+    converted.on_behalf_of = principal
+        .on_behalf_of
+        .as_ref()
+        .map(|parent| Box::new(kernel_principal_from_governance(parent)));
+    converted
+}
+
+/// 用 `kitx_packages::PackageStore` 实现 Node 的 `package.*` 方法（由组合根注入）。
+pub struct StorePackageHost {
+    pub store_root: PathBuf,
+    pub standard_root: PathBuf,
+    /// 安装成功后把返回的 providers[] 绑定并注册进 Kernel 所需的句柄。
+    pub kernel: Arc<Kernel>,
+    pub provider_runtime: Option<Arc<kitx_provider_runtime::ProviderRuntime>>,
+}
+
+impl StorePackageHost {
+    fn open_store(
+        &self,
+        require_signature: bool,
+    ) -> Result<kitx_packages::PackageStore, kitx_packages::PackageError> {
+        let store =
+            kitx_packages::PackageStore::open(self.store_root.clone(), self.standard_root.clone())?;
+        Ok(if require_signature {
+            store.with_signature_policy(kitx_packages::SignaturePolicy::RequireSignature)
+        } else {
+            store
+        })
+    }
+
+    /// install / alreadyInstalled 之后：读每个 provider 的 manifest → 绑定 → 注册进 Kernel。
+    fn register_install_result(&self, installed: &kitx_packages::InstallResult) {
+        let Some(runtime) = &self.provider_runtime else {
+            return;
+        };
+        for provider in &installed.providers {
+            let manifest_path = installed.install_dir.join(&provider.manifest_path);
+            match read_manifest(&manifest_path) {
+                Ok(manifest) => {
+                    if let Err(error) = crate::providers::register_installed_manifest(
+                        &self.kernel,
+                        runtime,
+                        &manifest,
+                    ) {
+                        eprintln!(
+                            "[kitx-cli] provider {} registration failed: {}",
+                            provider.id,
+                            error.message()
+                        );
+                    }
+                }
+                Err(message) => eprintln!(
+                    "[kitx-cli] provider {} manifest unreadable: {message}",
+                    provider.id
+                ),
+            }
+        }
+    }
+}
+
+fn package_error_to_wire(error: kitx_packages::PackageError) -> WireError {
+    let json = error.to_json_value();
+    WireError {
+        code: json
+            .lookup("code")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("lifecycle.package_invalid")
+            .to_string(),
+        layer: json
+            .lookup("layer")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("lifecycle")
+            .to_string(),
+        retryable: json
+            .lookup("retryable")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        message: json
+            .lookup("message")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("package operation failed")
+            .to_string(),
+        details: json.lookup("details").cloned(),
+    }
+}
+
+impl PackageHost for StorePackageHost {
+    fn call(&self, method: &str, params: Option<&JsonValue>) -> Result<JsonValue, WireError> {
+        let empty: Vec<(String, JsonValue)> = Vec::new();
+        let object = match params {
+            None => &empty,
+            Some(value) => match value.as_object() {
+                Some(object) => object,
+                None => {
+                    return Err(WireError::protocol(
+                        "protocol.error",
+                        "package methods require a JSON object params",
+                    ));
+                }
+            },
+        };
+        let lookup = |key: &str| {
+            object
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value)
+        };
+        match method {
+            "package.list" => {
+                let store = self.open_store(false).map_err(package_error_to_wire)?;
+                let packages = store.list().map_err(package_error_to_wire)?;
+                let array: Vec<JsonValue> = packages
+                    .iter()
+                    .map(|package| package.to_json_value())
+                    .collect();
+                Ok(wire::object(vec![("packages", JsonValue::Array(array))]))
+            }
+            "package.install" => {
+                let require_signature = lookup("requireSignature")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let store = self
+                    .open_store(require_signature)
+                    .map_err(package_error_to_wire)?;
+                let installed = match (
+                    lookup("path").and_then(JsonValue::as_str),
+                    lookup("bytesBase64").and_then(JsonValue::as_str),
+                ) {
+                    (Some(_), Some(_)) => {
+                        return Err(WireError::protocol(
+                            "protocol.error",
+                            "package.install takes either path or bytesBase64, not both",
+                        ));
+                    }
+                    (Some(path), None) => store
+                        .install_path(Path::new(path))
+                        .map_err(package_error_to_wire)?,
+                    (None, Some(encoded)) => {
+                        let bytes = decode_base64(encoded).ok_or_else(|| {
+                            WireError::protocol(
+                                "protocol.error",
+                                "package.install bytesBase64 is not valid base64",
+                            )
+                        })?;
+                        store.install_bytes(&bytes).map_err(package_error_to_wire)?
+                    }
+                    (None, None) => {
+                        return Err(WireError::protocol(
+                            "protocol.error",
+                            "package.install requires params.path (or params.bytesBase64)",
+                        ));
+                    }
+                };
+                // 安装成功（含 alreadyInstalled）后立刻绑定并注册：安装示例 Provider 后即可调用。
+                self.register_install_result(&installed);
+                Ok(installed.to_json_value())
+            }
+            "package.remove" => {
+                let package_id =
+                    lookup("packageId")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| {
+                            WireError::protocol(
+                                "protocol.error",
+                                "package.remove requires params.packageId",
+                            )
+                        })?;
+                let version = lookup("version")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| {
+                        WireError::protocol(
+                            "protocol.error",
+                            "package.remove requires params.version",
+                        )
+                    })?;
+                let manifest_digest = lookup("manifestDigest").and_then(JsonValue::as_str);
+                let store = self.open_store(false).map_err(package_error_to_wire)?;
+                // P2：remove 成功后在内存 Kernel 里注销该包已不再提供的 Provider（否则同一进程内仍可调用）。
+                let before_providers: Vec<String> = store
+                    .list()
+                    .map(|packages| {
+                        packages
+                            .into_iter()
+                            .filter(|package| {
+                                package.package_id == package_id && package.version == version
+                            })
+                            .filter(|package| match manifest_digest {
+                                Some(digest) => package.manifest_digest == digest,
+                                None => true,
+                            })
+                            .flat_map(|package| {
+                                package.providers.into_iter().map(|provider| provider.id)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let removed = store
+                    .remove(package_id, version, manifest_digest)
+                    .map_err(package_error_to_wire)?;
+                if self.provider_runtime.is_some() && !before_providers.is_empty() {
+                    let remaining: Vec<String> = store
+                        .list()
+                        .map(|packages| {
+                            packages
+                                .into_iter()
+                                .flat_map(|package| {
+                                    package.providers.into_iter().map(|provider| provider.id)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for provider_id in &before_providers {
+                        if !remaining.contains(provider_id) {
+                            self.kernel.unregister_provider(provider_id);
+                        }
+                    }
+                }
+                Ok(removed.to_json_value())
+            }
+            _ => Err(WireError::lifecycle(
+                "lifecycle.unsupported_operation",
+                "unknown package method",
+            )),
+        }
+    }
+}
+
+/// 最小 base64 解码（仅用于 package.install 的 `bytesBase64`；容忍空白）。
+pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in text.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        } as u32;
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(((buffer >> bits) & 0xFF) as u8);
+        }
+    }
+    if bits >= 6 {
+        return None;
+    }
+    Some(output)
+}

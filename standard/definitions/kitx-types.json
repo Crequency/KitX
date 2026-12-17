@@ -672,6 +672,11 @@
     ],
     "note": "spec/07 是文字权威；本表是机器可读副本。contractWire 是契约层全部 wire 码（用于退出码映射），declarableInContract 才是契约文档 errors 的唯一合法集合（spec/04 §4）。"
   },
+  "binding": {
+    "unboundProviderId": "kitx.host.unbound",
+    "noContractDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "note": "pre-binding 表示（spec/06 §4.2，errata E7/E7a）：providerId=unboundProviderId 表示尚未绑定实现；contractDigest=noContractDigest 表示契约未解析，validator 不得与真实契约摘要比较。noContractDigest 的这条豁免**只对 providerId==unboundProviderId 生效**：已绑定 Provider 出现 noContractDigest 必须判 contract_mismatch（不是 invalid_argument）。未绑定结果还要求 status != succeeded 且 code ∈ {capability_unavailable, version_not_supported} ∪ permission.*。"
+  },
   "limits": {
     "frameBytes": 4194304,
     "depth": 32,

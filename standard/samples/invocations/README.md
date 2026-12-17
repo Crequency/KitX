@@ -10,6 +10,8 @@
 | `result.succeeded.json` | 成功结果 |
 | `result.failed.invalid-argument.json` | 参数非法 |
 | `result.unknown.json` | 结果未知（必须对账） |
+| `result.failed.permission-denied.json` | 权限拒绝：`status=failed` + `layer=permission`（errata E6） |
+| `result.unbound.capability-unavailable.json` | 绑定前失败：`providerId=kitx.host.unbound` + `contractDigest=NO_CONTRACT`（errata E7） |
 | `cancel.request.json` / `cancel.result.json` | 取消请求与"受理但未确认"的结果 |
 | `event.progress.json` | 进度事件（尽力语义） |
 

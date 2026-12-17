@@ -1,7 +1,7 @@
 # KitX Standard · C# 绑定与一致性适配器（M1）
 
-> 面向 `standard/`（`1.0.0-draft.1`，M1 errata 后 40 条 conformance case）的最小 C# 实现。
-> 首次编译与对拍（2026-12-18，Lead 授权）：`dotnet build` 第 2 次 **exit 0**（0 警告 / 0 错误）；Rust `kitx-conformance` **40/40 pass**（0 fail / 0 skip）。报告与日志在 `.meta/crequency/kitx/relaunch/records/logs/m1-csharp-*`（工作区根 `.meta/`，不入仓库）。
+> 面向 `standard/`（`1.0.0-draft.1`，M1 errata E1–E7 后 **47 条** conformance case：21 valid / 22 invalid / 4 incompatible）的最小 C# 实现。
+> 实测记录：2026-12-18 首次构建第 2 次 **exit 0**（0 警告 / 0 错误）；Rust `kitx-conformance` 在**旧 40 例基线**上 **40/40 pass**（0 fail / 0 skip）。随后 standard 扩为 47 例（errata E6/E7：result 信封错误映射 + pre-binding 表示），本实现已同步；**2026-12-18 03:11 的 47 例复跑：build exit 0（0 警告 / 0 错误，3.76s）、Rust runner exit 0、47/47 pass（0 fail / 0 skip，0.34s）**。报告与日志在 `.meta/crequency/kitx/relaunch/records/logs/m1-csharp-*`（工作区根 `.meta/`，不入仓库）。
 
 ## 1. 目录
 
@@ -34,7 +34,7 @@ sdk/dotnet/
 | `contract` | 契约文档校验：字段/类型表达式/命名类型与 `kitx.core.*` 解析、悬空 ref、Json 位置、errors、semantics、examples、permissions/resources、digest 形态；保留类型 → `version_not_supported` |
 | `manifest` | manifest 校验 + 每个 `provides[].contractDigest` 与本地契约摘要比对 |
 | `invocation` | 请求信封、协议版本、别名归一（`params.params` → `input`、`capability@major`）、期限/预算/binding/幂等规则、契约解析与载荷校验 |
-| `result` | 结果信封、五终态、status/error 一致性、binding 校验、契约解析（顶层 `capability`/`major` 优先，回落 `binding.*`）、`binding.contractDigest` 比对、output 按契约校验 |
+| `result` | 结果信封、五终态、**status↔error 唯一映射（E6）**：`cancelled`/`timed_out`/`outcome_unknown` 对应 `cancelled`/`timed_out`/`unknown`；`failed` 的 layer 仅 `contract`/`permission`/`resource`（`protocol`/`transport`/`lifecycle` 不得进结果）、不得携带取消/超时/未知码；binding 校验、契约解析（顶层 `capability`/`major` 优先，回落 `binding.*`）、**pre-binding（E7）**：`kitx.host.unbound` + `NO_CONTRACT`、digest 比对、output 按契约校验 |
 | `error` | 错误对象校验：code/layer/retryable 与冻结码表一致、message 单行、details 开放 |
 | `resourceRef` | spec/08 结构校验（含 revision ≥ 1、expiresAt ≥ uploadedAt、mediaType、派生 `kitx-tmpfs://` URI） |
 | `grant` | spec/09 §5 第 1–6 步纯函数判定（能力/资源模式、约束、审批），不访问文件系统 |
@@ -49,6 +49,8 @@ sdk/dotnet/
 
 - `Int64`/`UInt64`/`Decimal` 线上是字符串；`Int32`/`UInt32` 必须是纯整数；`-0` 一律 `negative_zero`。
 - `DateTime` 只接受 `Z`；带偏移报 `not_utc`；解码不强制“规范小数位”，但不得超过 `constraints.granularity`（默认 `ms`）。
+- **结果信封错误（spec/07 §7，errata E6）**：`error.layer` 与 `error.code` 同源；进结果信封的 layer 只有 `contract`/`permission`/`resource`。`failed` 可携带任何 contract 层码（除 `cancelled`/`timed_out`/`outcome_unknown`）以及 `permission.*` / `resource.*`；`cancelled`/`timed_out`/`unknown` 的码分别固定为 `cancelled`/`timed_out`/`outcome_unknown`。
+- **pre-binding（spec/06 §4.2，errata E7）**：`binding.providerId == kitx.host.unbound` 表示尚未绑定实现（真实 Provider 不得使用该 id；manifest 校验亦拒绝）；`providerVersion` 为宿主 Node 版本。`binding.contractDigest == sha256:` + 64 个 `0`（`NO_CONTRACT`）只允许 `providerId == kitx.host.unbound` 且 `status=failed`、`error.code ∈ {capability_unavailable, version_not_supported} ∪ permission.*` 同时出现，此时不比对本地契约摘要；`unbound` 不得 `succeeded`；`unbound` 且 digest 非 `NO_CONTRACT` 时仍须与本地契约摘要逐字一致；非 `unbound` 的 digest 必须等于本地契约摘要（包括给了 `NO_CONTRACT` → `contract_mismatch`）。同 capability 其它 major / 完全未知 capability 的 result 只接受对应的 pre-binding 失败（`failed + version_not_supported` / `failed + capability_unavailable` + `unbound` + `NO_CONTRACT`）。
 - `Duration`：`seconds` 是 Int64 字符串；`nanos` 是**有符号 Int32 JSON 整数**，`|nanos| < 1e9`，且 `nanos == 0 || sign(nanos) == sign(seconds)`（`seconds=0` 时任意符号）；违反报 `duration_sign_mismatch`。
 - `Decimal` 走 `DecimalValue`（BigInteger 缩放比较），不使用 `System.Decimal`，避免精度/尺度丢失。
 
@@ -63,7 +65,7 @@ $p = Start-Process -FilePath 'dotnet' -ArgumentList @('build','sdk\dotnet\KitX.C
 $p.PriorityClass = 'BelowNormal'
 $p.WaitForExit()
 
-# Rust runner 对拍（已实测：exit 0，40/40 pass，约 0.34s）
+# Rust runner 对拍（旧 40 例基线实测：exit 0，40/40 pass，约 0.34s；E6/E7 后 47 例复跑：exit 0，47/47 pass，约 0.34s）
 # 报告输出到工作区根 `.meta/`（仓库外）：<workspace-root>\.meta\crequency\kitx\relaunch\records\logs\m1-csharp-conformance-report.json
 tools\kitx-conformance\target\release\kitx-conformance.exe run --standard standard `
   --adapter "sdk\dotnet\KitX.Conformance.Adapter\bin\Release\net10.0\KitX.Conformance.Adapter.exe" `
@@ -92,8 +94,8 @@ tools\kitx-conformance\target\release\kitx-conformance.exe run --standard standa
 
 ## 5. 验证状态（轻量检查 + 首次实测）
 
-- **实测**：`dotnet build` 第 1 次 exit 1（2 处编译错误：`KitxErrorCodes.All` 返回类型 CS0266、`ProviderManifest` 局部变量 `entry` 冲突 CS0136）；修复后第 2 次 exit 0（0 警告 / 0 错误，耗时 3.12s）。Rust runner 对拍 exit 0，summary `total=40, passed=40, failed=0, skipped=0`（0.34s）。
+- **实测（旧 40 例基线）**：`dotnet build` 第 1 次 exit 1（2 处编译错误：`KitxErrorCodes.All` 返回类型 CS0266、`ProviderManifest` 局部变量 `entry` 冲突 CS0136）；修复后第 2 次 exit 0（0 警告 / 0 错误，耗时 3.12s）。Rust runner 对拍 exit 0，summary `total=40, passed=40, failed=0, skipped=0`（0.34s）。E6/E7 errata 后 47 例的构建/复跑（2026-12-18 03:11）：build exit 0（0 警告 / 0 错误，3.76s，MSBuild 计 00:00:03.34），runner exit 0，summary `total=47, passed=47, failed=0, skipped=0`（0.34s；valid 21 / invalid 22 / incompatible 4；无失败详情）。
 - 31 个 `.cs` 文件括号配平（自写词法扫描，忽略字符串/注释）：全部通过。
-- 按更新后的 **40 条**用例逐条复核判定路径（含 `incompatible/protocol/version-2` 改为 `subject=invocation`、`invalid/resourceRef/revision-zero`、`invalid/encoding/duration-sign-mismatch`、`valid/digest/datetime-not-converted`）。
+- 按更新后的 **47 条**用例逐条复核判定路径（含 errata E6/E7 新增的 7 条 result 用例：`valid/result/failed-permission-denied`、`valid/result/failed-resource-expired`、`valid/result/unbound-unknown-capability`、`valid/result/unbound-unsupported-major`、`invalid/result/failed-with-cancelled-code`、`invalid/result/failed-with-transport-layer`、`invalid/result/unbound-zero-digest-bound-provider`）；47 例复跑已执行并通过（47/47 pass，见上）；复跑期间未并行其它重任务。
 - 用独立 Node 脚本按 JCS 重算：`{"message":"Hello, Dynesshely!"}` → `2b58efe8…`；greet 契约 → `9ce5af44…`；resize 契约（errata 后）→ `0cb4ee54…`；`{"uploadedAt":"2026-12-18T00:00:00Z"}` → `455f5342…`，与用例/样例一致。
 - 未执行 xunit 单测（未引入测试包）；未 commit。日志/报告在 `.meta/crequency/kitx/relaunch/records/logs/`。

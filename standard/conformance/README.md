@@ -4,7 +4,7 @@ M1 的跨语言判定标准。规范正文见 [`spec/12-conformance.md`](../spec
 
 ## 现状
 
-- 用例数：**40**（`valid` 17 / `invalid` 19 / `incompatible` 4）
+- 用例数：**47**（`valid` 21 / `invalid` 22 / `incompatible` 4）
 - 标准版本：`1.0.0-draft.1`
 - 状态：M1 基线。M2 由生成器补齐字段级边界用例。
 
@@ -30,7 +30,7 @@ Get-ChildItem -Force conformance\cases\*.json | ForEach-Object {
 | `contract` | 2 | 1 | 1 |
 | `manifest` | 2 | 1 | 0 |
 | `invocation` | 1 | 5 | 3 |
-| `result` | 1 | 0 | 0 |
+| `result` | 5 | 3 | 0 |
 | `error` | 2 | 1 | 0 |
 | `resourceRef` | 1 | 1 | 0 |
 | `grant` | 1 | 1 | 0 |

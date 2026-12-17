@@ -1,0 +1,34 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/result/failed-with-transport-layer",
+  "kind": "invalid",
+  "subject": "result",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 1,
+      "id": "r-r5",
+      "invocationId": "inv-000000000000000000000000B2",
+      "status": "failed",
+      "error": {
+        "code": "transport.closed",
+        "layer": "transport",
+        "retryable": true,
+        "message": "connection closed"
+      },
+      "binding": {
+        "capability": "kitx.example.greet",
+        "major": 1,
+        "contractDigest": "sha256:9ce5af44123010a52228c7ec0d94ec74e918ebaea501be4a930d8eec2cce8f81",
+        "providerId": "kitx.example.hello-kitx",
+        "providerVersion": "0.1.0-m1"
+      },
+      "replayed": false
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument"
+  },
+  "note": "errata E6：transport 层不得进结果信封；failed 的 layer 只能是 contract/permission/resource"
+}

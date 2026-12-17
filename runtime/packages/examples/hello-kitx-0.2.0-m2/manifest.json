@@ -1,0 +1,61 @@
+{
+  "schema": "kitx.kxp-manifest/2",
+  "format": "kitx.package/v2",
+  "package": {
+    "id": "kitx.example.hello-kitx",
+    "version": "0.2.0-m2",
+    "publisher": {
+      "kind": "repository",
+      "id": "crequency/kitx"
+    },
+    "releasedAt": "2026-12-18",
+    "changelog": "M2 KXP v2 示例包：hello-kitx Provider（kitx.example.greet@1）。"
+  },
+  "compatibility": {
+    "standardVersion": "1.0.0-draft.1",
+    "protocol": 1,
+    "nodeVersion": ">=0.1.0"
+  },
+  "providers": [
+    {
+      "id": "kitx.example.hello-kitx",
+      "version": "0.2.0-m2",
+      "manifest": "providers/kitx.example.hello-kitx/0.2.0-m2/provider-manifest.json",
+      "runtime": "rust-native",
+      "platform": {
+        "os": [
+          "windows",
+          "linux",
+          "macos"
+        ],
+        "arch": [
+          "x86_64",
+          "aarch64"
+        ]
+      },
+      "provides": [
+        {
+          "capability": "kitx.example.greet",
+          "major": 1,
+          "contractDigest": "sha256:9ce5af44123010a52228c7ec0d94ec74e918ebaea501be4a930d8eec2cce8f81"
+        }
+      ]
+    }
+  ],
+  "permissions": [],
+  "files": [
+    {
+      "path": "providers/kitx.example.hello-kitx/0.2.0-m2/README.md",
+      "sha256": "sha256:9631415c244c287864d67d6ee6d285c12aa78d74092ce72cfa6bd939797b908a",
+      "size": 1182
+    },
+    {
+      "path": "providers/kitx.example.hello-kitx/0.2.0-m2/provider-manifest.json",
+      "sha256": "sha256:62a180f065638f70ed2aeceb783984ed776643ac4f51a61b74507f234fdfe16b",
+      "size": 1295
+    }
+  ],
+  "signatures": [],
+  "packageDigest": "sha256:f86a70fa835644d227287a29dd117848c3c037cfbde38246cae7779bde9ee1eb",
+  "digest": "sha256:c01fbadcfb7c4c0ee3411cc7551aba2b1c0e30a7acd002ca3282298df1e7781e"
+}
