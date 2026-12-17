@@ -117,6 +117,10 @@ if (-not $manifestReady) {
 }
 
 # —— 接点 2：.NET SDK（setup-dotnet 固定 8.0.414） ——
+# GitHub runner 上有多个 SDK；KitX 根没有 global.json，dotnet --version 会取最新 SDK
+# （CI 首跑 run 50091925670 实测 11.0.101），不能代表 Cheese 源码根 global.json
+# 选中的 SDK。这里用 dotnet --list-sdks 判断是否安装了满足清单的 SDK；
+# 实际使用哪个由 Cheese 源码根的 global.json（8.0.414 / rollForward latestPatch）决定。
 $dotnetVersion = $null
 $dotnetCommand = Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($null -eq $dotnetCommand) {
@@ -125,40 +129,55 @@ if ($null -eq $dotnetCommand) {
     Write-InstallEvidence -Status 'failed' -Reason $msg
     exit 3
 }
+
+$dotnetListOutput = @()
+$dotnetListExit = 1
 try {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $dotnetOut = & $dotnetCommand.Source --version 2>&1
-        $dotnetExit = $LASTEXITCODE
+        $dotnetListOutput = @(& $dotnetCommand.Source --list-sdks 2>&1)
+        $dotnetListExit = $LASTEXITCODE
     }
     finally {
         $ErrorActionPreference = $previous
     }
-    if ($dotnetExit -eq 0) {
-        $dotnetVersion = [string](@($dotnetOut | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_ -ne '' }) | Select-Object -First 1)
-    }
 }
 catch {
-    $dotnetVersion = $null
+    $dotnetListOutput = @()
+    $dotnetListExit = 1
 }
-if ($null -eq $dotnetVersion) {
-    $msg = 'dotnet --version 失败，无法确认 .NET SDK ' + $dotnetSdk + ' 可用。'
+
+$installedSdks = @()
+foreach ($line in $dotnetListOutput) {
+    $match = [regex]::Match($line.ToString().Trim(), '^(\d+)\.(\d+)\.(\d+)')
+    if ($match.Success) { $installedSdks += $match.Value }
+}
+if ($dotnetListExit -ne 0 -or $installedSdks.Count -eq 0) {
+    $msg = 'dotnet --list-sdks 失败或没有列出 SDK；需要 .NET SDK ' + $dotnetSdk + '。'
     Write-Host "::error title=.NET SDK unavailable::$msg"
     Write-InstallEvidence -Status 'failed' -Reason $msg
     exit 3
 }
-$have = [regex]::Match($dotnetVersion, '^(\d+)\.(\d+)\.(\d+)')
+
 $want = [regex]::Match($dotnetSdk, '^(\d+)\.(\d+)\.(\d+)')
-if ($want.Success -and $have.Success) {
-    $acceptable = ([int]$have.Groups[1].Value -eq [int]$want.Groups[1].Value) -and ([int]$have.Groups[2].Value -eq [int]$want.Groups[2].Value) -and ([int]$have.Groups[3].Value -ge [int]$want.Groups[3].Value)
-    if (-not $acceptable) {
-        $msg = "dotnet SDK 版本 $dotnetVersion 不满足清单要求 >= $dotnetSdk（同一 major.minor 的 patch 级别）。"
-        Write-Host "::error title=.NET SDK mismatch::$msg"
-        Write-InstallEvidence -Status 'failed' -Reason $msg -DotnetVersion $dotnetVersion
-        exit 3
+$matchingSdks = @()
+foreach ($sdk in $installedSdks) {
+    $have = [regex]::Match($sdk, '^(\d+)\.(\d+)\.(\d+)')
+    if (-not ($want.Success -and $have.Success)) { continue }
+    $sameSeries = ([int]$have.Groups[1].Value -eq [int]$want.Groups[1].Value) -and ([int]$have.Groups[2].Value -eq [int]$want.Groups[2].Value)
+    if ($sameSeries -and ([int]$have.Groups[3].Value -ge [int]$want.Groups[3].Value)) {
+        $matchingSdks += $sdk
     }
 }
+if ($matchingSdks.Count -eq 0) {
+    $msg = "dotnet --list-sdks 中没有满足清单要求的 SDK（>=$dotnetSdk，同一 major.minor）；已安装: $($installedSdks -join ', ')。"
+    Write-Host "::error title=.NET SDK mismatch::$msg"
+    Write-InstallEvidence -Status 'failed' -Reason $msg
+    exit 3
+}
+$dotnetVersion = [string](@($matchingSdks | Sort-Object { [version]$_ } -Descending) | Select-Object -First 1)
+Write-Host "[Install-PinnedCheese] dotnet SDKs: $($installedSdks -join ', ') · 匹配清单的 $dotnetVersion（实际由 Cheese global.json 选择）"
 
 # —— 接点 3：按固定 commit 浅取 Cheese 源码 ——
 function Invoke-GitHere {

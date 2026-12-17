@@ -106,7 +106,7 @@ Lead 授权扩大写范围到 `.cheese/**` 后，正式配置落盘于仓库根�
 | # | 事项 | 当前口径 / 假设 | 责任方 | 状态 |
 |---|---|---|---|---|
 | A1 | Cheese 首次获取 | 按 `cheese.lock.json`：从 `https://github.com/Crequency/Cheese.git` 固定 commit `e8c56b78042b8cb628b5d23b1568120f82e189a6`（dev=launch-pad）浅取源码；调 `scripts/install-cheese.ps1 -Version 0.1.0 -ToolPath <dir>`（v2 脚本自行 build → pack --no-build → dotnet tool install/update，并校验 `cheese --version`）。无 Release 制品/校验和。 | m0-cheese / Lead（提交与推送） | **已就绪（22:31 后）**：Cheese M0 已提交并推送（GPG 有效），lock 已回填 `status: ready`；workflow 可越过 Acquire，但尚未实跑。 |
-| A2 | .NET SDK | workflow 用 `actions/setup-dotnet@v4` 固定 `8.0.414`；脚本校验 `dotnet --version` 的 major.minor 一致且 patch ≥ 清单值。 | m0-cheese / CI | 已写入，未运行验证；改 `dotnetSdk` 需同步 workflow 与 lock。 |
+| A2 | .NET SDK | workflow 用 `actions/setup-dotnet@v4` 固定 `8.0.414`；`Install-PinnedCheese.ps1` 用 `dotnet --list-sdks` 判断是否安装了满足清单（同 major.minor、patch ≥ `8.0.414`）的 SDK，实际使用的版本由 Cheese 根 `global.json` 决定（不能用 KitX 根的 `dotnet --version`，那里没有 global.json，会选中 runner 上最新的 11.x；首跑 run 50091925670 验证了这点并已修复）。 | m0-cheese / CI | 运行验证首跑发现并修复；改 `dotnetSdk` 需同步 workflow 与 lock |
 | A3 | Cheese CLI / 退出码 / 输出 | 见上“Cheese CLI 合同”，来自 m0-cheese 2026-12-17 回复；接口可能随其实现微调。m0-cheese 22:21–22:28 获 Lead 授权实测：build 0 警告 0 错误、单测 25/25、install v2 通过（`cheese --version`=`Cheese 0.1.0`）、KitX 根 `cheese bootstrap` exit 0、`check --dry-run` exit 0。 | m0-cheese | 已按其回复写死；Cheese 构建/单测/安装已由其自测通过；**本 workflow 未实跑，非 dry-run 的 cargo 步骤未跑** |
 | B1 | Rust 工作区 | 已落盘（22:01）：根 `Cargo.toml`（members 含 `examples/hello-kitx/*`）、`Cargo.lock`、`rust-toolchain.toml`（1.99.0）、`.cargo/config.toml`。CI 只通过 `cheese build` / `cheese test`，不直接调 cargo。 | m0-runtime / m0-hello-kitx | **m0-runtime 已本地验证（22:38 消息）**：build exit 0、test exit 0（28 passed / 0 failed）、fmt exit 0；本 workflow 未实跑 |
 | B2 | 验收是否显式 invoke | `cheese test` 已覆盖 hello-kitx 的验收用例与退出码；**不接**额外的 `kitx invoke` 步骤。需要时直接用 `target/debug/kitx-hello` 二进制。 | m0-hello-kitx | 已确认；未运行。 |
@@ -159,3 +159,9 @@ Get-Help engineering/ci/Invoke-CheesePipeline.ps1 -Detailed
 - 构建产物仍忽略：`target/debug/kitx.exe` 命中 `target/`；`clients/desktop/KitX.Dashboard.Node.Smoke/bin/...` 命中 `clients/desktop/.gitignore` 的 `[Bb]in/`。
 - `git ls-files --others --ignored --exclude-standard` 审计：修前 1158 条（其中 `src/bin/` 3 条、`.rs` 3 条），修后 1155 条（`src/bin/` 0、`.rs` 0）。其余 source-like 忽略项均为构建产物/生成文件（target、build、obj、.dart_tool、Flutter 生成文件），未发现其它被误忽略的源码。
 - `git diff --check` 退出 0。不要用 `git add -f` 绕过；应修 `.gitignore`。
+
+## CI 首跑记录
+
+- **run 50091925670**（[链接](https://github.com/Crequency/KitX/actions/runs/50091925670)，commit `b4fdc929ac85a1937f4f35c42dcae2187e950703`，push `dev=main`）：`Checkout` / `Assert clean checkout` / `Record pre-run context` / `Setup .NET SDK 8.0.414` / 两个 cache restore 步骤成功；**失败于 `Acquire pinned Cheese`**，后续 `Run Cheese pipeline` skipped；`Record post-run context` 与 `Upload CI evidence` 仍运行且成功。
+- 失败日志：`dotnet SDK 版本 11.0.101 不满足清单要求 >= 8.0.414（同一 major.minor 的 patch 级别）`。根因：GitHub runner 同时装有 8.0.414 与 11.0.101，KitX 根没有 `global.json`，`dotnet --version` 取到最新 11.0.101；而 `actions/setup-dotnet` 的 8.0.414 已成功安装，Cheese 源码根的 `global.json`（8.0.414 / latestPatch）在安装脚本内部会选中 8.0.x。这是我的预检查逻辑错误，不是 Cheese 安装失败。
+- 修复：`Install-PinnedCheese.ps1` 的 .NET 预检查改为 `dotnet --list-sdks`，只要存在同 major.minor 且 patch ≥ 8.0.414 的 SDK 即通过；记录给 `cheese-install.json` 的 `dotnetVersion` 为匹配到的 SDK 版本。已追加修复 commit 并重新推送触发 CI（见 records §13/§14）。
