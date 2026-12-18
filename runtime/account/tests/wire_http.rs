@@ -10,7 +10,7 @@ use kitx_account::{
     AccountScope, AccountSnapshot, AuthorityError, CloudChange, DeviceRecord, DeviceRevocation,
     FavoriteRecord, GrantRecord, GrantStatus, HttpAccountAuthority, HttpRequest, HttpResponse,
     HttpTransport, OperationEnvelope, OperationReceipt, PreferenceRecord, ReceiptStatus,
-    RenameConflict, SnapshotRequest, SnapshotRequired, SyncRequest, SyncResponse,
+    RenameConflict, SnapshotRequest, SnapshotRequired, StdHttpTransport, SyncRequest, SyncResponse,
     SYNC_PROTOCOL_VERSION,
 };
 use kitx_standard::json::{parse_json, JsonValue};
@@ -473,4 +473,37 @@ fn parse_http_response_handles_content_length_and_rejects_chunked() {
     assert!(parse_http_response(chunked).is_err());
     assert!(parse_http_response(b"not an http response").is_err());
     assert_eq!(percent_encode_path_segment("acct/1 x"), "acct%2F1%20x");
+}
+
+#[test]
+fn std_http_transport_refuses_insecure_plaintext_and_unconfigured_tls() {
+    let mut transport = StdHttpTransport::default();
+    let request = |url: &str| HttpRequest {
+        method: "GET".to_string(),
+        url: url.to_string(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+
+    // 非 loopback 的明文 http 默认拒绝（不得悄悄降级）。
+    let error = transport
+        .send(request("http://example.test/v1/health"))
+        .unwrap_err();
+    assert_eq!(error.code, "insecure_transport");
+
+    // https 未配置 TLS 时明确报错，而不是尝试明文连接。
+    let error = transport
+        .send(request("https://example.test/v1/health"))
+        .unwrap_err();
+    assert_eq!(error.code, "tls_not_configured");
+
+    // 非 http(s) scheme 拒绝。
+    let error = transport.send(request("ftp://example.test/")).unwrap_err();
+    assert_eq!(error.code, "invalid_url");
+
+    // CA PEM 非法 → invalid_tls_ca（构造期即拒绝）。
+    let error = StdHttpTransport::default()
+        .with_tls_ca_pem(b"not a pem")
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_tls_ca");
 }

@@ -10,9 +10,10 @@
 //! - LAP 选举**提议** [`Election`]：候选资格与确定性排序、已验证成员投票、多数阈值、租约与冷却期；
 //! - `kitx-account-sync/v1` 的 JSON 编解码（[`wire`]）、CAP snapshot JSON → `AccountSnapshot`（[`snapshot`]）、
 //!   以及 `AccountAuthority` 的 HTTP/JSON 适配层（[`http`]：`HttpAccountAuthority` + `HttpTransport`，
-//!   `StdHttpTransport` 是仅支持 `http://` 的最小 HTTP/1.1 客户端；TLS 1.3 由 m3-session 前置）；
+//!   `StdHttpTransport` 是最小同步 HTTP/1.1 客户端：`https://` 走 rustls 0.23（[`tls::TlsClientConfig`]，
+//!   CA PEM / trust anchor / webpki roots，证书链 + 主机名验证），明文 `http://` 只允许 loopback）；
 //! - 明确**不做**：密码学验签（只提供被签名字节与摘要，验签归 identity / CAP）、完整共识 / 安全选举、
-//!   TLS 终止、磁盘持久化（快照 JSON 编解码已提供，存储由调用方负责）、证书与 Grant 授权判定（归 governance）。
+//!   服务端 TLS 终止、磁盘持久化（快照 JSON 编解码已提供，存储由调用方负责）、证书与 Grant 授权判定（归 governance）。
 //!
 //! 所有时间为调用方传入的 Unix epoch 毫秒（i64）；合并不使用设备墙钟。
 
@@ -30,6 +31,7 @@ pub mod replica;
 pub mod snapshot;
 pub mod state;
 pub mod sync;
+pub mod tls;
 pub mod wire;
 
 pub use election::{
@@ -66,6 +68,7 @@ pub use sync::{
     SnapshotRequest, SnapshotRequired, SnapshotResponse, SyncPosition, SyncRequest, SyncResponse,
     DEFAULT_SYNC_LIMIT, MAX_SYNC_LIMIT, SYNC_PROTOCOL_VERSION,
 };
+pub use tls::TlsClientConfig;
 
 pub use wire::{
     cloud_change_from_json, cloud_change_to_json, operation_receipt_from_json,

@@ -397,6 +397,8 @@ pub struct HttpRevocationSource {
     base_url: String,
     token: Option<String>,
     timeout_ms: u64,
+    /// TLS 客户端配置（https:// CAP 需要，如 --tls-ca 注入的 TlsClientConfig）。
+    tls: Option<kitx_account::TlsClientConfig>,
 }
 
 impl HttpRevocationSource {
@@ -405,12 +407,27 @@ impl HttpRevocationSource {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token,
             timeout_ms: 10_000,
+            tls: None,
         }
     }
 
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = timeout_ms.max(1);
         self
+    }
+
+    /// 注入 TLS 客户端配置（rustls，验证链与主机名；无关闭验证的开关）。
+    pub fn with_tls(mut self, tls: kitx_account::TlsClientConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// 以 CA PEM 文件作为信任锚并启用 https://（--tls-ca <pem>）。
+    pub fn with_tls_ca_pem_file(
+        self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, kitx_account::AuthorityError> {
+        Ok(self.with_tls(kitx_account::TlsClientConfig::from_ca_pem_file(path)?))
     }
 
     fn endpoint(&self, since: Option<u64>) -> String {
@@ -435,6 +452,9 @@ impl RevocationSource for HttpRevocationSource {
         };
         use kitx_account::{HttpRequest, HttpTransport, StdHttpTransport};
         let mut transport = StdHttpTransport::new(self.timeout_ms);
+        if let Some(tls) = &self.tls {
+            transport = transport.with_tls(tls.clone());
+        }
         let mut headers: Vec<(String, String)> =
             vec![("Accept".to_string(), "application/json".to_string())];
         if let Some(token) = &self.token {

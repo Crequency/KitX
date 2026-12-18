@@ -2,8 +2,13 @@
 //!
 //! - wire JSON 编解码在 `wire`（sync）与 `snapshot`（CAP snapshot → `AccountSnapshot`）；
 //! - 传输通过 [`HttpTransport`] 注入：测试 / 会话层可以换成 m3-session 的加密通道；
-//!   [`StdHttpTransport`] 是仅支持 `http://` 的最小 HTTP/1.1 客户端（本轮 CAP 的明文 HTTP：
-//!   `Content-Length` + `Connection: close`，无 chunked）。生产由 m3-session 在前面终止 TLS 1.3；
+//! - [`StdHttpTransport`] 是最小同步 HTTP/1.1 客户端：支持 `https://`（rustls 0.23 + ring provider，
+//!   证书链与主机名验证；CA 用 [`TlsClientConfig`] 注入）与 `http://`。**明文 `http://` 只允许 loopback**
+//!   （127.0.0.0/8、::1、localhost），非 loopback 默认拒绝（`insecure_transport`）；仅显式
+//!   `.allow_plaintext_non_loopback(true)` 才放行（本机联调/受控测试，不要用于生产）。
+//! - `https://` 未配置 TLS 时返回 `tls_not_configured`；用 `StdHttpTransport::with_tls(...)`、
+//!   `with_tls_ca_pem_file(...)` 或 `with_webpki_roots()` 配置。
+//! - 仍是无 chunked / keep-alive / 压缩 / 重定向的同步小客户端；TLS 仅客户端，无 mTLS / OCSP / CRL。
 //! - 认证用 `Authorization: Bearer <access token>`（只放 header，不放 query）；token 由调用方
 //!   通过 `with_access_token` / `set_access_token` 更新（登录 / refresh 由账户认证模块负责）；
 //! - **不改写** SyncRequest / Operation 的任何字段，不解析或重写 cursor；
@@ -12,15 +17,17 @@
 //!   HTTP 层没有业务拒绝——业务拒绝仍在 `SyncResponse.receipts`。
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use kitx_standard::json::JsonValue;
+use rustls::pki_types::ServerName;
 
 use crate::error::AuthorityError;
 use crate::ids::AccountScope;
 use crate::snapshot;
 use crate::sync::{AccountAuthority, SnapshotRequest, SnapshotResponse, SyncRequest, SyncResponse};
+use crate::tls::TlsClientConfig;
 use crate::wire;
 
 /// 缺省超时（与 CAP HTTP 层 10s 读写的建议一致）。
@@ -68,6 +75,137 @@ impl HttpResponse {
 /// HTTP 传输边界：真实 socket（[`StdHttpTransport`]）或测试 / 加密会话适配器。
 pub trait HttpTransport {
     fn send(&mut self, request: HttpRequest) -> Result<HttpResponse, AuthorityError>;
+}
+
+/// URL 只接受 `http://` / `https://`（小写 scheme；不支持 userinfo、fragment 会被忽略为路径 `/`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpScheme {
+    Http,
+    Https,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedHttpUrl {
+    scheme: HttpScheme,
+    /// DNS 名或 IP 字面量（IPv6 不带方括号）。
+    host: String,
+    port: u16,
+    /// 原样用作 Host header（`host[:port]` 或 `[v6]:port`）。
+    authority: String,
+    /// 请求目标：`/path?query`。
+    path: String,
+}
+
+impl ParsedHttpUrl {
+    fn is_loopback(&self) -> bool {
+        is_loopback_host(&self.host)
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>()
+        .map(|address| address.is_loopback())
+        .unwrap_or(false)
+}
+
+fn invalid_url(message: impl Into<String>) -> AuthorityError {
+    AuthorityError::new("invalid_url", message)
+}
+
+fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, AuthorityError> {
+    let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (HttpScheme::Https, rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        (HttpScheme::Http, rest)
+    } else {
+        return Err(invalid_url(
+            "URL must start with http:// or https:// (lowercase scheme)",
+        ));
+    };
+    if rest.is_empty() {
+        return Err(invalid_url("URL has no host"));
+    }
+    if rest.bytes().any(|byte| byte <= 0x20 || byte == 0x7f) {
+        return Err(AuthorityError::new(
+            "invalid_request",
+            "URL contains whitespace or control characters",
+        ));
+    }
+    let authority_end = rest
+        .find(|character| character == '/' || character == '?' || character == '#')
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(invalid_url("URL has no host"));
+    }
+    if authority.contains('@') {
+        return Err(invalid_url("userinfo in URL is not supported"));
+    }
+    let (host, port) = parse_host_port(authority, scheme)?;
+    let remainder = &rest[authority_end..];
+    let path = if remainder.is_empty() {
+        "/".to_string()
+    } else if remainder.starts_with('?') {
+        format!("/{remainder}")
+    } else if remainder.starts_with('#') {
+        "/".to_string()
+    } else {
+        remainder.to_string()
+    };
+    Ok(ParsedHttpUrl {
+        scheme,
+        host,
+        port,
+        authority: authority.to_string(),
+        path,
+    })
+}
+
+fn parse_host_port(authority: &str, scheme: HttpScheme) -> Result<(String, u16), AuthorityError> {
+    let default_port = match scheme {
+        HttpScheme::Http => 80,
+        HttpScheme::Https => 443,
+    };
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(invalid_url("invalid bracketed IPv6 host"));
+        };
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(port_text) = after.strip_prefix(':') {
+            parse_port(port_text)?
+        } else {
+            return Err(invalid_url("invalid bracketed IPv6 host suffix"));
+        };
+        if host.is_empty() {
+            return Err(invalid_url("URL has no host"));
+        }
+        return Ok((host.to_string(), port));
+    }
+    if let Some((host, port_text)) = authority.rsplit_once(':') {
+        if host.is_empty() || port_text.is_empty() {
+            return Err(invalid_url("URL host or port is empty"));
+        }
+        let port = parse_port(port_text)?;
+        return Ok((host.to_string(), port));
+    }
+    Ok((authority.to_string(), default_port))
+}
+
+fn parse_port(text: &str) -> Result<u16, AuthorityError> {
+    let port: u16 = text
+        .parse()
+        .map_err(|_| invalid_url("URL port is not a valid u16"))?;
+    if port == 0 {
+        return Err(invalid_url("URL port must not be 0"));
+    }
+    Ok(port)
 }
 
 /// `AccountAuthority` → CAP HTTP wire 的适配器。
@@ -355,22 +493,66 @@ pub fn parse_http_response(bytes: &[u8]) -> Result<HttpResponse, AuthorityError>
     })
 }
 
-/// 仅支持 `http://` 的最小 HTTP/1.1 客户端：`Content-Length` 请求体 + `Connection: close` 响应。
-/// 生产链路由 m3-session 前置 TLS 1.3（或注入自己的 [`HttpTransport`]）。
+/// 最小同步 HTTP/1.1 客户端：`https://`（rustls，默认验证证书链与主机名）或 loopback 的 `http://`。
+///
+/// - 明文 `http://` 默认只允许 loopback（127.0.0.0/8、::1、localhost）；非 loopback 返回
+///   `insecure_transport`，除非显式 [`StdHttpTransport::allow_plaintext_non_loopback`]。
+/// - `https://` 需要先用 [`TlsClientConfig`] 配置（`with_tls` / `with_tls_ca_pem_file` / `with_webpki_roots`），
+///   否则返回 `tls_not_configured`。
+/// - 无 keep-alive、无 chunked、无压缩、无重定向；`Connection: close` + `Content-Length`。
 #[derive(Clone, Debug)]
 pub struct StdHttpTransport {
     timeout_ms: u64,
+    tls: Option<TlsClientConfig>,
+    allow_plaintext_non_loopback: bool,
 }
 
 impl StdHttpTransport {
     pub fn new(timeout_ms: u64) -> Self {
         Self {
             timeout_ms: timeout_ms.max(1),
+            tls: None,
+            allow_plaintext_non_loopback: false,
         }
     }
 
     pub fn with_default_timeout() -> Self {
         Self::new(DEFAULT_HTTP_TIMEOUT_MS)
+    }
+
+    /// 安装 TLS 客户端配置后 `https://` URL 可用（主机名验证由 rustls 的 `ServerName` 完成）。
+    pub fn with_tls(mut self, tls: TlsClientConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// 便捷：以 CA PEM 作为信任锚并安装 TLS（`--tls-ca <pem>` 的库侧对应）。
+    pub fn with_tls_ca_pem(mut self, pem: &[u8]) -> Result<Self, AuthorityError> {
+        self.tls = Some(TlsClientConfig::from_ca_pem(pem)?);
+        Ok(self)
+    }
+
+    /// 便捷：从 CA PEM 文件加载信任锚并安装 TLS。
+    pub fn with_tls_ca_pem_file(
+        self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, AuthorityError> {
+        Ok(self.with_tls(TlsClientConfig::from_ca_pem_file(path)?))
+    }
+
+    /// 便捷：用 webpki-roots（Mozilla CA bundle）作为信任锚并安装 TLS。
+    pub fn with_webpki_roots(self) -> Result<Self, AuthorityError> {
+        Ok(self.with_tls(TlsClientConfig::with_webpki_roots()?))
+    }
+
+    /// ⚠ 显式放行非 loopback 的明文 HTTP（仅受控联调/测试；生产必须 https）。
+    pub fn allow_plaintext_non_loopback(mut self, allow: bool) -> Self {
+        self.allow_plaintext_non_loopback = allow;
+        self
+    }
+
+    pub fn tls(&self) -> Option<&TlsClientConfig> {
+        self.tls.as_ref()
     }
 }
 
@@ -382,30 +564,44 @@ impl Default for StdHttpTransport {
 
 impl HttpTransport for StdHttpTransport {
     fn send(&mut self, request: HttpRequest) -> Result<HttpResponse, AuthorityError> {
-        let rest = request.url.strip_prefix("http://").ok_or_else(|| {
-            AuthorityError::transport(
-                "StdHttpTransport only supports http:// URLs; terminate TLS in m3-session or inject an HttpTransport",
-            )
-        })?;
-        let (authority, path) = match rest.find('/') {
-            Some(index) => (&rest[..index], &rest[index..]),
-            None => (rest, "/"),
-        };
-        if authority.is_empty() {
-            return Err(AuthorityError::transport("HTTP URL has no host"));
-        }
-        let host_port = if authority
-            .rsplit_once(':')
-            .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
+        let parsed = parse_http_url(&request.url)?;
+        if parsed.scheme == HttpScheme::Http
+            && !parsed.is_loopback()
+            && !self.allow_plaintext_non_loopback
         {
-            authority.to_string()
-        } else {
-            format!("{authority}:80")
-        };
+            return Err(AuthorityError::new(
+                "insecure_transport",
+                format!(
+                    "plaintext http:// to non-loopback host `{}` is refused; use https:// (or explicitly opt in with allow_plaintext_non_loopback, not for production)",
+                    parsed.host
+                ),
+            ));
+        }
+        if parsed.scheme == HttpScheme::Https && self.tls.is_none() {
+            return Err(AuthorityError::new(
+                "tls_not_configured",
+                "https:// needs a TlsClientConfig: StdHttpTransport::default().with_tls(...) / with_tls_ca_pem_file(...) / with_webpki_roots()",
+            ));
+        }
+        for (name, value) in &request.headers {
+            if name.contains('\r')
+                || name.contains('\n')
+                || value.contains('\r')
+                || value.contains('\n')
+            {
+                return Err(AuthorityError::new(
+                    "invalid_request",
+                    "HTTP header contains CR or LF",
+                ));
+            }
+        }
+
         let timeout = Duration::from_millis(self.timeout_ms);
-        let addresses: Vec<_> = host_port
+        let addresses: Vec<_> = (parsed.host.as_str(), parsed.port)
             .to_socket_addrs()
-            .map_err(|error| AuthorityError::transport(format!("cannot resolve host: {error}")))?
+            .map_err(|error| {
+                AuthorityError::transport(format!("cannot resolve host {}: {error}", parsed.host))
+            })?
             .collect();
         let mut connected: Option<TcpStream> = None;
         let mut last_error: Option<String> = None;
@@ -420,29 +616,19 @@ impl HttpTransport for StdHttpTransport {
         }
         let mut stream = connected.ok_or_else(|| {
             AuthorityError::transport(format!(
-                "cannot connect to {authority}: {}",
+                "cannot connect to {}: {}",
+                parsed.authority,
                 last_error.unwrap_or_else(|| "no address".to_string())
             ))
         })?;
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
-        for (name, value) in &request.headers {
-            if name.contains('\r')
-                || name.contains('\n')
-                || value.contains('\r')
-                || value.contains('\n')
-            {
-                return Err(AuthorityError::new(
-                    "invalid_request",
-                    "HTTP header contains CR or LF",
-                ));
-            }
-        }
+
         let mut head = format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n",
             request.method,
-            path,
-            authority,
+            parsed.path,
+            parsed.authority,
             request.body.len()
         );
         for (name, value) in &request.headers {
@@ -452,37 +638,155 @@ impl HttpTransport for StdHttpTransport {
             head.push_str("\r\n");
         }
         head.push_str("\r\n");
-        stream
-            .write_all(head.as_bytes())
-            .map_err(|error| AuthorityError::transport(format!("HTTP write failed: {error}")))?;
-        if !request.body.is_empty() {
-            stream.write_all(&request.body).map_err(|error| {
-                AuthorityError::transport(format!("HTTP body write failed: {error}"))
+
+        if parsed.scheme == HttpScheme::Https {
+            let tls = self.tls.as_ref().ok_or_else(|| {
+                AuthorityError::new("tls_not_configured", "https:// needs a TlsClientConfig")
             })?;
+            let server_name = ServerName::try_from(parsed.host.clone()).map_err(|_| {
+                AuthorityError::new(
+                    "invalid_tls_hostname",
+                    "URL host is not a valid TLS server name",
+                )
+            })?;
+            let connection = rustls::ClientConnection::new(tls.config().clone(), server_name)
+                .map_err(|error| {
+                    AuthorityError::new("tls_error", format!("cannot start TLS client: {error}"))
+                })?;
+            let mut tls_stream = rustls::StreamOwned::new(connection, stream);
+            send_http_request(&mut tls_stream, head.as_bytes(), &request.body)
+        } else {
+            send_http_request(&mut stream, head.as_bytes(), &request.body)
         }
-        stream
-            .flush()
-            .map_err(|error| AuthorityError::transport(format!("HTTP flush failed: {error}")))?;
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            match stream.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(count) => {
-                    buffer.extend_from_slice(&chunk[..count]);
-                    if buffer.len() > MAX_HTTP_RESPONSE_BYTES {
-                        return Err(AuthorityError::transport(
-                            "HTTP response exceeds size limit",
-                        ));
-                    }
+    }
+}
+
+fn send_http_request<S: Read + Write>(
+    stream: &mut S,
+    head: &[u8],
+    body: &[u8],
+) -> Result<HttpResponse, AuthorityError> {
+    stream
+        .write_all(head)
+        .map_err(|error| AuthorityError::transport(format!("HTTP write failed: {error}")))?;
+    if !body.is_empty() {
+        stream.write_all(body).map_err(|error| {
+            AuthorityError::transport(format!("HTTP body write failed: {error}"))
+        })?;
+    }
+    stream
+        .flush()
+        .map_err(|error| AuthorityError::transport(format!("HTTP flush failed: {error}")))?;
+    read_http_response(stream)
+}
+
+fn read_http_response<S: Read>(stream: &mut S) -> Result<HttpResponse, AuthorityError> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                if buffer.len() > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(AuthorityError::transport(
+                        "HTTP response exceeds size limit",
+                    ));
                 }
-                Err(error) => {
-                    return Err(AuthorityError::transport(format!(
-                        "HTTP read failed: {error}"
-                    )));
+                if response_is_complete(&buffer) {
+                    break;
                 }
             }
+            Err(error) => {
+                // TLS 对端可能未发 close_notify 就关连接：若按 Content-Length 已完整，则视作结束。
+                if response_is_complete(&buffer) {
+                    break;
+                }
+                return Err(AuthorityError::transport(format!(
+                    "HTTP read failed: {error}"
+                )));
+            }
         }
-        parse_http_response(&buffer)
+    }
+    parse_http_response(&buffer)
+}
+
+/// 响应是否已按 `Content-Length` 收全（无 Content-Length → 只能等到 EOF）。
+fn response_is_complete(bytes: &[u8]) -> bool {
+    let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&bytes[..header_end]) else {
+        return false;
+    };
+    for line in head.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                return value
+                    .trim()
+                    .parse::<usize>()
+                    .map(|length| bytes.len() >= header_end + 4 + length)
+                    .unwrap_or(false);
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_url_parser_handles_schemes_host_ports_and_ipv6() {
+        let parsed = parse_http_url("https://example.test:8443/v1/sync?x=1").unwrap();
+        assert_eq!(parsed.scheme, HttpScheme::Https);
+        assert_eq!(parsed.host, "example.test");
+        assert_eq!(parsed.port, 8443);
+        assert_eq!(parsed.authority, "example.test:8443");
+        assert_eq!(parsed.path, "/v1/sync?x=1");
+        let parsed = parse_http_url("https://example.test").unwrap();
+        assert_eq!(parsed.port, 443);
+        assert_eq!(parsed.path, "/");
+        let parsed = parse_http_url("http://127.0.0.1:56896/v1/health").unwrap();
+        assert_eq!(parsed.scheme, HttpScheme::Http);
+        assert_eq!(parsed.port, 56896);
+        assert!(parsed.is_loopback());
+        let parsed = parse_http_url("https://[::1]:56897/x").unwrap();
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.port, 56897);
+        assert!(parsed.is_loopback());
+        assert_eq!(
+            parse_http_url("https://example.test?x=1").unwrap().path,
+            "/?x=1"
+        );
+        assert!(parse_http_url("ftp://example.test/").is_err());
+        assert!(parse_http_url("https://user@example.test/").is_err());
+        assert!(parse_http_url("https://example.test:0/").is_err());
+    }
+
+    #[test]
+    fn loopback_host_check_is_not_suffix_based() {
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.8.9.10"));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("127.0.0.1.example.com"));
+        assert!(!is_loopback_host("localhost.evil.test"));
+        assert!(!is_loopback_host("example.com"));
+    }
+
+    #[test]
+    fn response_is_complete_waits_for_content_length() {
+        assert!(!response_is_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n{}"
+        ));
+        assert!(!response_is_complete(b"HTTP/1.1 200 OK\r\n"));
+        assert!(response_is_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+        ));
+        assert!(response_is_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra"
+        ));
     }
 }

@@ -36,13 +36,19 @@ node --listen 选项:
   --peer-policy <p>            same-account（默认）| same-or-shared | any-verified
   --revocations-url <base>     CAP 基础 URL（GET /v1/revocations?since= 的吊销源；后台刷新）
   --revocations-token <t>      可选 Bearer（/v1/revocations 是公开端点，通常不需要）
+  --tls-ca <pem>               --revocations-url 为 https:// 时的 CA PEM 信任锚（rustls，验证链+主机名）
+  --tls-webpki-roots           --revocations-url 为 https:// 时用内建 Mozilla CA bundle
   --revocations-interval-ms <ms> 刷新间隔（缺省 min(maxRevocationAgeMs/2, 60000)）
                                --identity-file 必须配 --revocations-url（含 loopback）；仅无 identity-file 的 loopback 临时身份用 local-fresh
+  --listen-e2e-grant-peer <accountScope>|<nodeId>  仅测试 fixture：给远程 peer 下 Grant（cap *，Resource acct-photo）
+  --listen-e2e-resource <text> 仅测试 fixture：发布 text/plain 资源并打印 "[kitx-cli] e2e resource <ResourceRef JSON>"
 
 account 选项:
   --state <file>               账户状态 JSON（也读 KITX_ACCOUNT_STATE）；init 时创建
   --after <revision>           changes：只返回 revision 大于该值的 change
-  --url <base> --token <t>     sync：HttpAccountAuthority（CAP HTTP /v1/sync）
+  --url <base> --token <t>     sync：HttpAccountAuthority（CAP /v1/sync；https 需配 --tls-ca 或 --tls-webpki-roots）
+  --tls-ca <pem>               sync：CA PEM 信任锚（rustls，验证链+主机名；https:// 必需其一）
+  --tls-webpki-roots           sync：使用编译内 Mozilla CA bundle（公共 CA；https://）
   --issuer-id/--account-id/--node-id  init 新建副本时的 scope / 本机 NodeId
   kitx --help | --version
 
@@ -303,6 +309,8 @@ fn headless_options(common: &CommonOptions) -> HeadlessOptions {
         without_providers: common.without_providers,
         state_dir: common.state_dir.clone(),
         store_dir: common.store_dir.clone(),
+        listen_e2e_grants: Vec::new(),
+        listen_e2e_resource: None,
     }
 }
 
@@ -1247,6 +1255,10 @@ fn run_node(args: &[String]) -> CliOutcome {
     let mut revocations_url: Option<String> = None;
     let mut revocations_token: Option<String> = None;
     let mut revocations_interval_ms: Option<u64> = None;
+    let mut revocations_tls_ca: Option<PathBuf> = None;
+    let mut revocations_webpki_roots = false;
+    let mut listen_e2e_grant_peers: Vec<(String, String)> = Vec::new();
+    let mut listen_e2e_resource: Option<String> = None;
     let mut index = 0usize;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -1284,6 +1296,32 @@ fn run_node(args: &[String]) -> CliOutcome {
                     Err(failure) => return render_failure(failure, false),
                 }
             }
+            "--tls-ca" => match next_value(args, &mut index, flag) {
+                Ok(value) => revocations_tls_ca = Some(PathBuf::from(value)),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--tls-webpki-roots" => {
+                revocations_webpki_roots = true;
+                index += 1;
+            }
+            "--listen-e2e-grant-peer" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.split_once('|') {
+                    Some((scope, node)) if !scope.is_empty() && !node.is_empty() => {
+                        listen_e2e_grant_peers.push((scope.to_string(), node.to_string()));
+                    }
+                    _ => {
+                        return CliOutcome::error(
+                            2,
+                            "error [invalid_argument]: --listen-e2e-grant-peer 需要 <accountScope>|<nodeId>\n",
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--listen-e2e-resource" => match next_value(args, &mut index, flag) {
+                Ok(value) => listen_e2e_resource = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
             "--help" | "-h" => return CliOutcome::help(),
             _ => match consume_common_flag(&mut common, args, &mut index) {
                 Ok(true) => {}
@@ -1297,7 +1335,9 @@ fn run_node(args: &[String]) -> CliOutcome {
             },
         }
     }
-    let options = headless_options(&common);
+    let mut options = headless_options(&common);
+    options.listen_e2e_grants = listen_e2e_grant_peers;
+    options.listen_e2e_resource = listen_e2e_resource;
     let assembled = match assembly::build_assembled(&options) {
         Ok(assembled) => assembled,
         Err(error) => {
@@ -1328,12 +1368,45 @@ fn run_node(args: &[String]) -> CliOutcome {
             }
         };
         let revocations_source: Option<std::sync::Arc<dyn crate::revocation::RevocationSource>> =
-            revocations_url.as_ref().map(|url| {
-                std::sync::Arc::new(crate::revocation::HttpRevocationSource::new(
-                    url.clone(),
-                    revocations_token.clone(),
-                )) as std::sync::Arc<dyn crate::revocation::RevocationSource>
-            });
+            match revocations_url.as_ref() {
+                Some(url) => {
+                    let mut source = crate::revocation::HttpRevocationSource::new(
+                        url.clone(),
+                        revocations_token.clone(),
+                    );
+                    if let Some(ca_path) = &revocations_tls_ca {
+                        match kitx_account::TlsClientConfig::from_ca_pem_file(ca_path) {
+                            Ok(tls) => source = source.with_tls(tls),
+                            Err(error) => {
+                                return CliOutcome::error(
+                                    2,
+                                    format!(
+                                        "error [invalid_argument]: --tls-ca: {}\n",
+                                        error.message
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    if revocations_webpki_roots {
+                        match kitx_account::TlsClientConfig::with_webpki_roots() {
+                            Ok(tls) => source = source.with_tls(tls),
+                            Err(error) => {
+                                return CliOutcome::error(
+                                    2,
+                                    format!(
+                                        "error [invalid_argument]: --tls-webpki-roots: {}\n",
+                                        error.message
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    Some(std::sync::Arc::new(source)
+                        as std::sync::Arc<dyn crate::revocation::RevocationSource>)
+                }
+                None => None,
+            };
         if identity_file.is_some() && revocations_source.is_none() {
             return CliOutcome::error(
                 2,
@@ -1384,13 +1457,39 @@ fn run_node(args: &[String]) -> CliOutcome {
             std::sync::Arc::clone(&oracle_for_trust),
             max_revocation_age_ms,
         ));
+        let listener_resources = std::sync::Arc::new(kitx_remote::ResourceBytes::new());
+        if let Some(text) = options.listen_e2e_resource.as_deref() {
+            let owner = kitx_governance::ResourceOwner::new("acct-photo", format!("dev-{node_id}"));
+            match listener_resources.publish_bytes(
+                owner,
+                "11111111-2222-4333-8444-555555555555",
+                1,
+                "text/plain",
+                text.as_bytes(),
+                now_unix_ms(),
+                Some(600_000),
+            ) {
+                Ok(reference) => eprintln!(
+                    "[kitx-cli] e2e resource {}",
+                    kitx_standard::json::to_json_string(&kitx_remote::resource_ref_to_json(
+                        &reference
+                    ))
+                ),
+                Err(error) => {
+                    return CliOutcome::error(
+                        70,
+                        format!("[kitx-cli] e2e resource publish failed: {error}\n"),
+                    )
+                }
+            }
+        }
         let service = std::sync::Arc::new(kitx_remote::RemoteService::new(
             node_id.clone(),
             std::sync::Arc::clone(&assembled.kernel),
             std::sync::Arc::clone(&assembled.governance),
             signer,
             verifier,
-            std::sync::Arc::new(kitx_remote::ResourceBytes::new()),
+            listener_resources,
             trust_check,
         ));
         let mut config = kitx_node::ListenerConfig::new(addr);
@@ -1486,6 +1585,8 @@ fn run_account(args: &[String]) -> CliOutcome {
     let mut issuer_id: Option<String> = None;
     let mut account_id: Option<String> = None;
     let mut node_id: Option<String> = None;
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_webpki_roots = false;
     let mut positionals: Vec<String> = Vec::new();
     let mut index = 1usize;
     while index < args.len() {
@@ -1531,6 +1632,14 @@ fn run_account(args: &[String]) -> CliOutcome {
                 Ok(value) => node_id = Some(value),
                 Err(failure) => return render_failure(failure, as_json),
             },
+            "--tls-ca" => match next_value(args, &mut index, flag) {
+                Ok(value) => tls_ca = Some(PathBuf::from(value)),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--tls-webpki-roots" => {
+                tls_webpki_roots = true;
+                index += 1;
+            }
             "--help" | "-h" => return CliOutcome::help(),
             other if other.starts_with("--") => {
                 return CliOutcome::error(
@@ -1622,7 +1731,29 @@ fn run_account(args: &[String]) -> CliOutcome {
                 let token = token.unwrap_or_default();
                 let scope = replica.scope().clone();
                 let actor = replica.node_id().to_string();
-                let transport = kitx_account::StdHttpTransport::with_default_timeout();
+                let mut transport = kitx_account::StdHttpTransport::with_default_timeout();
+                if let Some(ca_path) = &tls_ca {
+                    transport = match transport.with_tls_ca_pem_file(ca_path) {
+                        Ok(transport) => transport,
+                        Err(error) => {
+                            return Err(Failure::invalid_argument(format!(
+                                "--tls-ca: {}",
+                                error.message
+                            )))
+                        }
+                    };
+                }
+                if tls_webpki_roots {
+                    transport = match transport.with_webpki_roots() {
+                        Ok(transport) => transport,
+                        Err(error) => {
+                            return Err(Failure::invalid_argument(format!(
+                                "--tls-webpki-roots: {}",
+                                error.message
+                            )))
+                        }
+                    };
+                }
                 let authority =
                     kitx_account::HttpAccountAuthority::new(transport, url, scope, actor, token);
                 kitx_node::ReplicaAccountResolver::new(replica)

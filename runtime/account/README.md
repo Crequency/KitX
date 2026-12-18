@@ -1,7 +1,7 @@
 # kitx-account · Account Replica 与 LAP（M3）
 
 `runtime/account/**` 是 M3 Network 的「账户副本 / LAP 选举提议 / 双向同步」最小纯 Rust 库（crate 名 `kitx-account`）。
-库本体只依赖 `kitx-standard`（JSON 值、KCJ、SHA-256），**不实现密码学**、不做共识；HTTP 适配层只提供最小 `http://` 客户端（TLS 由 m3-session 前置），不负责磁盘持久化。`examples/live_cap_ed25519.rs` 另通过 dev-dependency `kitx-identity` 复用 Ed25519 签名/验签/证书验证（库本体不依赖）。
+库本体依赖 `kitx-standard`（JSON 值、KCJ、SHA-256）与 `rustls` 0.23（`ring` provider）+ `webpki-roots`（HTTPS 客户端；不实现密码学原语、不做共识），不负责磁盘持久化。`examples/live_cap_ed25519.rs` 另通过 dev-dependency `kitx-identity` 复用 Ed25519 签名/验签/证书验证。
 设计依据：`KitX-Docs/pandecta/07-distributed-account.md`（§2–§5）、`network.md` §2/§5、
 `08-kernel-execution-roadmap.md` §5–§9；同步 wire 与 m3-account-service 的
 `KitX-Cloud/docs/03-sync-contract.md` + `crates/kitx-account-core/src/sync.rs` 对齐（`kitx-account-sync/v1`）。
@@ -25,7 +25,8 @@
 | `src/election.rs` | `Election` / `CandidateProfile` / `LapLease` / `LeaseMonitor`：候选资格与确定性排序、已验证成员投票、多数阈值、租约 / 心跳 / 冷却 |
 | `src/wire.rs` | `kitx-account-sync/v1` JSON 编解码：`SyncRequest` / `SyncResponse` / `CloudChange` / `OperationReceipt` / `SnapshotRequired` |
 | `src/snapshot.rs` | CAP snapshot JSON → `SnapshotResponse`/`AccountSnapshot` 映射；`account_snapshot_to_json/from_json` 本地快照往返格式 |
-| `src/http.rs` | `HttpTransport` / `HttpRequest` / `HttpResponse`、`HttpAccountAuthority`（`POST /v1/sync`、`GET snapshot`）、`StdHttpTransport`（最小 HTTP/1.1 客户端）、`parse_api_error` |
+| `src/http.rs` | `HttpTransport` / `HttpRequest` / `HttpResponse`、`HttpAccountAuthority`（`POST /v1/sync`、`GET snapshot`）、`StdHttpTransport`（最小 HTTP/1.1 客户端，支持 https；明文 http 仅 loopback）、`parse_api_error` |
+| `src/tls.rs` | `TlsClientConfig`：rustls 0.23（ring；TLS 1.3/1.2）客户端配置；CA PEM/文件、DER/root store 注入、webpki roots；证书链 + 主机名验证 |
 | `tests/wire_http.rs` | sync JSON 往返/严格数字、CAP snapshot 映射、本地 snapshot 往返、mock HTTP 适配（含 403/503 错误映射）、HTTP 响应解析 |
 | `tests/replica_sync.rs` | 重点验收：离线改名 → LAP 关闭 → 接替者恢复 → 重联网双向同步 → 重复同步幂等；并发改名冲突；吊销 actor；快照重取；LAP 交接 |
 | `tests/domain_merge.rs` | 领域合并：Grant 撤销不复活、收藏并发、确定性改名全序与冲突历史、墓碑、幂等 |
@@ -74,10 +75,10 @@ pub trait AccountAuthority {
 use kitx_account::{AccountAuthority, AccountScope, HttpAccountAuthority, StdHttpTransport, SyncRequest};
 
 let scope = AccountScope::new("kitx.official", "acct_...");
-let transport = StdHttpTransport::default(); // 仅 http://；生产由 m3-session 终止 TLS 1.3
+let transport = StdHttpTransport::default(); // http:// 只允许 loopback；https 需 with_tls(...)
 let mut authority = HttpAccountAuthority::new(
     transport,
-    "http://127.0.0.1:56895", // base_url，可带路径前缀 / 结尾斜杠
+    "http://127.0.0.1:56895", // base_url，可带路径前缀 / 结尾斜杠；https:// 见 TLS 章节
     scope.clone(),
     actor_node_id,             // 必须等于 SyncRequest.actor_node_id
     access_token,              // scope=sync 的 access token（只进 Authorization header）
@@ -97,13 +98,36 @@ let snapshot = authority.fetch_snapshot(kitx_account::SnapshotRequest {
 - `fetch_snapshot` → `GET {base_url}/v1/accounts/{accountId}/snapshot[?revision=N]`（accountId percent-encode）；`2xx` body 由 `snapshot::snapshot_response_from_cap_json` 映射。
 - 非 2xx：`parse_api_error(status, body)` 把 CAP 错误对象 `{code, layer, retryable, message, details, retryAfterMs?}` 映射成 `AuthorityError { code, message, status, retryable, retry_after_ms, details_kind }`（`details_kind = details.kind`）；非 JSON 退化为 `http_<status>`。业务拒绝仍在 `SyncResponse.receipts`（HTTP 仍是 200）。
 - 传输边界：`HttpTransport::send(HttpRequest) -> Result<HttpResponse, AuthorityError>`；测试用 mock transport，会话层可换成 m3-session 的加密通道。
-- `StdHttpTransport`：最小 HTTP/1.1 客户端（`std::net::TcpStream`，无第三方库）：`http://` only；请求 `Content-Length`；响应读至 EOF，支持 `Content-Length`；**不支持 `Transfer-Encoding: chunked`**（CAP 也不需要）；缺省超时 10s，响应上限 8 MiB；header 里的 CR/LF 会被拒绝。
+- `StdHttpTransport`：最小同步 HTTP/1.1 客户端（`std::net::TcpStream` + rustls）：`https://`（需先配置 `TlsClientConfig`）或 loopback 的 `http://`；非 loopback 明文默认拒绝（`insecure_transport`）；请求 `Content-Length`；响应按 `Content-Length` 收全即停（无该头才等 EOF）；**不支持 `Transfer-Encoding: chunked`**（CAP 也不需要）；缺省超时 10s，响应上限 8 MiB；header 里的 CR/LF 会被拒绝。
 - token 生命周期由调用方管理：登录 / refresh 后 `authority.set_access_token(new_token)`（或 builder `with_access_token`）；本库不自动重试 / 刷新，不把 token 写进 URL 或日志。
 - `wire` 模块：`sync_request_to_json/from_json`、`sync_response_to_json/from_json`、`cloud_change_*`、`operation_receipt_*`、`snapshot_required_*`；`sync_request_from_json` 对 `protocolVersion`（缺省 v1）、`knownRevision`（缺省 0）、`limit`（缺省 200，必须 1..=500）宽容缺省，对 UInt64 字符串严格（数字形态拒绝）。
 - `snapshot` 模块：`snapshot_response_from_cap_json(&doc, &scope)` 读 CAP snapshot（`protocolVersion/issuerId/accountId/revision/cursor/takenAtMs/account/devices/revocations`）→ `SnapshotResponse`；`account_snapshot_to_json/from_json` 是本库自定义的本地持久化格式（含 favorites/grants/conflicts，非 CAP wire）。
 - **CAP snapshot 字段映射**（详见 `src/snapshot.rs` 顶部）：`devices[].nodeId/displayName/displayNameRevision/preferenceRevision/preferences[]` → `DeviceRecord`；`account.preferenceRevision/preferences[]` → `account_preference_revision/account_preferences`；`devices[].revokedAtMs != null` 或 `revocations.entries[].kind == "device"` → `revoked_devices` 墓碑；`certificates[]` / `auditTail[]` / 公钥不进入 `AccountSnapshot`；`favorites` / `grants` CAP v1 snapshot 没有 → 留空。
 - 适配器用 `accountId` 构造 snapshot 路径（与 CAP `snapshotPath` 一致：`/v1/accounts/{accountId}/snapshot`）；不直接采用 `snapshotRequired.snapshotPath` 字符串。若 CAP 未来改路径需扩展 `SnapshotRequest`。
-- 尚未做：TLS 终止、自动 token refresh / 重试退避、把 `changes[].revision` 做成相对断言（联调用响应 revision，不硬编码）；真实 CAP 联调用例未运行。
+- 尚未做：mTLS / OCSP / CRL、自动 token refresh / 重试退避、把 `changes[].revision` 做成相对断言（联调用响应 revision，不硬编码）；真实 CAP 联调用例见 Live 章节。
+
+### TLS 客户端（rustls；m3-review 第六轮）
+
+`src/tls.rs` 的 `TlsClientConfig`（`rustls` 0.23.49，`default-features=false` + `ring` + `std` + `tls12`，不使用 aws-lc）为 `StdHttpTransport` 提供 `https://`：
+
+```rust
+use kitx_account::{TlsClientConfig, StdHttpTransport};
+
+// CA PEM 注入（--tls-ca <pem> 的库侧对应）；PEM 可以有多张 CERTIFICATE。
+let tls = TlsClientConfig::from_ca_pem_file("./dev-ca.pem")?;
+let transport = StdHttpTransport::default().with_tls(tls);
+// 或: StdHttpTransport::default().with_tls_ca_pem_file("./dev-ca.pem")?
+// 或: StdHttpTransport::default().with_webpki_roots()?   // 编译内置 Mozilla CA bundle
+let mut authority = HttpAccountAuthority::new(transport, "https://account.example:56897", scope, actor, token);
+```
+
+- `TlsClientConfig::{from_ca_pem, from_ca_pem_file, from_root_certificates, from_root_store, with_webpki_roots}`；`Clone` 共享同一个 `Arc<ClientConfig>`；
+- 证书链与**主机名**验证由 rustls 的 WebPKI verifier 做（DNS 名 / IP `ServerName`），**没有关闭校验的开关**；
+- **明文 HTTP 只允许 loopback**（127.0.0.0/8、::1、localhost）：非 loopback 的 `http://` 在连接前返回 `AuthorityError.code == "insecure_transport"`；只有显式 `StdHttpTransport::allow_plaintext_non_loopback(true)` 才能放行（仅供受控联调，不要用于生产）；
+- `https://` 未配置 TLS 时返回 `tls_not_configured`；非法 URL → `invalid_url`；非法 CA PEM → `invalid_tls_ca`；TLS 握手/读取错误 → `tls_error` / `transport_error`；
+- 仍不支持 chunked / keep-alive / 压缩 / 重定向；无客户端证书（mTLS）、无 OCSP / CRL。系统证书库（rustls-platform-verifier）暂未接入 → 用 CA 注入或 webpki roots；
+- 现有 loopback HTTP live 行为不变（`StdHttpTransport::default()` 仍只对 loopback 放行）。
+- **TLS live 已执行 PASS（第六轮，记录 §18）**：`scripts/live-cap-ed25519-e2e.ps1 -SelfSigned`（Cloud `init --self-signed` → `<data-dir>/tls-cert.pem` + `tls-key.pem`，SAN `localhost`/`127.0.0.1`）→ baseUrl `https://127.0.0.1:56897`、`serve --tls-cert --tls-key`、`KITX_ACCOUNT_E2E_TLS_CA=<cert>` → example `with_tls_ca_pem_file`。也可显式 `-TlsCert <cert.pem> -TlsKey <key.pem> [-TlsCa <ca.pem>]`。健康探测用 `curl --cacert`。
 
 ### 操作签名载荷（与 m3-account-service 约定一致）
 

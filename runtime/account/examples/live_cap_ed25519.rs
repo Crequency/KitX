@@ -13,6 +13,10 @@
 //! ```
 //!
 //! 或者用脚本 `scripts/live-cap-ed25519-e2e.ps1`（自动 init / serve / example / finally 清理）。
+//!
+//! TLS（待 Cloud owner 加 `--tls-cert/--tls-key` 后）：`KITX_ACCOUNT_E2E_BASE_URL=https://...` 且
+//! `KITX_ACCOUNT_E2E_TLS_CA=<ca.pem>`（信任锚 PEM；可用服务器自签证书/其 CA）。脚本用
+//! `-TlsCert/-TlsKey/-TlsCa` 走同一条路径。未设 TLS_CA 时只允许 http:// loopback。
 //! 本 example 用 `kitx-identity`（dev-dependency）的 `DeviceSecretKeys` 生成持有证明与操作签名，
 //! 并用 `verify_device_certificate` / `verify_signature` 验 CAP 签发的证书与吊销列表签名。
 //! 设备密钥材料是确定性测试值（`[0x5a; 64]`），只能用于一次性 loopback 测试。
@@ -48,7 +52,7 @@ fn run() -> Result<(), String> {
         "set KITX_ACCOUNT_E2E_BASE_URL to a running Ed25519 KitX-Cloud CAP (see scripts/live-cap-ed25519-e2e.ps1)"
     })?;
     let base = base_url.trim_end_matches('/').to_string();
-    let mut transport = StdHttpTransport::default();
+    let mut transport = build_transport()?;
 
     // 0. /v1/issuer：必须是默认 Ed25519 identity 签名器；pin issuerId + rootPublicKey。
     let issuer_json = request_json(
@@ -179,7 +183,7 @@ fn run() -> Result<(), String> {
 
     let scope = AccountScope::new(issuer_id.clone(), account_id.clone());
     let mut authority = HttpAccountAuthority::new(
-        StdHttpTransport::default(),
+        build_transport()?,
         base.clone(),
         scope.clone(),
         node_id.as_str().to_string(),
@@ -439,6 +443,23 @@ fn run() -> Result<(), String> {
         final_snapshot.cursor
     );
     Ok(())
+}
+
+/// `KITX_ACCOUNT_E2E_TLS_CA`（CA PEM 文件路径）→ `StdHttpTransport::with_tls_ca_pem_file`；
+/// 未设置则返回默认 transport（只允许 http:// loopback，非 loopback 明文会被 StdHttpTransport 拒绝）。
+fn build_transport() -> Result<StdHttpTransport, String> {
+    let ca_path = std::env::var("KITX_ACCOUNT_E2E_TLS_CA")
+        .ok()
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty());
+    match ca_path {
+        Some(path) => StdHttpTransport::default()
+            .with_tls_ca_pem_file(path.as_str())
+            .map_err(|error| {
+                format!("cannot configure TLS from KITX_ACCOUNT_E2E_TLS_CA={path}: {error}")
+            }),
+        None => Ok(StdHttpTransport::default()),
+    }
 }
 
 // ---------------------------------------------------------------- 最小 HTTP JSON 调用

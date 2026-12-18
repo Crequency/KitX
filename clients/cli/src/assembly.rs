@@ -61,6 +61,10 @@ pub struct HeadlessOptions {
     pub state_dir: Option<PathBuf>,
     /// 显式包 store 根（可选；覆盖 state_dir 推导）。
     pub store_dir: Option<PathBuf>,
+    /// 仅测试 fixture：为远程 peer 添加的 --listen Grant（(accountScope, nodeId)）。
+    pub listen_e2e_grants: Vec<(String, String)>,
+    /// 仅测试 fixture：CLI --listen 时发布的一个 text/plain 资源。
+    pub listen_e2e_resource: Option<String>,
 }
 
 impl HeadlessOptions {
@@ -189,6 +193,30 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
                 AssemblyError::new(error.code_str(), error.message().to_string())
             })?;
         }
+    }
+    // 仅测试 fixture：--listen-e2e-grant-peer 给远程 peer 下 Grant（capability * + Resource acct-photo）。
+    for (index, (account_scope, node_id)) in options.listen_e2e_grants.iter().enumerate() {
+        let issuer = GovernancePrincipal::account(account_scope.clone());
+        let subject = GovernancePrincipal::device(node_id.clone())
+            .with_account_id(account_scope.clone())
+            .with_device_id(node_id.clone());
+        let mut resources = Vec::new();
+        if let Ok(pattern) = kitx_governance::ResourcePattern::new(
+            kitx_governance::ResourceKind::Resource,
+            "acct-photo".to_string(),
+        ) {
+            resources.push(pattern);
+        }
+        let grant = Grant::new(
+            format!("grant-listen-e2e-{index}"),
+            issuer,
+            subject,
+            vec!["*".to_string()],
+            resources,
+        );
+        store
+            .insert(grant)
+            .map_err(|error| AssemblyError::new(error.code_str(), error.message().to_string()))?;
     }
     let grant_count = store.list().len();
     let governance = Arc::new(Authorizer::new(Arc::clone(&store)));

@@ -8,9 +8,9 @@
     01-check.log, 02-test.log, 03-build-all.log, 04-ffi-test.log,
     05-fmt.log, 06-node-cli.log
   Asserts:
-    - workspace tests: >= 325 passed, 0 failed, no non-ok blocks (observed baseline 325/0/2)
+    - workspace tests: >= 332 passed, 0 failed, no non-ok blocks (observed baseline 332/0/2)
     - FFI --features test-support: >= 24 passed, 0 failed (observed 24/0/0)
-    - kitx-node + kitx-cli loopback suite: >= 32 passed, 0 failed and both e2e names passed
+    - kitx-node + kitx-cli loopback suite: >= 35 passed, 0 failed and both e2e names passed
     - check/build logs contain cargo Finished lines and fmt log exists
   Writes gate-summary.json/.md and exits 1 on any failure.
 
@@ -78,12 +78,12 @@ $workspace = Measure-TestLog $workspacePath
 $ffi = Measure-TestLog $ffiPath
 $nodeCli = Measure-TestLog $nodeCliPath
 
-$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 325
-Add-Check 'workspace tests (>=325 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
+$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 332
+Add-Check 'workspace tests (>=332 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
 $ffiOk = $ffi.exists -and $ffi.failed -eq 0 -and $ffi.badBlocks -eq 0 -and $ffi.passed -ge 24
 Add-Check 'FFI test-support tests (>=24 passed, 0 failed)' $ffiOk "exists=$($ffi.exists) blocks=$($ffi.blocks) passed=$($ffi.passed) failed=$($ffi.failed) ignored=$($ffi.ignored) badBlocks=$($ffi.badBlocks)"
-$nodeCliOk = $nodeCli.exists -and $nodeCli.failed -eq 0 -and $nodeCli.badBlocks -eq 0 -and $nodeCli.passed -ge 32
-Add-Check 'node+cli loopback suite (>=32 passed, 0 failed)' $nodeCliOk "exists=$($nodeCli.exists) blocks=$($nodeCli.blocks) passed=$($nodeCli.passed) failed=$($nodeCli.failed) ignored=$($nodeCli.ignored) badBlocks=$($nodeCli.badBlocks)"
+$nodeCliOk = $nodeCli.exists -and $nodeCli.failed -eq 0 -and $nodeCli.badBlocks -eq 0 -and $nodeCli.passed -ge 35
+Add-Check 'node+cli loopback suite (>=35 passed, 0 failed)' $nodeCliOk "exists=$($nodeCli.exists) blocks=$($nodeCli.blocks) passed=$($nodeCli.passed) failed=$($nodeCli.failed) ignored=$($nodeCli.ignored) badBlocks=$($nodeCli.badBlocks)"
 
 $cliE2e = 'test cli_node_listen_accepts_ephemeral_loopback_handshake_and_signed_cancel ... ok'
 $nodeE2e = 'test listener_granted_camera_call_and_resource_download_succeed ... ok'
@@ -110,9 +110,9 @@ Add-Check 'fmt check log exists (exit 0 checked by workflow step)' $fmtOk 'missi
 
 $status = if ($script:failures.Count -eq 0) { 'pass' } else { 'fail' }
 $suites = @(
-    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 325; ok = $workspaceOk }
+    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 332; ok = $workspaceOk }
     [ordered]@{ name = 'ffi-test-support'; log = 'logs/04-ffi-test.log'; blocks = $ffi.blocks; passed = $ffi.passed; failed = $ffi.failed; ignored = $ffi.ignored; minimumPassed = 24; ok = $ffiOk }
-    [ordered]@{ name = 'node-cli-loopback'; log = 'logs/06-node-cli.log'; blocks = $nodeCli.blocks; passed = $nodeCli.passed; failed = $nodeCli.failed; ignored = $nodeCli.ignored; minimumPassed = 32; ok = $nodeCliOk }
+    [ordered]@{ name = 'node-cli-loopback'; log = 'logs/06-node-cli.log'; blocks = $nodeCli.blocks; passed = $nodeCli.passed; failed = $nodeCli.failed; ignored = $nodeCli.ignored; minimumPassed = 35; ok = $nodeCliOk }
 )
 $summary = [ordered]@{
     schemaVersion = 1
