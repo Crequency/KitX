@@ -37,4 +37,4 @@
 
 - **M2 Kernel CI 已跑通（2026-12-18，commit `86ef0658`）**：[.github/workflows/m2-kernel.yml](../.github/workflows/m2-kernel.yml) + `engineering/ci/Invoke-M2Acceptance.ps1`。同 push 三 runs：M2 **50138391687 success**（13 steps，smoke 36/36，108 passed / 0 failed / 1 ignored）；M1 **50138391279 success**；M0 **50138391346 success**。详见 `records/m2-ci-engineering.md` 第 7 节。
 
-- **M3 Network CI 已写入（2026-12-18；未 commit/push，尚未在 GitHub Actions 运行）**：`.github/workflows/m3-network.yml` + `engineering/ci/Test-M3GateResults.ps1`。本地最终门禁：check/test 325 passed / 0 failed / 2 ignored、build --all-targets exit0、FFI feature 24、node+cli loopback 32、fmt exit0；重跑覆盖到 06:37:03 的 live_cap_ed25519 改动。**Roadmap M3 尚未签收**（TLS/真 LAN/手机等缺口）；详见 `records/m3-ci-engineering.md`。
+- **M3 Network CI 已跑通（2026-12-18，commit `02592352`，run 50176479202 success，gate 8/8 pass）**：`.github/workflows/m3-network.yml` + `engineering/ci/Test-M3GateResults.ps1`；325 passed / 0 failed / 2 ignored、FFI 24、node+cli 32。**Roadmap M3 尚未签收**（TLS/真 LAN/手机等缺口）；详见 `records/m3-ci-engineering.md`。
