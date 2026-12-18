@@ -2,7 +2,7 @@
 
 use crate::budget::Usage;
 use crate::message::{ContentPart, FinishReason, ToolCall};
-use crate::model::ModelBinding;
+use crate::model::{LocationEvidence, ModelBinding};
 
 /// ModelBackend 返回的原始模型输出（不含绑定/耗时/调用 id，由 Gateway 包装）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +66,8 @@ pub struct ModelResponse {
     /// 与 ModelCallRecord.call_id 一一对应。
     pub call_id: String,
     pub duration_ms: u64,
+    /// 执行端给出的位置证据（来自实际绑定快照 + call id；不是模型自述）。
+    pub location_evidence: LocationEvidence,
 }
 
 impl ModelResponse {
@@ -120,4 +122,6 @@ pub struct ModelStreamResponse {
     pub binding: ModelBinding,
     pub call_id: String,
     pub duration_ms: u64,
+    /// 执行端给出的位置证据（来自实际绑定快照 + call id；不是模型自述）。
+    pub location_evidence: LocationEvidence,
 }

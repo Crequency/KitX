@@ -1,7 +1,7 @@
 # kitx-harness · M4 Trace→Workflow 与最小 Harness
 
 > 责任人：`m4-trace-harness`（收尾 `m4-harness-select-fix`）｜2026-12-18｜状态：**P1-6 Select 守卫 + P1-R2-C 导出 Approval 已落盘；本轮未编译、未运行测试**（M4 共同约束，由集成 owner 收口）。
-> 写范围：`runtime/harness/**`（package `kitx-harness`）与记录 `records/m4-trace-harness.md`；未改其它模块、未改 `standard/**`。
+> 写范围：`runtime/harness/**`（package `kitx-harness`）与本模块记录（仓库外的 relaunch 记录，不随仓库分发）；未改其它模块、未改 `standard/**`。
 > 依据：`roadmap.md` M4 验收、`06-ai-native-runtime.md` §1–§6、`capability-and-workflow.md` §3–§5、`08-kernel-execution-roadmap.md` §4–§7。
 
 ## 0. 一句话
@@ -28,7 +28,7 @@
 | `src/bin/kitx-harness-demo.rs` | `cargo run --bin kitx-harness-demo` 打印完整过程；检查失败时非零退出 |
 | `tests/draft_extraction.rs` | 提取器单测（8 个，未运行） |
 | `tests/scenario.rs` | 验收/重跑/绑定篡改测试（6 个，未运行） |
-| `tests/select_guard.rs` | P1-6：显式照片跳过 gallery / 未给照片执行 / 缺守卫阻塞 / 导出 JSON 与 `kitx_workflow::Engine` 对拍 / 确认后守卫仍在；P1-R2-C：验收图导出 validate 通过且 setWallpaper 有 Approval 祖先、denied 时 setWallpaper invoker 0 次（7 个，未运行） |
+| `tests/select_guard.rs` | P1-6：显式照片跳过 gallery / 未给照片执行 / 缺守卫阻塞 / 导出 JSON 与 `kitx_workflow::Engine` 对拍 / 确认后守卫仍在；P1-R2-C：验收图导出 validate 通过且 set-wallpaper 有 Approval 祖先、denied 时 set-wallpaper invoker 0 次（7 个，未运行） |
 
 ## 2. 契约（trait 表）
 
@@ -58,7 +58,7 @@
 | 2 | 输入 `Upstream` → 连线；若上游是 `select` 控制节点 → 按当次 `selected` 还原：`if_true` 生成显式输入 + `provided-input` 审查项，`if_false` 连到该支能力节点 | Trace `InputSource` + `Span.control` |
 | 3 | 输入 `UtteranceDerived` → 常量 + Info 审查项（说明来自用户原话，确认后固化） | 06 §6「自由参数提炼为 inputs」 |
 | 4 | 输入 `Constant` / `Environment` → 常量（`Environment` 另加审查项） | 同上 |
- | 5 | 契约 `traits.selection`（如 `media.latestPhoto`）且输出被下游消费 → 节点标 `NodeRole::Select{input}` + **`guard = SelectElse{自己}`**，输出提炼为带 `default_selector` 的输入；导出为四件套（见 §5） | 01 §4「不确定部分保留显式节点」/ engine `NodeKind::Select` |
+ | 5 | 契约 `traits.selection`（如 `kitx.gallery.latest-image`）且输出被下游消费 → 节点标 `NodeRole::Select{input}` + **`guard = SelectElse{自己}`**，输出提炼为带 `default_selector` 的输入；导出为四件套（见 §5） | 01 §4「不确定部分保留显式节点」/ engine `NodeKind::Select` |
 | 6 | 引脚类型按契约检查；不兼容写成 **blocking** `type-mismatch` 诊断 | 01 §3.1 类型检查 |
 | 7 | 上游 span 不在草稿中 → **blocking** `unresolved-input`（不允许悄悄丢依赖） | 同上 |
 | 8 | 读个人数据 / 模型推理 / 写副作用 → Warning 审查项；模型落点写成 Info | 08 §7.3「脱敏 Trace」 |
@@ -68,14 +68,16 @@
 
 诊断码：`empty-draft` / `too-many-nodes` / `type-mismatch` / `unknown-capability` / `missing-binding` / `unresolved-input` / `select.unselected_branch_runs`（缺守卫，**blocking**）/ `select.guard_invalid`（守卫引用不对，blocking）。
 
-`confirm()` 的守卫顺序：未确认 → `NotConfirmed`；有 blocking 诊断（含 `confirm()` 现场重算的 `select_guard_diagnostics()`，防手改草稿绕过）→ `BlockingDiagnostics`（**不可绕过**）；Warning 未确认 → `ReviewNotAcknowledged`；节点缺绑定 → `MissingBinding`；通过后生成 `Workflow`（每节点锁定实际绑定与守卫）。
+`confirm()` 的顺序（**两阶段调权威**，P1-R4-A 修复后）：凭证与本草稿不匹配（跨草稿 / 错 scope）→ `ConfirmationMismatch`；宿主权威 `verify`（**只读**，不消费）拒绝（伪造 / 未知 / 过期 / 重放 / 吊销 / 主体或草稿不符）→ `ConfirmationRejected { code, detail }`；权威返回的 claims 与请求不自洽、或 harness 侧过期复检不通过 → `ConfirmationMismatch` / `ConfirmationRejected{code:"expired"}`；然后是**三道门禁**（全部在消费之前判定）：有 blocking 诊断（含 `confirm()` 现场重算的 `select_guard_diagnostics()`，防手改草稿绕过）→ `BlockingDiagnostics`（**不可绕过**）；空草稿 → `EmptyDraft`；Warning 未确认（看 claims.acknowledge_review）→ `ReviewNotAcknowledged`；节点缺绑定 → `MissingBinding`；**门禁全过、马上就能返回 `Workflow` 时才 `consume`**（消费凭证 + 宿主落 confirmed 事实；`consume` 只返回 `Result<(), ConfirmationRejection>`，批准事实取自已校验的 `claims`，消费成功后没有可失败步骤）；通过后生成 `Workflow`（每节点锁定实际绑定与守卫，并把批准事实写进 `workflow.approval`）。
+
+**P1-R4-A 的语义保证**：草稿被 harness 拒绝时凭证**不被烧掉** —— 宿主存储仍是 `issued`、草稿仍是 `pending`，同一张未过期凭证对同一 `draft_id` 的干净草稿仍可确认（回归：`tests/confirm_credential.rs` 的 `rejected_draft_does_not_consume_the_credential_and_the_same_credential_still_works`、`review_and_binding_gates_do_not_consume_the_credential`、`blocked_draft_cannot_be_confirmed_even_with_valid_credential`；session 侧对应只读入口 `MemoryStore::verify_confirmation`）。
 
 ## 4. 验收场景（`scenario::run_acceptance`）
 
 ```text
 用户：把手机最新照片用电脑本地模型处理成水彩画，设为电脑壁纸
   ① KeywordAgent 用索引检索三段能力（并记录查询→命中）
-       media.latestPhoto@1 (phone) / image.styleTransfer@1 (pc) / desktop.setWallpaper@1 (pc)
+       kitx.gallery.latest-image@1 (phone) / kitx.image.style-transfer@1 (pc) / kitx.desktop.set-wallpaper@1 (pc)
   ② RuleResolver 解析：
        s1 → phone-1 内置实现
        s2 → 手机实现 unavailable（显存不足）；云端实现被 PersonalDevicesOnly 排除；pc-1 无实现但有可安装包
@@ -86,20 +88,22 @@
        模型调用：ModelDecides 自动放行（本地、零费用、无写副作用），写审计 span
        审批 #3 允许写桌面壁纸（desktop.wallpaper.write）
   ④ 执行 s1→s2→s3，写 Trace（capability + binding + inputs来源 + outputs + 费用 + 模型用量）
-  ⑤ WorkflowDraft::extract → 3 节点 / photo 输入（默认「手机最新」）/ 脱敏 / 三类审查标注
-  ⑥ confirm() 必须 user_confirmed=true 且 acknowledge_review=true → Workflow（Pinned 绑定）
-  ⑦ 换一张照片：RunInputs{ photo: 相册最早一张 } → select 走 if_true；gallery 带 `guard=SelectElse` → when=false → `Skipped(condition_false)`、执行器 0 次、`not_executed=[n1]` → 重验绑定 → 复用 Grant（无审批）→ 写 trace-m4-2
+  ⑤ WorkflowDraft::extract → 3 节点 / image 输入（默认「手机最新」）/ 脱敏 / 三类审查标注
+  ⑥ 宿主签发一次性凭证 → confirm() 校验通过后生成 Workflow（Pinned 绑定 + approval 事实）
+       伪造 token 被拒（forged）；同一凭证重放被拒（replayed）；只签发 1 张凭证
+  ⑦ 换一张照片：RunInputs{ image: 相册最早一张 } → select 走 if_true；gallery 带 `guard=SelectElse` → when=false → `Skipped(condition_false)`、执行器 0 次、`not_executed=[n1]` → 重验绑定 → 复用 Grant（无审批）→ 写 trace-m4-2
 ```
 
-`scenario::AcceptanceReport` 提供 24 项 `Check`（能力检索、缺失实现、设备选择、审批策略、Trace 覆盖、草稿结构、脱敏、确认守卫、换照片、模型位置、权限复用、绑定一致、壁纸实际状态、重跑再提炼 …）。`AcceptanceReport::passed()` 为真才是一次通过的预览。
+`scenario::AcceptanceReport` 提供 27 项 `Check`（能力检索、缺失实现、设备选择、审批策略、Trace 覆盖、草稿结构、脱敏、确认守卫（伪造 / 重放 / 可审计事实 / 只签发一张）、换照片、模型位置、权限复用、绑定一致、壁纸实际状态、重跑再提炼 …）。`AcceptanceReport::passed()` 为真才是一次通过的预览。
 
 ## 5. 重跑语义（对应验收句后半段）
 
-- **不硬编码照片**：`photo` 是 Workflow 输入；首次运行由选择器取「手机最新」，重跑由调用方给显式值（演示用相册最早一张）。
+- **不硬编码照片**：`image` 是 Workflow 输入；首次运行由选择器取「手机最新」，重跑由调用方给显式值（演示用相册最早一张）。
 - **select 只做值汇合**：`NodeRole::Select{input}` 在输入已提供时走 `if_true`，否则走 `if_false`；两种情形都写 `SpanKind::Control` 的 `selected`，与引擎 `node.succeeded.detail.selected` 同形。**是否执行取数能力由该节点的 `guard: Option<NodeGuard>` 决定**：`SelectElse{select_node}` 等价于引擎的 `when = gate.else`，只在输入未显式提供时执行；没有守卫时 `if_true` 也照常执行取数节点。
 - **P1-6｜内存运行时已与引擎对齐**：`if_true` 且有守卫 → gallery 记录 `SpanKind::Capability + SpanStatus::Skipped + skip_reason="condition_false"`（不再调用 Executor），Control 仍为 `selected="if_true"`；`if_true` 无守卫 → gallery 正常执行，`not_executed` 为空。`RunOutcome.not_executed` **只由 skip 事实得出**，不再由 select 分支推断。
-- **P1-6｜导出四件套**：`Workflow::to_engine_workflow() -> Result<kitx_workflow::Workflow, ExportError>` 对每个 Select 节点生成：`compare("<n>__provided", IsProvided, Input(photo))` → `branch("<n>__gate", ref(provided,"result"))` → 能力节点 `<n>.when = ref(gate,"else")` → `select("<n>__pick", condition=ref(gate,"then"), ifTrue=Input(photo), ifFalse=ref(<n>, <output pin>), type=<pin 类型>)`；下游连线改指 `pick.value`。缺守卫返回 `ExportError::MissingGuard`；草稿阶段对应 blocking `select.unselected_branch_runs`。导出 JSON 与 `kitx_workflow::Workflow` 双向一致，`tests/select_guard.rs` 用同一个 `kitx_workflow::Engine` 对拍显式/未给照片两路。
-- **P1-R2-C｜写副作用节点显式带 Approval**：引擎要求 effectful 节点有 Approval 祖先，但 harness `NodeRole` 只有 Step|Select。导出时为 `flags.writes_side_effects`、effects 呈 `writes|external|destructive|write:*`（或显式 `requires_approval` 且非读个人数据/模型）的节点生成 `<n>__approval`：`NodeKind::Approval{prompt, approvalCapability=该能力}`，并把节点改为 `when = ref(approval, "approved")`。若原节点已有 `when`（如 SelectElse），守卫先挂到 Approval 上（条件不成立时审批也跳过）。读个人数据/模型仍走 harness 运行期 Grant/ModelDecides，不注入引擎写门禁（保持 P1-6 的 gallery `Skipped/condition_false` 对拍）。导出验收图在最小 catalog（gallery/style=`reads`，setWallpaper=`writes`）下 `validate` 通过；`DenyAllBroker` 拒绝时 setWallpaper invoker 0 次，`AllowAllBroker` 时三能力各执行一次。
+- **P1-6｜导出四件套**：`Workflow::to_engine_workflow() -> Result<kitx_workflow::Workflow, ExportError>` 对每个 Select 节点生成：`compare("<n>__provided", IsProvided, Input(image))` → `branch("<n>__gate", ref(provided,"result"))` → 能力节点 `<n>.when = ref(gate,"else")` → `select("<n>__pick", condition=ref(gate,"then"), ifTrue=Input(image), ifFalse=ref(<n>, <output pin>), type=<pin 类型>)`；下游连线改指 `pick.value`。缺守卫返回 `ExportError::MissingGuard`；草稿阶段对应 blocking `select.unselected_branch_runs`。导出 JSON 与 `kitx_workflow::Workflow` 双向一致，`tests/select_guard.rs` 用同一个 `kitx_workflow::Engine` 对拍显式/未给照片两路。
+- **P1-R2-C｜写副作用节点显式带 Approval**：引擎要求 effectful 节点有 Approval 祖先，但 harness `NodeRole` 只有 Step|Select。导出时为 `flags.writes_side_effects`、effects 呈 `writes|external|destructive|write:*`（或显式 `requires_approval` 且非读个人数据/模型）的节点生成 `<n>__approval`：`NodeKind::Approval{prompt, approvalCapability=该能力}`，并把节点改为 `when = ref(approval, "approved")`。若原节点已有 `when`（如 SelectElse），守卫先挂到 Approval 上（条件不成立时审批也跳过）。读个人数据/模型仍走 harness 运行期 Grant/ModelDecides，不注入引擎写门禁（保持 P1-6 的 gallery `Skipped/condition_false` 对拍）。`tests/select_guard.rs` 的 catalog 现由 `include_str!` 的 standard 三份正式契约 JSON 构建（同 Node `IndexCatalog` 的字段映射：request/response KTM、digest、effects、idempotency、approval、permissions、resources），导出验收图在真实契约形状下 `validate` 通过；`DenyAllBroker` 拒绝时 set-wallpaper invoker 0 次，`AllowAllBroker` 时三能力各执行一次。
+- **R4-B｜正式能力 ID（无旧别名）**：harness 能力卡、注册表、Provider offer、plan、executor、场景与测试统一改用 `kitx.gallery.latest-image` / `kitx.image.style-transfer` / `kitx.desktop.set-wallpaper`（major 1）；端口同步 `photo`→`image`（gallery 另返回 `capturedAt`）、wallpaper `result`→`applied: Bool`，默认 select 输入名随输出引脚变为 `image`。旧内部名 `media.latestPhoto` / `image.styleTransfer` / `desktop.setWallpaper` **未保留 alias**（harness 无兼容映射，旧名字符串无残留）。导出 `port_type` 对 `ResourceRef<image>` 生成带 `immutable:true` 的 standard 资源类型、`DateTime`→`PortType::datetime()`，这样真实 catalog 的 KTM 精确比较能匹配；`tests/select_guard.rs` 的 catalog 直接 `include_str!` 三份 standard 契约并映射为 `CapabilitySignature`。
 - **绑定必须重新核验**：`Executor::binding_status` 比较 Provider 版本与契约 revision；不一致返回 `NeedsRebind`，运行失败而不是静默换实现（`tests/scenario.rs::pinned_binding_detects_provider_upgrade`）。
 - **权限复用**：Grant 记录 Scope（`Session`/`Always`）；第二次运行命中既有 Grant，不再弹审批（`manual_approvals` 为空）。
 - **模型位置核对**：`RunChecks.model` 记录模型 id / 设备 / 位置，并与绑定的 pin 比对（`matched`）。
@@ -112,8 +116,12 @@
 4. **没有持久化**：Workflow / Session / Grant 都在内存；重启即丢。
 5. **没有 UI**：审批卡由 `ApprovalLog` 模拟「用户点批准」。
 6. **没有并发**：全部 `RefCell` + 单线程；trait 未加 `Send`/`Sync` 约束。
-7. **重跑草稿会少一个节点**：显式照片重跑走 `select.if_true` 且 gallery 被守卫跳过（Trace 里有 `Skipped/condition_false` 的 gallery span），提取器不把 Skipped 能力调用当节点，因此 `draft2` 只有 2 个节点；提取器据 `select` 控制 span 生成 **无默认值的 `photo` 显式输入**（`provided-input`），不产生悬空上游或阻塞诊断。若 `if_true` 分支的取数节点本身读个人数据，`draft2` 的输入敏感标记会退化为「无」（该节点没跑、Trace 里没有它的契约）；`draft1` 仍标记为个人数据。
-8. **「用户确认」不可验证（P1-5，已知限制）**：`ConfirmRequest.user_confirmed / acknowledge_review` 是调用方可构造的布尔，没有 principal / approval_id / 一次性 nonce，不能审计。后续改为确认凭证（approval_id + principal + nonce，由 Node 校验并在 session 记忆落一条带 principal/时间的事实）。
+7. **重跑草稿会少一个节点**：显式照片重跑走 `select.if_true` 且 gallery 被守卫跳过（Trace 里有 `Skipped/condition_false` 的 gallery span），提取器不把 Skipped 能力调用当节点，因此 `draft2` 只有 2 个节点；提取器据 `select` 控制 span 生成 **无默认值的 `image` 显式输入**（`provided-input`），不产生悬空上游或阻塞诊断。若 `if_true` 分支的取数节点本身读个人数据，`draft2` 的输入敏感标记会退化为「无」（该节点没跑、Trace 里没有它的契约）；`draft1` 仍标记为个人数据。
+8. **用户确认已凭证化（P1-5 已处理，剩接线）**：`ConfirmRequest` 里**没有** `user_confirmed` 布尔，只有宿主签发的一次性凭证（`ConfirmationCredential { confirmation_id, token, principal, draft_id, scope }`）+ 校验它的 `ConfirmationAuthority` 实现。
+   - `WorkflowDraft::confirm(&ConfirmRequest::new(&credential, &authority, now_ms))`：先比对凭证绑定的草稿 / scope；再 `authority.verify`（只读校验 token 摘要、一次性、过期、principal、draft、scope，**不消费**）；复核 claims 与请求自洽并再查一次过期；**跑完三道门禁**（阻塞诊断 / Warning 审查项 / 绑定完整）；**最后**才 `authority.consume`（消费凭证、宿主落 confirmed 事实；返回 `Result<(), ConfirmationRejection>`，消费成功后无任何可失败步骤）。权威一旦拒绝，或门禁拒绝，凭证都不会被消费。
+   - 批准事实绑进 `Workflow.approval`（`ConfirmedApproval`，字段私有、只能由 `confirm()` 构造）：`confirmationId / principal / draftId / scope / issuedAtMs / expiresAtMs / approvedAtMs / acknowledgedReview`；`Workflow::to_json()` 带 `approval`，`render_text()` 也打印。
+   - 本 crate 只定义 trait：`ConfirmationAuthority::{verify, consume}`。生产实现是 **Node 侧适配器 → `kitx-agent-session`**：`verify` = `MemoryStore::verify_confirmation`（只读，不改状态），`consume` = `MemoryStore::confirm_draft`（在 `memory.lock` 内重新校验 + 原子消费 + 落盘 confirmed 事实；token 摘要 SHA-256 落盘）。`fakes::DemoConfirmationAuthority` 只是同语义的内存替身（FNV-1a 演示摘要，非密码学）。**Node 适配器**（`runtime/node/src/confirmation.rs`，由 m4-node-link 另写）已有初版，但它实现的是旧单方法 `approve`；本 trait 拆成 `verify` / `consume` 后该适配器需同步迁移（映射见上，迁移清单见仓库外的 relaunch 记录）。
+   - **边界**：谁有权调用 `begin_confirmation` 是 host 的职责（本轮不涉及 Node CLI live 认证）；`ConfirmRequest::default()` / `user_confirmed` 这类自证路径已删除，旧调用点全部改为凭证路径。
 
 ## 7. 接线映射（交给 Lead 协调）
 
@@ -128,6 +136,7 @@
 | `GrantStore` | governance | `status/record`；生产实现要处理 `Once` 的消费与撤销 |
 | `AutonomyPolicy` | `m4-agent-runtime` | 三档 + `decide()`；自动决定写审计 |
 | `Session` | `m4-session-memory` | 追加消息/审批；host 单写者在 session crate |
+| `ConfirmationAuthority` | Node 适配器 → `m4-session-memory`：`MemoryStore::begin_confirmation`（签发）/ `verify_confirmation`（= verify，只读）/ `confirm_draft`（= consume，原子消费 + 落盘） | `verify(draft_id, credential) -> Result<ApprovalClaims, ConfirmationRejection>`（**只读**，不改状态，可重复）；`consume(draft_id, credential) -> Result<(), ConfirmationRejection>`（原子重校验 + 消费；失败不置 consumed；批准事实取自已校验的 `ApprovalClaims`）。拒绝子码与 session 的 `REASON_*` 同字符串；harness 只在三道门禁全过后才调 `consume`，且要求两次 claims 一致 |
 | `Trace` | `m4-trace-harness`（本 crate）+ `kitx_workflow` 的 `RunRecord`/`TraceEvent` | `sources[{port,source}]` → `InputSource`（`Ref→Upstream`、`Input→UserChosen`、`Literal→Constant`）；`binding.model` → `ModelPlacement`；`approval.decided.automatic→auto` |
 | `WorkflowDraft/Workflow` | `kitx_workflow::WorkflowDraft`（`from_run`/`from_trace` + `validate`→`accept`） | 导出入口 `Workflow::to_engine_workflow()`（`src/export.rs`）：节点只写 inputs 绑定、不手写 edges；`NodeRole::Select` 展开为 `compare(IsProvided)` + `branch` + `when=gate.else` + `select{condition, ifTrue, ifFalse, type}`，下游读 `pick.value` |
 
@@ -145,6 +154,7 @@ cargo test -j 4 -p kitx-harness -- --test-threads=4
 cargo test -j 4 -p kitx-harness --test draft_extraction -- --test-threads=4
 cargo test -j 4 -p kitx-harness --test scenario -- --test-threads=4
 cargo test -j 4 -p kitx-harness --test select_guard -- --test-threads=4
+cargo test -j 4 -p kitx-harness --test confirm_credential -- --test-threads=4
 cargo run -j 4 -p kitx-harness --bin kitx-harness-demo
 ```
 
@@ -161,7 +171,7 @@ cargo run -j 4 -p kitx-harness --bin kitx-harness-demo
 | **P1-6 select 语义差** | 引擎 Select 只做值汇合；旧 harness 在 if_true 短路取数节点 | **已修**：Select 节点带 `guard=SelectElse`，运行时记录 Skipped/condition_false 且 `not_executed` 由 skip 得出；`to_engine_workflow()` 导出四件套并拒绝缺守卫（草稿 blocking） |
 | **P1-R2-C 导出无 Approval** | 引擎新规则要求 effectful 节点有 Approval 祖先；旧导出无 Approval，验收图 validate 报 `node.missing_approval_gate` | **已修**：写副作用/需审批节点导出为 `<n>__approval` Approval（`approvalCapability` 指回该能力）并令节点 `when=approval.approved`；验收图 validate 通过、denied 时 invoker 0 次 |
 | 导出仅图语义 | `to_engine_workflow()` 生成节点/连线/类型，但不写引擎 `BindingDecl` 的 provider pin（harness `BindingInfo` 仍保存在原 `Workflow`） | 绑定冻结/重验仍由 harness 的 `WorkflowInstance::run` 负责；接入真实引擎路由前需另做 `BindingSnapshot` 映射，见 §7 |
-| **用户确认不可验证（P1-5）** | `ConfirmRequest` 的 `user_confirmed` 是调用方可构造的布尔 | 已知限制，见 §6.8；凭证化（approval_id+principal+nonce）留待后续 |
+| **用户确认不可验证（P1-5）** | `ConfirmRequest` 的 `user_confirmed` 是调用方可构造的布尔 | **已修**：改成宿主签发的一次性凭证 + `ConfirmationAuthority` 校验，`Workflow.approval` 带 confirmationId / principal / 时间；负向矩阵见 `tests/confirm_credential.rs`。且 harness 的门禁（阻塞诊断/Warning/绑定）全部在 `consume` 之前判定（**P1-R4-A 已修**，门禁拒绝不消费凭证）。剩余接线：Node 适配器实现 `ConfirmationAuthority::{verify,consume}` 并分别调 session 的 `verify_confirmation` / `confirm_draft`（见 §6.8、§7） |
 | 审批卡信息量 | `ActionFacts` 字段可展示但未做 UI 布局 | 交给 Harness UI（M5） |
 
 ## 10. 与验收句的对照

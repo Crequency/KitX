@@ -1,0 +1,14 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/contract/style-transfer-document",
+  "kind": "valid",
+  "subject": "contract",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "ref": "samples/contracts/kitx.image.style-transfer@1.contract.json"
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "M4 验收场景：图像风格迁移正式样例契约（enum/Float64 约束、模型语义）"
+}

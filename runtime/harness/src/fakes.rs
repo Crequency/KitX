@@ -4,6 +4,7 @@
 //! 它们刻意小巧，用来证明 trait 形状够用，而不是替代 kernel / provider / gateway。
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::autonomy::{
@@ -20,10 +21,11 @@ use crate::model::{
     ModelUsage,
 };
 use crate::traits::{
-    AutonomyPolicy, BindingResolver, BindingStatus, CapabilityIndex, Clock, DeviceDirectory,
-    ExecuteError, ExecuteRequest, ExecuteResponse, Executor, GrantRecord, GrantStatus, GrantStore,
-    InstallError, InstallProposal, InstalledPackage, Installer, MessageKind, MessageRole,
-    ModelGateway, Registry, Session, SessionMessage,
+    confirm_reason, ApprovalClaims, AutonomyPolicy, BindingResolver, BindingStatus,
+    CapabilityIndex, Clock, ConfirmationAuthority, ConfirmationCredential, ConfirmationRejection,
+    DeviceDirectory, ExecuteError, ExecuteRequest, ExecuteResponse, Executor, GrantRecord,
+    GrantStatus, GrantStore, InstallError, InstallProposal, InstalledPackage, Installer,
+    MessageKind, MessageRole, ModelGateway, Registry, Session, SessionMessage,
 };
 use crate::value::{digest_bytes, digest_text, ResourceRef, Value};
 
@@ -132,7 +134,7 @@ impl CapabilityIndex for InMemoryIndex {
 
 pub fn latest_photo_card() -> CapabilityCard {
     CapabilityCard {
-        capability: "media.latestPhoto".to_string(),
+        capability: "kitx.gallery.latest-image".to_string(),
         major: 1,
         title: "读取设备最新照片".to_string(),
         summary: "从移动设备相册读取最近一张照片，返回图像资源引用（不复制原图）。".to_string(),
@@ -145,17 +147,20 @@ pub fn latest_photo_card() -> CapabilityCard {
             "media".to_string(),
         ],
         inputs: vec![PinSpec::new("mode", "Text")],
-        outputs: vec![PinSpec::new("photo", "ResourceRef<image>")],
+        outputs: vec![
+            PinSpec::new("image", "ResourceRef<image>"),
+            PinSpec::new("capturedAt", "DateTime"),
+        ],
         effects: vec!["read:personal-media".to_string()],
         permissions: vec!["media.read".to_string()],
         traits: CapabilityTraits::pure().selector(),
-        revision: contract_revision("media.latestPhoto", 1),
+        revision: contract_revision("kitx.gallery.latest-image", 1),
     }
 }
 
 pub fn style_transfer_card() -> CapabilityCard {
     CapabilityCard {
-        capability: "image.styleTransfer".to_string(),
+        capability: "kitx.image.style-transfer".to_string(),
         major: 1,
         title: "图像风格化".to_string(),
         summary:
@@ -180,13 +185,13 @@ pub fn style_transfer_card() -> CapabilityCard {
         effects: vec!["model:image".to_string()],
         permissions: vec!["model.invoke.local".to_string()],
         traits: CapabilityTraits::pure().model(),
-        revision: contract_revision("image.styleTransfer", 1),
+        revision: contract_revision("kitx.image.style-transfer", 1),
     }
 }
 
 pub fn wallpaper_card() -> CapabilityCard {
     CapabilityCard {
-        capability: "desktop.setWallpaper".to_string(),
+        capability: "kitx.desktop.set-wallpaper".to_string(),
         major: 1,
         title: "设置桌面壁纸".to_string(),
         summary: "把一张图片设置为当前用户桌面的壁纸。".to_string(),
@@ -197,11 +202,11 @@ pub fn wallpaper_card() -> CapabilityCard {
             "桌面".to_string(),
         ],
         inputs: vec![PinSpec::new("image", "ResourceRef<image>")],
-        outputs: vec![PinSpec::new("result", "Record")],
+        outputs: vec![PinSpec::new("applied", "Bool")],
         effects: vec!["write:desktop-wallpaper".to_string()],
         permissions: vec!["desktop.wallpaper.write".to_string()],
         traits: CapabilityTraits::pure(),
-        revision: contract_revision("desktop.setWallpaper", 1),
+        revision: contract_revision("kitx.desktop.set-wallpaper", 1),
     }
 }
 
@@ -319,13 +324,13 @@ impl InMemoryRegistry {
 
     pub fn demo() -> Self {
         let registry = Self::new();
-        let latest_revision = contract_revision("media.latestPhoto", 1);
-        let style_revision = contract_revision("image.styleTransfer", 1);
-        let wallpaper_revision = contract_revision("desktop.setWallpaper", 1);
+        let latest_revision = contract_revision("kitx.gallery.latest-image", 1);
+        let style_revision = contract_revision("kitx.image.style-transfer", 1);
+        let wallpaper_revision = contract_revision("kitx.desktop.set-wallpaper", 1);
         let resize_revision = contract_revision("image.resize", 1);
 
         registry.add_implementation(Implementation {
-            capability: "media.latestPhoto".to_string(),
+            capability: "kitx.gallery.latest-image".to_string(),
             major: 1,
             revision: latest_revision,
             provider_id: "kitx.builtin.media".to_string(),
@@ -340,7 +345,7 @@ impl InMemoryRegistry {
         });
 
         registry.add_implementation(Implementation {
-            capability: "image.styleTransfer".to_string(),
+            capability: "kitx.image.style-transfer".to_string(),
             major: 1,
             revision: style_revision.clone(),
             provider_id: "kitx.styles.mobile".to_string(),
@@ -361,7 +366,7 @@ impl InMemoryRegistry {
         });
 
         registry.add_implementation(Implementation {
-            capability: "image.styleTransfer".to_string(),
+            capability: "kitx.image.style-transfer".to_string(),
             major: 1,
             revision: style_revision,
             provider_id: "kitx.cloud.styles".to_string(),
@@ -380,7 +385,7 @@ impl InMemoryRegistry {
         });
 
         registry.add_implementation(Implementation {
-            capability: "desktop.setWallpaper".to_string(),
+            capability: "kitx.desktop.set-wallpaper".to_string(),
             major: 1,
             revision: wallpaper_revision,
             provider_id: "kitx.builtin.desktop".to_string(),
@@ -415,8 +420,8 @@ impl InMemoryRegistry {
             version: "1.0.0".to_string(),
             publisher: "KitX Official".to_string(),
             signature: Some("ed25519:demo-signature".to_string()),
-            provides: vec![("image.styleTransfer".to_string(), 1)],
-            revision: contract_revision("image.styleTransfer", 1),
+            provides: vec![("kitx.image.style-transfer".to_string(), 1)],
+            revision: contract_revision("kitx.image.style-transfer", 1),
             trust: IsolationLevel::Isolated,
             permissions: vec!["model.invoke.local".to_string(), "gpu.local".to_string()],
             size_bytes: 1_960_000_000,
@@ -1143,14 +1148,20 @@ impl Executor for FakeExecutor {
     fn execute(&self, request: ExecuteRequest) -> Result<ExecuteResponse, ExecuteError> {
         let started_ms = self.clock.now_ms();
         match request.capability.as_str() {
-            "media.latestPhoto" => {
+            "kitx.gallery.latest-image" => {
                 self.clock.advance(120);
                 let photo = self.phone.latest().ok_or_else(|| ExecuteError::Failed {
                     code: "media.empty".to_string(),
                     message: "相册里没有照片".to_string(),
                 })?;
                 Ok(ExecuteResponse {
-                    outputs: vec![("photo".to_string(), Value::Resource(photo))],
+                    outputs: vec![
+                        ("image".to_string(), Value::Resource(photo)),
+                        (
+                            "capturedAt".to_string(),
+                            Value::text("2026-12-18T04:03:07Z"),
+                        ),
+                    ],
                     started_ms,
                     ended_ms: self.clock.now_ms(),
                     cost_units: 1,
@@ -1158,7 +1169,7 @@ impl Executor for FakeExecutor {
                     notes: vec!["从相册取最近一张；只交接资源引用，不复制原图".to_string()],
                 })
             }
-            "image.styleTransfer" => {
+            "kitx.image.style-transfer" => {
                 self.clock.advance(2_400);
                 let image = FakeExecutor::input(&request.inputs, "image")
                     .and_then(Value::as_resource)
@@ -1210,7 +1221,7 @@ impl Executor for FakeExecutor {
                     )],
                 })
             }
-            "desktop.setWallpaper" => {
+            "kitx.desktop.set-wallpaper" => {
                 self.clock.advance(60);
                 let image = FakeExecutor::input(&request.inputs, "image")
                     .and_then(Value::as_resource)
@@ -1221,14 +1232,7 @@ impl Executor for FakeExecutor {
                     })?;
                 self.desktop.set_wallpaper(image.clone());
                 Ok(ExecuteResponse {
-                    outputs: vec![(
-                        "result".to_string(),
-                        Value::record(vec![
-                            ("applied", Value::Bool(true)),
-                            ("target", Value::text(self.desktop.label().to_string())),
-                            ("image", Value::Resource(image.clone())),
-                        ]),
-                    )],
+                    outputs: vec![("applied".to_string(), Value::Bool(true))],
                     started_ms,
                     ended_ms: self.clock.now_ms(),
                     cost_units: 1,
@@ -1241,6 +1245,271 @@ impl Executor for FakeExecutor {
             }),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 确认权威（演示替身，不是生产实现）
+// ---------------------------------------------------------------------------
+
+/// 演示用确认权威。
+///
+/// 语义与 `kitx-agent-session` 的可审计确认对齐：一次性 token、绑定 draft / principal /
+/// scope、有过期、消费后不可重放、可吊销。差别只在存储与摘要：这里放在内存、用本 crate 的
+/// FNV-1a 演示摘要（[`crate::value::DIGEST_SCHEME`]），**不是**密码学强度。
+///
+/// 生产实现是 Node 侧适配器 → `kitx-agent-session` 的
+/// `MemoryStore::begin_confirmation` / `confirm_draft`（token 摘要 SHA-256 落盘、一次性消费、
+/// 确认事实写进长期记忆）。
+pub struct DemoConfirmationAuthority {
+    clock: Rc<ManualClock>,
+    records: RefCell<BTreeMap<String, DemoConfirmationRecord>>,
+    issued: Cell<u64>,
+}
+
+struct DemoConfirmationRecord {
+    draft_id: String,
+    principal: String,
+    scope: String,
+    token_digest: String,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    acknowledge_review: bool,
+    display_digest: Option<String>,
+    consumed_at_ms: Option<u64>,
+    revoked_at_ms: Option<u64>,
+}
+
+impl DemoConfirmationAuthority {
+    /// 绑定到一只假时钟（过期用同一只时钟判定）。
+    pub fn new(clock: Rc<ManualClock>) -> Self {
+        Self {
+            clock,
+            records: RefCell::new(BTreeMap::new()),
+            issued: Cell::new(0),
+        }
+    }
+
+    /// 模拟宿主在用户点下确认时签发凭证（默认范围 `draft.confirm`）。
+    pub fn issue(
+        &self,
+        draft_id: &str,
+        principal: &str,
+        ttl_ms: u64,
+        acknowledge_review: bool,
+    ) -> ConfirmationCredential {
+        self.issue_with(
+            draft_id,
+            principal,
+            crate::draft::DRAFT_CONFIRM_SCOPE,
+            ttl_ms,
+            acknowledge_review,
+            None,
+        )
+    }
+
+    /// 指定范围 / 展示摘要的签发（用于负向测试与审计断言）。
+    pub fn issue_with(
+        &self,
+        draft_id: &str,
+        principal: &str,
+        scope: &str,
+        ttl_ms: u64,
+        acknowledge_review: bool,
+        display_digest: Option<String>,
+    ) -> ConfirmationCredential {
+        let sequence = self.issued.get() + 1;
+        self.issued.set(sequence);
+        let confirmation_id = format!("conf_demo_{sequence}");
+        let token = demo_token(&format!("{confirmation_id}:{draft_id}:{principal}"));
+        let issued_at_ms = self.clock.now_ms();
+        self.records.borrow_mut().insert(
+            confirmation_id.clone(),
+            DemoConfirmationRecord {
+                draft_id: draft_id.to_string(),
+                principal: principal.to_string(),
+                scope: scope.to_string(),
+                token_digest: digest_text(&token),
+                issued_at_ms,
+                expires_at_ms: issued_at_ms.saturating_add(ttl_ms),
+                acknowledge_review,
+                display_digest,
+                consumed_at_ms: None,
+                revoked_at_ms: None,
+            },
+        );
+        ConfirmationCredential {
+            confirmation_id,
+            token,
+            principal: principal.to_string(),
+            draft_id: draft_id.to_string(),
+            scope: scope.to_string(),
+        }
+    }
+
+    /// 已签发次数（用于断言「模型没有偷偷多签一张」）。
+    pub fn issued_count(&self) -> u64 {
+        self.issued.get()
+    }
+
+    /// 吊销一张未消费的凭证。
+    pub fn revoke(&self, confirmation_id: &str) -> bool {
+        let mut records = self.records.borrow_mut();
+        match records.get_mut(confirmation_id) {
+            Some(record) if record.consumed_at_ms.is_none() && record.revoked_at_ms.is_none() => {
+                record.revoked_at_ms = Some(self.clock.now_ms());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 凭证是否已被消费（审计断言用）。
+    pub fn is_consumed(&self, confirmation_id: &str) -> bool {
+        self.records
+            .borrow()
+            .get(confirmation_id)
+            .map(|record| record.consumed_at_ms.is_some())
+            .unwrap_or(false)
+    }
+
+    /// 已消费的凭证数（回归断言用：门禁拒绝后必须仍为 0）。
+    pub fn consumed_count(&self) -> usize {
+        self.records
+            .borrow()
+            .values()
+            .filter(|record| record.consumed_at_ms.is_some())
+            .count()
+    }
+}
+
+impl DemoConfirmationAuthority {
+    /// 只读校验（`verify` 与 `consume` 共用）；不修改 `records`。
+    fn check_voucher(
+        &self,
+        records: &BTreeMap<String, DemoConfirmationRecord>,
+        draft_id: &str,
+        credential: &ConfirmationCredential,
+    ) -> Result<ApprovalClaims, ConfirmationRejection> {
+        let record = records.get(&credential.confirmation_id).ok_or_else(|| {
+            ConfirmationRejection::new(
+                confirm_reason::UNKNOWN,
+                format!("未知确认凭证 {:?}", credential.confirmation_id),
+            )
+        })?;
+        if !is_demo_token(&credential.token) {
+            return Err(ConfirmationRejection::new(
+                confirm_reason::FORGED,
+                "凭证 token 不是 64 位十六进制串",
+            ));
+        }
+        if digest_text(&credential.token) != record.token_digest {
+            return Err(ConfirmationRejection::new(
+                confirm_reason::FORGED,
+                "凭证 token 与签发记录不匹配",
+            ));
+        }
+        if let Some(at_ms) = record.consumed_at_ms {
+            return Err(ConfirmationRejection::new(
+                confirm_reason::REPLAYED,
+                format!("凭证已在 {at_ms} 被消费，重放被拒绝"),
+            ));
+        }
+        if let Some(at_ms) = record.revoked_at_ms {
+            return Err(ConfirmationRejection::new(
+                confirm_reason::REVOKED,
+                format!("凭证已在 {at_ms} 被吊销"),
+            ));
+        }
+        let now = self.clock.now_ms();
+        if now > record.expires_at_ms {
+            return Err(ConfirmationRejection::new(
+                confirm_reason::EXPIRED,
+                format!(
+                    "凭证已过期（expiresAtMs {} < nowMs {now}）",
+                    record.expires_at_ms
+                ),
+            ));
+        }
+        if credential.principal != record.principal {
+            return Err(ConfirmationRejection::new(
+                confirm_reason::PRINCIPAL,
+                format!(
+                    "凭证签发给 {:?}，本次确认人 {:?}",
+                    record.principal, credential.principal
+                ),
+            ));
+        }
+        if draft_id != record.draft_id || credential.draft_id != record.draft_id {
+            return Err(ConfirmationRejection::new(
+                confirm_reason::DRAFT,
+                format!(
+                    "凭证绑定草稿 {:?}，本次要确认 {:?}",
+                    record.draft_id, draft_id
+                ),
+            ));
+        }
+        if credential.scope != record.scope || record.scope != crate::draft::DRAFT_CONFIRM_SCOPE {
+            return Err(ConfirmationRejection::new(
+                confirm_reason::SCOPE,
+                format!("凭证范围 {:?} 不能用于草稿确认", record.scope),
+            ));
+        }
+        Ok(ApprovalClaims {
+            confirmation_id: credential.confirmation_id.clone(),
+            draft_id: record.draft_id.clone(),
+            principal: record.principal.clone(),
+            scope: record.scope.clone(),
+            issued_at_ms: record.issued_at_ms,
+            expires_at_ms: record.expires_at_ms,
+            acknowledge_review: record.acknowledge_review,
+            display_digest: record.display_digest.clone(),
+        })
+    }
+}
+
+impl ConfirmationAuthority for DemoConfirmationAuthority {
+    /// 第一阶段：只校验、不消费（同一张未消费凭证可以被 `verify` 多次）。
+    fn verify(
+        &self,
+        draft_id: &str,
+        credential: &ConfirmationCredential,
+    ) -> Result<ApprovalClaims, ConfirmationRejection> {
+        let records = self.records.borrow();
+        self.check_voucher(&records, draft_id, credential)
+    }
+
+    /// 第二阶段：原子地重新校验并消费（置 `consumed_at_ms`）；失败不置 consumed。
+    fn consume(
+        &self,
+        draft_id: &str,
+        credential: &ConfirmationCredential,
+    ) -> Result<(), ConfirmationRejection> {
+        let mut records = self.records.borrow_mut();
+        // 重新校验（状态 / 过期 / 草稿绑定）；失败直接返回，records 不变。
+        self.check_voucher(&records, draft_id, credential)?;
+        if let Some(record) = records.get_mut(&credential.confirmation_id) {
+            record.consumed_at_ms = Some(self.clock.now_ms());
+        }
+        Ok(())
+    }
+}
+
+/// 演示用 token：4 段独立的演示摘要拼成 64 位十六进制（只为形状与真凭据一致）。
+fn demo_token(seed: &str) -> String {
+    (0..4)
+        .map(|index| {
+            let digest = digest_text(&format!("{seed}#{index}"));
+            digest
+                .rsplit(':')
+                .next()
+                .unwrap_or("0000000000000000")
+                .to_string()
+        })
+        .collect()
+}
+
+fn is_demo_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// 组合体：一场演示所需的全部内存实现，方便场景代码集中持有。
@@ -1259,6 +1528,8 @@ pub struct FakeWorld {
     pub session: InMemorySession,
     pub phone: Rc<FakePhoneGallery>,
     pub desktop: Rc<FakeDesktop>,
+    /// 演示用确认权威：签发 / 校验一次性凭证（生产实现接 kitx-agent-session）。
+    pub confirmations: DemoConfirmationAuthority,
 }
 
 impl FakeWorld {
@@ -1277,6 +1548,7 @@ impl FakeWorld {
             clock.clone(),
         );
         let approver = ApprovalLog::new(clock.clone());
+        let confirmations = DemoConfirmationAuthority::new(clock.clone());
         Self {
             clock,
             index: InMemoryIndex::demo(),
@@ -1292,6 +1564,7 @@ impl FakeWorld {
             session: InMemorySession::new("sess-m4"),
             phone,
             desktop,
+            confirmations,
         }
     }
 }

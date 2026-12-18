@@ -30,6 +30,10 @@ kitx-identity = { path = "../../runtime/identity" }
 kitx-network = { path = "../../runtime/network" }
 kitx-remote = { path = "../../runtime/remote" }
 kitx-account = { path = "../../runtime/account" }
+# M4：CLI 组合根直接构造 Workflow / RunOptions，调用 kitx-node 的 workflow 适配。
+kitx-workflow = { path = "../../runtime/workflow", features = ["kernel-adapter"] }
+# M4：--with-scenario-providers 显式注册 testOnly 模拟 Provider（不默认加载）。
+kitx-scenario-providers = { path = "../../runtime/scenario-providers" }
 
 [lints]
 workspace = true

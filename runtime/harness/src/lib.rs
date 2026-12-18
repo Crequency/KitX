@@ -14,6 +14,9 @@
 //!   trait 是给真实模块接线用的缝，映射表见 `README.md` §7。
 //! - 没有真实密码学：资源摘要用 FNV-1a 64 位模拟（`value::DIGEST_SCHEME`），包签名只是一个字符串。
 //! - 所有实现都是单线程 + `RefCell`，不是线程安全的；真实实现必须自己保证并发。
+//! - 用户确认（P1-5）不再有 `user_confirmed: bool`：`WorkflowDraft::confirm` 必须拿到宿主
+//!   权威校验过的一次性凭证（[`ConfirmationAuthority`]），并把批准事实绑进 `Workflow.approval`；
+//!   生产权威实现是 Node 适配器 → `kitx-agent-session` 的可审计确认（见 README §6.8）。
 //! - 本 crate 只依赖 `kitx-workflow`（导出/对拍用 Type 与引擎 IR），是根 workspace 成员。
 //!
 //! 入口：`scenario::run_acceptance_demo()`（演示程序 `cargo run --bin kitx-harness-demo`）。
@@ -41,14 +44,18 @@ pub use capability::{
     Requirement, Resolution,
 };
 pub use draft::{
-    ConfirmRequest, Diagnostic, DraftError, ExtractionOptions, NodeGuard, NodeRole, ReviewKind,
-    Selector, Sensitivity, WorkflowDraft, WorkflowInput,
+    ConfirmRequest, ConfirmedApproval, Diagnostic, DraftError, ExtractionOptions, NodeGuard,
+    NodeRole, ReviewKind, Selector, Sensitivity, WorkflowDraft, WorkflowInput, DRAFT_CONFIRM_SCOPE,
 };
 pub use export::ExportError;
 pub use harness::{Agent, Harness, Intent, KeywordAgent, Plan, PlanExecution};
 pub use model::{ModelLocation, ModelPlacement};
 pub use scenario::{run_acceptance, run_acceptance_demo, AcceptanceReport, Check};
 pub use trace::{Origin, Span, SpanKind, SpanStatus, Trace};
+pub use traits::{
+    confirm_reason, ApprovalClaims, ConfirmationAuthority, ConfirmationCredential,
+    ConfirmationRejection,
+};
 pub use value::{ResourceRef, Value};
 pub use workflow::{
     RunContext, RunError, RunInputs, RunOutcome, Workflow, WorkflowInstance, WorkflowNode,

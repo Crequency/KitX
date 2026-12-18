@@ -1,7 +1,9 @@
 # KitX Standard · C# 绑定与一致性适配器（M1）
 
-> 面向 `standard/`（`1.0.0-draft.1`，M1 errata E1–E7 后 **47 条** conformance case：21 valid / 22 invalid / 4 incompatible）的最小 C# 实现。
-> 实测记录：2026-12-18 首次构建第 2 次 **exit 0**（0 警告 / 0 错误）；Rust `kitx-conformance` 在**旧 40 例基线**上 **40/40 pass**（0 fail / 0 skip）。随后 standard 扩为 47 例（errata E6/E7：result 信封错误映射 + pre-binding 表示），本实现已同步；**2026-12-18 03:11 的 47 例复跑：build exit 0（0 警告 / 0 错误，3.76s）、Rust runner exit 0、47/47 pass（0 fail / 0 skip，0.34s）**。报告与日志在 `.meta/crequency/kitx/relaunch/records/logs/m1-csharp-*`（工作区根 `.meta/`，不入仓库）。
+> 面向 `standard/`（`1.0.0-draft.1`，M1 errata E1–E7 后 47 条；**2026-12-18 M4 场景契约后 51 条** conformance case：25 valid / 22 invalid / 4 incompatible）的最小 C# 实现。
+> 实测记录：2026-12-18 首次构建第 2 次 **exit 0**（0 警告 / 0 错误）；Rust `kitx-conformance` 在**旧 40 例基线**上 **40/40 pass**（0 fail / 0 skip）。随后 standard 扩为 47 例（errata E6/E7：result 信封错误映射 + pre-binding 表示），本实现已同步；**2026-12-18 03:11 的 47 例复跑：build exit 0（0 警告 / 0 错误，3.76s）、Rust runner exit 0、47/47 pass（0 fail / 0 skip，0.34s）**。报告与日志在仓库外 relaunch 记录目录（不随仓库分发）。
+
+> **M4 更新（2026-12-18）**：standard 新增 3 份场景契约 + 1 份 testOnly 模拟 provider manifest 后，用例 47 → **51**（valid 25 / invalid 22 / incompatible 4）；用预编译的 .NET adapter 复跑全量 **51/51 pass、exit 0**（未重新 build，报告与场景契约记录见仓库外 relaunch 记录，不随仓库分发）。下文 47 例 / 40 例的实测记录保留为当时的 M1 历史。
 
 ## 1. 目录
 
@@ -66,17 +68,17 @@ $p.PriorityClass = 'BelowNormal'
 $p.WaitForExit()
 
 # Rust runner 对拍（旧 40 例基线实测：exit 0，40/40 pass，约 0.34s；E6/E7 后 47 例复跑：exit 0，47/47 pass，约 0.34s）
-# 报告输出到工作区根 `.meta/`（仓库外）：<workspace-root>\.meta\crequency\kitx\relaunch\records\logs\m1-csharp-conformance-report.json
+# 报告输出到仓库外的自定义输出目录（不随仓库分发）：<output-dir>\m1-csharp-conformance-report.json
 tools\kitx-conformance\target\release\kitx-conformance.exe run --standard standard `
   --adapter "sdk\dotnet\KitX.Conformance.Adapter\bin\Release\net10.0\KitX.Conformance.Adapter.exe" `
-  --out "<workspace-root>\.meta\crequency\kitx\relaunch\records\logs\m1-csharp-conformance-report.json"
+  --out "<output-dir>\m1-csharp-conformance-report.json"
 
 # 手工冒烟（stdin 每行一个 NDJSON）
 '{"caseId":"smoke/1","subject":"encoding","type":{"kind":"record","closed":true,"fields":[{"name":"a","required":true,"type":{"kind":"primitive","name":"Int32"}}]},"input":{"kind":"value","value":{"a":1}}}' |
   .\sdk\dotnet\KitX.Conformance.Adapter\bin\Release\net10.0\KitX.Conformance.Adapter.exe --standard standard
 ```
 
-说明：`<workspace-root>` 指仓库外的工作区根；`.meta/` 按仓库约定存放私有辅助产物（不入仓库），其余路径均相对仓库根 `KitX/`。
+说明：`<output-dir>` 为仓库外的报告输出目录（不随仓库分发），其余路径均相对仓库根 `KitX/`。
 
 标准目录解析优先级：`--standard` > `KITX_STANDARD` > `KITX_STANDARD_DIR` > 从程序目录/cwd 向上探测 `standard/VERSION.json`。
 找不到标准目录时，契约相关 subject 会返回 `internal`（stderr 有告警），编码/摘要/错误/资源/授权仍可工作。
@@ -98,4 +100,4 @@ tools\kitx-conformance\target\release\kitx-conformance.exe run --standard standa
 - 31 个 `.cs` 文件括号配平（自写词法扫描，忽略字符串/注释）：全部通过。
 - 按更新后的 **47 条**用例逐条复核判定路径（含 errata E6/E7 新增的 7 条 result 用例：`valid/result/failed-permission-denied`、`valid/result/failed-resource-expired`、`valid/result/unbound-unknown-capability`、`valid/result/unbound-unsupported-major`、`invalid/result/failed-with-cancelled-code`、`invalid/result/failed-with-transport-layer`、`invalid/result/unbound-zero-digest-bound-provider`）；47 例复跑已执行并通过（47/47 pass，见上）；复跑期间未并行其它重任务。
 - 用独立 Node 脚本按 JCS 重算：`{"message":"Hello, Dynesshely!"}` → `2b58efe8…`；greet 契约 → `9ce5af44…`；resize 契约（errata 后）→ `0cb4ee54…`；`{"uploadedAt":"2026-12-18T00:00:00Z"}` → `455f5342…`，与用例/样例一致。
-- 未执行 xunit 单测（未引入测试包）；未 commit。日志/报告在 `.meta/crequency/kitx/relaunch/records/logs/`。
+- 未执行 xunit 单测（未引入测试包）；未 commit。日志/报告保存在仓库外 relaunch 记录目录（不随仓库分发）。

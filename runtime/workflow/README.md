@@ -47,6 +47,22 @@
 - **并行**：并行是图的属性（一个节点有多个上游即可并行），`policy.maxConcurrency`
   是声明的上限。当前引擎是确定性串行执行器，不拥有线程。
 
+## 样例（M4 验收场景）
+
+`tests/fixtures/photo-to-wallpaper.json` 用到的能力全部是 `standard/samples/contracts/` 里的**正式 ID**
+（kebab-case；能力标识 = 命名空间 + 名称 + 主版本）：
+
+| 节点 | 正式能力 ID | 契约 effects / approval |
+|---|---|---|
+| gallery | `kitx.gallery.latest-image@1` | reads / optional |
+| style | `kitx.image.style-transfer@1` | reads / optional |
+| wallpaper（及 approval 的目标） | `kitx.desktop.set-wallpaper@1` | writes / required |
+
+测试里的 `CapabilitySignature` 是**替身**（类型与语义字段按正式契约要点抄录，不宣称一致性）：
+其中 `set-wallpaper` 的 `approval=required` 在测试替身里只声明了 `writes`（同样会被
+`check_approval_gates` 要求审批祖先），`contract.approval_required` 的强制路径另用
+`kitx.fs.write` 的替身覆盖。
+
 ## 执行语义
 
 1. `Engine::run` **先 `validate` 原始图**（这样冲突数据边 `edge.duplicate_input` 不会被
@@ -64,6 +80,10 @@
    IR 里**没有**任何豁免字段——作者与 AI 都不能在图上给自己开审批后门。
    审批被拒绝时该节点是 Failed，下游被跳过，所以副作用不会发生。能力契约解析不到时发
    `capability.effects_unknown` 警告（不伪造"已审核"）。
+4.1.1 **审批声明必须与门禁对象一致**：Approval 节点带了 `approvalCapability`（例如
+   `kitx.desktop.set-wallpaper@1`）时，它门禁的 effectful 节点必须是同一 `capability@major`
+   （不一致报 `approval.capability_mismatch`）；省略 `approvalCapability` 即**通用审批**，
+   对任意需要审批的节点有效。这样"挂一个审批声明别的能力"不能用来冒充门禁。
 4.2 **汇合节点只做值汇合**：`Select` 不裁决执行——未选分支的源节点仍会按图执行（可能取照片、
    触发权限）。想让它不执行，就给该节点加 `when` 守卫（`compare(IsProvided) → branch → when`），
    `Select` 会只等被选中分支；校验对"分支源是能力节点且无守卫"给
@@ -113,7 +133,7 @@ cargo test -j 4 -p kitx-workflow -- --test-threads=4
 因为根 `Cargo.toml` 的 members 本轮未包含 `runtime/workflow`。集成 owner 把它加入
 根 members 后，必须删除该 `[workspace]` 段。
 
-## 未实现（记录在 records/m4-workflow-engine.md）
+## 未实现（详见仓库外 relaunch 记录）
 
 - 变量写回（`var` 目前只读初值）、任意图内循环、`while`、子图/子工作流调用。
 - 真实并行执行（不拥有线程）、墙钟强制超时（需 Node 定时器）。

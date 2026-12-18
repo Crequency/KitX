@@ -3,31 +3,45 @@
 //! 本轮未运行；定向命令：
 //! `cargo test -j 4 -p kitx-harness --test scenario -- --test-threads=4`
 
+use std::rc::Rc;
+
 use kitx_harness::capability::BindingPolicy;
 use kitx_harness::draft::{ConfirmRequest, ExtractionOptions, WorkflowDraft};
-use kitx_harness::fakes::FakeWorld;
+use kitx_harness::fakes::{DemoConfirmationAuthority, FakeWorld, ManualClock};
 use kitx_harness::harness::{Harness, Intent, KeywordAgent};
 use kitx_harness::model::ModelLocation;
 use kitx_harness::scenario::{run_acceptance_demo, DEFAULT_INTENT};
 use kitx_harness::trace::Trace;
 use kitx_harness::traits::{Clock, Session};
 use kitx_harness::value::Value;
-use kitx_harness::workflow::{RunContext, RunError, RunInputs, RunOutcome};
+use kitx_harness::workflow::{RunContext, RunError, RunInputs};
 
-fn result_image_digest(outcome: &RunOutcome) -> Option<String> {
-    outcome.outputs.iter().find_map(|(name, value)| {
-        if name != "result" {
-            return None;
-        }
-        match value {
-            Value::Record(fields) => fields
-                .iter()
-                .find(|(field, _)| field == "image")
-                .and_then(|(_, image)| image.as_resource())
-                .map(|resource| resource.digest.clone()),
-            _ => None,
-        }
-    })
+/// 宿主侧动作：签发一张一次性凭证并确认草稿（测试里的「用户点了确认」）。
+fn confirm_draft(draft: &WorkflowDraft) -> kitx_harness::workflow::Workflow {
+    let authority = DemoConfirmationAuthority::new(Rc::new(ManualClock::new(1_797_552_000_000)));
+    let credential = authority.issue(&draft.draft_id, "user:test", 60_000, true);
+    draft
+        .confirm(&ConfirmRequest::new(
+            &credential,
+            &authority,
+            1_797_552_000_000,
+        ))
+        .expect("确认后生成工作流")
+}
+
+fn styled_image_digest(trace: &Trace) -> Option<String> {
+    trace
+        .spans
+        .iter()
+        .find(|span| {
+            span.capability
+                .as_ref()
+                .map(|capability| capability.capability == "kitx.image.style-transfer")
+                .unwrap_or(false)
+        })
+        .and_then(|span| span.output("image"))
+        .and_then(Value::as_resource)
+        .map(|resource| resource.digest.clone())
 }
 
 #[test]
@@ -91,7 +105,7 @@ fn rerun_uses_a_different_photo_and_keeps_local_model() {
         .workflow
         .nodes
         .iter()
-        .find(|node| node.capability == "image.styleTransfer")
+        .find(|node| node.capability == "kitx.image.style-transfer")
         .expect("工作流里应有风格化节点");
     let model = style_node
         .binding
@@ -102,20 +116,20 @@ fn rerun_uses_a_different_photo_and_keeps_local_model() {
     assert_eq!(model.node_id, "pc-1");
 
     // 两次的结果图必须不同（来自不同照片）。
+    // 正式 set-wallpaper 响应只有 applied: Bool；结果图分别来自首跑 style 步骤与重跑 Trace。
     let first_result = report
         .first
-        .output_of("s3", "result")
-        .and_then(|value| match value {
-            Value::Record(fields) => fields
-                .iter()
-                .find(|(field, _)| field == "image")
-                .and_then(|(_, image)| image.as_resource())
-                .map(|resource| resource.digest.clone()),
-            _ => None,
-        });
-    let second_result = result_image_digest(&report.second);
+        .output_of("s2", "image")
+        .and_then(Value::as_resource)
+        .map(|resource| resource.digest.clone());
+    let second_result = styled_image_digest(&report.trace2);
     assert!(first_result.is_some() && second_result.is_some());
     assert_ne!(first_result, second_result, "换照片后结果图应不同");
+    assert_eq!(
+        report.second.output("applied"),
+        Some(&Value::Bool(true)),
+        "重跑输出 applied=true"
+    );
     assert_eq!(
         report.desktop_wallpaper_digest(),
         second_result,
@@ -162,14 +176,7 @@ fn selector_runs_when_no_explicit_photo_is_given() {
         harness.execute_plan(&plan).expect("计划应可执行")
     };
     let draft = WorkflowDraft::extract(&trace, &world.index, &ExtractionOptions::default());
-    let workflow = draft
-        .confirm(&ConfirmRequest {
-            user_confirmed: true,
-            acknowledge_review: true,
-            workflow_id: None,
-            policy_override: None,
-        })
-        .expect("确认后生成工作流");
+    let workflow = confirm_draft(&draft);
 
     let mut trace2 = Trace::new(
         "trace-sel-2",
@@ -234,25 +241,18 @@ fn pinned_binding_detects_provider_upgrade() {
         harness.execute_plan(&plan).expect("计划应可执行")
     };
     let draft = WorkflowDraft::extract(&trace, &world.index, &ExtractionOptions::default());
-    let workflow = draft
-        .confirm(&ConfirmRequest {
-            user_confirmed: true,
-            acknowledge_review: true,
-            workflow_id: None,
-            policy_override: None,
-        })
-        .expect("确认后生成工作流");
+    let workflow = confirm_draft(&draft);
 
     // 模拟 Provider 升级：pin 的策略必须要求显式重绑，不能静默换实现。
     world
         .registry
-        .set_provider_version("pc-1", "image.styleTransfer", "1.0.1");
+        .set_provider_version("pc-1", "kitx.image.style-transfer", "1.0.1");
 
     let photo = first
-        .output_of("s1", "photo")
+        .output_of("s1", "image")
         .cloned()
         .expect("首次应取到照片");
-    let inputs = RunInputs::new().set("photo", photo);
+    let inputs = RunInputs::new().set("image", photo);
     let instance = workflow
         .instantiate("run-pin", inputs)
         .expect("显式输入合法");

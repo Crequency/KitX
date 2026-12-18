@@ -23,7 +23,7 @@ flutter build web --release --wasm --no-tree-shake-icons --no-web-resources-cdn 
 
 产物在 `build/web/`（已被 `.gitignore` 忽略）。如果站点部署在子路径，把 `--base-href` 改成对应的、以 `/` 开头和结尾的路径。
 
-`lib/common/build/app_build_timestamp.g.dart` 是仓库中已有的生成文件。`build_runner` 生成器目前的配置/写法仍有疑问（详见 relaunch 的 `records/m0-website.md`），首次验证构建时不要默认运行 `dart run build_runner build`。
+`lib/common/build/app_build_timestamp.g.dart` 是仓库中已有的生成文件。`build_runner` 生成器目前的配置/写法仍有疑问（详见仓库外 relaunch 记录），首次验证构建时不要默认运行 `dart run build_runner build`。
 
 
 ## 测试
@@ -31,7 +31,7 @@ flutter build web --release --wasm --no-tree-shake-icons --no-web-resources-cdn 
 - 静态分析：`flutter analyze`（Flutter 3.47.7 下 `No issues found!`，exit 0）。`flutter pub get` 自动在 `analysis_options.yaml` 加了 `build/**`、`web/**` 两条 exclude。
 - 纯 VM 测试：`flutter test` → `test/translations_test.dart` 1 项通过（中英文翻译键一致）。
 - 浏览器 Widget 冒烟测试（2 项）：`flutter test --platform chrome`。`test/widget_test.dart` 标注 `@TestOn('browser')`，因为 `MainApp` / `NavigationPage` 依赖 `dart:js_interop` 与 `package:web`，默认 VM 无法加载。
-- **Flutter 3.47.7 Windows 已知测试服务器问题**：`--platform chrome` 加载阶段请求 `/canvaskit/chromium/*` 时 404 并停在 `loading`。原因是测试服务器用 `path.fromUri` 得到反斜杠路径而匹配失败。本地验证的临时绕过：在 `test/canvaskit` 建一个指向 `<FLUTTER_ROOT>\bin\cache\flutter_web_sdk\canvaskit` 的 junction（让测试目录的静态回退提供文件），跑完立即删除，不要把 CanvasKit 资产提交进仓库。Linux 上是否同样存在此问题未验证；详见 relaunch `records/m0-website.md` 的验证记录。
+- **Flutter 3.47.7 Windows 已知测试服务器问题**：`--platform chrome` 加载阶段请求 `/canvaskit/chromium/*` 时 404 并停在 `loading`。原因是测试服务器用 `path.fromUri` 得到反斜杠路径而匹配失败。本地验证的临时绕过：在 `test/canvaskit` 建一个指向 `<FLUTTER_ROOT>\bin\cache\flutter_web_sdk\canvaskit` 的 junction（让测试目录的静态回退提供文件），跑完立即删除，不要把 CanvasKit 资产提交进仓库。Linux 上是否同样存在此问题未验证；详见仓库外 relaunch 记录的验证记录。
 
 ### 可选的 CDN 资源优化
 

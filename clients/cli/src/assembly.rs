@@ -12,14 +12,28 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kitx_governance::kernel_adapter::GovernanceAuthorizer;
+use kitx_governance::kernel_adapter::{GovernanceApproval, GovernanceAuthorizer};
 use kitx_governance::{
-    Authorizer, Grant, GrantStore, IsolatedIdentity, Principal as GovernancePrincipal,
+    ApprovalChallenge, Authorizer, Grant, GrantStore, IsolatedIdentity,
+    Principal as GovernancePrincipal,
 };
 use kitx_kernel::{Kernel, Principal as KernelPrincipal};
 use kitx_node::wire::{self, WireError};
 use kitx_node::{Node, NodeConfig, PackageHost};
 use kitx_standard::json::JsonValue;
+
+/// 把本次运行的 actual-approval recorder 适配成 governance 审批 handler（R5-A）。
+/// 只按 capability@major 查询 recorder：未被 broker 实际批准的节点不在记录里。
+struct RecorderGovernanceApproval {
+    recorder: Arc<kitx_node::approval::RuntimeApprovalRecorder>,
+}
+
+impl GovernanceApproval for RecorderGovernanceApproval {
+    fn approve(&self, challenge: &ApprovalChallenge) -> bool {
+        let capability_key = format!("{}@{}", challenge.capability, challenge.major);
+        self.recorder.approve_capability(&capability_key)
+    }
+}
 
 /// 组合根失败：码、消息、CLI 退出码。
 #[derive(Clone, Debug)]
@@ -55,6 +69,15 @@ pub struct HeadlessOptions {
     pub identity: Option<String>,
     /// 隔离测试身份的能力模式（空 → 默认 `*`）。`none` 表示不预置任何 Grant。
     pub grant_patterns: Vec<String>,
+    /// 隔离测试身份 Grant 的资源模式（`--grant-resource`，可重复，如 media:image/*）。
+    /// 只与该测试身份 Grant 一起使用；未给 --identity 时会被拒绝。
+    pub grant_resources: Vec<String>,
+    /// 显式启用 testOnly 场景模拟 Provider（gallery/style-transfer/set-wallpaper）。
+    /// 不用于生产；不打开该 flag 时目录里永远不会出现 testOnly offer。
+    pub with_scenario_providers: bool,
+    /// 仅 testOnly scenario + CLI 显式审批 opt-in：本次运行的 actual-approval recorder。
+    /// None → 不安装 governance approval handler（默认 fail-closed）；没有静态 allow-list。
+    pub approval_recorder: Option<Arc<kitx_node::approval::RuntimeApprovalRecorder>>,
     /// 不注册任何内置/示例 Provider（M0 `--without-provider` 迁移；验证 capability_unavailable）。
     pub without_providers: bool,
     /// 隔离状态目录（可选；包存储默认放 `<state-dir>/kxp-store`）。
@@ -162,10 +185,41 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
         None
     };
 
+    // 仅显式 opt-in 才注册 testOnly 场景模拟 Provider（P1-R4-C）。
+    if options.with_scenario_providers {
+        let Some(runtime) = provider_runtime.as_ref() else {
+            return Err(AssemblyError::new(
+                "invalid_argument",
+                "--with-scenario-providers 需要 Provider 已启用（不能与 --without-provider 同用）",
+            ));
+        };
+        kitx_scenario_providers::register_simulated(runtime.as_ref()).map_err(|error| {
+            AssemblyError::new(
+                "internal",
+                format!(
+                    "scenario simulated provider registration failed: {}",
+                    error.message()
+                ),
+            )
+        })?;
+        kitx_provider_kernel_adapter::register_provider(
+            &kernel,
+            runtime,
+            kitx_scenario_providers::PROVIDER_ID,
+        )
+        .map_err(|error| AssemblyError::new(error.code().as_str(), error.message().to_string()))?;
+    }
+
     // ---- 授权：始终安装 governance 适配器（不默认 AllowAll） ----
     let store = Arc::new(GrantStore::new());
     let mut default_principal = GovernancePrincipal::local_user("u-local");
     let mut isolated_test_identity = false;
+    if options.identity.is_none() && !options.grant_resources.is_empty() {
+        return Err(AssemblyError::new(
+            "invalid_argument",
+            "--grant-resource 只能与 --identity 一起使用（测试身份 Grant）",
+        ));
+    }
     if let Some(label) = &options.identity {
         let identity = IsolatedIdentity::new(label);
         default_principal = identity.principal().clone();
@@ -181,13 +235,23 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
                 .collect()
         };
         if !patterns.is_empty() {
+            let mut resource_patterns = Vec::new();
+            for spec in &options.grant_resources {
+                let pattern = kitx_governance::ResourcePattern::parse(spec).map_err(|error| {
+                    AssemblyError::new(
+                        "invalid_argument",
+                        format!("--grant-resource {spec:?} 无效：{}", error.message()),
+                    )
+                })?;
+                resource_patterns.push(pattern);
+            }
             let grant_id = format!("grant-test-{}", identity.label());
             let grant = Grant::new(
                 grant_id,
                 identity.principal().clone(),
                 identity.principal().clone(),
                 patterns,
-                Vec::new(),
+                resource_patterns,
             );
             store.insert(grant).map_err(|error| {
                 AssemblyError::new(error.code_str(), error.message().to_string())
@@ -220,7 +284,13 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
     }
     let grant_count = store.list().len();
     let governance = Arc::new(Authorizer::new(Arc::clone(&store)));
-    kernel.set_authorizer(Arc::new(GovernanceAuthorizer::new(Arc::clone(&governance))));
+    let mut kernel_authorizer = GovernanceAuthorizer::new(Arc::clone(&governance));
+    if let Some(recorder) = &options.approval_recorder {
+        kernel_authorizer = kernel_authorizer.with_approval(Arc::new(RecorderGovernanceApproval {
+            recorder: Arc::clone(recorder),
+        }));
+    }
+    kernel.set_authorizer(Arc::new(kernel_authorizer));
 
     // 默认主体用 kernel Principal 的 wire 形状（spec/06 §3 principal）。
     let kernel_default_principal = kernel_principal_from_governance(&default_principal);

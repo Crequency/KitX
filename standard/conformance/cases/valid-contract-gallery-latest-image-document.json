@@ -1,0 +1,14 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/contract/gallery-latest-image-document",
+  "kind": "valid",
+  "subject": "contract",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "ref": "samples/contracts/kitx.gallery.latest-image@1.contract.json"
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "M4 验收场景：相册最新照片正式样例契约（resourceRef + DateTime、reads/optional approval）"
+}

@@ -47,6 +47,14 @@ pub enum SessionError {
         from: &'static str,
         action: &'static str,
     },
+    /// 确认凭证被拒绝：不可审计确认的唯一失败出口。
+    ///
+    /// `reason` 是稳定子码（见 confirm::REASON_*），日志 / UI 可据此分支；
+    /// `detail` 只描述事实，不含 token。
+    ConfirmationRejected {
+        reason: &'static str,
+        detail: String,
+    },
     /// redaction hook 返回错误：写入被中止（fail-closed）。
     RedactionRejected { detail: String },
     /// 内部编码失败（不应发生）。
@@ -68,6 +76,7 @@ impl SessionError {
             SessionError::IdempotencyConflict { .. } => "session.idempotency_conflict",
             SessionError::RevisionConflict { .. } => "session.revision_conflict",
             SessionError::InvalidTransition { .. } => "memory.invalid_transition",
+            SessionError::ConfirmationRejected { .. } => "session.confirmation_rejected",
             SessionError::RedactionRejected { .. } => "session.redaction_rejected",
             SessionError::Serialization { .. } => "session.serialization",
         }
@@ -78,6 +87,15 @@ impl SessionError {
             op,
             path: path.to_path_buf(),
             source,
+        }
+    }
+
+    /// 确认凭证的稳定拒绝子码（非确认类错误返回 None）。
+    pub fn confirmation_reason(&self) -> Option<&'static str> {
+        match self {
+            // `self` 是引用：字段绑定会多一层引用，解引用后类型才是 &'static str。
+            SessionError::ConfirmationRejected { reason, .. } => Some(*reason),
+            _ => None,
         }
     }
 
@@ -142,6 +160,9 @@ impl fmt::Display for SessionError {
                 from,
                 action,
             } => write!(f, "cannot {action} {entity} from state {from:?}"),
+            SessionError::ConfirmationRejected { reason, detail } => {
+                write!(f, "confirmation rejected ({reason}): {detail}")
+            }
             SessionError::RedactionRejected { detail } => {
                 write!(f, "redaction hook rejected the write: {detail}")
             }

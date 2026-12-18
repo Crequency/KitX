@@ -13,6 +13,7 @@ use crate::autonomy::{AutonomyAdvice, AutonomyJudgment};
 use crate::capability::{
     CapabilitySchema, GrantOutcome, InstallOutcome, ToolFailure, ToolOutcome, ToolStatus,
 };
+use crate::model::{LocationEvidence, LocationEvidenceSource, ModelLocality};
 
 // ---------------------------------------------------------------------------
 // 测试替身
@@ -293,6 +294,21 @@ fn local_turn(decision: ModelDecision) -> ModelTurn {
         decision,
         ModelLocation::new("gw-local", "pc-node", "qwen3-8b-local", true),
     )
+    .with_evidence(local_evidence())
+}
+
+fn local_evidence() -> LocationEvidence {
+    LocationEvidence {
+        source: LocationEvidenceSource::Execution,
+        gateway: Some("gw-local".to_string()),
+        node: Some("pc-node".to_string()),
+        provider: Some("p-local".to_string()),
+        model: Some("qwen3-8b-local".to_string()),
+        locality: Some(ModelLocality::Local),
+        binding_source: None,
+        binding_digest: Some("sha256:demo".to_string()),
+        call_id: Some("call-demo-1".to_string()),
+    }
 }
 
 fn finish() -> ModelTurn {
@@ -402,6 +418,11 @@ fn read_only_call_runs_to_completion_and_records_the_model_location() {
     let location = result.model_location.expect("model location");
     assert_eq!(location.node, "pc-node");
     assert!(location.local);
+    assert_eq!(location.effective_locality(), "local");
+    assert_eq!(
+        location.evidence.as_ref().map(|evidence| evidence.source),
+        Some(LocationEvidenceSource::Execution)
+    );
     assert!(has_event(&h.runtime, "policy_evaluated"));
     assert!(has_event(&h.runtime, "tool_call_started"));
     assert!(has_event(&h.runtime, "tool_call_finished"));
@@ -1086,4 +1107,62 @@ fn run_outcomes_are_serializable_for_the_host() {
         Some("completed")
     );
     assert!(json.lookup("result").is_some());
+}
+
+#[test]
+fn model_location_without_evidence_is_unknown_not_local() {
+    let turn = ModelTurn::new(
+        ModelDecision::Finish {
+            summary: "完成".to_string(),
+            result: JsonValue::Null,
+        },
+        ModelLocation::new("gw-local", "pc-node", "qwen3-8b-local", true),
+    );
+    let model = FakeModel::new(vec![turn]);
+    let mut h = harness(
+        AutonomyPolicy::new(),
+        RunLimits::default(),
+        model,
+        FakeIndex::new(),
+        FakeTools::new(),
+        FakeHost::new(),
+        Rc::new(Cell::new(1_000)),
+    );
+    let outcome = h.runtime.start(goal()).expect("start");
+    assert_eq!(outcome.status, RunStatus::Completed);
+    let result = outcome.result.expect("result");
+    let location = result.model_location.as_ref().expect("model location");
+    // 适配器自报的 local 仍保留在兼容字段里，但判定只看证据 → unknown。
+    assert!(location.local);
+    assert_eq!(location.effective_locality(), "unknown");
+    let result_json = result.to_json();
+    assert_eq!(
+        result_json
+            .lookup("modelLocation")
+            .and_then(|value| value.lookup("locality"))
+            .and_then(|value| value.as_str()),
+        Some("unknown")
+    );
+    let trace = h.runtime.trace().to_json();
+    let events = trace
+        .lookup("events")
+        .and_then(|value| value.as_array())
+        .expect("events");
+    let model_turn = events
+        .iter()
+        .find(|event| event.lookup("kind").and_then(|value| value.as_str()) == Some("model_turn"))
+        .expect("model_turn event");
+    assert_eq!(
+        model_turn
+            .lookup("location")
+            .and_then(|value| value.lookup("locality"))
+            .and_then(|value| value.as_str()),
+        Some("unknown")
+    );
+    // 脱敏兼容视图仍可产出（无敏感值，但 locality=unknown 保留）。
+    let sanitized = h
+        .runtime
+        .sanitized_trace_json()
+        .expect("sanitized trace view");
+    assert!(sanitized.lookup("redaction").is_some());
 }

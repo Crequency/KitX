@@ -21,6 +21,7 @@ members = [
     "runtime/agent",
     "runtime/session",
     "runtime/harness",
+    "runtime/scenario-providers",
     "runtime/packages/kitx-packages",
     "runtime/provider",
     "runtime/provider/kernel-adapter",
@@ -57,6 +58,7 @@ kitx-model-gateway = { path = "runtime/gateway" }
 kitx-agent-runtime = { path = "runtime/agent" }
 kitx-agent-session = { path = "runtime/session" }
 kitx-harness = { path = "runtime/harness" }
+kitx-scenario-providers = { path = "runtime/scenario-providers" }
 kitx-packages = { path = "runtime/packages/kitx-packages" }
 kitx-provider-runtime = { path = "runtime/provider" }
 kitx-builtin-providers = { path = "runtime/providers" }

@@ -2,7 +2,7 @@ name: M2 · Kernel integration
 
 # M2 Kernel CI: clean windows-latest build/test + M2 acceptance smoke.
 # Existing m0-ci.yml and m1-standard.yml are separate workflows and stay untouched.
-# Docs: engineering/ci/README.md; record: records/m2-ci-engineering.md.
+# Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
 
 on:
   push:

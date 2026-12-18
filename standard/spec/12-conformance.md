@@ -58,7 +58,7 @@ conformance/
    | subject | `capability`/`major` 来源 |
    | --- | --- |
    | `invocation` | `input.value.params.capability` / `params.major` |
-   | `result` | 信封顶层 `capability`+`major` 优先；缺失时（当前 47 条用例全部如此）取 `result.binding.capability` / `result.binding.major` |
+   | `result` | 信封顶层 `capability`+`major` 优先；缺失时（当前 51 条用例全部如此）取 `result.binding.capability` / `result.binding.major` |
 
    解析目标固定为 `<standard>/samples/contracts/<capability>@<major>.contract.json`，判定三态：
 
@@ -155,7 +155,7 @@ pass  ⇔  verdict.accepted == expect.accepted
 2. **非法输入**：坏 JSON、重复键、类型不符、未知字段、超限、null、非 UTC 时间、错摘要。
 3. **不兼容版本**：错误主版本、契约摘要不符、保留类型、协议版本不符。
 
-每条都要有至少一个用例；基线共 **47** 条（`valid` 21 / `invalid` 22 / `incompatible` 4，见 `conformance/cases/`），M2 由生成器补齐到每个字段边界。
+每条都要有至少一个用例；M1 基线共 **47** 条；2026-12-18 M4 场景契约追加 4 条后当前共 **51** 条（`valid` 25 / `invalid` 22 / `incompatible` 4，见 `conformance/cases/`），M2 由生成器补齐到每个字段边界。
 
 ## 7. 与 CI 的接法（M2）
 

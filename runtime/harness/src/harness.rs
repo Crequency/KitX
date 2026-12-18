@@ -201,7 +201,7 @@ impl Agent for KeywordAgent {
             let hits = index.search("手机 照片 最新", 3);
             let found = hits
                 .iter()
-                .any(|card| card.capability == "media.latestPhoto");
+                .any(|card| card.capability == "kitx.gallery.latest-image");
             searches.push((
                 "手机 照片 最新".to_string(),
                 hits.iter().map(|card| card.id()).collect(),
@@ -210,7 +210,7 @@ impl Agent for KeywordAgent {
                 steps.push(PlanStep {
                     step_id: "s1".to_string(),
                     goal: "从手机相册取最新一张照片".to_string(),
-                    requirement: Requirement::new("media.latestPhoto", 1)
+                    requirement: Requirement::new("kitx.gallery.latest-image", 1)
                         .with_residency(Residency::PersonalDevicesOnly)
                         .with_device_role(DeviceRole::Phone),
                     params: vec![PlanParam::literal(
@@ -229,7 +229,7 @@ impl Agent for KeywordAgent {
             let hits = index.search("图片 风格 水彩 模型", 3);
             let found = hits
                 .iter()
-                .any(|card| card.capability == "image.styleTransfer");
+                .any(|card| card.capability == "kitx.image.style-transfer");
             searches.push((
                 "图片 风格 水彩 模型".to_string(),
                 hits.iter().map(|card| card.id()).collect(),
@@ -241,13 +241,13 @@ impl Agent for KeywordAgent {
                 ];
                 let mut depends_on = Vec::new();
                 if steps.iter().any(|step| step.step_id == "s1") {
-                    params.insert(0, PlanParam::from_step("image", "s1", "photo"));
+                    params.insert(0, PlanParam::from_step("image", "s1", "image"));
                     depends_on.push("s1".to_string());
                 }
                 steps.push(PlanStep {
                     step_id: "s2".to_string(),
                     goal: "用电脑本地模型把照片处理成指定风格".to_string(),
-                    requirement: Requirement::new("image.styleTransfer", 1)
+                    requirement: Requirement::new("kitx.image.style-transfer", 1)
                         .with_residency(Residency::PersonalDevicesOnly)
                         .with_device_role(DeviceRole::Computer)
                         .with_model(ModelRequirement {
@@ -268,7 +268,7 @@ impl Agent for KeywordAgent {
             let hits = index.search("桌面 壁纸", 3);
             let found = hits
                 .iter()
-                .any(|card| card.capability == "desktop.setWallpaper");
+                .any(|card| card.capability == "kitx.desktop.set-wallpaper");
             searches.push((
                 "桌面 壁纸".to_string(),
                 hits.iter().map(|card| card.id()).collect(),
@@ -284,7 +284,7 @@ impl Agent for KeywordAgent {
                 steps.push(PlanStep {
                     step_id: "s3".to_string(),
                     goal: "把处理结果设为电脑壁纸".to_string(),
-                    requirement: Requirement::new("desktop.setWallpaper", 1)
+                    requirement: Requirement::new("kitx.desktop.set-wallpaper", 1)
                         .with_residency(Residency::PersonalDevicesOnly)
                         .with_device_role(DeviceRole::Computer),
                     params,

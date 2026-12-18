@@ -113,4 +113,4 @@ cargo test -p kitx-capability-index -j 4 -- --test-threads=4
 - `src/selection.rs`：设备/实现选择与 governance preview 只读预检
 - `src/error.rs`：索引/schema 错误
 
-记录：`records/m4-capability-index.md`（仓库外，不随 crate 分发）。
+更多记录见仓库外 relaunch 记录（不随 crate 分发）。

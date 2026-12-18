@@ -16,14 +16,14 @@
     {
       "id": "gallery",
       "kind": "capability",
-      "capability": "kitx.gallery.latestImage@1",
+      "capability": "kitx.gallery.latest-image@1",
       "label": "取手机最新照片",
       "bindings": [{ "port": "device", "source": { "kind": "literal", "value": "phone" } }]
     },
     {
       "id": "style",
       "kind": "capability",
-      "capability": "kitx.image.styleTransfer@1",
+      "capability": "kitx.image.style-transfer@1",
       "label": "用电脑本地模型处理成水彩画",
       "bindings": [
         { "port": "image", "source": { "kind": "ref", "node": "gallery", "port": "image" } },
@@ -47,13 +47,13 @@
       "id": "approve",
       "kind": "approval",
       "prompt": "允许把生成的水彩画设为桌面壁纸？",
-      "approvalCapability": "kitx.desktop.setWallpaper@1",
+      "approvalCapability": "kitx.desktop.set-wallpaper@1",
       "when": { "kind": "ref", "node": "gate", "port": "then" }
     },
     {
       "id": "wallpaper",
       "kind": "capability",
-      "capability": "kitx.desktop.setWallpaper@1",
+      "capability": "kitx.desktop.set-wallpaper@1",
       "label": "设为电脑壁纸",
       "bindings": [
         { "port": "image", "source": { "kind": "ref", "node": "style", "port": "image" } }

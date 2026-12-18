@@ -62,7 +62,7 @@ public sealed class NodeTransportException : Exception
 
 /// <summary>
 /// Error-code strings, aligned with the m0-runtime receipt of 2026-12-17
-/// (records/m0-runtime.md §6 and runtime/kernel/src/error.rs).
+/// (external relaunch record §6 and runtime/kernel/src/error.rs).
 /// </summary>
 public static class NodeErrorCodes
 {

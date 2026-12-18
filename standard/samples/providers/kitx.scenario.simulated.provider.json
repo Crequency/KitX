@@ -1,0 +1,92 @@
+{
+  "schema": "kitx.provider-manifest/1",
+  "provider": {
+    "id": "kitx.scenario.simulated",
+    "version": "0.1.0-m4",
+    "publisher": {
+      "kind": "repository",
+      "id": "crequency/kitx"
+    },
+    "distribution": {
+      "kind": "in_repo",
+      "path": "runtime/scenario-providers"
+    }
+  },
+  "provides": [
+    {
+      "capability": "kitx.gallery.latest-image",
+      "major": 1,
+      "minor": 0,
+      "contractDigest": "sha256:b52f0a9203f37963db47c7e2f1c1fbc67d9ab3c13c02c7acd2a256cf7d824dbf"
+    },
+    {
+      "capability": "kitx.image.style-transfer",
+      "major": 1,
+      "minor": 0,
+      "contractDigest": "sha256:19f368782aebdae856e855ed98ee8c5fd8c46583775abc2592d269a6ee974605"
+    },
+    {
+      "capability": "kitx.desktop.set-wallpaper",
+      "major": 1,
+      "minor": 0,
+      "contractDigest": "sha256:e4bc903c4554dd489b9a4c54d5a25330f777ca2b391c34bf5aedb8f7f0944913"
+    }
+  ],
+  "requires": {
+    "capabilities": [],
+    "permissions": [
+      {
+        "scope": "media.read",
+        "resource": "media:image/*"
+      },
+      {
+        "scope": "resource.read",
+        "resource": "media:image/*"
+      },
+      {
+        "scope": "model.invoke.local"
+      },
+      {
+        "scope": "desktop.wallpaper.write"
+      }
+    ]
+  },
+  "runtime": {
+    "kind": "rust-native",
+    "entry": "kitx_scenario_providers::simulated_provider",
+    "adapterVersion": "1"
+  },
+  "platform": {
+    "os": [
+      "windows",
+      "linux",
+      "macos",
+      "android",
+      "ios"
+    ],
+    "arch": [
+      "x86_64",
+      "aarch64",
+      "x86",
+      "armv7"
+    ]
+  },
+  "trust": {
+    "level": "trusted",
+    "justification": "testOnly 的内联确定性模拟器：编译进测试宿主进程，不读取真实相册/文件/网络，不运行真实模型，不修改真实桌面"
+  },
+  "limits": {
+    "maxConcurrency": 4,
+    "memoryMiB": 32
+  },
+  "lifecycle": {
+    "startMode": "in_process",
+    "readyTimeoutMs": 5000,
+    "stopTimeoutMs": 2000
+  },
+  "flags": {
+    "testOnly": true,
+    "deprecated": false,
+    "experimental": true
+  }
+}

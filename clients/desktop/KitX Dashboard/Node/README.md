@@ -10,7 +10,7 @@
 | `UnavailableNodeClient.cs` | 未设置 `KITX_NODE_PATH` 时的显式桩：报告 `node.transport_not_implemented`，不伪造成功 |
 | `NodeClientOptions.cs` | `KITX_NODE_PATH` → `ExecutablePath`；可选 `Arguments` / `WorkingDirectory`（M0 不需要启动参数） |
 
-## 协议（m0-runtime 回执，见 records/m0-runtime.md §6）
+## 协议（m0-runtime 回执，详见仓库外 relaunch 记录 §6）
 
 - 启动：`KITX_NODE_PATH` 指向 `target/debug/kitx-node(.exe)`；`UseShellExecute=false`、重定向 stdin/stdout/stderr、`CreateNoWindow`、UTF-8 无 BOM；无必需参数。
 - stdout 每行一个 JSON 对象；日志/调用记录全部 stderr；未知字段忽略。
@@ -31,11 +31,11 @@
 
 - `App.axaml.cs` 的 `InitializeServiceProvider` 注册 `INodeClient` 工厂：设了 `KITX_NODE_PATH` → `StdioNodeClient`；没设 → `UnavailableNodeClient("未设置环境变量 KITX_NODE_PATH…") `。
 - `AppFramework.EnsureExit` 在 `Log.CloseAndFlush()` 前 `await INodeClient.DisconnectAsync().WaitAsync(4s)`。
-- 本轮未编译、未运行；接入后首次 build/test 见工作区 `.meta/crequency/kitx/relaunch/records/m0-desktop.md`。
+- 本轮未编译、未运行；接入后首次 build/test 详见仓库外 relaunch 记录（不随仓库分发）。
 
 ## 验证入口（M0 隔离最小工程）
 
-`../KitX.Dashboard.Node.Smoke/` 是独立 `net10.0` console，用 `Compile Include` 链接本目录 5 个 `.cs`，不引用完整 Dashboard / 旧 Core / 旧 Workflow / 旧 Standard / 任何 NuGet 包。`dotnet build` 即最小 compile path；`--self-check` 跑纯边界自检；`--node <kitx-node>` 跑 10 个真实协议冒烟（成功/缺参/@2/未知能力/执行失败/并发/取消/未知取消/重连/不可达）。详见该目录 README 与 records/m0-desktop.md §11。
+`../KitX.Dashboard.Node.Smoke/` 是独立 `net10.0` console，用 `Compile Include` 链接本目录 5 个 `.cs`，不引用完整 Dashboard / 旧 Core / 旧 Workflow / 旧 Standard / 任何 NuGet 包。`dotnet build` 即最小 compile path；`--self-check` 跑纯边界自检；`--node <kitx-node>` 跑 10 个真实协议冒烟（成功/缺参/@2/未知能力/执行失败/并发/取消/未知取消/重连/不可达）。详见该目录 README 与仓库外 relaunch 记录 §11。
 
 ## 当前状态 / 缺口
 

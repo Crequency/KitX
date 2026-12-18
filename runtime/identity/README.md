@@ -1,7 +1,7 @@
 # kitx-identity（M3 · 设备身份与证书）
 
 > 状态：**代码/接口/测试已落盘；本轮未下载依赖、未编译、未运行测试**（轻量设计写码阶段）。
-> 根 `Cargo.toml` 未纳管本 crate（由 M3 集成 owner 统一加入 workspace），详见 `records/m3-identity.md`。
+> 根 `Cargo.toml` 未纳管本 crate（由 M3 集成 owner 统一加入 workspace），详见仓库外 relaunch 记录（不随仓库分发）。
 
 `kitx-identity` 是 KitX Network 身份层的最小参考实现，对应 `network.md` §2（身份与账户信任）、
 §2.2（Node 身份）、§2.3（吊销与信任状态）、§4 的握手身份输入，以及 `07-distributed-account.md` 的
@@ -209,4 +209,4 @@ check_revocation(&cert, oracle, now_ms, max_revocation_age_ms)?;
 - `cargo fetch` / `cargo check` / `cargo test -j 4 -- --test-threads=4` 由后续集成轮执行（本轮禁止）；
 - OS keystore 适配器（Windows DPAPI/CNG、macOS Keychain、Android Keystore、iOS Keychain）由平台层实现 `DeviceKeyStore`；
 - `m3-session` 的 `IdentityProvider`、`m3-account-service` 的 C# 签名器、`m3-remote-invocation` 的 `VerifiedPeer`
-  均为外部层 adapter，不依赖本 crate 的内部实现；wire 契约以本 README §2 与 `records/m3-identity.md` 为准。
+  均为外部层 adapter，不依赖本 crate 的内部实现；wire 契约以本 README §2 为准。

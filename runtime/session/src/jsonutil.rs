@@ -72,6 +72,18 @@ pub(crate) fn req_i64(value: &JsonValue, key: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("field {key} must be a signed 64-bit integer"))
 }
 
+/// 可选有符号整数字段（i64）；字段缺失 / null 返回 None。
+pub(crate) fn opt_i64(value: &JsonValue, key: &str) -> Result<Option<i64>, String> {
+    match value.lookup(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(field) => field
+            .as_number()
+            .and_then(|number| number.as_i64())
+            .map(Some)
+            .ok_or_else(|| format!("field {key} must be a signed 64-bit integer when present")),
+    }
+}
+
 /// 必填非负整数字段（u64）。
 pub(crate) fn req_u64(value: &JsonValue, key: &str) -> Result<u64, String> {
     let field = value

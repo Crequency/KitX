@@ -1,4 +1,7 @@
 //! MemoryStore 端到端测试（未在本轮运行）。
+//!
+//! 可审计确认（一次性凭证）的测试在 `tests/confirm_credentials.rs`；
+//! 本文件只覆盖旧的 `confirm_draft_unverified` 生命周期与持久化语义。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -143,7 +146,7 @@ fn draft_lifecycle_confirmation_and_persistence() {
 
     clock.advance(10);
     let confirmed = store
-        .confirm_draft(&draft_id, "user:local", Some("approved"))
+        .confirm_draft_unverified(&draft_id, "user:local", Some("approved"))
         .expect("confirm draft");
     assert!(confirmed.changed);
     assert_eq!(confirmed.draft.status(), DraftStatus::Confirmed);
@@ -160,7 +163,7 @@ fn draft_lifecycle_confirmation_and_persistence() {
     // 重复确认是幂等的：不覆盖首次确认时间/确认人，也不增 revision。
     clock.advance(10);
     let repeated = store
-        .confirm_draft(&draft_id, "someone-else", Some("duplicate"))
+        .confirm_draft_unverified(&draft_id, "someone-else", Some("duplicate"))
         .expect("idempotent confirm");
     assert!(!repeated.changed);
     assert_eq!(repeated.draft.confirmation.decided_by(), Some("user:local"));
@@ -200,7 +203,7 @@ fn draft_lifecycle_confirmation_and_persistence() {
     assert!(!repeated_reject.changed);
     assert_eq!(store.revision().expect("revision"), revision_after_reject);
     assert!(matches!(
-        store.confirm_draft(&second_id, "user:local", None),
+        store.confirm_draft_unverified(&second_id, "user:local", None),
         Err(kitx_agent_session::SessionError::InvalidTransition { .. })
     ));
 
@@ -288,7 +291,7 @@ fn memory_query_by_text_kind_source_and_status() {
         .expect("status query");
     assert_eq!(pending.len(), 2);
     store
-        .confirm_draft(&draft_alpha.draft.draft_id, "user:local", None)
+        .confirm_draft_unverified(&draft_alpha.draft.draft_id, "user:local", None)
         .expect("confirm alpha");
     let pending_after = store
         .query_memories(&MemoryQuery::new().with_draft_status(DraftStatus::Pending))

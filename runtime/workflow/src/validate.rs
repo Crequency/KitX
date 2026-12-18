@@ -1602,6 +1602,54 @@ fn check_approval_gates(
             .map(|set| !set.is_empty())
             .unwrap_or(false);
         if has_approval {
+            // P1-R5-A：带 approvalCapability 的审批只能门禁同一能力（capability + major）。
+            // 例：审批声明 kitx.desktop.set-wallpaper@1 却去门禁 kitx.fs.write@1 → Error。
+            // approvalCapability 缺省（None）= 通用审批，对任意需要审批的节点有效。
+            let capability = match node.capability_ref() {
+                Some(capability) => capability,
+                None => continue,
+            };
+            let mut matched = false;
+            let mut mismatched: Vec<String> = Vec::new();
+            if let Some(ancestors) = approvals_of.get(&node.id) {
+                for approval_id in ancestors.iter() {
+                    let approval_node = match workflow.node(approval_id) {
+                        Some(approval_node) => approval_node,
+                        None => continue,
+                    };
+                    if let NodeKind::Approval {
+                        capability: declared,
+                        ..
+                    } = &approval_node.kind
+                    {
+                        match declared {
+                            None => {
+                                matched = true;
+                                break;
+                            }
+                            Some(declared) if declared == capability => {
+                                matched = true;
+                                break;
+                            }
+                            Some(declared) => mismatched.push(declared.key()),
+                        }
+                    }
+                }
+            }
+            if !matched {
+                report.push(
+                    ValidationIssue::error(
+                        "approval.capability_mismatch",
+                        format!(
+                            "节点 {} 需要门禁的能力是 {}，但它的审批祖先声明的 approvalCapability 对不上：[{}]。带 approvalCapability 的审批只能门禁同一能力（含主版本）；通用审批请省略该字段",
+                            node.id,
+                            capability.key(),
+                            mismatched.join(", ")
+                        ),
+                    )
+                    .at_node(node.id.clone()),
+                );
+            }
             continue;
         }
         if contract_required {
@@ -1942,13 +1990,13 @@ mod tests {
     fn unknown_capability_is_an_error() {
         let workflow = Workflow::new("wf", "gap").with_node(Node::capability(
             "n1",
-            CapabilityRef::new("kitx.image.styleTransfer", 1),
+            CapabilityRef::new("kitx.image.style-transfer", 1),
         ));
         let report = validate(&workflow, &catalog());
         assert!(report.has_code("capability.unknown"));
         assert_eq!(
             report.requirements.unresolved,
-            vec!["kitx.image.styleTransfer@1".to_string()]
+            vec!["kitx.image.style-transfer@1".to_string()]
         );
     }
 

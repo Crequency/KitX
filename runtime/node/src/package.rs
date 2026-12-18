@@ -1,7 +1,7 @@
 //! 可选的包管理宿主接口（由组合根注入；Node 本身不依赖 KXP 安装 crate）。
 //!
 //! Lead 的 M2 方向：Node/CLI 暴露 `package.list` / `package.install` / `package.remove`，
-//! 具体由 `kitx_packages::PackageStore` 实现（见 `records/m2-kxp-install.md`）。
+//! 具体由 `kitx_packages::PackageStore` 实现（见仓库外 relaunch 记录）。
 
 use std::sync::Arc;
 

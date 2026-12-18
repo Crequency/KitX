@@ -1,0 +1,133 @@
+{
+  "schema": "kitx.capability-contract/1",
+  "capability": "kitx.gallery.latest-image",
+  "major": 1,
+  "minor": 0,
+  "status": "draft",
+  "summary": "读取设备相册中最近一张照片的资源引用",
+  "description": "M4 智能验收场景的正式样例契约（draft）。从当前绑定设备的相册读取最近一张照片，返回不可变 ResourceRef 与拍摄时刻；不复制原图字节，设备选择属于绑定策略而不是请求参数。读取个人媒体由宿主按 permissions 申请 media.read 授权，策略可以要求人工审批（semantics.approval=optional）。历史 harness 假卡片名 media.latestPhoto@1（输出 pin 为 photo）与 workflow fixture 旧名 kitx.gallery.latestImage@1 均映射到本契约；本仓库随附的 kitx-scenario-providers 是 testOnly 的确定性模拟实现，不代表真实相册实现。",
+  "request": {
+    "kind": "record",
+    "closed": true,
+    "description": "最新照片读取参数；未声明的字段将被拒绝。",
+    "fields": [
+      {
+        "name": "mode",
+        "required": false,
+        "type": {
+          "kind": "optional",
+          "inner": {
+            "kind": "enum",
+            "values": [
+              "latest"
+            ]
+          }
+        },
+        "description": "取图模式；当前只定义 latest，缺省等价于 latest"
+      }
+    ]
+  },
+  "response": {
+    "kind": "record",
+    "closed": true,
+    "description": "最近一张照片的引用与拍摄时刻。",
+    "fields": [
+      {
+        "name": "image",
+        "required": true,
+        "type": {
+          "kind": "resourceRef",
+          "constraints": {
+            "mediaType": "image/*",
+            "immutable": true
+          }
+        },
+        "description": "最近一张照片的不可变资源引用；引用指向原图，响应不复制字节"
+      },
+      {
+        "name": "capturedAt",
+        "required": true,
+        "type": {
+          "kind": "primitive",
+          "name": "DateTime"
+        },
+        "description": "照片拍摄时刻（相册元数据，RFC 3339 UTC），不是调用时刻"
+      }
+    ]
+  },
+  "errors": [
+    "invalid_argument",
+    "execution_failed"
+  ],
+  "semantics": {
+    "effects": "reads",
+    "idempotency": "none",
+    "cancellation": "cooperative",
+    "concurrency": "any",
+    "approval": "optional",
+    "cost": "free",
+    "deterministic": false,
+    "defaultDeadlineMs": 5000,
+    "maxDeadlineMs": 30000
+  },
+  "permissions": [
+    {
+      "scope": "media.read",
+      "resource": "media:image/*",
+      "reason": "读取设备相册中的照片元数据与资源引用"
+    }
+  ],
+  "resources": [
+    {
+      "role": "produces",
+      "kind": "image",
+      "mediaType": "image/*",
+      "immutable": true,
+      "ttlMs": 600000
+    }
+  ],
+  "examples": [
+    {
+      "name": "latest-photo",
+      "request": {},
+      "response": {
+        "image": {
+          "owner": {
+            "account": "acct-demo",
+            "device": "dev-demo"
+          },
+          "fileId": "6f0c6f8e-2b6e-4b61-9e0a-2f4a4f5c0001",
+          "revision": "1",
+          "digest": "sha256:c5f08fbcbaf05916fb78f203046518f2d5f5eb341e23262eb6e5f4dd8d7b5add",
+          "size": "20480",
+          "mediaType": "image/png",
+          "immutable": true,
+          "uploadedAt": "2026-12-18T00:00:00Z",
+          "expiresAt": "2026-12-18T00:10:00Z"
+        },
+        "capturedAt": "2026-12-18T04:03:07Z"
+      }
+    },
+    {
+      "name": "empty-gallery",
+      "request": {},
+      "error": {
+        "code": "execution_failed",
+        "layer": "contract",
+        "message": "设备相册中没有可读取的照片"
+      }
+    },
+    {
+      "name": "unknown-mode",
+      "request": {
+        "mode": "random"
+      },
+      "error": {
+        "code": "invalid_argument",
+        "layer": "contract",
+        "message": "mode 只支持 latest"
+      }
+    }
+  ],
+  "digest": "sha256:b52f0a9203f37963db47c7e2f1c1fbc67d9ab3c13c02c7acd2a256cf7d824dbf"
+}

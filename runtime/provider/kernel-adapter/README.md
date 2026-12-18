@@ -22,4 +22,4 @@ let descriptor = adapter::register_installed_provider(&kernel, &runtime, manifes
 - `to_kernel_error`：`ErrorCode::parse(ProviderError.code)` → `KernelError::new` + details；未知码归 `internal`。
 - 前置：Kernel 必须先 `load_standard_contracts(standard)`（或其 catalog 已包含被注册契约）。若 Kernel 的 Authorizer 默认拒绝无权限契约，请按 governance/ipc 的方式授权；system.info 的 `permissions=[]`。
 
-详见 `runtime/provider/README.md` 与记录 `records/m2-provider-runtime.md`。
+详见 `runtime/provider/README.md` 与仓库外 relaunch 记录。

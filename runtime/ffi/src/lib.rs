@@ -17,8 +17,8 @@
 //! `lifecycle.invalid_config`。该 feature 不得用于 release/发布产物（`--release` + feature 会
 //! 在编译期被拒绝）。
 //!
-//! 设计/契约与未实现项见同目录 `abi-v1.md`、`README.md`；进度记录在
-//! `records/m3-mobile-node.md`。
+//! 设计/契约与未实现项见同目录 `abi-v1.md`、`README.md`；进度记录见
+//! 仓库外 relaunch 记录。
 
 #![allow(clippy::missing_safety_doc)]
 

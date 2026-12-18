@@ -1,0 +1,209 @@
+{
+  "schema": "kitx.capability-contract/1",
+  "capability": "kitx.image.style-transfer",
+  "major": 1,
+  "minor": 0,
+  "status": "draft",
+  "summary": "用图像风格模型把输入图像转换为指定风格",
+  "description": "M4 智能验收场景的正式样例契约（draft）。输入一张 image ResourceRef 与风格参数，输出新的图片 ResourceRef；原图不被修改。契约按模型类能力声明 deterministic=false、idempotency=none；effects=reads 表示不改变既有外部状态（只读取输入并产生新资源）。模型运行位置由绑定决定。历史 harness 假卡片名 image.styleTransfer@1 与 workflow fixture 旧名 kitx.image.styleTransfer@1 均映射到本契约。随附的 kitx-scenario-providers 是 testOnly 的确定性模拟实现，不运行真实 AI 模型。",
+  "request": {
+    "kind": "record",
+    "closed": true,
+    "description": "风格迁移参数；未声明的字段将被拒绝。",
+    "fields": [
+      {
+        "name": "image",
+        "required": true,
+        "type": {
+          "kind": "resourceRef",
+          "constraints": {
+            "mediaType": "image/*",
+            "immutable": true
+          }
+        },
+        "description": "源图像；读取字节需要 resource.read 授权"
+      },
+      {
+        "name": "style",
+        "required": true,
+        "type": {
+          "kind": "enum",
+          "values": [
+            "watercolor",
+            "ink_wash",
+            "oil_painting",
+            "pixel_art"
+          ]
+        },
+        "description": "目标风格：watercolor（水彩）、ink_wash（水墨）、oil_painting（油画）、pixel_art（像素）"
+      },
+      {
+        "name": "strength",
+        "required": false,
+        "type": {
+          "kind": "optional",
+          "inner": {
+            "kind": "primitive",
+            "name": "Float64",
+            "constraints": {
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "description": "风格强度，0..=1 的 Float64；省略时由实现决定默认强度"
+      }
+    ]
+  },
+  "response": {
+    "kind": "record",
+    "closed": true,
+    "description": "风格化后的新图像。",
+    "fields": [
+      {
+        "name": "image",
+        "required": true,
+        "type": {
+          "kind": "resourceRef",
+          "constraints": {
+            "mediaType": "image/*",
+            "immutable": true
+          }
+        },
+        "description": "风格化结果的新不可变资源引用；不修改源图像"
+      }
+    ]
+  },
+  "errors": [
+    "invalid_argument",
+    "execution_failed"
+  ],
+  "semantics": {
+    "effects": "reads",
+    "idempotency": "none",
+    "cancellation": "cooperative",
+    "concurrency": "any",
+    "approval": "optional",
+    "cost": "free",
+    "deterministic": false,
+    "defaultDeadlineMs": 30000,
+    "maxDeadlineMs": 300000
+  },
+  "permissions": [
+    {
+      "scope": "resource.read",
+      "resource": "media:image/*",
+      "reason": "读取输入图像字节"
+    },
+    {
+      "scope": "model.invoke.local",
+      "reason": "在本机模型上执行图像风格迁移（随附模拟实现是确定性函数）"
+    }
+  ],
+  "resources": [
+    {
+      "role": "consumes",
+      "kind": "image",
+      "mediaType": "image/*",
+      "immutable": true
+    },
+    {
+      "role": "produces",
+      "kind": "image",
+      "mediaType": "image/*",
+      "immutable": true,
+      "ttlMs": 600000
+    }
+  ],
+  "examples": [
+    {
+      "name": "watercolor-photo",
+      "request": {
+        "image": {
+          "owner": {
+            "account": "acct-demo",
+            "device": "dev-demo"
+          },
+          "fileId": "6f0c6f8e-2b6e-4b61-9e0a-2f4a4f5c0001",
+          "revision": "1",
+          "digest": "sha256:c5f08fbcbaf05916fb78f203046518f2d5f5eb341e23262eb6e5f4dd8d7b5add",
+          "size": "20480",
+          "mediaType": "image/png",
+          "immutable": true,
+          "uploadedAt": "2026-12-18T00:00:00Z",
+          "expiresAt": "2026-12-18T00:10:00Z"
+        },
+        "style": "watercolor",
+        "strength": 0.6
+      },
+      "response": {
+        "image": {
+          "owner": {
+            "account": "acct-demo",
+            "device": "dev-demo"
+          },
+          "fileId": "6f0c6f8e-2b6e-4b61-9e0a-2f4a4f5c0002",
+          "revision": "1",
+          "digest": "sha256:17d494241bfc964d5d1961cb16978959475714f53f078dd1c152b78fd2443d8c",
+          "size": "49152",
+          "mediaType": "image/png",
+          "immutable": true,
+          "uploadedAt": "2026-12-18T00:00:05Z",
+          "expiresAt": "2026-12-18T00:10:05Z"
+        }
+      }
+    },
+    {
+      "name": "strength-out-of-range",
+      "request": {
+        "image": {
+          "owner": {
+            "account": "acct-demo",
+            "device": "dev-demo"
+          },
+          "fileId": "6f0c6f8e-2b6e-4b61-9e0a-2f4a4f5c0001",
+          "revision": "1",
+          "digest": "sha256:c5f08fbcbaf05916fb78f203046518f2d5f5eb341e23262eb6e5f4dd8d7b5add",
+          "size": "20480",
+          "mediaType": "image/png",
+          "immutable": true,
+          "uploadedAt": "2026-12-18T00:00:00Z",
+          "expiresAt": "2026-12-18T00:10:00Z"
+        },
+        "style": "watercolor",
+        "strength": 1.5
+      },
+      "error": {
+        "code": "invalid_argument",
+        "layer": "contract",
+        "message": "field strength must be within 0..=1"
+      }
+    },
+    {
+      "name": "unsupported-style",
+      "request": {
+        "image": {
+          "owner": {
+            "account": "acct-demo",
+            "device": "dev-demo"
+          },
+          "fileId": "6f0c6f8e-2b6e-4b61-9e0a-2f4a4f5c0001",
+          "revision": "1",
+          "digest": "sha256:c5f08fbcbaf05916fb78f203046518f2d5f5eb341e23262eb6e5f4dd8d7b5add",
+          "size": "20480",
+          "mediaType": "image/png",
+          "immutable": true,
+          "uploadedAt": "2026-12-18T00:00:00Z",
+          "expiresAt": "2026-12-18T00:10:00Z"
+        },
+        "style": "oil-pastel"
+      },
+      "error": {
+        "code": "invalid_argument",
+        "layer": "contract",
+        "message": "style must be one of watercolor, ink_wash, oil_painting, pixel_art"
+      }
+    }
+  ],
+  "digest": "sha256:19f368782aebdae856e855ed98ee8c5fd8c46583775abc2592d269a6ee974605"
+}

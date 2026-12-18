@@ -1,7 +1,7 @@
 # kitx-model-gateway（M4 · 分布式 AI Gateway 抽象）
 
 > **状态（2026-12-18）**：M4 轻量轮已完成设计/源码/测试/文档落盘。**未编译、未运行 cargo、未运行测试、未下载依赖**；只用 rustfmt 验证了解析与格式（见 §10）。
-> 包名 `kitx-model-gateway`、版本 `0.1.0-m4`、lib `kitx_model_gateway`、edition 2021、`rust-version = "1.99"`、`publish = false`；**零第三方依赖（纯 std）**，`#![forbid(unsafe_code)]`。
+> 包名 `kitx-model-gateway`、版本 `0.1.0-m4`、lib `kitx_model_gateway`、edition 2021、`rust-version = "1.99"`、`publish = false`；**零第三方依赖（纯 std + 仓库内 `kitx-standard`）**，`#![forbid(unsafe_code)]`。
 
 ## 1. 职责与边界
 
@@ -25,7 +25,7 @@
 
 协议常量：`GATEWAY_PROTOCOL_VERSION = 1` 是本 crate 数据形状的**文档版本**，不是 KitX wire 标准；M1 Invocation 协议仍为 `protocol = 1`。
 
-## 2. 文件地图（`src/` 共 12 个文件，2665 物理行 / 88,498 字节；非空行 2386）
+## 2. 文件地图（第一轮 `src/` 12 个文件；第二波新增 `src/observability.rs` → 现 13 个文件）
 
 | 文件 | 行 | 内容 |
 | --- | ---: | --- |
@@ -39,9 +39,11 @@
 | `src/budget.rs` | 116 | `Usage`、`Budget`、`check_usage` |
 | `src/control.rs` | 112 | `Clock` trait、`SystemClock`、`ManualClock`、`CancelToken`、`CallControl` |
 | `src/trace.rs` | 204 | `CallOutcome`、`ModelCallRecord`（+`to_json_string`）、`TraceSink`、`NoopTraceSink`、`InMemoryTraceSink` |
+| `src/observability.rs` | 新增 | 统一 Trace 契约（`TraceEnvelope`/`TraceEnvelopeSink`/`TraceRedactionPolicy`/`SanitizedModelTraceSink`/`model_call_envelope`）；详见 §15 |
 | `src/error.rs` | 318 | `ErrorCode`（11 码）、`ErrorLimit`、`ErrorDetails`、`GatewayError`（builders、`to_json_string`、message 规范化、JSON 转义） |
 | `src/gateway.rs` | 538 | `ModelGateway` 门面：注册、resolve、invoke/stream 编排、调用前校验、错误收敛、组装 Trace |
 | `tests/gateway.rs` | 791 | 10 个 `#[test]` 集成测试（见 §10，未运行） |
+| `tests/observability.rs` | 新增 | 4 个 `#[test]`：位置证据、脱敏信封 sink、redaction 失败 fail-closed、JSONL；未运行 |
 
 公开导出集中在 `src/lib.rs`（模块本身私有）：`ModelGateway` 及 `model`/`catalog`/`message`/`capability`/`provider`/`response`/`budget`/`control`/`trace`/`error` 的主要类型。`ErrorDetailsLimit` 在 `error.rs` 是 `pub type` 但**未在 lib.rs re-export**，外部路径不可命名（见 §12）。
 
@@ -221,6 +223,7 @@
 - 隐私：不记录 prompt/响应正文、工具实参、凭据；`tool_calls` 只有名称。`trace_id`/`request_id` 仅来自 `CallControl`（不自动生成，None 时省略）。`call_id`（`call-1`、`call-2`…）与 `ModelResponse.call_id`/`ModelStreamResponse.call_id` 一一对应。
 - 写入范围：在绑定解析+调用前校验都通过后，**每次尝试**写一条（包括调用前取消/超时、backend 未注册、backend 错误、返回后取消/超时、预算超限、成功）。**不写**的情形：绑定/解析失败、调用前参数校验失败、`streaming_not_supported`。
 - `TraceSink: Send + Sync { record(&ModelCallRecord) }`；默认 `NoopTraceSink`（不收集）；`InMemoryTraceSink` 用 `Mutex<Vec<_>>`（中毒恢复，`records/len/is_empty/last/clear`），**仅作测试/夹具，无界增长**。
+- **第二波（见 §15）**：`ModelCallRecord::location_evidence()`（`source=trace`）、`ModelResponse.location_evidence` / `ModelStreamResponse.location_evidence`（`source=execution`）；统一 Trace 信封 / 脱敏 sink 在 `src/observability.rs`（`TraceEnvelope`、`TraceEnvelopeSink`、`TraceRedactionPolicy`、`SanitizedModelTraceSink`、`model_call_envelope`）。
 
 ## 9. `ModelBackend` 与确定性 mock
 
@@ -306,3 +309,60 @@ cargo clippy -j 4 -p kitx-model-gateway --all-targets -- -D warnings
 ## 14. 与 M4 验收的关系
 
 M4 验收句是「把手机最新照片用电脑本地模型处理成水彩画，设为电脑壁纸」。本 crate 能提供的数据面：`ModelRequirement::new().with_locality(ModelLocality::Local).require_input_modality(Modality::Text).require_input_modality(Modality::Image).with_require_tools(true).with_max_privacy(PrivacyClass::LocalOnly)` → `ModelDescriptor`（如 local 设备 `pc-kitx-01`）路由，返回的 `ModelResponse.tool_calls` 携带工具名+实参 JSON，并写入带 locality/device/model/模板版本/用量的 Trace。它**不能**单独完成验收：真实水彩模型/Provider、`kitx.image.styleTransfer@1` 契约（capability-index 记录指出当前 standard 样例尚无该契约）、工具执行与壁纸设置、Agent/Harness 编排都还在其它模块/后续排期；本轮只有一个确定性 mock 测试夹具。
+
+## 15. 第二波（验收接线）：统一 Trace 脱敏 + 模型位置证据
+
+> 2026-12-18 · `m4-observability`。本轮仍**未编译**（只用 rustfmt 解析/格式化）；新增依赖见下。
+
+### 15.1 依赖变化（已获 Lead 同意；需集成 owner 刷新 Cargo.lock）
+
+- `runtime/gateway/Cargo.toml`：`kitx-standard = { workspace = true }`（仓库内部 crate，仅用 `json` / `sha256`；仍无第三方依赖）。
+- `runtime/agent/Cargo.toml`：`kitx-model-gateway = { workspace = true }`（复用统一 Trace 契约与 `LocationEvidence`；无 cycle：gateway → kitx-standard，agent → gateway + kernel + standard）。
+- `Cargo.lock` 不在本轮写范围：集成 owner 用**非 --locked** 的 `cargo check -j 4`（或 `cargo metadata`）刷新（gateway 条目 + kitx-standard；agent 条目 + kitx-model-gateway），之后再走 `--locked` 门禁。
+
+### 15.2 统一 Trace 契约（`src/observability.rs`）
+
+- `TraceEnvelope { schema_version, trace_id, kind, at_ms, payload, redaction }`；`to_json()/to_json_string()` 为 `{schema:"kitx.trace/v1", schemaVersion:1, traceId?, kind, atMs, payload, redaction:{policy, fields[]}}`。`payload` 是**已脱敏**的具体记录；`redaction.fields` 是 JSON pointer 路径（不含原值）。
+- 唯一出口 `TraceEnvelopeSink: Send + Sync { write(&TraceEnvelope) -> Result<(), TraceSinkError> }`；内置 `InMemoryTraceEnvelopeSink`（测试）、`JsonlTraceEnvelopeSink`（每行一个已脱敏信封，追加写）。
+- `TraceRedactor`（`policy_id` + `redact(&mut JsonValue) -> Result<RedactionReport, RedactionFailure>`）可注入；默认 `TraceRedactionPolicy`（`DEFAULT_REDACTION_POLICY_ID = "kitx.trace.redact.default-v1"`）：
+  - 字段名归一化后匹配：凭据类（password/passcode/passphrase/secret/token/authorization/cookie/credential/apiKey/accessKey/secretKey/privateKey/bearer/sessionKey/otp）、个人信息类（email/phone/mobile/address/idCard/identityCard/idNumber/passport/ssn/birthday/realName/fullName/legalName/displayName/username/nickname）、路径类（path/filePath/fileName/directory/folder）；`token` 只在开头/结尾命中（`refreshToken`、`access_token` 脱敏；`promptTokens` 这类计数不脱敏）。
+  - 值模式（嵌套任意深度字符串）：Windows 盘符路径、UNC、`~/`、`/home/` `/Users/` 等绝对路径、`file://`/`http(s)://`/资源 URI、邮箱、11 位手机号、18 位身份证号、`Bearer ` / `sk-…` / `token=` 等密钥标记；命中整值替换为 `[REDACTED:<rule>]`（避免只遮前缀漏出后半段）。
+  - 深度 / 节点数上限（默认 64 / 100000）触发 `RedactionFailure`（`redaction_depth_exceeded` / `redaction_node_limit_exceeded`）；自定义 redactor 的 Err 原样上报。
+- fail-closed：`TraceEnvelope::from_payload` 只在脱敏成功后才产出信封；`SanitizedModelTraceSink<O: TraceEnvelopeSink>`（实现既有 gateway `TraceSink`）在 `model_call_envelope_with` 失败或 outlet 写失败时**丢弃**该条、`dropped()` 计数、`last_error()` 记录错误（不含原值）；`try_record` 返回 Err。`model_call_envelope(record)` 将 `ModelCallRecord::to_json_string()` 解析后走默认策略。
+- 审计最小事实：信封保留 kind/traceId/atMs/调用元数据（model/provider/device/gateway/locality/context/template/usage/outcome/tool 名/streamed）与 `redaction.fields`；gateway 的 Trace 从不含 prompt/响应正文。
+
+### 15.3 位置证据（不再是模型自报的 `local` 布尔）
+
+- gateway `model.rs`：
+  - `LocationEvidenceSource::{Execution, Trace, ModelReported, Unknown}`（`as_str`：execution/trace/model-reported/unknown；只有 Execution/Trace `is_trusted()`）。
+  - `LocationEvidence { source, gateway?, node?, provider?, model?, locality?, binding_source?, binding_digest?, call_id? }` + `unknown()`、`from_binding(&ModelBinding, call_id)`、`with_source`、`verified_locality()`（来源不可信 → None）、`to_json()`。
+  - `ModelBinding::snapshot_digest()`（`sha256:` 摘要）与 `ModelBinding::location_evidence(call_id)`。
+  - `ModelResponse.location_evidence` / `ModelStreamResponse.location_evidence`：由 gateway 在成功响应中用**实际绑定快照 + call_id** 生成（`source=execution`）。
+  - `ModelCallRecord::location_evidence()`：从已落盘 Trace 事实还原，`source=trace`。
+- agent `model.rs`：`ModelLocation` 新增 `evidence: Option<LocationEvidence>` + `with_evidence`；`effective_locality()` 只在证据来源可信、locality 存在且 `model/gateway/node` 不与声明冲突时返回证据位置，否则 `"unknown"`；`to_json()` 追加 `"locality"` 与 `"evidence"`（缺失为 null），旧的 `gateway/node/model/local` 字段原样保留（旧读者兼容）。`ModelTurn` 新增 `evidence: Option<LocationEvidence>` + `with_evidence`；runtime 在账前把 `ModelTurn.evidence` 合入 `location`。
+- agent `ToolOutcome` 新增 `evidence: Option<LocationEvidence>` + `with_evidence`；`ToolBinding::location_evidence()` 给工具绑定证据；`TraceEventKind::ToolCallFinished { evidence, .. }` 并输出 `"evidence"`。
+- `TraceEventKind::ModelTurn` / `RunFinished.modelLocation` / `AgentRunResult.modelLocation` 的 JSON 都带 `locality` / `evidence`；**无证据 → locality:"unknown"**，不回退 `local`。
+- 只有 `ModelTurn.evidence`（执行端给的 `LocationEvidence`）才算证据；`ModelTurn::new` 不填 evidence 时一律 unknown。调用方适配器应传 `response.location_evidence.clone()`（source=execution）。
+
+### 15.4 Agent 侧脱敏 sink 与兼容视图（`agent/src/observability.rs`）
+
+- `trace_event_envelope(trace_id, &TraceEvent)` / `trace_event_envelope_with(..., &dyn TraceRedactor)`：`TraceEvent::to_json()` → 先补 `inputDigest`（`tool_call_started`）/ `outputDigest`（`tool_call_finished` / `run_finished` 有 output 时）→ 默认策略脱敏 → `TraceEnvelope`。摘要来自**原始** input/output，脱敏后仍可与 `ModelDecision::CallTool.inputDigest` 对账。
+- `sanitized_trace_json(&TraceLog)` / `TraceLog::to_sanitized_json()` / `AgentRuntime::sanitized_trace_json()`：`{traceId, events:[与 TraceEvent::to_json 同形的脱敏事件], redaction:{policy, fields}}`；原 `TraceLog::to_json()` 保持不变（Harness 提炼 Workflow 用原始缓冲）。
+- `SanitizedTraceSink<O: TraceEnvelopeSink>`：实现 agent `TraceSink`，构造 `SanitizedTraceSink::new(trace_id, outlet)`；`record` 脱敏失败即丢弃并计数（`dropped()` / `last_error()`），`try_record` 返回 Err。
+- agent `TraceSink` 新增带默认实现的 `try_record`（旧实现不受破坏）。`AgentRuntime::record` 改用 `sink.try_record`；失败后下一步开始前转 `Failed`（`internal: TraceSink 写入失败（fail-closed）…`）——脱敏失败不静默继续、不落原事件。
+
+### 15.5 测试（新增，未运行）
+
+- `gateway/src/observability.rs` 单元测试 5：字段/值脱敏与 `promptTokens` 保留、嵌套值模式、脱敏失败原样返回、深度/节点上限 fail-closed、信封 JSON 往返。
+- `gateway/tests/observability.rs` 4：gateway 响应 & `ModelCallRecord` 证据（execution/trace、unknown/model-reported 不可信）、sanitized model sink 只写脱敏信封且 prompt 不进 JSON、脱敏失败丢弃（fail-closed）、JSONL 追加。
+- `agent/src/observability.rs` 单元测试 5：默认信封脱敏 + `inputDigest` 保留、`to_sanitized_json` 兼容形状、sanitized sink 写脱敏信封、脱敏失败 fail-closed、缺失/不可信/冲突证据 → unknown（可信匹配 → local）。
+- `agent/src/runtime/tests.rs` 新增 `model_location_without_evidence_is_unknown_not_local`；既有 fixture `local_turn` 改为附 `execution` 证据并断言 `effective_locality()=="local"`。
+- 未运行 cargo（按约束）；只用 `rustfmt --edition 2021` 做解析/格式化（exit 0）。`cargo test -j 4 -p kitx-model-gateway -p kitx-agent-runtime -- --test-threads=4` 需由集成 owner 排期执行。
+
+### 15.6 未做 / 风险
+
+- harness 的 `Span`/`Trace` 与 session 的 transcript 还没有实现 `TraceEnvelopeSink` 适配（分别属 `m4-confirm-credentials` 与后续 owner）；本轮的契约与适配器可直接复用，`crate::observability` 未接 harness。
+- agent 原 `TraceEvent` / `TraceLog::to_json()` 仍含原始 input/output（Harness 提炼需要）；**任何落盘 / 展示 / 跨设备导出必须走 `to_sanitized_json()` 或 `SanitizedTraceSink`**，不能直接序列化原 log。
+- 脱敏是模式级的保守启发式（不是 DLP）：低熵个人姓名 / 语义型 PII 只能靠字段名命中；`reason` / `goal` 中的自由文本若无上述模式不会被识别。
+- `ModelLocation.local` 字段保留为兼容声明；**任何验收 / UI 必须读 `effective_locality()` / JSON 的 `locality` + `evidence`**。
+- 依赖变更需集成 owner 刷新 `Cargo.lock`（见 §15.1）；`cargo check` 尚未跑，新增 `kitx_standard` 导入的编译问题仅经静态复核。

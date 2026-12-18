@@ -16,8 +16,8 @@ use crate::autonomy::{
 };
 use crate::capability::{BindingInfo, BindingPolicy, PinSpec};
 use crate::draft::{
-    DeviceHint, DraftEdge, NodeFlags, NodeGuard, NodeRole, NodeWiring, ReviewItem, Selector,
-    Sensitivity, WiringSource, WorkflowInput,
+    ConfirmedApproval, DeviceHint, DraftEdge, NodeFlags, NodeGuard, NodeRole, NodeWiring,
+    ReviewItem, Selector, Sensitivity, WiringSource, WorkflowInput,
 };
 use crate::json::Json;
 use crate::model::ModelLocation;
@@ -89,6 +89,11 @@ pub struct Workflow {
     pub policy: BindingPolicy,
     pub review: Vec<ReviewItem>,
     pub created_at_ms: u64,
+    /// 批准事实：确认凭证 id、确认主体、时间与过期时间。
+    ///
+    /// 由 `WorkflowDraft::confirm` 在宿主权威校验凭证之后写入；重跑时它仍是
+    /// 「这份工作流是被谁在什么时候确认的」的唯一证据。
+    pub approval: ConfirmedApproval,
 }
 
 impl Workflow {
@@ -124,6 +129,7 @@ impl Workflow {
             ("fromDraft", Json::str(self.from_draft.clone())),
             ("fromTrace", Json::str(self.from_trace.clone())),
             ("policy", Json::str(self.policy.as_str())),
+            ("approval", self.approval.to_json()),
             (
                 "inputs",
                 Json::arr(self.inputs.iter().map(WorkflowInput::to_json).collect()),
@@ -177,6 +183,14 @@ impl Workflow {
             self.policy.as_str()
         )];
         lines.push(format!("  标题：{}", self.title));
+        lines.push(format!(
+            "  确认：{} by {}（确认时间 {}，凭证有效至 {}，草稿 {}）",
+            self.approval.confirmation_id(),
+            self.approval.principal(),
+            self.approval.approved_at_ms(),
+            self.approval.expires_at_ms(),
+            self.approval.draft_id()
+        ));
         for input in &self.inputs {
             lines.push(format!(
                 "  输入 {}: {}（默认 {}）",
@@ -489,7 +503,12 @@ impl<'a> WorkflowInstance<'a> {
                     );
                     selected.push((node.node_id.clone(), "if_true".to_string()));
                     for pin in &node.outputs {
-                        produced.insert((node.node_id.clone(), pin.name.clone()), value.clone());
+                        // Select 只汇合被选中的那个端口；gallery 的其它输出（capturedAt）
+                        // 在 if_true（取数节点被跳过）时没有值，不能用 input 的图像冒充。
+                        if pin.name == *input {
+                            produced
+                                .insert((node.node_id.clone(), pin.name.clone()), value.clone());
+                        }
                     }
                     value_source
                         .insert(node.node_id.clone(), (control_span_id, "value".to_string()));
@@ -767,7 +786,10 @@ impl<'a> WorkflowInstance<'a> {
                 if selected_branch == "if_true" {
                     // 终端输出也必须是 select 汇合后的值（而不是刚执行过的取数结果）。
                     for pin in &node.outputs {
-                        produced.insert((node.node_id.clone(), pin.name.clone()), value.clone());
+                        if pin.name == *input {
+                            produced
+                                .insert((node.node_id.clone(), pin.name.clone()), value.clone());
+                        }
                     }
                 }
                 value_source.insert(node.node_id.clone(), (control_span_id, "value".to_string()));

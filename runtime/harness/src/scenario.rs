@@ -8,13 +8,14 @@
 //! ③ 按 AutonomyLevel 申请安装与授权（Ask），本地模型调用交给 ModelDecides 自动放行（留痕）
 //! ④ 执行并写 Trace
 //! ⑤ 从 Trace 提炼 Workflow 草稿（敏感/非确定性标注 + 脱敏）
-//! ⑥ 用户确认后提升为 Workflow（锁定绑定）
-//! ⑦ 换一张照片实例化重跑：核对模型位置、权限复用与真实绑定
+//! ⑥ 宿主签发一次性凭证 → 校验通过后提升为 Workflow（锁定绑定 + approval 事实）；伪造/重放被拒
+//! ⑦ 换一张照片实例化重跑：核对模型位置、权限复用、真实绑定与「确认仍指向原草稿」
 
 use crate::autonomy::{ActionClass, ApprovalDecision, AutonomyPolicySet};
 use crate::capability::{BindingPolicy, PackageOffer};
 use crate::draft::{
-    DiagnosticCode, ExtractionOptions, NodeRole, ReviewKind, Selector, Sensitivity, WorkflowDraft,
+    ConfirmRequest, DiagnosticCode, ExtractionOptions, NodeRole, ReviewKind, Selector, Sensitivity,
+    WorkflowDraft,
 };
 use crate::fakes::FakeWorld;
 use crate::harness::{Harness, Intent, KeywordAgent, Plan, PlanExecution};
@@ -100,7 +101,7 @@ impl AcceptanceReport {
 
         lines.push("④ 从 Trace 提炼的 Workflow 草稿".to_string());
         lines.extend(self.draft.render_text());
-        lines.push(format!("  未确认直接保存的守卫：{}", self.confirm_guard));
+        lines.push(format!("  伪造凭证直接保存的守卫：{}", self.confirm_guard));
         lines.push(String::new());
 
         lines.push("⑤ 用户确认后的 Workflow".to_string());
@@ -274,22 +275,42 @@ pub fn run_acceptance(intent_text: &str) -> AcceptanceReport {
     }
 
     let draft = WorkflowDraft::extract(&trace1, &world.index, &ExtractionOptions::default());
+
+    // ⑥ 确认：凭证只能由宿主签发（这里是 FakeWorld 的演示权威）。
+    // 先用伪造 token 证明「调用方自说自话」不再成立，再用真凭证确认，最后证明重放会失败。
+    let credential = world
+        .confirmations
+        .issue(&draft.draft_id, "user:local", 5 * 60 * 1_000, true);
+    let mut forged = credential.clone();
+    forged.token = "0".repeat(64);
     let confirm_guard = draft
-        .confirm(&crate::draft::ConfirmRequest::default())
+        .confirm(&ConfirmRequest::new(
+            &forged,
+            &world.confirmations,
+            world.clock.now_ms(),
+        ))
         .err()
         .map(|error| error.message())
-        .unwrap_or_else(|| "（未拦截，草稿可直接保存——异常）".to_string());
+        .unwrap_or_else(|| "（未拦截，伪造凭证也能保存——异常）".to_string());
     let workflow = draft
-        .confirm(&crate::draft::ConfirmRequest {
-            user_confirmed: true,
-            acknowledge_review: true,
-            workflow_id: None,
-            policy_override: None,
-        })
+        .confirm(&ConfirmRequest::new(
+            &credential,
+            &world.confirmations,
+            world.clock.now_ms(),
+        ))
         .expect("确认后应生成 Workflow");
+    let replay_guard = draft
+        .confirm(&ConfirmRequest::new(
+            &credential,
+            &world.confirmations,
+            world.clock.now_ms(),
+        ))
+        .err()
+        .map(|error| error.message())
+        .unwrap_or_else(|| "（未拦截，同一凭证可重复确认——异常）".to_string());
 
     let first_photo = first
-        .output_of("s1", "photo")
+        .output_of("s1", "image")
         .and_then(Value::as_resource)
         .cloned();
     // 换一张：用相册里最早的一张（与「最新」不同），证明运行不依赖硬编码照片。
@@ -302,7 +323,7 @@ pub fn run_acceptance(intent_text: &str) -> AcceptanceReport {
     );
     let second = {
         let inputs = RunInputs::new().set(
-            "photo",
+            "image",
             Value::Resource(second_photo.clone().expect("相册里应有照片")),
         );
         let instance = workflow
@@ -324,7 +345,17 @@ pub fn run_acceptance(intent_text: &str) -> AcceptanceReport {
     let wallpaper_after_second = world.desktop.wallpaper();
 
     let checks = evaluate_checks(
-        &world, &plan, &first, &draft, &workflow, &second, &trace1, &draft2,
+        &world,
+        &plan,
+        &first,
+        &draft,
+        &workflow,
+        &second,
+        &trace1,
+        &trace2,
+        &draft2,
+        &confirm_guard,
+        &replay_guard,
     );
 
     AcceptanceReport {
@@ -359,7 +390,10 @@ fn evaluate_checks(
     workflow: &Workflow,
     second: &RunOutcome,
     trace1: &Trace,
+    trace2: &Trace,
     draft2: &WorkflowDraft,
+    confirm_guard: &str,
+    replay_guard: &str,
 ) -> Vec<Check> {
     let mut checks: Vec<Check> = Vec::new();
 
@@ -369,9 +403,9 @@ fn evaluate_checks(
         "能力检索命中三段能力",
         capabilities
             == vec![
-                "media.latestPhoto@1".to_string(),
-                "image.styleTransfer@1".to_string(),
-                "desktop.setWallpaper@1".to_string(),
+                "kitx.gallery.latest-image@1".to_string(),
+                "kitx.image.style-transfer@1".to_string(),
+                "kitx.desktop.set-wallpaper@1".to_string(),
             ],
         format!("计划：{}", capabilities.join(" → ")),
     ));
@@ -407,7 +441,7 @@ fn evaluate_checks(
     checks.push(Check::new(
         "缺失诊断列出被排除的候选",
         first.resolutions.iter().any(|(capability, summary)| {
-            capability == "image.styleTransfer@1" && summary.contains("缺失")
+            capability == "kitx.image.style-transfer@1" && summary.contains("缺失")
         }),
         first
             .resolutions
@@ -421,7 +455,7 @@ fn evaluate_checks(
     let model_step = first
         .steps
         .iter()
-        .find(|step| step.capability == "image.styleTransfer@1");
+        .find(|step| step.capability == "kitx.image.style-transfer@1");
     let model_local = model_step
         .and_then(|step| step.binding.model.as_ref())
         .map(|model| model.location == ModelLocation::Local && model.node_id == "pc-1")
@@ -503,7 +537,7 @@ fn evaluate_checks(
         .filter(|node| matches!(node.role, NodeRole::Select { .. }))
         .count();
     let draft_latest_photo = draft.inputs.iter().any(|input| {
-        input.name == "photo" && matches!(input.default_selector, Selector::LatestMedia { .. })
+        input.name == "image" && matches!(input.default_selector, Selector::LatestMedia { .. })
     });
     checks.push(Check::new(
         "Trace 记录 select 决策而非「跳过节点」",
@@ -529,7 +563,7 @@ fn evaluate_checks(
     let selector_input = draft
         .inputs
         .iter()
-        .find(|input| input.name == "photo" && input.produced_by.is_some());
+        .find(|input| input.name == "image" && input.produced_by.is_some());
     let named_selector = selector_input
         .map(|input| &input.default_selector)
         .map(|selector| matches!(selector, Selector::LatestMedia { .. }))
@@ -584,24 +618,47 @@ fn evaluate_checks(
         draft
             .inputs
             .iter()
-            .filter(|input| input.name == "photo")
+            .filter(|input| input.name == "image")
             .all(|input| input.sensitivity == Sensitivity::PersonalData)
             && !draft
                 .inputs
                 .iter()
-                .filter(|input| input.name == "photo")
+                .filter(|input| input.name == "image")
                 .collect::<Vec<_>>()
                 .is_empty(),
         format!("脱敏 {} 处", draft.stats.redactions),
     ));
 
-    // ⑦ 确认守卫与锁定。
+    // ⑦ 确认守卫（可审计确认）与锁定。
     checks.push(Check::new(
-        "未确认的草稿不能保存为 Workflow",
-        draft
-            .confirm(&crate::draft::ConfirmRequest::default())
-            .is_err(),
-        "confirm(user_confirmed=false) 被拒绝",
+        "伪造确认凭证不能保存为 Workflow",
+        confirm_guard.contains("确认凭证被拒绝"),
+        format!("伪造 token 被拒绝：{confirm_guard}"),
+    ));
+    checks.push(Check::new(
+        "同一确认凭证不能重放",
+        replay_guard.contains("确认凭证被拒绝"),
+        format!("重放被拒绝：{replay_guard}"),
+    ));
+    checks.push(Check::new(
+        "确认事实可审计（确认人 / 时间 / 凭证 id / 草稿）",
+        workflow.approval.principal() == "user:local"
+            && workflow.approval.draft_id() == draft.draft_id
+            && !workflow.approval.confirmation_id().is_empty()
+            && workflow.approval.approved_at_ms() > 0,
+        format!(
+            "{} by {}（草稿 {}，scope {}，确认时间 {}）",
+            workflow.approval.confirmation_id(),
+            workflow.approval.principal(),
+            workflow.approval.draft_id(),
+            workflow.approval.scope(),
+            workflow.approval.approved_at_ms()
+        ),
+    ));
+    checks.push(Check::new(
+        "只签发了一张确认凭证",
+        world.confirmations.issued_count() == 1,
+        format!("已签发 {} 张", world.confirmations.issued_count()),
     ));
     checks.push(Check::new(
         "确认后工作流锁定绑定（Pinned）",
@@ -619,7 +676,7 @@ fn evaluate_checks(
 
     // ⑧ 重跑：换照片、select 走 if_true、核对模型位置与权限复用。
     let first_photo_digest = first
-        .output_of("s1", "photo")
+        .output_of("s1", "image")
         .and_then(Value::as_resource)
         .map(|resource| resource.digest.clone());
     let second_input_digest = world.phone.get(0).map(|photo| photo.digest);
@@ -696,16 +753,21 @@ fn evaluate_checks(
     ));
 
     // ⑨ 重跑输出确实落到桌面，且来自新的照片。
-    let wallpaper_matches_output = second
-        .outputs
+    // 正式合约的 set-wallpaper 响应只有 applied: Bool；最终图取自重跑 Trace 的 style-transfer 输出。
+    let styled_image = trace2
+        .spans
         .iter()
-        .find_map(|(_, value)| match value {
-            Value::Record(fields) => fields
-                .iter()
-                .find(|(field, _)| field == "image")
-                .and_then(|(_, image)| image.as_resource().cloned()),
-            _ => None,
+        .find(|span| {
+            span.capability
+                .as_ref()
+                .map(|capability| capability.capability == "kitx.image.style-transfer")
+                .unwrap_or(false)
         })
+        .and_then(|span| span.output("image"))
+        .and_then(Value::as_resource)
+        .cloned();
+    let wallpaper_matches_output = styled_image
+        .as_ref()
         .map(|image| {
             world
                 .desktop
@@ -714,14 +776,11 @@ fn evaluate_checks(
                 .unwrap_or(false)
         })
         .unwrap_or(false);
-    let result_applied = second.outputs.iter().any(|(name, value)| {
-        name == "result"
-            && matches!(value, Value::Record(fields) if fields.iter().any(|(field, value)| field == "applied" && *value == Value::Bool(true)))
-    });
+    let applied_output = second.output("applied") == Some(&Value::Bool(true));
     checks.push(Check::new(
         "重跑输出设为桌面壁纸（实际落盘状态一致）",
-        wallpaper_matches_output && result_applied,
-        "壁纸已更新为重跑结果；result.applied=true",
+        wallpaper_matches_output && applied_output,
+        "壁纸已更新为重跑样式图；applied=true",
     ));
 
     // ⑩ 经验沉淀闭环：重跑 Trace 还能再提炼。
@@ -758,7 +817,7 @@ fn evaluate_checks(
 pub fn watercolor_offer(world: &FakeWorld) -> Option<PackageOffer> {
     world
         .registry
-        .offers("image.styleTransfer", 1)
+        .offers("kitx.image.style-transfer", 1)
         .into_iter()
         .next()
 }

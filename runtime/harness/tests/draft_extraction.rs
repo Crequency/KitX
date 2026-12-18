@@ -3,6 +3,8 @@
 //! 本轮（轻量写码阶段）未运行；定向命令见 README §8：
 //! `cargo test -j 4 -p kitx-harness --test draft_extraction -- --test-threads=4`
 
+use std::rc::Rc;
+
 use kitx_harness::capability::{
     BindingInfo, CapabilityCard, CapabilityTraits, DeviceRole, PinSpec,
 };
@@ -10,12 +12,29 @@ use kitx_harness::draft::{
     ConfirmRequest, DiagnosticCode, ExtractionOptions, NodeRole, ReviewKind, Selector, Sensitivity,
     WorkflowDraft,
 };
-use kitx_harness::fakes::{contract_revision, InMemoryIndex};
+use kitx_harness::fakes::{
+    contract_revision, DemoConfirmationAuthority, InMemoryIndex, ManualClock,
+};
 use kitx_harness::model::{ModelLocation, ModelPlacement};
 use kitx_harness::trace::{
     CapabilityRef, InputSource, Origin, Span, SpanKind, Trace, TraceInput, TraceOutput,
 };
 use kitx_harness::value::{digest_text, Value};
+
+/// 宿主侧动作：签发一张一次性凭证并确认草稿（测试里的「用户点了确认」）。
+fn confirm_with(
+    draft: &WorkflowDraft,
+    acknowledge_review: bool,
+    workflow_id: Option<&str>,
+) -> Result<kitx_harness::workflow::Workflow, kitx_harness::DraftError> {
+    let authority = DemoConfirmationAuthority::new(Rc::new(ManualClock::new(1_000)));
+    let credential = authority.issue(&draft.draft_id, "user:test", 60_000, acknowledge_review);
+    let mut request = ConfirmRequest::new(&credential, &authority, 1_000);
+    if let Some(workflow_id) = workflow_id {
+        request = request.with_workflow_id(workflow_id);
+    }
+    draft.confirm(&request)
+}
 
 const PHOTO_DIGEST_SEED: &str = "photo-bytes-0001";
 
@@ -59,11 +78,11 @@ fn photo_span() -> Span {
     Span::capability(
         "s1",
         Origin::AgentPlanned,
-        capability_ref("media.latestPhoto", 1),
+        capability_ref("kitx.gallery.latest-image", 1),
         1_000,
     )
     .with_binding(binding(
-        "media.latestPhoto",
+        "kitx.gallery.latest-image",
         1,
         "phone-1",
         "Pixel 9（手机）",
@@ -77,18 +96,18 @@ fn photo_span() -> Span {
         Value::text("latest"),
         InputSource::UtteranceDerived,
     )])
-    .with_outputs(vec![TraceOutput::new("photo", photo_value())])
+    .with_outputs(vec![TraceOutput::new("image", photo_value())])
 }
 
 fn style_span() -> Span {
     Span::capability(
         "s2",
         Origin::AgentPlanned,
-        capability_ref("image.styleTransfer", 1),
+        capability_ref("kitx.image.style-transfer", 1),
         1_150,
     )
     .with_binding(binding(
-        "image.styleTransfer",
+        "kitx.image.style-transfer",
         1,
         "pc-1",
         "工作站（Windows 11）",
@@ -98,7 +117,7 @@ fn style_span() -> Span {
     .with_end(3_400)
     .with_cost(5)
     .with_inputs(vec![
-        TraceInput::upstream("image", "s1", "photo", photo_value()),
+        TraceInput::upstream("image", "s1", "image", photo_value()),
         TraceInput::literal(
             "style",
             Value::text("watercolor"),
@@ -126,11 +145,11 @@ fn wallpaper_span() -> Span {
     Span::capability(
         "s3",
         Origin::AgentPlanned,
-        capability_ref("desktop.setWallpaper", 1),
+        capability_ref("kitx.desktop.set-wallpaper", 1),
         3_450,
     )
     .with_binding(binding(
-        "desktop.setWallpaper",
+        "kitx.desktop.set-wallpaper",
         1,
         "pc-1",
         "工作站（Windows 11）",
@@ -145,10 +164,7 @@ fn wallpaper_span() -> Span {
         "image",
         style_output(),
     )])
-    .with_outputs(vec![TraceOutput::new(
-        "result",
-        Value::record(vec![("applied", Value::Bool(true))]),
-    )])
+    .with_outputs(vec![TraceOutput::new("applied", Value::Bool(true))])
 }
 
 fn trace_with(spans: Vec<Span>) -> Trace {
@@ -182,13 +198,13 @@ fn extracts_capability_chain_with_wiring_and_selector() {
     assert_eq!(draft.edges.len(), 2);
 
     let n1 = draft.node("n1").expect("n1 存在");
-    assert!(matches!(n1.role, NodeRole::Select { ref input } if input == "photo"));
+    assert!(matches!(n1.role, NodeRole::Select { ref input } if input == "image"));
     assert!(n1.flags.reads_personal_data, "取照片应标记个人数据");
 
     let photo_input = draft
         .inputs
         .iter()
-        .find(|input| input.name == "photo")
+        .find(|input| input.name == "image")
         .expect("photo 输入应被提炼");
     assert!(matches!(
         photo_input.default_selector,
@@ -237,7 +253,7 @@ fn drops_chat_spans_and_failed_calls() {
     let failed = Span::capability(
         "s9",
         Origin::AgentPlanned,
-        capability_ref("image.styleTransfer", 1),
+        capability_ref("kitx.image.style-transfer", 1),
         980,
     )
     .with_status(kitx_harness::SpanStatus::Failed)
@@ -314,14 +330,7 @@ fn type_mismatch_is_blocking_and_cannot_be_confirmed() {
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.code == DiagnosticCode::TypeMismatch));
-    let error = draft
-        .confirm(&ConfirmRequest {
-            user_confirmed: true,
-            acknowledge_review: true,
-            workflow_id: None,
-            policy_override: None,
-        })
-        .expect_err("阻塞诊断不得确认");
+    let error = confirm_with(&draft, true, None).expect_err("阻塞诊断不得确认");
     assert!(matches!(
         error,
         kitx_harness::DraftError::BlockingDiagnostics(_)
@@ -332,7 +341,7 @@ fn type_mismatch_is_blocking_and_cannot_be_confirmed() {
 fn unresolved_upstream_is_blocking() {
     let mut style = style_span();
     style.inputs = vec![
-        TraceInput::upstream("image", "s-missing", "photo", photo_value()),
+        TraceInput::upstream("image", "s-missing", "image", photo_value()),
         TraceInput::literal(
             "style",
             Value::text("watercolor"),
@@ -391,36 +400,37 @@ fn redacts_paths_and_personal_text() {
 }
 
 #[test]
-fn confirm_requires_user_confirmation_and_acknowledgement() {
+fn confirm_requires_verified_credential_and_acknowledgement() {
     let trace = trace_with(vec![photo_span(), style_span(), wallpaper_span()]);
     let draft = WorkflowDraft::extract(&trace, &demo_index(), &ExtractionOptions::default());
 
+    // 不再有 user_confirmed 布尔：伪造凭证（token 不是签发的那一把）必须被拒绝。
+    let authority = DemoConfirmationAuthority::new(Rc::new(ManualClock::new(1_000)));
+    let mut forged = authority.issue(&draft.draft_id, "user:test", 60_000, true);
+    forged.token = "0".repeat(64);
     let denied = draft
-        .confirm(&ConfirmRequest::default())
-        .expect_err("未确认必须拒绝");
-    assert!(matches!(denied, kitx_harness::DraftError::NotConfirmed));
+        .confirm(&ConfirmRequest::new(&forged, &authority, 1_000))
+        .expect_err("伪造凭证必须拒绝");
+    match denied {
+        kitx_harness::DraftError::ConfirmationRejected { code, .. } => {
+            assert_eq!(code, kitx_harness::confirm_reason::FORGED)
+        }
+        other => panic!("期望 ConfirmationRejected，得到 {other:?}"),
+    }
 
-    let unacknowledged = draft
-        .confirm(&ConfirmRequest {
-            user_confirmed: true,
-            acknowledge_review: false,
-            workflow_id: None,
-            policy_override: None,
-        })
-        .expect_err("Warning 审查项未确认必须拒绝");
+    let unacknowledged =
+        confirm_with(&draft, false, None).expect_err("Warning 审查项未确认必须拒绝");
     assert!(matches!(
         unacknowledged,
         kitx_harness::DraftError::ReviewNotAcknowledged(_)
     ));
 
-    let workflow = draft
-        .confirm(&ConfirmRequest {
-            user_confirmed: true,
-            acknowledge_review: true,
-            workflow_id: Some("wf-unit".to_string()),
-            policy_override: None,
-        })
-        .expect("确认后应生成工作流");
+    let workflow = confirm_with(&draft, true, Some("wf-unit")).expect("确认后应生成工作流");
+    // 确认事实被绑进 Workflow：审计时能看到「谁在什么时候用哪张凭证确认了哪个草稿」。
+    assert_eq!(workflow.approval.principal(), "user:test");
+    assert_eq!(workflow.approval.draft_id(), draft.draft_id);
+    assert_eq!(workflow.approval.scope(), kitx_harness::DRAFT_CONFIRM_SCOPE);
+    assert_eq!(workflow.approval.approved_at_ms(), 1_000);
     assert_eq!(workflow.workflow_id, "wf-unit");
     assert_eq!(workflow.nodes.len(), 3);
     assert_eq!(workflow.inputs.len(), 1);

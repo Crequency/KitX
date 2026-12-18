@@ -37,13 +37,13 @@ fn actor() -> ActorRef {
     ActorRef::local_user("tester")
 }
 
-/// M4 验收场景的最小图：副作用节点（setWallpaper）由 approve 门禁。
+/// M4 验收场景的最小图：副作用节点（set-wallpaper）由 approve 门禁。
 fn pipeline() -> Workflow {
     Workflow::new("wf-photo", "手机照片 → 水彩 → 壁纸")
         .with_node(
             Node::capability(
                 "wallpaper",
-                CapabilityRef::new("kitx.desktop.setWallpaper", 1),
+                CapabilityRef::new("kitx.desktop.set-wallpaper", 1),
             )
             .with_binding("image", Source::reference("style", "image"))
             .with_when(Source::reference("approve", "approved")),
@@ -53,13 +53,13 @@ fn pipeline() -> Workflow {
             "允许把生成的水彩画设为桌面壁纸？",
         ))
         .with_node(
-            Node::capability("style", CapabilityRef::new("kitx.image.styleTransfer", 1))
+            Node::capability("style", CapabilityRef::new("kitx.image.style-transfer", 1))
                 .with_binding("image", Source::reference("gallery", "image"))
                 .with_binding("style", Source::literal(text("watercolor"))),
         )
         .with_node(Node::capability(
             "gallery",
-            CapabilityRef::new("kitx.gallery.latestImage", 1),
+            CapabilityRef::new("kitx.gallery.latest-image", 1),
         ))
         .with_output(OutputDecl::new(
             "image",
@@ -81,8 +81,8 @@ fn runs_pipeline_in_dependency_order_and_records_each_node() {
     assert_eq!(run.status, RunStatus::Succeeded, "error: {:?}", run.error);
     assert_eq!(run.record.nodes.len(), 4);
     assert_eq!(invoker.call_count(), 3);
-    assert_eq!(invoker.calls()[0].capability, "kitx.gallery.latestImage");
-    assert_eq!(invoker.calls()[1].capability, "kitx.image.styleTransfer");
+    assert_eq!(invoker.calls()[0].capability, "kitx.gallery.latest-image");
+    assert_eq!(invoker.calls()[1].capability, "kitx.image.style-transfer");
 
     // 数据传递：style 拿到了 photo 的 ResourceRef
     let style = run.node("style").expect("style 记录");
@@ -701,7 +701,7 @@ fn approval_denial_prevents_the_side_effect() {
     assert!(!invoker
         .calls()
         .iter()
-        .any(|call| call.capability == "kitx.desktop.setWallpaper"));
+        .any(|call| call.capability == "kitx.desktop.set-wallpaper"));
 }
 
 #[test]
@@ -723,8 +723,11 @@ fn select_guard_skips_the_fetcher_when_the_input_is_provided() {
             Source::reference("provided", "result"),
         ))
         .with_node(
-            Node::capability("gallery", CapabilityRef::new("kitx.gallery.latestImage", 1))
-                .with_when(Source::reference("gate", "else")),
+            Node::capability(
+                "gallery",
+                CapabilityRef::new("kitx.gallery.latest-image", 1),
+            )
+            .with_when(Source::reference("gate", "else")),
         )
         .with_node(Node::select(
             "pick",
@@ -780,7 +783,7 @@ fn select_does_not_prune_the_unselected_branch_without_a_guard() {
         ))
         .with_node(Node::capability(
             "gallery",
-            CapabilityRef::new("kitx.gallery.latestImage", 1),
+            CapabilityRef::new("kitx.gallery.latest-image", 1),
         ))
         .with_node(Node::select(
             "pick",

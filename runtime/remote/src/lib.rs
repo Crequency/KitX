@@ -17,7 +17,7 @@
 //!   `RemoteScope` 只作为父范围上界（可转 governance `ParentScope`）做只读预检。
 //!
 //! 本轮为轻量设计/写码阶段：未编译/未运行测试。排期命令见 crate README 与
-//! `records/m3-remote-invocation.md`。
+//! 仓库外 relaunch 记录。
 
 #![forbid(unsafe_code)]
 

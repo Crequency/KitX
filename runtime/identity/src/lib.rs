@@ -42,7 +42,7 @@
 //! ## 依赖与集成状态
 //!
 //! 根 workspace 未纳入本 crate（由 M3 集成 owner 统一添加 `members` / `workspace.dependencies`）。
-//! 本轮只落代码，未下载/编译/测试（见 `records/m3-identity.md` 的排期命令）。
+//! 本轮只落代码，未下载/编译/测试（见仓库外 relaunch 记录的排期命令）。
 //! 使用标准 crate：`ed25519-dalek`、`x25519-dalek`、`sha2`、`base64`、`serde_json`、`rand_core`、`zeroize`；
 //! 不自行发明密码学原语，不实现 TLS / Noise / 会话密钥派生（归 `runtime/network`）。
 

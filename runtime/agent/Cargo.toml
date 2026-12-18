@@ -13,6 +13,7 @@ path = "src/lib.rs"
 [dependencies]
 kitx-standard = { workspace = true }
 kitx-kernel = { workspace = true }
+kitx-model-gateway = { workspace = true }
 
 [lints]
 workspace = true

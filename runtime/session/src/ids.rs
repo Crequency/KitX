@@ -102,6 +102,40 @@ pub(crate) fn fresh_hex(hex_chars: usize) -> String {
     let digest = sha256_hex(seed.as_bytes());
     digest[..hex_chars.min(digest.len())].to_string()
 }
+
+/// 生成一次性 secret（确认 token）的随机性材料。
+///
+/// 与 [`fresh_hex`] 不同：这里不用「时间 + pid + 计数器」直接做种子，而是用 std
+/// `RandomState` 的键 —— 它来自 std 内部的 OS 熵源（`hashmap_random_keys`），
+/// 外部观察者无法由进程启动时间 / pid 预测。
+///
+/// 这仍然**不是**密码学 RNG（SipHash 输出、无抗侧信道承诺）。生产实现应由宿主注入
+/// CSPRNG（Node 侧 `getrandom` / `BCryptGenRandom`），本 crate 只保证「同机同进程内不可预测」。
+pub(crate) fn fresh_secret_hex(hex_chars: usize) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let mut hex = String::with_capacity(hex_chars + 16);
+    let mut round: u64 = 0;
+    while hex.len() < hex_chars {
+        round = round.wrapping_add(1);
+        // 每一轮换一把新键（RandomState 的键来自 OS 熵源）。
+        let state = RandomState::new();
+        let mut hasher = state.build_hasher();
+        hasher.write_u64(round);
+        hasher.write_u128(nanos);
+        hasher.write_u32(std::process::id());
+        hasher.write_usize(&state as *const RandomState as usize);
+        hex.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    hex.truncate(hex_chars);
+    hex
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +166,15 @@ mod tests {
         }
         let longest = "x".repeat(MAX_SESSION_ID_LEN);
         assert!(SessionId::parse(longest).is_ok());
+    }
+
+    #[test]
+    fn fresh_secret_is_hex_and_does_not_repeat() {
+        let first = fresh_secret_hex(64);
+        let second = fresh_secret_hex(64);
+        assert_eq!(first.len(), 64);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(first, second, "同一进程内的两次签发不得相同");
     }
 
     #[test]

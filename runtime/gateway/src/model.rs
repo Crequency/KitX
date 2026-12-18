@@ -1,6 +1,7 @@
 //! 模型目录项、路由目标与解析后的绑定（06 §2 的 ModelRequirement / ModelRef）。
 
 use crate::error::GatewayError;
+use kitx_standard::json::JsonValue;
 
 /// 模型推理实际发生在哪里。
 /// local = 本机；remote-node = 经 KitX Network 解析到另一台设备的 AI Gateway；
@@ -448,6 +449,15 @@ pub enum BindingSource {
     RequirementMatch,
 }
 
+impl BindingSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BindingSource::ExplicitRef => "explicit_ref",
+            BindingSource::RequirementMatch => "requirement_match",
+        }
+    }
+}
+
 /// 解析后的实际绑定快照：本次调用固定用它，不放宽到目录中的其它模型。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelBinding {
@@ -486,5 +496,193 @@ impl ModelBinding {
 
     pub fn prompt_template_version(&self) -> &str {
         &self.descriptor.prompt_template_version
+    }
+
+    /// 本次绑定快照的稳定摘要（供证据对账；不含 prompt / 凭据）。
+    pub fn snapshot_digest(&self) -> String {
+        let descriptor = &self.descriptor;
+        let canonical = format!(
+            "model={}\nprovider={}\nlocality={}\ndevice={}\ngateway={}\ncontext={}\ntemplate={}@{}\nfamily={}\ncost={}\nsource={}\n",
+            descriptor.model_id,
+            descriptor.provider_id,
+            descriptor.locality.as_str(),
+            descriptor.device_id.as_deref().unwrap_or(""),
+            descriptor.gateway_id.as_deref().unwrap_or(""),
+            descriptor.context_window,
+            descriptor.prompt_template_id,
+            descriptor.prompt_template_version,
+            descriptor.family,
+            descriptor.estimated_cost_micros,
+            self.source.as_str()
+        );
+        format!(
+            "sha256:{}",
+            kitx_standard::sha256::sha256_hex(canonical.as_bytes())
+        )
+    }
+
+    /// 执行端（gateway）给出的位置证据：来源固定 `execution`，字段来自实际绑定快照。
+    pub fn location_evidence(&self, call_id: Option<&str>) -> LocationEvidence {
+        LocationEvidence::from_binding(self, call_id)
+    }
+}
+
+/// 位置证据的来源。只有 `Execution` 与 `Trace` 能支撑「本地 / 远端 / 云端」结论；
+/// `ModelReported` 只是模型 / 适配器的声明，`Unknown` 表示没有证据。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LocationEvidenceSource {
+    /// 执行端事实：gateway 的实际绑定快照 / 调用回执。
+    Execution,
+    /// 已落盘的受信 Trace 记录（例如从 `ModelCallRecord` 读回）。
+    Trace,
+    /// 模型 / 适配器自报，不属于证据。
+    ModelReported,
+    /// 没有证据。
+    Unknown,
+}
+
+impl LocationEvidenceSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LocationEvidenceSource::Execution => "execution",
+            LocationEvidenceSource::Trace => "trace",
+            LocationEvidenceSource::ModelReported => "model-reported",
+            LocationEvidenceSource::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "execution" => Some(LocationEvidenceSource::Execution),
+            "trace" => Some(LocationEvidenceSource::Trace),
+            "model-reported" => Some(LocationEvidenceSource::ModelReported),
+            "unknown" => Some(LocationEvidenceSource::Unknown),
+            _ => None,
+        }
+    }
+
+    /// 是否属于可支撑验收结论的可信来源。
+    pub fn is_trusted(self) -> bool {
+        matches!(
+            self,
+            LocationEvidenceSource::Execution | LocationEvidenceSource::Trace
+        )
+    }
+}
+
+impl std::fmt::Display for LocationEvidenceSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 模型 / 工具的位置与绑定证据（执行端事实，不是模型自述的 `local` 布尔）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocationEvidence {
+    pub source: LocationEvidenceSource,
+    /// AI Gateway 实例（云端模型有 `gateway_id`；本地绑定可能缺省）。
+    pub gateway: Option<String>,
+    /// 实际执行节点（device_id；cloud 位置没有设备）。
+    pub node: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// 绑定给出的实际位置；`None` = 未返回。
+    pub locality: Option<ModelLocality>,
+    /// 绑定是显式引用还是需求匹配。
+    pub binding_source: Option<BindingSource>,
+    /// 绑定快照摘要（`sha256:` 形状；用于跨 Trace 对账）。
+    pub binding_digest: Option<String>,
+    /// 关联的 gateway call id。
+    pub call_id: Option<String>,
+}
+
+impl LocationEvidence {
+    pub fn unknown() -> Self {
+        Self {
+            source: LocationEvidenceSource::Unknown,
+            gateway: None,
+            node: None,
+            provider: None,
+            model: None,
+            locality: None,
+            binding_source: None,
+            binding_digest: None,
+            call_id: None,
+        }
+    }
+
+    /// 从 gateway 的实际绑定快照构造执行端证据（`source = Execution`）。
+    pub fn from_binding(binding: &ModelBinding, call_id: Option<&str>) -> Self {
+        let descriptor = &binding.descriptor;
+        Self {
+            source: LocationEvidenceSource::Execution,
+            gateway: descriptor.gateway_id.clone(),
+            node: descriptor.device_id.clone(),
+            provider: Some(descriptor.provider_id.clone()),
+            model: Some(descriptor.model_id.clone()),
+            locality: Some(descriptor.locality),
+            binding_source: Some(binding.source),
+            binding_digest: Some(binding.snapshot_digest()),
+            call_id: call_id.map(str::to_string),
+        }
+    }
+
+    pub fn with_source(mut self, source: LocationEvidenceSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    pub fn is_trusted(&self) -> bool {
+        self.source.is_trusted()
+    }
+
+    /// 只有可信来源才给出位置；来源不可信 / 缺 locality → `None`（调用方应显示 unknown）。
+    pub fn verified_locality(&self) -> Option<ModelLocality> {
+        if self.source.is_trusted() {
+            self.locality
+        } else {
+            None
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut fields: Vec<(String, JsonValue)> = vec![(
+            "source".to_string(),
+            JsonValue::String(self.source.as_str().to_string()),
+        )];
+        if let Some(value) = &self.gateway {
+            fields.push(("gateway".to_string(), JsonValue::String(value.clone())));
+        }
+        if let Some(value) = &self.node {
+            fields.push(("node".to_string(), JsonValue::String(value.clone())));
+        }
+        if let Some(value) = &self.provider {
+            fields.push(("provider".to_string(), JsonValue::String(value.clone())));
+        }
+        if let Some(value) = &self.model {
+            fields.push(("model".to_string(), JsonValue::String(value.clone())));
+        }
+        if let Some(locality) = self.locality {
+            fields.push((
+                "locality".to_string(),
+                JsonValue::String(locality.as_str().to_string()),
+            ));
+        }
+        if let Some(binding_source) = self.binding_source {
+            fields.push((
+                "bindingSource".to_string(),
+                JsonValue::String(binding_source.as_str().to_string()),
+            ));
+        }
+        if let Some(value) = &self.binding_digest {
+            fields.push((
+                "bindingDigest".to_string(),
+                JsonValue::String(value.clone()),
+            ));
+        }
+        if let Some(value) = &self.call_id {
+            fields.push(("callId".to_string(), JsonValue::String(value.clone())));
+        }
+        JsonValue::Object(fields)
     }
 }

@@ -4,7 +4,7 @@
 //! 能力目录、权限检查、资源管理与 Provider 生命周期在 M2 由 Kernel 接管；
 //! 这里保持无状态、无 I/O、无并发策略，便于整体替换。
 //!
-//! 与 runtime 的最小接口约定（见 `records/m0-hello-kitx.md`）：
+//! 与 runtime 的最小接口约定（见仓库外 relaunch 记录）：
 //! Kernel 需要能把「能力标识 + 主版本 → 一个 `Provider`」的映射建起来，
 //! 并把取消信号以 `WorkControl` 或等价句柄传给 Provider。
 

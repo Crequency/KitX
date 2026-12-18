@@ -1,8 +1,8 @@
 name: M4 · Intelligence
 
 # M4 intelligence-runtime CI: workspace gate (--all-targets), FFI test-support,
-# kitx-workflow test-support and fmt. Existing m0/m1/m2/m3 workflows remain separate.
-# Docs: engineering/ci/README.md; record: records/m4-ci-engineering.md.
+# kitx-workflow test-support, CLI workflow suites and fmt. Existing m0/m1/m2/m3 workflows remain separate.
+# Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
 
 on:
   push:
@@ -129,6 +129,14 @@ jobs:
           cargo test -p kitx-workflow --features test-support --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/06-workflow-test-support.log
           $code = $LASTEXITCODE
           Write-Host "kitx-workflow test-support exit=$code"
+          exit $code
+
+      - name: M4 CLI workflow suites (kitx-cli)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-cli --locked -j 4 --lib --test workflow_cli --test workflow_scenario_cli -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/07-cli.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-cli workflow suites exit=$code"
           exit $code
 
       - name: Summarize and assert M4 gate logs

@@ -7,9 +7,9 @@
 - **不加入**旧 `KitX Dashboard.sln`（旧 sln 仍有缺失引用）；本工程单独 `dotnet build/run`，完整 Dashboard 工程与其旧引用原样保留。
 - 不引用 Avalonia / ReactiveUI / xunit（旧 `KitX.Dashboard.Test.Xunit` 里的 `NodeClientBoundaryTests.cs` 仍留在那里，需完整工程可构建后才可跑；本 runner 的 `--self-check` 覆盖等价的纯边界断言）。
 
-## 运行（在仓库根目录执行；已实测通过，见 records/m0-desktop.md §13）
+## 运行（在仓库根目录执行；已实测通过，详见仓库外 relaunch 记录 §13）
 
-先由 Rust 构建产出 `kitx-node`（`target/debug/kitx-node.exe`，见 records/m0-runtime.md §6 / §13）。
+先由 Rust 构建产出 `kitx-node`（`target/debug/kitx-node.exe`，见仓库外 relaunch 记录 §6 / §13）。
 
 以下命令均在 KitX 仓库根目录执行：
 

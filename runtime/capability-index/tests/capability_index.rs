@@ -80,7 +80,8 @@ fn resize_catalogue_entry(index: &CapabilityIndex, available: bool) -> Catalogue
 #[test]
 fn indexes_standard_contracts_and_generates_json_schema() {
     let index = standard_index();
-    assert_eq!(index.len(), 3);
+    // 3 份 M1 契约 + 3 份 M4 验收场景契约（2026-12-18）。
+    assert_eq!(index.len(), 6);
     let key = CapabilityKey::new("kitx.image.resize", 1);
     let schema = index.get_capability_schema(&key).expect("resize schema");
     assert_eq!(schema.capability_id, "kitx.image.resize@1");
@@ -313,12 +314,18 @@ fn search_and_gap_distinguish_missing_contract_from_missing_implementation() {
 
     let result = index.search_capabilities(&CapabilityQuery::new("把图像缩放到指定尺寸"));
     assert!(result.matches.is_empty(), "no offer yet");
-    assert_eq!(result.gaps.len(), 1);
-    assert_eq!(result.gaps[0].reason, GapReason::NoAvailableOffer);
-    assert_eq!(
-        result.gaps[0].capability.as_deref(),
-        Some("kitx.image.resize@1")
-    );
+    // M4 起，这条查询还会词法命中 style-transfer / set-wallpaper 的契约文本（都还没有 offer）；
+    // 关键不变量是：已命中的 resize 契约必须是 NoAvailableOffer 而不是 NoMatchingCapability。
+    let resize_gap = result
+        .gaps
+        .iter()
+        .find(|gap| gap.capability.as_deref() == Some("kitx.image.resize@1"))
+        .expect("the query must point at the indexed resize contract");
+    assert_eq!(resize_gap.reason, GapReason::NoAvailableOffer);
+    assert!(result
+        .gaps
+        .iter()
+        .all(|gap| gap.reason == GapReason::NoAvailableOffer));
 
     let catalogue_entry = resize_catalogue_entry(&index, true);
     index.ingest_local_catalogue(&[catalogue_entry]);
@@ -326,11 +333,37 @@ fn search_and_gap_distinguish_missing_contract_from_missing_implementation() {
     assert_eq!(result.matches.len(), 1, "gaps: {:?}", result.gaps);
     assert_eq!(result.matches[0].card.capability_id, "kitx.image.resize@1");
     assert!(result.matches[0].card.available);
-    assert!(result.gaps.is_empty());
+    assert!(
+        result
+            .gaps
+            .iter()
+            .all(|gap| gap.capability.as_deref() != Some("kitx.image.resize@1")),
+        "an available resize offer must no longer be reported as a gap"
+    );
 
+    // M4 正式契约落地后，这条意图对应的是「契约在但实现不可用」：由 NoMatchingCapability
+    // 变为 NoAvailableOffer（gallery 提供照片、style-transfer 提供水彩/模型能力）。
     let result = index.search_capabilities(&CapabilityQuery::new("把手机照片用本地模型转成水彩画"));
     assert!(result.matches.is_empty());
+    assert!(result
+        .gaps
+        .iter()
+        .all(|gap| gap.reason == GapReason::NoAvailableOffer));
+    assert!(result
+        .gaps
+        .iter()
+        .any(|gap| { gap.capability.as_deref() == Some("kitx.gallery.latest-image@1") }));
+    assert!(result
+        .gaps
+        .iter()
+        .any(|gap| { gap.capability.as_deref() == Some("kitx.image.style-transfer@1") }));
+
+    // 真正没有任何契约词法命中的查询仍然必须给 NoMatchingCapability（保留 gap 诊断覆盖）。
+    let result = index.search_capabilities(&CapabilityQuery::new("校准天文望远镜赤道仪"));
+    assert!(result.matches.is_empty());
+    assert_eq!(result.gaps.len(), 1);
     assert_eq!(result.gaps[0].reason, GapReason::NoMatchingCapability);
+    assert_eq!(result.gaps[0].capability, None);
 
     let need = CapabilityNeed::new("kitx.image.styleTransfer")
         .with_capability(CapabilityKey::new("kitx.image.styleTransfer", 1))

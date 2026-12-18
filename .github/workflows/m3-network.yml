@@ -3,7 +3,7 @@ name: M3 · Network
 # M3 network-stack CI: workspace gate with --all-targets, FFI test-support, fmt, and
 # real loopback e2e suites (kitx-node listener / kitx-cli node --listen).
 # Existing m0/m1/m2 workflows remain separate and untouched.
-# Docs: engineering/ci/README.md; record: records/m3-ci-engineering.md.
+# Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
 # Not included here: live_cap_ed25519 (needs the private KitX-Cloud CAP service),
 # real LAN / phone / Flutter, TLS — those remain open roadmap M3 acceptance items.
 

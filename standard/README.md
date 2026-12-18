@@ -49,7 +49,8 @@ standard/
     principal-grant.schema.json
     conformance-case.schema.json
   samples/                      合法样例（会被 schema 与一致性套件引用）
-    contracts/  providers/  invocations/  resources/  security/
+    README.md                   样例索引（含 M4 场景契约与模拟 Provider）
+    contracts/  providers/  invocations/  resources/  security/  scenarios/
   conformance/                  跨语言判定套件
     README.md  runner-contract.md  cases/
 ```

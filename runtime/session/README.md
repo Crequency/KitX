@@ -1,7 +1,7 @@
 # runtime/session · kitx-agent-session
 
 状态：2026-12-18，M4 Intelligence 第一轮轻量设计 / 写码。**未编译、未运行测试、未提交、未修改根 Cargo.toml / Cargo.lock。**
-责任人：m4-session-memory；写范围：`runtime/session/**` 与本模块记录 `records/m4-session-memory.md`。
+责任人：m4-session-memory；写范围：`runtime/session/**` 与本模块记录（仓库外的 relaunch 记录，不随仓库分发）。
 
 ## 1. 定位
 
@@ -110,7 +110,14 @@ let draft = memory.create_draft(NewDraft::new(
     MemorySource::new("trace").with_session(session_id.clone()).with_trace(trace_id),
 ))?;
 // 草稿保持 pending；只有用户预览 / 试运行后由宿主显式确认。
-memory.confirm_draft(&draft.draft.draft_id, "user:local", Some("looks good"))?;
+// 确认是两阶段的：宿主先签发一次性凭证（token 只出现在返回值里，落盘只有摘要），
+// 再拿它换取 confirmed 事实；模型 / 调用方无法自签，也无法重放。
+let challenge = memory.begin_confirmation(
+    NewConfirmation::new(draft.draft.draft_id.clone(), "user:local")
+        .with_ttl_ms(5 * 60 * 1_000)
+        .with_acknowledge_review(true),
+)?;
+memory.confirm_draft(&challenge.credential(), Some("looks good"))?;
 
 let hits = memory.query_memories(&MemoryQuery::new().with_text("watercolor"))?;
 memory.clear_by_session(&session_id)?;
@@ -194,10 +201,28 @@ memory.clear_by_session(&session_id)?;
 
 - `draftId`、`title`、`workflow`（IR 对本 crate 不透明）、`source`、时间戳；
 - 新草稿恒为 `Pending`；
-- `confirm_draft`：仅 Pending -> Confirmed，记录 at / by / note；重复确认已确认草稿幂等返回（不覆盖首次确认人 / 时间）；Rejected 后再确认返回 `memory.invalid_transition`；
+- `confirm_draft(&credential, note)`：**唯一可审计的确认入口**，只接受 `begin_confirmation` 签发的一次性凭证；仅 Pending -> Confirmed，把 at / by（来自凭证签名对象）/ note 与 `evidence = { kind: "credential", confirmationId, scope, issuedAtUnixMs, expiresAtUnixMs }` 一起写入；Rejected 后再确认返回 `memory.invalid_transition`；
+- 旧路径 `confirm_draft_unverified(&draft_id, by, note)`：调用方直接声称「用户已确认」，**不校验任何凭证**，只写下 `evidence = legacy-unverified`。保留它只为兼容既有调用点与历史测试；审阅 / 验收必须把它当「不可审计」，新代码一律走凭证；
 - `reject_draft`：对称；重复拒绝幂等；Confirmed 后再拒绝返回 invalid_transition；
 - `update_pending_draft`：仅 Pending 可改 title / workflow，已确认或已拒绝的内容不会被后续修改“漂移”；
 - 确认只记录**用户确认事实**；不授予权限、不自动保存 Workflow、不改变 AutonomyLevel。保存为可执行 Workflow 必须由用户显式触发，并由 Workflow 引擎校验 IR。
+
+### 可审计确认（一次性凭证，P1-5）
+
+两阶段，凭证**只能由宿主签发**：
+
+1. `begin_confirmation(NewConfirmation { draft_id, principal, scope, ttl_ms, acknowledge_review, display_digest })`
+   → `ConfirmationChallenge { confirmation_id, token, draft_id, principal, scope, issued_at_unix_ms, expires_at_unix_ms, acknowledge_review }`；
+   `token` 是 32 字节随机材料的 hex，**只在这一次返回值里出现**，落盘只存 `tokenSha256`；同时记录签发时草稿内容的 `draftDigest`。
+   只接受 `scope == "draft.confirm"`；`ttl_ms` 默认 5 分钟、上限 1 小时；草稿必须存在且 Pending。
+2. `confirm_draft(&ConfirmationCredential, note)` 依次核对：凭证存在 → token 摘要（常量时间比较）→ 未被消费 / 吊销 → 未过期 → principal → draft → scope → 草稿内容未被改过 → 草稿仍 Pending。
+   任何一项不通过返回 `SessionError::ConfirmationRejected { reason }`（`code()` = `session.confirmation_rejected`，子码 `unknown|forged|expired|principal_mismatch|draft_mismatch|scope_mismatch|replayed|revoked|draft_changed`），且**不消费凭证、不改草稿**。
+
+审计事实：草稿的 `confirmation` 变成 `Confirmed { atUnixMs, by, note, evidence }`，`evidence.confirmationId` 指向被消费的凭证；`confirmation(id)` / `list_confirmations(Some(draftId))` 可回看凭证记录（`issued | consumed | revoked`）。删除草稿或 `clear_all` 会连带删除它的凭证，避免残留可重放凭证。
+
+只读校验（P1-R4-A 配套）：`verify_confirmation(draft_id, &ConfirmationCredential) -> Result<ConfirmationRecord, SessionError>` 用**同一套判据**（`check_credential_binding` + 草稿状态/内容摘要）但不改任何状态 —— 草稿仍 Pending、凭证仍 Issued，可重复调用；重放 / 吊销 / 过期 / 伪造 / 主体不符 / 草稿被改返回与 `confirm_draft` 相同的子码。它供 harness `ConfirmationAuthority::verify` 使用：harness 先 `verify_confirmation` 再跑自己的门禁，门禁拒绝时凭证不会被烧掉；真正的消费只发生在 `confirm_draft`（`memory.lock` 内重新校验 + 原子消费）。**Node 侧 live 认证仍未接**（host 适配器不在本 crate）。
+
+信任边界：本 crate 不鉴权 —— 「谁有权调用 `begin_confirmation`」是 host（Node / CLI）的职责。凭证不可自签依赖两点：token 只在返回值里出现、且落盘只有摘要。
 
 ### 查询与清除
 
@@ -210,9 +235,9 @@ memory.clear_by_session(&session_id)?;
 ## 10. 与其他 M4 模块的接缝
 
 - **m4-agent-runtime**：每轮对话持有 `SessionHandle`，把用户消息 / 助手消息 / 工具调用 / 工具结果 / 审批事件 append 为不同 kind；上下文交给模型前调用 `context_window`；注入自定义 redaction hook；不要用 `set_title` 存敏感内容。
-- **m4-trace-harness**：从 Trace 生成 Workflow 草稿后调用 `MemoryStore::create_draft`，`source` 带 traceId / sessionId / entryId，草稿保持 Pending；确认只能由宿主在用户操作后调用 `confirm_draft`。
+- **m4-trace-harness**：从 Trace 生成 Workflow 草稿后调用 `MemoryStore::create_draft`，`source` 带 traceId / sessionId / entryId，草稿保持 Pending；确认只能由宿主在用户操作后 `begin_confirmation` + `confirm_draft`（harness 侧对应 `ConfirmationAuthority::{verify, consume}`：`verify` → `verify_confirmation`，`consume` → `confirm_draft`；Node 适配器状态与迁移说明见仓库外的 relaunch 记录）。
 - **m4-workflow-engine**：`workflow` 字段自始至终是 opaque JSON；session 层不校验 IR、不保存可执行 Workflow；确认后的草稿保存 / 绑定由 Workflow 引擎与 Agent Runtime 处理。
-- **M4 集成 owner**：把 `runtime/session` 加入根 Cargo 的 members，并在 `workspace.dependencies` 增加 `kitx-agent-session = { path = "runtime/session" }`；本 crate 已声明对 `kitx-standard`（path = ../../sdk/rust）的依赖。
+- **M4 集成 owner**：`runtime/session` 已是根 Cargo 的 member（`members` + `workspace.dependencies` 都有 `kitx-agent-session`）；本 crate 只依赖 `kitx-standard`（path = ../../sdk/rust），无第三方依赖。新增确认凭证 API 后如需在 Node 侧接线，只加 `kitx-agent-session` 依赖即可，不需要改本 crate 的依赖图。
 - **Node / kitx-fs**：会话目录只允许 host 写；其他设备只能通过 kitx-fs 只读读取 `load_snapshot` 视图（本 crate 不直接暴露文件协议）。
 
 ## 11. 未实现 / 已知限制
@@ -255,4 +280,4 @@ cargo test -j 4 -p kitx-agent-session -- --test-threads=4
 - Trace 提取的 Workflow 草稿以 Pending 状态保存，用户确认后才进入 Confirmed；
 - 换一张照片重复运行时，host 通过新会话 / 新草稿记录实际绑定与权限，不会静默复用敏感输入。
 
-更多设计决定与风险见仓库外记录 `.meta/crequency/kitx/relaunch/records/m4-session-memory.md`。
+更多设计决定与风险见仓库外的 relaunch 记录（不随仓库分发）。

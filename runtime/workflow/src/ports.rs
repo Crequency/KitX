@@ -428,7 +428,7 @@ impl InvokeError {
             InvokeError::Failed { code, .. } => code,
             InvokeError::Cancelled => "workflow.cancelled",
             InvokeError::DeadlineExceeded => "workflow.node_deadline_exceeded",
-            InvokeError::Unavailable { .. } => "capability.unavailable",
+            InvokeError::Unavailable { .. } => "capability_unavailable",
         }
     }
 

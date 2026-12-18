@@ -29,7 +29,7 @@ impl PinSpec {
     }
 }
 
-/// 契约承诺的执行特性。`selection` 表示「取一个值」而不是「加工一个值」（如 latestPhoto），
+/// 契约承诺的执行特性。`selection` 表示「取一个值」而不是「加工一个值」（如 kitx.gallery.latest-image），
 /// 这类能力在 Trace→Workflow 时会被提炼成 Workflow 输入的选择器，而不是固定节点。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct CapabilityTraits {

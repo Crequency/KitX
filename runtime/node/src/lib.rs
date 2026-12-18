@@ -12,6 +12,8 @@
 #![forbid(unsafe_code)]
 
 pub mod account;
+pub mod approval;
+pub mod confirmation;
 pub mod convert;
 pub mod listener;
 pub mod node;
@@ -21,6 +23,7 @@ pub mod server;
 pub mod time;
 pub mod ulid;
 pub mod wire;
+pub mod workflow;
 
 pub use account::{AccountResolver, ReplicaAccountResolver};
 pub use listener::{ListenerConfig, ListenerError, ListenerReport, ListenerSnapshot, NodeListener};

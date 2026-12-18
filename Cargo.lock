@@ -272,6 +272,7 @@ name = "kitx-agent-runtime"
 version = "0.1.0-m0"
 dependencies = [
  "kitx-kernel",
+ "kitx-model-gateway",
  "kitx-standard",
 ]
 
@@ -314,7 +315,9 @@ dependencies = [
  "kitx-provider-kernel-adapter",
  "kitx-provider-runtime",
  "kitx-remote",
+ "kitx-scenario-providers",
  "kitx-standard",
+ "kitx-workflow",
 ]
 
 [[package]]
@@ -354,6 +357,9 @@ dependencies = [
 [[package]]
 name = "kitx-model-gateway"
 version = "0.1.0-m4"
+dependencies = [
+ "kitx-standard",
+]
 
 [[package]]
 name = "kitx-network"
@@ -372,12 +378,16 @@ name = "kitx-node"
 version = "0.1.0-m0"
 dependencies = [
  "kitx-account",
+ "kitx-agent-session",
+ "kitx-capability-index",
  "kitx-governance",
+ "kitx-harness",
  "kitx-identity",
  "kitx-kernel",
  "kitx-network",
  "kitx-remote",
  "kitx-standard",
+ "kitx-workflow",
 ]
 
 [[package]]
@@ -421,6 +431,14 @@ dependencies = [
  "kitx-identity",
  "kitx-kernel",
  "kitx-network",
+ "kitx-standard",
+]
+
+[[package]]
+name = "kitx-scenario-providers"
+version = "0.1.0-m4"
+dependencies = [
+ "kitx-provider-runtime",
  "kitx-standard",
 ]
 

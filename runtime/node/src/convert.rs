@@ -1,7 +1,7 @@
 //! Wire JSON ↔ `kitx_kernel` 类型之间的薄转换。
 //!
 //! 所有「wire 形状 → Kernel 内部类型」的适配集中在这里，Node 其余模块只依赖
-//! 记录在 `records/m2-kernel-core.md` §1 中的稳定接口。
+//! 记录在仓库外 relaunch 记录 §1 中的稳定接口。
 
 use kitx_kernel::{
     BindingRequest, Budget, CatalogueEntry, InvocationRequest, Kernel, KernelError, Principal,

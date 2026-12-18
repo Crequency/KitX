@@ -1,6 +1,6 @@
 # kitx-conformance · M1 一致性运行器
 
-> 状态：**已按 Lead 授权编译并运行：release 构建 exit 0；conformance 40/40 pass（exit 0）**（见 `records/m1-rust-reference.md` §9）。零第三方依赖（只 path 复用 `../../sdk/rust` 的 JSON 解析）。
+> 状态：**已按 Lead 授权编译并运行：release 构建 exit 0；conformance 40/40 pass（exit 0）**（见仓库外 relaunch 记录 §9）。零第三方依赖（只 path 复用 `../../sdk/rust` 的 JSON 解析）。
 
 ## 用法
 

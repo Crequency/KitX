@@ -2,7 +2,7 @@
 //!
 //! 只做四件事：读确定性 ustar 归档、校验包 manifest 与每个文件摘要、
 //! 校验包内 standard `kitx.provider-manifest/1`、把已验证内容落到内容寻址的安装目录。
-//! 设计说明见 `runtime/packages/README.md`，接口与验收见 `records/m2-kxp-install.md`。
+//! 设计说明见 `runtime/packages/README.md`，接口与验收见仓库外 relaunch 记录。
 
 #![forbid(unsafe_code)]
 

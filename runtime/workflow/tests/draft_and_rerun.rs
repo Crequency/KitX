@@ -93,7 +93,7 @@ fn draft_round_trips_but_never_trusts_persisted_validation() {
 fn draft_with_a_capability_gap_is_not_acceptable() {
     let workflow = Workflow::new("wf-gap", "能力缺口").with_node(Node::capability(
         "missing",
-        CapabilityRef::new("kitx.image.styleTransfer", 1),
+        CapabilityRef::new("kitx.image.style-transfer", 1),
     ));
     let mut draft = WorkflowDraft::new("d2", workflow, DraftOrigin::manual());
     let report = draft.validate(&small_catalog());
@@ -103,7 +103,7 @@ fn draft_with_a_capability_gap_is_not_acceptable() {
     assert_eq!(draft.accept().unwrap_err().code, "draft.not_valid");
     assert_eq!(
         report.requirements.unresolved,
-        vec!["kitx.image.styleTransfer@1".to_string()]
+        vec!["kitx.image.style-transfer@1".to_string()]
     );
 }
 

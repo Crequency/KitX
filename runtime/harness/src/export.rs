@@ -4,11 +4,11 @@
 //! 因此导出时把每个 Select 节点展开为规范四件套：
 //!
 //! ```text
-//! compare(id="<n>__provided", op=IsProvided, left=Input("photo")) → result: Bool
+//! compare(id="<n>__provided", op=IsProvided, left=Input("image")) → result: Bool
 //! branch(id="<n>__gate", condition=ref(<n>__provided, "result")) → then / else
 //! <capability node n>.when = ref(<n>__gate, "else")      // 关键守卫：显式输入时不执行取数节点
 //! select(id="<n>__pick", condition=ref(<n>__gate, "then"),
-//!        ifTrue=Input("photo"), ifFalse=ref(<n>, <output pin>), type=<pin 类型>)
+//!        ifTrue=Input("image"), ifFalse=ref(<n>, <output pin>), type=<pin 类型>)
 //! ```
 //!
 //! 下游连线从 `<n>.<pin>` 改指 `<n>__pick.value`；缺守卫的 Select 节点在导出前直接报错
@@ -409,6 +409,7 @@ fn port_type(name: &str) -> PortType {
         "UInt32" => PortType::u32_(),
         "UInt64" => PortType::u64_(),
         "Float" | "Float64" => PortType::f64_(),
+        "DateTime" => PortType::datetime(),
         "Unit" => PortType::unit(),
         other => match other
             .strip_prefix("ResourceRef<")
@@ -420,7 +421,9 @@ fn port_type(name: &str) -> PortType {
                 } else {
                     format!("{media}/*")
                 };
-                PortType::resource_ref(Some(media_type.as_str()))
+                // standard 契约的 image ResourceRef 带 immutable:true（mediaType 是 image/*），
+                // 引擎的 PortType 按 KTM 精确比较；只写 mediaType 会与真实 catalog 的类型不相等。
+                immutable_resource_type(&media_type)
             }
             None => PortType::json(),
         },
@@ -430,6 +433,29 @@ fn port_type(name: &str) -> PortType {
 fn value_to_engine_json(value: &Value) -> kitx_workflow::JsonValue {
     let text = value.to_plain_json().render();
     kitx_workflow::kitx_standard::json::parse_json(&text).unwrap_or(kitx_workflow::JsonValue::Null)
+}
+
+fn immutable_resource_type(media_type: &str) -> PortType {
+    let json = kitx_workflow::JsonValue::Object(vec![
+        (
+            "kind".to_string(),
+            kitx_workflow::JsonValue::String("resourceRef".to_string()),
+        ),
+        (
+            "constraints".to_string(),
+            kitx_workflow::JsonValue::Object(vec![
+                (
+                    "mediaType".to_string(),
+                    kitx_workflow::JsonValue::String(media_type.to_string()),
+                ),
+                (
+                    "immutable".to_string(),
+                    kitx_workflow::JsonValue::Bool(true),
+                ),
+            ]),
+        ),
+    ]);
+    PortType::from_json(&json).unwrap_or_else(|_| PortType::resource_ref(Some(media_type)))
 }
 
 // 让编译器检查 NodeGuard 的两种分支名与引擎端口一致。

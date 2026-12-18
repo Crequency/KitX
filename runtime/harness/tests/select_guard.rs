@@ -4,6 +4,7 @@
 //! `cargo test -j 4 -p kitx-harness --test select_guard -- --test-threads=4`
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use kitx_harness::autonomy::ApprovalScope;
 use kitx_harness::capability::{BindingInfo, BindingPolicy, DeviceRole};
@@ -11,7 +12,9 @@ use kitx_harness::draft::{
     ConfirmRequest, DiagnosticCode, DraftError, ExtractionOptions, NodeGuard, NodeRole,
     WorkflowDraft,
 };
-use kitx_harness::fakes::{contract_revision, FakeWorld, InMemoryIndex};
+use kitx_harness::fakes::{
+    contract_revision, DemoConfirmationAuthority, FakeWorld, InMemoryIndex, ManualClock,
+};
 use kitx_harness::scenario::run_acceptance_demo;
 use kitx_harness::trace::{
     CapabilityRef, Origin, Span, SpanKind, SpanStatus, Trace, TraceInput, TraceOutput,
@@ -27,7 +30,7 @@ use kitx_harness::ExportError;
 use kitx_workflow as engine;
 use kitx_workflow::{
     ActorRef, CapabilityInvoker, CapabilitySignature, Engine, InvokeContext, InvokeError,
-    InvokeOutcome, JsonValue, NodeStatus, PortType, RecordField, RunOptions, StaticCatalog,
+    InvokeOutcome, JsonValue, NodeStatus, PortType, RunOptions, StaticCatalog,
     Workflow as EngineWorkflow,
 };
 
@@ -44,9 +47,9 @@ fn photo_resource() -> ResourceRef {
 
 fn gallery_binding() -> BindingInfo {
     BindingInfo {
-        capability: "media.latestPhoto".to_string(),
+        capability: "kitx.gallery.latest-image".to_string(),
         major: 1,
-        revision: contract_revision("media.latestPhoto", 1),
+        revision: contract_revision("kitx.gallery.latest-image", 1),
         provider_id: "kitx.builtin.media".to_string(),
         provider_version: "0.1.0".to_string(),
         device_id: "phone-1".to_string(),
@@ -58,9 +61,9 @@ fn gallery_binding() -> BindingInfo {
 
 fn style_binding() -> BindingInfo {
     BindingInfo {
-        capability: "image.styleTransfer".to_string(),
+        capability: "kitx.image.style-transfer".to_string(),
         major: 1,
-        revision: contract_revision("image.styleTransfer", 1),
+        revision: contract_revision("kitx.image.style-transfer", 1),
         provider_id: "kitx.styles.mobile".to_string(),
         provider_version: "0.9.0".to_string(),
         device_id: "phone-1".to_string(),
@@ -75,9 +78,9 @@ fn gallery_span() -> Span {
         "s1",
         Origin::AgentPlanned,
         CapabilityRef {
-            capability: "media.latestPhoto".to_string(),
+            capability: "kitx.gallery.latest-image".to_string(),
             major: 1,
-            revision: contract_revision("media.latestPhoto", 1),
+            revision: contract_revision("kitx.gallery.latest-image", 1),
         },
         1_000,
     )
@@ -85,7 +88,7 @@ fn gallery_span() -> Span {
     .with_end(1_120)
     .with_cost(1)
     .with_outputs(vec![TraceOutput::new(
-        "photo",
+        "image",
         Value::Resource(photo_resource()),
     )])
 }
@@ -97,9 +100,9 @@ fn style_span() -> Span {
         "s2",
         Origin::AgentPlanned,
         CapabilityRef {
-            capability: "image.styleTransfer".to_string(),
+            capability: "kitx.image.style-transfer".to_string(),
             major: 1,
-            revision: contract_revision("image.styleTransfer", 1),
+            revision: contract_revision("kitx.image.style-transfer", 1),
         },
         1_150,
     )
@@ -108,7 +111,7 @@ fn style_span() -> Span {
     .with_inputs(vec![TraceInput::upstream(
         "image",
         "s1",
-        "photo",
+        "image",
         Value::Resource(photo_resource()),
     )])
     .with_outputs(vec![TraceOutput::new("image", Value::Resource(styled))])
@@ -134,7 +137,7 @@ fn extracted_select_draft() -> WorkflowDraft {
         draft.diagnostics
     );
     let n1 = draft.node("n1").expect("n1");
-    assert!(matches!(n1.role, NodeRole::Select { ref input } if input == "photo"));
+    assert!(matches!(n1.role, NodeRole::Select { ref input } if input == "image"));
     assert_eq!(
         n1.guard,
         Some(NodeGuard::SelectElse {
@@ -150,19 +153,22 @@ fn confirmed_select_workflow() -> Workflow {
     let mut draft = extracted_select_draft();
     draft.nodes.retain(|node| node.node_id == "n1");
     draft.edges.clear();
-    // Trace 夹具没有携带 effects；补上真实 media.latestPhoto 的只读 effect，避免引擎
+    // Trace 夹具没有携带 effects；补上真实 kitx.gallery.latest-image 的只读 effect，避免引擎
     // 把“未声明 effects”按 fail-closed 当作副作用节点要求审批。
     if let Some(n1) = draft.nodes.iter_mut().find(|node| node.node_id == "n1") {
         n1.effects = vec!["read:personal-media".to_string()];
     }
-    draft
-        .confirm(&ConfirmRequest {
-            user_confirmed: true,
-            acknowledge_review: true,
-            workflow_id: Some("wf-select-guard".to_string()),
-            policy_override: None,
-        })
-        .expect("带守卫的 select 草稿可以确认")
+    confirm_select_draft(&draft).expect("带守卫的 select 草稿可以确认")
+}
+
+/// 宿主侧动作：签发一次性凭证并确认（测试里的「用户点了确认」）。
+fn confirm_select_draft(draft: &WorkflowDraft) -> Result<Workflow, DraftError> {
+    let authority = DemoConfirmationAuthority::new(Rc::new(ManualClock::new(1_797_552_000_000)));
+    let credential = authority.issue(&draft.draft_id, "user:test", 60_000, true);
+    draft.confirm(
+        &ConfirmRequest::new(&credential, &authority, 1_797_552_000_000)
+            .with_workflow_id("wf-select-guard"),
+    )
 }
 
 struct CountingExecutor<'a> {
@@ -211,7 +217,7 @@ fn run_harness(
         calls: Cell::new(0),
     };
     let inputs = match explicit {
-        Some(photo) => RunInputs::new().set("photo", Value::Resource(photo)),
+        Some(photo) => RunInputs::new().set("image", Value::Resource(photo)),
         None => RunInputs::new(),
     };
     let instance = workflow
@@ -249,7 +255,7 @@ fn skipped_gallery(trace: &Trace) -> &Span {
                 && span
                     .capability
                     .as_ref()
-                    .map(|capability| capability.capability == "media.latestPhoto")
+                    .map(|capability| capability.capability == "kitx.gallery.latest-image")
                     .unwrap_or(false)
         })
         .expect("应有被跳过的 gallery capability span")
@@ -272,7 +278,7 @@ fn explicit_photo_skips_guarded_gallery_and_invoker_stays_at_zero() {
     );
     assert_eq!(run.outcome.not_executed, vec!["n1".to_string()]);
     assert_eq!(run.invoker_calls, 0, "有守卫时显式照片不得调用取数执行器");
-    assert_eq!(run.outcome.output("photo"), Some(&Value::Resource(photo)));
+    assert_eq!(run.outcome.output("image"), Some(&Value::Resource(photo)));
 
     let gallery = skipped_gallery(&run.trace);
     assert_eq!(gallery.skip_reason.as_deref(), Some("condition_false"));
@@ -308,7 +314,7 @@ fn missing_photo_runs_guarded_gallery_and_invoker_called_once() {
             .all(|span| span.status != SpanStatus::Skipped),
         "未给照片时不应有 skipped span"
     );
-    let photo = match run.outcome.output("photo") {
+    let photo = match run.outcome.output("image") {
         Some(Value::Resource(photo)) => photo,
         other => panic!("输出应为默认取到的照片，实际 {other:?}"),
     };
@@ -335,14 +341,7 @@ fn missing_guard_is_blocking_and_does_not_skip_the_fetcher() {
     assert!(diagnostics
         .iter()
         .any(|diagnostic| diagnostic.message.contains("select.unselected_branch_runs")));
-    let error = draft
-        .confirm(&ConfirmRequest {
-            user_confirmed: true,
-            acknowledge_review: true,
-            workflow_id: None,
-            policy_override: None,
-        })
-        .expect_err("缺守卫的草稿必须被阻塞，不能确认");
+    let error = confirm_select_draft(&draft).expect_err("缺守卫的草稿必须被阻塞，不能确认");
     match error {
         DraftError::BlockingDiagnostics(messages) => assert!(messages
             .iter()
@@ -376,7 +375,7 @@ fn missing_guard_is_blocking_and_does_not_skip_the_fetcher() {
         run.outcome.not_executed.is_empty(),
         "not_executed 只能来自 skip 事实"
     );
-    assert_eq!(run.outcome.output("photo"), Some(&Value::Resource(photo)));
+    assert_eq!(run.outcome.output("image"), Some(&Value::Resource(photo)));
     assert!(run
         .trace
         .spans
@@ -402,16 +401,92 @@ fn std_resource(file_id: &str) -> JsonValue {
     kitx_workflow::kitx_standard::json::parse_json(&text).expect("合法 ResourceRef JSON")
 }
 
-fn engine_catalog() -> StaticCatalog {
-    let response = PortType::record(vec![RecordField::new(
-        "photo",
-        PortType::resource_ref(Some("image/*")),
-    )])
-    .expect("gallery response record");
-    StaticCatalog::new().with(
-        CapabilitySignature::new("media.latestPhoto", 1, PortType::json(), response)
-            .with_effects(&["reads"]),
-    )
+fn string_field_list(document: &JsonValue, list_field: &str, field: &str) -> Vec<String> {
+    document
+        .lookup(list_field)
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.lookup(field)
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 用 standard 正式契约文档构造 CapabilitySignature（同 Node IndexCatalog 的映射：
+/// request/response KTM、digest、effects、idempotency、cancellation、approval、permissions、resources）。
+fn standard_contract_signature(text: &str) -> CapabilitySignature {
+    let document = kitx_workflow::kitx_standard::json::parse_json(text)
+        .expect("standard contract JSON 应可解析");
+    let capability = document
+        .lookup("capability")
+        .and_then(|value| value.as_str())
+        .expect("contract.capability")
+        .to_string();
+    let major = document
+        .lookup("major")
+        .and_then(|value| value.as_integer())
+        .expect("contract.major") as u32;
+    let request = PortType::from_json(document.lookup("request").expect("contract.request"))
+        .expect("contract.request KTM");
+    let response = PortType::from_json(document.lookup("response").expect("contract.response"))
+        .expect("contract.response KTM");
+    let semantics = document.lookup("semantics").expect("contract.semantics");
+    let effects: Vec<String> = semantics
+        .lookup("effects")
+        .and_then(|value| value.as_str())
+        .map(|effect| vec![effect.to_string()])
+        .unwrap_or_default();
+    let idempotency = semantics
+        .lookup("idempotency")
+        .and_then(|value| value.as_str())
+        .unwrap_or("none")
+        .to_string();
+    let cancellable = semantics
+        .lookup("cancellation")
+        .and_then(|value| value.as_str())
+        .map(|cancellation| cancellation == "cooperative")
+        .unwrap_or(false);
+    let approval = semantics
+        .lookup("approval")
+        .and_then(|value| value.as_str())
+        .unwrap_or("optional")
+        .to_string();
+    let permissions = string_field_list(&document, "permissions", "scope");
+    let resources = string_field_list(&document, "resources", "kind");
+    let effect_refs: Vec<&str> = effects.iter().map(String::as_str).collect();
+    let permission_refs: Vec<&str> = permissions.iter().map(String::as_str).collect();
+    let resource_refs: Vec<&str> = resources.iter().map(String::as_str).collect();
+    let mut signature = CapabilitySignature::new(capability, major, request, response)
+        .with_effects(&effect_refs)
+        .with_idempotency(idempotency)
+        .with_cancellable(cancellable)
+        .with_approval(approval)
+        .with_permissions(&permission_refs)
+        .with_resources(&resource_refs);
+    if let Some(digest) = document.lookup("digest").and_then(|value| value.as_str()) {
+        signature = signature.with_contract_digest(digest);
+    }
+    signature
+}
+
+/// 真实 standard 样例契约（三份）构成的 catalog；节点名与形状都以正式 kebab-case 契约与端口为准。
+fn standard_scenario_catalog() -> StaticCatalog {
+    StaticCatalog::new()
+        .with(standard_contract_signature(include_str!(
+            "../../../standard/samples/contracts/kitx.gallery.latest-image@1.contract.json"
+        )))
+        .with(standard_contract_signature(include_str!(
+            "../../../standard/samples/contracts/kitx.image.style-transfer@1.contract.json"
+        )))
+        .with(standard_contract_signature(include_str!(
+            "../../../standard/samples/contracts/kitx.desktop.set-wallpaper@1.contract.json"
+        )))
 }
 
 struct GalleryInvoker {
@@ -427,15 +502,18 @@ impl CapabilityInvoker for GalleryInvoker {
         _input: &JsonValue,
     ) -> Result<InvokeOutcome, InvokeError> {
         self.calls.set(self.calls.get() + 1);
-        Ok(InvokeOutcome::new(JsonValue::Object(vec![(
-            "photo".to_string(),
-            std_resource(GALLERY_FILE_ID),
-        )])))
+        Ok(InvokeOutcome::new(JsonValue::Object(vec![
+            ("image".to_string(), std_resource(GALLERY_FILE_ID)),
+            (
+                "capturedAt".to_string(),
+                JsonValue::String("2026-12-18T04:03:07Z".to_string()),
+            ),
+        ])))
     }
 }
 
 fn output_file_id(run: &kitx_workflow::RunResult) -> Option<&str> {
-    run.output("photo")
+    run.output("image")
         .and_then(|value| value.lookup("fileId"))
         .and_then(|value| value.as_str())
 }
@@ -476,9 +554,9 @@ fn same_exported_json_has_engine_skip_and_select_semantics() {
         engine::NodeKind::Select {
             if_true, if_false, ..
         } => {
-            assert!(matches!(if_true, engine::Source::Input { name } if name.as_str() == "photo"));
+            assert!(matches!(if_true, engine::Source::Input { name } if name.as_str() == "image"));
             assert!(
-                matches!(if_false, engine::Source::Ref { node, port } if node.as_str() == "n1" && port.as_str() == "photo")
+                matches!(if_false, engine::Source::Ref { node, port } if node.as_str() == "n1" && port.as_str() == "image")
             );
         }
         other => panic!("期望 Select，得到 {other:?}"),
@@ -488,7 +566,7 @@ fn same_exported_json_has_engine_skip_and_select_semantics() {
     let json = exported.to_json_text();
     let parsed = EngineWorkflow::from_json_text(&json).expect("导出 JSON 应可由引擎读回");
     assert_eq!(parsed, exported, "导出 JSON 往返必须保持同一图");
-    let catalog = engine_catalog();
+    let catalog = standard_scenario_catalog();
     let report = kitx_workflow::validate(&parsed, &catalog);
     assert!(
         report.is_valid(),
@@ -508,7 +586,7 @@ fn same_exported_json_has_engine_skip_and_select_semantics() {
 
     let with_photo = runtime.run(
         &parsed,
-        &RunOptions::new(ActorRef::local_user("test")).with_input("photo", explicit),
+        &RunOptions::new(ActorRef::local_user("test")).with_input("image", explicit),
     );
     assert!(
         with_photo.succeeded(),
@@ -586,7 +664,7 @@ fn confirm_locks_the_policy_after_adding_the_guard() {
     assert_eq!(workflow.policy, BindingPolicy::Pinned);
     assert!(matches!(
         workflow.nodes[0].role,
-        NodeRole::Select { ref input } if input == "photo"
+        NodeRole::Select { ref input } if input == "image"
     ));
     assert_eq!(
         workflow.nodes[0].guard,
@@ -597,53 +675,8 @@ fn confirm_locks_the_policy_after_adding_the_guard() {
 }
 
 // ---------------------------------------------------------------------------
-// P1-R2-C：验收图（含 setWallpaper 写副作用）导出必须带 Approval 祖先
+// P1-R2-C：验收图（含 set-wallpaper 写副作用）导出必须带 Approval 祖先
 // ---------------------------------------------------------------------------
-
-/// 验收三节点的最小引擎 catalog：gallery/style 只读，setWallpaper 声明 `writes`。
-fn acceptance_engine_catalog() -> StaticCatalog {
-    let gallery_response = PortType::record(vec![RecordField::new(
-        "photo",
-        PortType::resource_ref(Some("image/*")),
-    )])
-    .expect("gallery response record");
-    let style_request = PortType::record(vec![
-        RecordField::new("image", PortType::resource_ref(Some("image/*"))),
-        RecordField::new("style", PortType::string()),
-        RecordField::new("strength", PortType::f64_()),
-    ])
-    .expect("style request record");
-    let style_response = PortType::record(vec![RecordField::new(
-        "image",
-        PortType::resource_ref(Some("image/*")),
-    )])
-    .expect("style response record");
-    let wallpaper_request = PortType::record(vec![RecordField::new(
-        "image",
-        PortType::resource_ref(Some("image/*")),
-    )])
-    .expect("wallpaper request record");
-    let wallpaper_response = PortType::record(vec![RecordField::new("result", PortType::json())])
-        .expect("wallpaper response record");
-    StaticCatalog::new()
-        .with(
-            CapabilitySignature::new("media.latestPhoto", 1, PortType::json(), gallery_response)
-                .with_effects(&["reads"]),
-        )
-        .with(
-            CapabilitySignature::new("image.styleTransfer", 1, style_request, style_response)
-                .with_effects(&["reads"]),
-        )
-        .with(
-            CapabilitySignature::new(
-                "desktop.setWallpaper",
-                1,
-                wallpaper_request,
-                wallpaper_response,
-            )
-            .with_effects(&["writes"]),
-        )
-}
 
 struct AcceptanceInvoker {
     gallery_calls: Cell<usize>,
@@ -670,25 +703,31 @@ impl CapabilityInvoker for AcceptanceInvoker {
         _input: &JsonValue,
     ) -> Result<InvokeOutcome, InvokeError> {
         match capability {
-            "media.latestPhoto" => {
+            "kitx.gallery.latest-image" => {
                 self.gallery_calls.set(self.gallery_calls.get() + 1);
-                Ok(InvokeOutcome::new(JsonValue::Object(vec![(
-                    "photo".to_string(),
-                    std_resource("33333333-3333-4333-8333-333333333333"),
-                )])))
+                Ok(InvokeOutcome::new(JsonValue::Object(vec![
+                    (
+                        "image".to_string(),
+                        std_resource("33333333-3333-4333-8333-333333333333"),
+                    ),
+                    (
+                        "capturedAt".to_string(),
+                        JsonValue::String("2026-12-18T04:03:07Z".to_string()),
+                    ),
+                ])))
             }
-            "image.styleTransfer" => {
+            "kitx.image.style-transfer" => {
                 self.style_calls.set(self.style_calls.get() + 1);
                 Ok(InvokeOutcome::new(JsonValue::Object(vec![(
                     "image".to_string(),
                     std_resource("44444444-4444-4444-8444-444444444444"),
                 )])))
             }
-            "desktop.setWallpaper" => {
+            "kitx.desktop.set-wallpaper" => {
                 self.wallpaper_calls.set(self.wallpaper_calls.get() + 1);
                 Ok(InvokeOutcome::new(JsonValue::Object(vec![(
-                    "result".to_string(),
-                    JsonValue::Object(vec![("applied".to_string(), JsonValue::Bool(true))]),
+                    "applied".to_string(),
+                    JsonValue::Bool(true),
                 )])))
             }
             other => Err(InvokeError::failed(
@@ -703,8 +742,8 @@ fn acceptance_wallpaper_id(workflow: &Workflow) -> String {
     workflow
         .nodes
         .iter()
-        .find(|node| node.capability == "desktop.setWallpaper")
-        .expect("验收工作流应有 setWallpaper 节点")
+        .find(|node| node.capability == "kitx.desktop.set-wallpaper")
+        .expect("验收工作流应有 set-wallpaper 节点")
         .node_id
         .clone()
 }
@@ -715,21 +754,21 @@ fn acceptance_export_has_approval_ancestor_and_validates() {
     let exported = report
         .workflow
         .to_engine_workflow()
-        .expect("含 setWallpaper 的验收图应可导出");
+        .expect("含 set-wallpaper 的验收图应可导出");
     let wallpaper_id = acceptance_wallpaper_id(&report.workflow);
     let approval = exported
         .nodes
         .iter()
         .find(|node| {
-            matches!(&node.kind, engine::NodeKind::Approval { capability: Some(target), .. } if target.key() == "desktop.setWallpaper@1")
+            matches!(&node.kind, engine::NodeKind::Approval { capability: Some(target), .. } if target.key() == "kitx.desktop.set-wallpaper@1")
         })
-        .expect("应为 setWallpaper 生成 approvalCapability 指向它的 Approval 节点");
+        .expect("应为 set-wallpaper 生成 approvalCapability 指向它的 Approval 节点");
     match &approval.kind {
         engine::NodeKind::Approval { prompt, capability } => {
             assert!(!prompt.trim().is_empty(), "Approval prompt 不能为空");
             assert_eq!(
                 capability.as_ref().map(|target| target.key()),
-                Some("desktop.setWallpaper@1".to_string())
+                Some("kitx.desktop.set-wallpaper@1".to_string())
             );
         }
         other => panic!("期望 Approval，得到 {other:?}"),
@@ -753,7 +792,7 @@ fn acceptance_export_has_approval_ancestor_and_validates() {
         "Approval 必须是 wallpaper 的入边祖先"
     );
 
-    let catalog = acceptance_engine_catalog();
+    let catalog = standard_scenario_catalog();
     let validation = kitx_workflow::validate(&exported, &catalog);
     assert!(
         validation.is_valid(),
@@ -770,7 +809,7 @@ fn denied_wallpaper_approval_never_invokes_set_wallpaper() {
     let exported = report
         .workflow
         .to_engine_workflow()
-        .expect("含 setWallpaper 的验收图应可导出");
+        .expect("含 set-wallpaper 的验收图应可导出");
     let wallpaper_id = acceptance_wallpaper_id(&report.workflow);
     let approval = exported
         .nodes
@@ -784,16 +823,16 @@ fn denied_wallpaper_approval_never_invokes_set_wallpaper() {
             .filter(|node| matches!(&node.kind, engine::NodeKind::Approval { .. }))
             .count(),
         1,
-        "验收图只为写副作用 setWallpaper 生成一个 Approval（不改变 Select/gallery 语义）"
+        "验收图只为写副作用 set-wallpaper 生成一个 Approval（不改变 Select/gallery 语义）"
     );
 
-    let catalog = acceptance_engine_catalog();
+    let catalog = standard_scenario_catalog();
     let clock = kitx_workflow::SystemClock;
     let deny = kitx_workflow::DenyAllBroker;
     let invoker = AcceptanceInvoker::new();
     let runtime = Engine::new(&invoker, &catalog, &deny, &clock);
     let denied = runtime.run(&exported, &RunOptions::new(ActorRef::local_user("test")));
-    assert!(!denied.succeeded(), "拒绝 setWallpaper 审批必须让运行失败");
+    assert!(!denied.succeeded(), "拒绝 set-wallpaper 审批必须让运行失败");
     let summary = denied.failure_summary().unwrap_or_default();
     assert!(
         summary.contains("workflow.approval_denied"),
@@ -802,7 +841,7 @@ fn denied_wallpaper_approval_never_invokes_set_wallpaper() {
     assert_eq!(
         invoker.wallpaper_calls.get(),
         0,
-        "wallpaper 的审批被拒后不得调用 setWallpaper"
+        "wallpaper 的审批被拒后不得调用 set-wallpaper"
     );
     assert_ne!(
         denied.node(&wallpaper_id).map(|record| record.status),

@@ -351,6 +351,8 @@ pub struct AgentRuntime {
     denied: Vec<ActionKey>,
     cancel: CancelToken,
     last_location: Option<ModelLocation>,
+    /// 最近一次 TraceSink 失败（脱敏 / 写入失败，fail-closed）；在下一步开始前转为 Failed。
+    trace_sink_error: Option<String>,
     outcome: Option<RunOutcome>,
 }
 
@@ -385,6 +387,7 @@ impl AgentRuntime {
             denied: Vec::new(),
             cancel: CancelToken::new(),
             last_location: None,
+            trace_sink_error: None,
             outcome: None,
         }
     }
@@ -404,6 +407,14 @@ impl AgentRuntime {
     /// 取走 Trace（交给 Harness 提炼 Workflow 草稿）；运行内保留一份新的空日志。
     pub fn take_trace(&mut self) -> TraceLog {
         std::mem::replace(&mut self.trace, TraceLog::new(self.trace_id.clone()))
+    }
+
+    /// 脱敏后的 Trace 兼容 JSON（`{traceId, events, redaction}`）。
+    /// 原始 `trace()` 仅供进程内提炼 Workflow；落盘 / 展示 / 跨设备导出前先脱敏。
+    pub fn sanitized_trace_json(
+        &self,
+    ) -> Result<JsonValue, kitx_model_gateway::observability::RedactionFailure> {
+        crate::observability::sanitized_trace_json(&self.trace)
     }
 
     pub fn outcome(&self) -> Option<&RunOutcome> {
@@ -612,6 +623,12 @@ impl AgentRuntime {
             if elapsed_exceeds(self.started_at_ms, now, self.limits.max_wall_ms) {
                 return self.finish_limit(LimitKind::WallClock);
             }
+            if let Some(error) = self.trace_sink_error.take() {
+                return self.finish_failed(AgentError::internal(format!(
+                    "TraceSink 写入失败（fail-closed）：{}",
+                    error
+                )));
+            }
             match self.phase() {
                 AgentPhase::Planning => {
                     if let Some(outcome) = self.step_planning(now)? {
@@ -674,12 +691,18 @@ impl AgentRuntime {
             decision,
             location,
             usage,
+            evidence,
         } = turn;
         if !location.is_complete() {
             return Ok(Some(self.finish_failed(AgentError::invalid_decision(
                 "模型未返回完整的执行位置（gateway / node / model）",
             ))?));
         }
+        // 位置判定只认可信来源的 LocationEvidence；模型 / 适配器自报的 local 不变为 local。
+        let location = match evidence {
+            Some(evidence) => location.with_evidence(evidence),
+            None => location,
+        };
         self.last_location = Some(location.clone());
         self.record(TraceEventKind::ModelTurn {
             purpose: ModelPurpose::Plan,
@@ -1187,6 +1210,7 @@ impl AgentRuntime {
                     output: outcome.output.clone(),
                     failure: outcome.failure.clone(),
                     binding: outcome.binding.clone(),
+                    evidence: outcome.evidence.clone(),
                     duration_ms: outcome.duration_ms,
                 });
                 if let Some(failure) = &outcome.failure {
@@ -1285,7 +1309,9 @@ impl AgentRuntime {
         };
         self.trace.record(event.clone());
         if let Some(sink) = self.trace_sink.as_mut() {
-            sink.record(&event);
+            if let Err(error) = sink.try_record(&event) {
+                self.trace_sink_error = Some(error.to_string());
+            }
         }
     }
 

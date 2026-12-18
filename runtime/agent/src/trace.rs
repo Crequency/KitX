@@ -13,7 +13,7 @@ use crate::autonomy::{ActionClass, AutonomyLevel, PolicySource, PolicyVerdict};
 use crate::budget::LimitKind;
 use crate::capability::{CapabilityGap, ToolBinding, ToolFailure, ToolStatus};
 use crate::json::{strings, Obj};
-use crate::model::{ModelDecision, ModelLocation, ModelPurpose, ModelUsage};
+use crate::model::{LocationEvidence, ModelDecision, ModelLocation, ModelPurpose, ModelUsage};
 
 /// TraceId 由宿主（Node）分配，形状与 Kernel 一致：非空、≤128 字符。
 pub fn is_valid_trace_id(value: &str) -> bool {
@@ -84,6 +84,8 @@ pub enum TraceEventKind {
         output: Option<JsonValue>,
         failure: Option<ToolFailure>,
         binding: Option<ToolBinding>,
+        /// 执行端给出的证据（None → 未验证）。
+        evidence: Option<LocationEvidence>,
         duration_ms: u64,
     },
     Observation {
@@ -255,6 +257,7 @@ impl TraceEvent {
                 output,
                 failure,
                 binding,
+                evidence,
                 duration_ms,
             } => self
                 .base(self.kind.kind_str())
@@ -264,6 +267,7 @@ impl TraceEvent {
                 .opt_value("output", output.clone())
                 .opt_value("failure", failure.as_ref().map(ToolFailure::to_json))
                 .opt_value("binding", binding.as_ref().map(ToolBinding::to_json))
+                .opt_value("evidence", evidence.as_ref().map(LocationEvidence::to_json))
                 .u64("durationMs", *duration_ms)
                 .build(),
             TraceEventKind::Observation { summary, succeeded } => self
@@ -305,6 +309,15 @@ impl TraceEvent {
 
 pub trait TraceSink {
     fn record(&mut self, event: &TraceEvent);
+
+    /// 可失败出口：脱敏 / 写入失败时返回 Err（fail-closed）。默认实现复用 `record`。
+    fn try_record(
+        &mut self,
+        event: &TraceEvent,
+    ) -> Result<(), kitx_model_gateway::observability::TraceSinkError> {
+        self.record(event);
+        Ok(())
+    }
 }
 
 /// 内存 Trace；Node/Harness 可再把事件持久化或转 Workflow 草稿。
@@ -350,6 +363,14 @@ impl TraceLog {
                 JsonValue::Array(self.events.iter().map(TraceEvent::to_json).collect()),
             )
             .build()
+    }
+
+    /// 脱敏后的兼容视图：事件形状与 `to_json()` 一致（追加顶层 `redaction`），
+    /// 敏感字段 / 值全部替换为占位符；脱敏失败返回 Err（不得退回落原始 JSON）。
+    pub fn to_sanitized_json(
+        &self,
+    ) -> Result<JsonValue, kitx_model_gateway::observability::RedactionFailure> {
+        crate::observability::sanitized_trace_json(self)
     }
 }
 
@@ -403,6 +424,20 @@ mod tests {
         log.record(sample_event());
         assert_eq!(log.len(), 1);
         let json = log.to_json();
+        let sanitized = log
+            .to_sanitized_json()
+            .expect("default redaction of a policy event never fails");
+        assert_eq!(
+            sanitized.lookup("traceId").and_then(|value| value.as_str()),
+            Some("tr-1")
+        );
+        assert_eq!(
+            sanitized
+                .lookup("events")
+                .and_then(|value| value.as_array())
+                .map(Vec::len),
+            Some(1)
+        );
         assert_eq!(
             json.lookup("traceId").and_then(|v| v.as_str()),
             Some("tr-1")

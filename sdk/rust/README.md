@@ -1,6 +1,6 @@
 # KitX Standard M1 · Rust 参考实现（`kitx_standard`）
 
-> 状态：**47-case 版本（含 errata E6/E7）已复跑：release 构建 exit 0；conformance 47/47 pass（exit 0）；cargo test 10/10 pass（exit 0）；未 commit**（见 `records/m1-rust-reference.md` §11；首轮 40-case §9、E6/E7 改动 §10）。标准基线 `1.0.0-draft.1`，现 47 条 conformance 用例（21 valid / 22 invalid / 4 incompatible）。
+> 状态：**47-case 版本（含 errata E6/E7）已复跑：release 构建 exit 0；conformance 47/47 pass（exit 0）；cargo test 10/10 pass（exit 0）；未 commit**（见仓库外 relaunch 记录 §11；首轮 40-case §9、E6/E7 改动 §10）。标准基线 `1.0.0-draft.1`。M1 写此时为 47 条 conformance 用例（21 valid / 22 invalid / 4 incompatible）；**M4 更新（2026-12-18）**：场景契约追加 4 条后为 **51 条（25 valid / 22 invalid / 4 incompatible）**，用预编译 Rust adapter 复跑 **51/51 pass、exit 0**（未重新 build；见仓库外 relaunch 记录）。
 > 本目录是 `m1-rust-reference` 的指定写范围；未改 `standard/**`。
 
 ## 1. 内容
@@ -40,21 +40,21 @@ src/bin/kitx-adapter.rs     可执行入口：kitx-adapter [--standard <dir>]
 - 输出每行 `{"caseId","accepted"[,"code","reason"[,"canonical","digest"]]}`：`accepted=false` 必填 `code`（有 `details.reason` 则给 `reason`）；`subject ∈ {encoding,digest}` 且 accepted 时给 `canonical`（KCJ，无尾随换行）；`subject=digest` 给 `digest`。
 - EOF 后退出 0；诊断只走 stderr。
 
-## 3. 覆盖（47 用例，errata E6/E7 后）
+## 3. 覆盖（当前 51 用例 = M1 errata E6/E7 的 47 条 + M4 场景 4 条）
 
-| subject | 用例数（errata E6/E7 后 47 条） | 实现入口 |
+| subject | 用例数（当前 51 条） | 实现入口 |
 | --- | --- | --- |
 | encoding | 14（5 valid / 9 invalid） | `adapter::encode_subject` + `types::validate_value` + `kcj::canonicalize` |
 | digest | 2 valid | `adapter::digest_subject` + `kcj::digest_canonical` |
-| contract | 4（2 valid / 1 invalid / 1 incompatible） | `contract::validate_contract_document` |
-| manifest | 3（2 valid / 1 invalid） | `manifest::validate_manifest` |
+| contract | 7（5 valid / 1 invalid / 1 incompatible） | `contract::validate_contract_document` |
+| manifest | 4（3 valid / 1 invalid） | `manifest::validate_manifest` |
 | invocation | 9（1 valid / 5 invalid / 3 incompatible） | `invocation::validate_invocation_request` |
 | result | 8（5 valid / 3 invalid） | `invocation::validate_invocation_result` |
 | error | 3（2 valid / 1 invalid） | `error_object::validate_error_object` |
 | resourceRef | 2（1 valid / 1 invalid） | `resource_ref::validate_resource_ref` |
 | grant | 2（1 valid / 1 invalid） | `grant::evaluate_grant_subject` |
 
-> 计数以磁盘上的 `standard/conformance/cases/*.json`（errata E6/E7 后 47 条）为准：valid 21 / invalid 22 / incompatible 4。
+> 计数以磁盘上的 `standard/conformance/cases/*.json`（当前 51 条）为准：valid 25 / invalid 22 / incompatible 4。M4 新增：3 条 contract + 1 条 manifest 的 valid 用例；既有 47 条未改。
 
 ## 4. 校验顺序与口径（按 errata 后的 `spec/03 §7`）
 
@@ -93,7 +93,7 @@ cargo build --manifest-path tools/kitx-conformance/Cargo.toml -j 4 --release
 ./tools/kitx-conformance/target/release/kitx-conformance.exe run `
   --standard ./standard `
   --adapter "./sdk/rust/target/release/kitx-adapter.exe" `
-  --out ./.meta-or-record-dir/conformance-report.rust.json
+  --out "<output-dir>/conformance-report.rust.json"
 ```
 
 注：`sdk/rust` 与 `tools/kitx-conformance` 各自是独立 workspace（根 `Cargo.toml` 未改）；`kitx-conformance` 通过 path 依赖复用 `kitx_standard::json`，不依赖第三方 crate。

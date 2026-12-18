@@ -2,8 +2,8 @@ name: M1 · Standard conformance
 
 # M1 Standard CI: one clean Windows runner builds the Rust, C# and Dart adapters,
 # runs the same conformance suite (kitx-conformance) once per language, and compares
-# {id,result,observed.code} sets plus summary. Docs/risks: engineering/ci/README.md,
-# records/m1-ci-engineering.md. The M0 workflow (m0-ci.yml) is untouched.
+# {id,result,observed.code} sets plus summary. Docs/risks: engineering/ci/README.md;
+# external relaunch record (not distributed). The M0 workflow (m0-ci.yml) is untouched.
 
 on:
   push:

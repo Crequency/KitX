@@ -4,9 +4,9 @@ M1 的跨语言判定标准。规范正文见 [`spec/12-conformance.md`](../spec
 
 ## 现状
 
-- 用例数：**47**（`valid` 21 / `invalid` 22 / `incompatible` 4）
+- 用例数：**51**（`valid` 25 / `invalid` 22 / `incompatible` 4）。2026-12-18 M4 场景契约追加 4 条 `valid`（3 contract + 1 manifest），既有 47 条未改。
 - 标准版本：`1.0.0-draft.1`
-- 状态：M1 基线。M2 由生成器补齐字段级边界用例。
+- 状态：M1 基线 + M4 场景样例。M2 由生成器补齐字段级边界用例。
 
 ## 怎么用
 
@@ -27,8 +27,8 @@ Get-ChildItem -Force conformance\cases\*.json | ForEach-Object {
 | --- | --- | --- | --- |
 | `encoding` | 5 | 9 | 0 |
 | `digest` | 2 | 0 | 0 |
-| `contract` | 2 | 1 | 1 |
-| `manifest` | 2 | 1 | 0 |
+| `contract` | 5 | 1 | 1 |
+| `manifest` | 3 | 1 | 0 |
 | `invocation` | 1 | 5 | 3 |
 | `result` | 5 | 3 | 0 |
 | `error` | 2 | 1 | 0 |
@@ -36,6 +36,7 @@ Get-ChildItem -Force conformance\cases\*.json | ForEach-Object {
 | `grant` | 1 | 1 | 0 |
 
 > 表格随用例增减必须同步更新；`index.json` 由 runner 生成，不作为事实源。
+> M4 场景契约的正式 ID / 旧名映射见 [`../samples/scenarios/README.md`](../samples/scenarios/README.md)。
 
 ## 判定差异的允许范围
 

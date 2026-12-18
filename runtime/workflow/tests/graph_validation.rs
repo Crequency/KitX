@@ -9,13 +9,13 @@ use kitx_workflow::{
     OutputDecl, PortType, RecordField, Source, Workflow, WHEN_PORT,
 };
 
-/// M4 验收场景的最小图：副作用节点（setWallpaper）由 approve 门禁。
+/// M4 验收场景的最小图：副作用节点（set-wallpaper）由 approve 门禁。
 fn pipeline() -> Workflow {
     Workflow::new("wf-photo", "手机照片 → 水彩 → 壁纸")
         .with_node(
             Node::capability(
                 "wallpaper",
-                CapabilityRef::new("kitx.desktop.setWallpaper", 1),
+                CapabilityRef::new("kitx.desktop.set-wallpaper", 1),
             )
             .with_binding("image", Source::reference("style", "image"))
             .with_when(Source::reference("approve", "approved")),
@@ -25,13 +25,13 @@ fn pipeline() -> Workflow {
             "允许把生成的水彩画设为桌面壁纸？",
         ))
         .with_node(
-            Node::capability("style", CapabilityRef::new("kitx.image.styleTransfer", 1))
+            Node::capability("style", CapabilityRef::new("kitx.image.style-transfer", 1))
                 .with_binding("image", Source::reference("gallery", "image"))
                 .with_binding("style", Source::literal(text("watercolor"))),
         )
         .with_node(Node::capability(
             "gallery",
-            CapabilityRef::new("kitx.gallery.latestImage", 1),
+            CapabilityRef::new("kitx.gallery.latest-image", 1),
         ))
         .with_output(OutputDecl::new(
             "image",
@@ -66,13 +66,13 @@ fn requirements_list_what_the_run_needs() {
     assert!(report
         .requirements
         .capabilities
-        .contains(&"kitx.desktop.setWallpaper@1".to_string()));
+        .contains(&"kitx.desktop.set-wallpaper@1".to_string()));
     assert!(report
         .requirements
         .permissions
         .contains(&"desktop.wallpaper".to_string()));
     assert!(report.requirements.resources.contains(&"image".to_string()));
-    // setWallpaper 有 writes 副作用，必须由 approval 节点门禁
+    // set-wallpaper 有 writes 副作用，必须由 approval 节点门禁
     assert!(report.requirements.needs_approval());
     assert!(report
         .requirements
@@ -112,13 +112,13 @@ fn missing_required_input_is_reported() {
 fn unknown_capability_is_a_gap_not_a_guess() {
     let workflow = Workflow::new("wf-gap", "能力缺口").with_node(Node::capability(
         "gallery",
-        CapabilityRef::new("kitx.gallery.latestImage", 1),
+        CapabilityRef::new("kitx.gallery.latest-image", 1),
     ));
     let report = validate(&workflow, &small_catalog());
     assert!(report.has_code("capability.unknown"));
     assert_eq!(
         report.requirements.unresolved,
-        vec!["kitx.gallery.latestImage@1".to_string()]
+        vec!["kitx.gallery.latest-image@1".to_string()]
     );
     assert!(!report.is_valid());
 }
@@ -131,8 +131,11 @@ fn author_declared_signature_is_enough_for_offline_drafts() {
     )])
     .expect("response");
     let workflow = Workflow::new("wf-draft", "离线草稿").with_node(
-        Node::capability("gallery", CapabilityRef::new("kitx.gallery.latestImage", 1))
-            .with_signature(NodeSignature::new(PortType::json(), response)),
+        Node::capability(
+            "gallery",
+            CapabilityRef::new("kitx.gallery.latest-image", 1),
+        )
+        .with_signature(NodeSignature::new(PortType::json(), response)),
     );
     let report = validate(&workflow, &small_catalog());
     // 目录里没有该契约，但作者声明了签名：只报警告，不阻塞试运行
@@ -140,7 +143,7 @@ fn author_declared_signature_is_enough_for_offline_drafts() {
     assert!(report.is_valid(), "issues: {:?}", report.issues);
     assert_eq!(
         report.requirements.unresolved,
-        vec!["kitx.gallery.latestImage@1".to_string()]
+        vec!["kitx.gallery.latest-image@1".to_string()]
     );
 }
 
@@ -280,7 +283,7 @@ fn fixture_loads_validates_and_round_trips() {
     assert!(report
         .requirements
         .capabilities
-        .contains(&"kitx.image.styleTransfer@1".to_string()));
+        .contains(&"kitx.image.style-transfer@1".to_string()));
 
     loaded.normalize();
     let round_trip = Workflow::from_json_text(&loaded.to_json_text()).expect("重新解析");
@@ -361,7 +364,7 @@ fn effectful_node_without_approval_gate_is_rejected() {
     let workflow = Workflow::new("wf-ungated", "副作用没有审批").with_node(
         Node::capability(
             "wallpaper",
-            CapabilityRef::new("kitx.desktop.setWallpaper", 1),
+            CapabilityRef::new("kitx.desktop.set-wallpaper", 1),
         )
         .with_binding(
             "image",
@@ -377,7 +380,7 @@ fn effectful_node_without_approval_gate_is_rejected() {
 fn unapproved_effect_exemption_is_not_honoured() {
     let node = Node::capability(
         "wallpaper",
-        CapabilityRef::new("kitx.desktop.setWallpaper", 1),
+        CapabilityRef::new("kitx.desktop.set-wallpaper", 1),
     )
     .with_binding(
         "image",
@@ -456,4 +459,68 @@ fn contract_approval_is_reported_and_required() {
         .requirements
         .contract_approval
         .contains(&"kitx.fs.write@1".to_string()));
+}
+
+#[test]
+fn approval_capability_must_match_the_gated_node() {
+    // 伪造：审批声明审批的是 set-wallpaper，却去门禁 fs.write
+    let forged = Workflow::new("wf-forged-approval", "冒名审批")
+        .with_node(
+            Node::approval("approve", "允许设置壁纸？")
+                .with_approval_target(CapabilityRef::new("kitx.desktop.set-wallpaper", 1)),
+        )
+        .with_node(
+            Node::capability("write", CapabilityRef::new("kitx.fs.write", 1))
+                .with_binding("path", Source::literal(text("kitx-fs://tmp/a.txt")))
+                .with_binding("text", Source::literal(text("hello")))
+                .with_when(Source::reference("approve", "approved")),
+        );
+    let report = validate(&forged, &strict_catalog());
+    assert!(report.has_code("approval.capability_mismatch"));
+    assert!(!report.is_valid());
+
+    // 主版本不同也不算匹配（kitx.fs.write@2 门禁 kitx.fs.write@1）
+    let wrong_major = Workflow::new("wf-wrong-major", "主版本对不上")
+        .with_node(
+            Node::approval("approve", "允许写文件？")
+                .with_approval_target(CapabilityRef::new("kitx.fs.write", 2)),
+        )
+        .with_node(
+            Node::capability("write", CapabilityRef::new("kitx.fs.write", 1))
+                .with_binding("path", Source::literal(text("kitx-fs://tmp/a.txt")))
+                .with_binding("text", Source::literal(text("hello")))
+                .with_when(Source::reference("approve", "approved")),
+        );
+    let report = validate(&wrong_major, &strict_catalog());
+    assert!(report.has_code("approval.capability_mismatch"));
+
+    // 声明与门禁能力一致 → 通过
+    let matched = Workflow::new("wf-matched-approval", "对得上的审批")
+        .with_node(
+            Node::approval("approve", "允许写文件？")
+                .with_approval_target(CapabilityRef::new("kitx.fs.write", 1)),
+        )
+        .with_node(
+            Node::capability("write", CapabilityRef::new("kitx.fs.write", 1))
+                .with_binding("path", Source::literal(text("kitx-fs://tmp/a.txt")))
+                .with_binding("text", Source::literal(text("hello")))
+                .with_when(Source::reference("approve", "approved")),
+        );
+    let report = validate(&matched, &strict_catalog());
+    assert!(report.is_valid(), "issues: {:?}", report.issues);
+}
+
+#[test]
+fn generic_approval_without_capability_still_gates_any_operation() {
+    // 通用审批（approvalCapability=None）维持原有语义：可门禁任意需要审批的节点
+    let workflow = Workflow::new("wf-generic-approval", "通用审批")
+        .with_node(Node::approval("approve", "允许写文件？"))
+        .with_node(
+            Node::capability("write", CapabilityRef::new("kitx.fs.write", 1))
+                .with_binding("path", Source::literal(text("kitx-fs://tmp/a.txt")))
+                .with_binding("text", Source::literal(text("hello")))
+                .with_when(Source::reference("approve", "approved")),
+        );
+    let report = validate(&workflow, &strict_catalog());
+    assert!(report.is_valid(), "issues: {:?}", report.issues);
 }

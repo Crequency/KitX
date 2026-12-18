@@ -156,4 +156,4 @@ M0 只需要极窄的一个接口面：
 
 - 尚未编译：类型、trait 约束与用例断言都只做过人工检查，需按上面的定向命令实测。
 - 尚未在 Linux / macOS 实测（只用标准库，预期无差异；进程级用例依赖 `std::process::Command`，三平台均可用）。
-- 尚未接入根 Cargo 工作区：需要 `m0-runtime` 在根 `Cargo.toml` 里加入成员（见 records 中的请求）。
+- 尚未接入根 Cargo 工作区：需要 `m0-runtime` 在根 `Cargo.toml` 里加入成员（见仓库外 relaunch 记录中的请求）。

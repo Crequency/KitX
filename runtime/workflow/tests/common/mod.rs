@@ -79,7 +79,7 @@ pub fn greet_signature() -> CapabilitySignature {
 
 pub fn gallery_signature() -> CapabilitySignature {
     CapabilitySignature::new(
-        "kitx.gallery.latestImage",
+        "kitx.gallery.latest-image",
         1,
         PortType::json(),
         PortType::record(vec![
@@ -95,7 +95,7 @@ pub fn gallery_signature() -> CapabilitySignature {
 
 pub fn style_transfer_signature() -> CapabilitySignature {
     CapabilitySignature::new(
-        "kitx.image.styleTransfer",
+        "kitx.image.style-transfer",
         1,
         PortType::record(vec![
             RecordField::new("image", PortType::resource_ref(Some("image/*"))),
@@ -116,7 +116,7 @@ pub fn style_transfer_signature() -> CapabilitySignature {
 
 pub fn set_wallpaper_signature() -> CapabilitySignature {
     CapabilitySignature::new(
-        "kitx.desktop.setWallpaper",
+        "kitx.desktop.set-wallpaper",
         1,
         PortType::record(vec![RecordField::new(
             "image",
@@ -384,7 +384,7 @@ fn default_output(capability: &str, input: &JsonValue, index: usize) -> JsonValu
                 text(&format!("Hello, {}!", name)),
             )])
         }
-        "kitx.gallery.latestImage" => JsonValue::Object(vec![
+        "kitx.gallery.latest-image" => JsonValue::Object(vec![
             (
                 "image".to_string(),
                 resource_ref("9f1c2d3e-4b5a-4dc6-8e7f-001122334455"),
@@ -394,11 +394,11 @@ fn default_output(capability: &str, input: &JsonValue, index: usize) -> JsonValu
                 text("2026-12-18T12:00:00Z"),
             ),
         ]),
-        "kitx.image.styleTransfer" => JsonValue::Object(vec![(
+        "kitx.image.style-transfer" => JsonValue::Object(vec![(
             "image".to_string(),
             resource_ref(&format!("00000000-0000-4000-8000-{:012}", index)),
         )]),
-        "kitx.desktop.setWallpaper" => {
+        "kitx.desktop.set-wallpaper" => {
             JsonValue::Object(vec![("applied".to_string(), boolean(true))])
         }
         _ => JsonValue::Object(vec![("echo".to_string(), input.clone())]),

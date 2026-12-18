@@ -18,12 +18,20 @@ use std::sync::Arc;
 use kitx_standard::json::{parse_json, to_json_string, JsonValue};
 
 use crate::clock::{Clock, SystemClock};
+use crate::confirm::{
+    constant_time_eq, is_hex_token, rejected, token_digest, validate_confirmation_scope,
+    validate_display_digest, ConfirmationChallenge, ConfirmationCredential, ConfirmationEvidence,
+    ConfirmationRecord, ConfirmationState, NewConfirmation, CONFIRMATION_TOKEN_HEX_CHARS,
+    CONFIRM_DRAFT_SCOPE, DEFAULT_CONFIRMATION_TTL_MS, MAX_CONFIRMATION_ID_LEN,
+    MAX_CONFIRMATION_TTL_MS, REASON_DRAFT, REASON_DRAFT_CHANGED, REASON_EXPIRED, REASON_FORGED,
+    REASON_PRINCIPAL, REASON_REPLAYED, REASON_REVOKED, REASON_SCOPE, REASON_UNKNOWN,
+};
 use crate::error::SessionError;
 use crate::fsutil::atomic_write;
-use crate::ids::{fresh_hex, validate_token_field, SessionId, MAX_DRAFT_ID_LEN};
+use crate::ids::{fresh_hex, fresh_secret_hex, validate_token_field, SessionId, MAX_DRAFT_ID_LEN};
 use crate::jsonutil::{
-    i64_value, object, opt_str, req_array, req_i64, req_str, req_u64, require_object, string,
-    u32_value, u64_value,
+    bool_value, i64_value, object, opt_bool, opt_i64, opt_str, req_array, req_i64, req_str,
+    req_u64, require_object, string, u32_value, u64_value,
 };
 use crate::lock::{acquire_lock, FileLockBackend, LockBackend, LockMode};
 use crate::redact::{RedactionHook, RedactionPolicy, RedactionReport, RedactionSurface};
@@ -292,6 +300,8 @@ pub enum DraftConfirmation {
         by: String,
         /// 可选备注。
         note: Option<String>,
+        /// 确认事实的来源：Credential 才是可审计确认。
+        evidence: ConfirmationEvidence,
     },
     /// 已拒绝。
     Rejected {
@@ -333,18 +343,36 @@ impl DraftConfirmation {
         }
     }
 
-    fn to_json(&self) -> JsonValue {
+    /// 确认事实的来源（pending / rejected 为 None）。
+    pub fn evidence(&self) -> Option<&ConfirmationEvidence> {
+        match self {
+            DraftConfirmation::Confirmed { evidence, .. } => Some(evidence),
+            _ => None,
+        }
+    }
+
+    /// 这次确认是否可审计（必须由一次性凭证校验通过后写入）。
+    pub fn is_audited(&self) -> bool {
+        self.evidence()
+            .map(ConfirmationEvidence::is_audited)
+            .unwrap_or(false)
+    }
+
+    /// 编码为 JsonValue（快照 / 审计展示用；缺少 `evidence` 的旧快照按 legacy 读入）。
+    pub fn to_json(&self) -> JsonValue {
         match self {
             DraftConfirmation::Pending => object(vec![("state", string("pending"))]),
             DraftConfirmation::Confirmed {
                 at_unix_ms,
                 by,
                 note,
+                evidence,
             } => {
                 let mut pairs: Vec<(&str, JsonValue)> = vec![
                     ("state", string("confirmed")),
                     ("atUnixMs", i64_value(*at_unix_ms)),
                     ("by", string(by.as_str())),
+                    ("evidence", encode_confirmation_evidence(evidence)),
                 ];
                 if let Some(note) = note {
                     pairs.push(("note", string(note.as_str())));
@@ -369,7 +397,8 @@ impl DraftConfirmation {
         }
     }
 
-    fn from_json(value: &JsonValue) -> Result<Self, String> {
+    /// 从 JsonValue 解码；旧快照（没有 `evidence` 字段）一律按 `LegacyUnverified` 读入。
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
         require_object(value, "draft confirmation")?;
         let state = req_str(value, "state")?;
         match state {
@@ -379,10 +408,16 @@ impl DraftConfirmation {
                 let by = req_str(value, "by")?.to_string();
                 validate_actor(&by)?;
                 let note = opt_str(value, "note")?.map(str::to_string);
+                // 旧快照没有 evidence 字段：按 legacy 读入，不伪造可审计性。
+                let evidence = match value.lookup("evidence") {
+                    None | Some(JsonValue::Null) => ConfirmationEvidence::LegacyUnverified,
+                    Some(field) => decode_confirmation_evidence(field)?,
+                };
                 Ok(DraftConfirmation::Confirmed {
                     at_unix_ms,
                     by,
                     note,
+                    evidence,
                 })
             }
             "rejected" => {
@@ -625,6 +660,8 @@ pub struct ClearOutcome {
     pub preferences_removed: usize,
     /// 删除的草稿条数。
     pub drafts_removed: usize,
+    /// 删除的确认挑战条数（含已消费的审计记录）。
+    pub confirmations_removed: usize,
 }
 
 /// 记忆只读快照（导出 / 查询用）。
@@ -901,11 +938,269 @@ impl MemoryStore {
         })
     }
 
-    /// 确认 pending 草稿（记录用户确认事实）。
+    /// 签发一次性确认凭证（**只能由宿主调用**）。
     ///
-    /// 重复确认已确认草稿是幂等的（changed=false）；拒绝后再确认返回 InvalidTransition。
-    /// 确认不授予权限、不自动保存 Workflow。
+    /// 返回值 [`ConfirmationChallenge`] 是 token 的唯一副本；落盘只保存 SHA-256 摘要，
+    /// 所以即使 `memory.json` 泄漏也无法重放。凭证绑定「草稿 id + 签发时的草稿内容 +
+    /// principal + scope + 过期时间」，且只能被成功消费一次。
+    ///
+    /// 宿主职责：只在用户确实看到草稿并点下确认时调用；随后把
+    /// [`ConfirmationChallenge::credential`] 交回 [`MemoryStore::confirm_draft`]。
+    /// 模型 / 调用方拿不到这条路径 —— 它们只能搬运字符串，伪造的 token 会被 `forged` 拒绝。
+    pub fn begin_confirmation(
+        &self,
+        new: NewConfirmation,
+    ) -> Result<ConfirmationChallenge, SessionError> {
+        let NewConfirmation {
+            draft_id,
+            principal,
+            scope,
+            ttl_ms,
+            acknowledge_review,
+            display_digest,
+        } = new;
+        validate_actor(&principal).map_err(SessionError::InvalidArgument)?;
+        validate_token_field(&draft_id, MAX_DRAFT_ID_LEN).map_err(|reason| {
+            SessionError::InvalidId {
+                kind: "draft",
+                value: draft_id.clone(),
+                reason,
+            }
+        })?;
+        validate_confirmation_scope(&scope).map_err(SessionError::InvalidArgument)?;
+        if scope != CONFIRM_DRAFT_SCOPE {
+            return Err(SessionError::InvalidArgument(format!(
+                "begin_confirmation 只签发 {CONFIRM_DRAFT_SCOPE} 范围的凭证，收到 {scope:?}"
+            )));
+        }
+        let ttl_ms = ttl_ms.unwrap_or(DEFAULT_CONFIRMATION_TTL_MS);
+        if ttl_ms <= 0 || ttl_ms > MAX_CONFIRMATION_TTL_MS {
+            return Err(SessionError::InvalidArgument(format!(
+                "confirmation ttl must be in 1..={MAX_CONFIRMATION_TTL_MS} ms"
+            )));
+        }
+        if let Some(digest) = &display_digest {
+            validate_display_digest(digest).map_err(SessionError::InvalidArgument)?;
+        }
+
+        let now = self.config.clock.now_unix_ms();
+        let expires_at_unix_ms = now.saturating_add(ttl_ms);
+        let confirmation_id = generate_confirmation_id();
+        // token 是凭证本身：用 OS 熵源播种的 secret（不是 fresh_hex 的「时间+pid」）。
+        let token = fresh_secret_hex(CONFIRMATION_TOKEN_HEX_CHARS);
+        let token_sha256 = token_digest(&token);
+
+        let challenge = self.with_locked_state(move |state| {
+            let draft_digest = {
+                let draft = state
+                    .drafts
+                    .get(&draft_id)
+                    .ok_or_else(|| SessionError::NotFound {
+                        entity: "workflow_draft",
+                        id: draft_id.clone(),
+                    })?;
+                let status = draft.status();
+                if status != DraftStatus::Pending {
+                    return Err(SessionError::InvalidTransition {
+                        entity: format!("workflow_draft:{draft_id}"),
+                        from: status.as_str(),
+                        action: "begin_confirmation",
+                    });
+                }
+                draft_content_digest(draft)
+            };
+            // 过期且未消费的挑战先清理；已消费 / 已吊销保留作审计。
+            state.confirmations.retain(|_, existing| {
+                !matches!(existing.state, ConfirmationState::Issued)
+                    || existing.expires_at_unix_ms >= now
+            });
+            state.confirmations.insert(
+                confirmation_id.clone(),
+                ConfirmationRecord {
+                    confirmation_id: confirmation_id.clone(),
+                    draft_id: draft_id.clone(),
+                    principal: principal.clone(),
+                    scope: scope.clone(),
+                    token_sha256,
+                    draft_digest,
+                    acknowledge_review,
+                    display_digest,
+                    issued_at_unix_ms: now,
+                    expires_at_unix_ms,
+                    state: ConfirmationState::Issued,
+                },
+            );
+            Ok((
+                ConfirmationChallenge {
+                    confirmation_id,
+                    token,
+                    draft_id,
+                    principal,
+                    scope,
+                    issued_at_unix_ms: now,
+                    expires_at_unix_ms,
+                    acknowledge_review,
+                },
+                true,
+            ))
+        })?;
+        Ok(challenge)
+    }
+
+    /// 校验一次性凭证但**不消费**（只读；供 harness `ConfirmationAuthority::verify`）。
+    ///
+    /// 与 [`MemoryStore::confirm_draft`] 用同一套判据（`check_credential_binding` + 草稿状态/内容摘要），
+    /// 但**绝不改任何状态**：草稿仍 Pending、凭证仍 Issued。这样调用方在拿到校验结果后若决定
+    /// 「不确认」（harness 的阻塞诊断 / Warning 审查项 / 绑定门禁拒绝，或用户反悔），凭证不会被烧掉。
+    ///
+    /// `draft_id` 是本次要确认的草稿（必须与签发记录、凭证断言三者一致）；成功返回接触发时的
+    /// 凭证记录（`state == Issued`）。重放 / 吊销 / 过期 / 伪造 / 主体不符 / 草稿被改，都会返回
+    /// 与 `confirm_draft` 相同的 `session.confirmation_rejected` 子码。
+    ///
+    /// 注意：本方法不加锁、只读一次快照，结果只是某一时刻的观测；**真正的消费必须走
+    /// [`MemoryStore::confirm_draft`]**（它在 `memory.lock` 内重新校验并原子消费）。
+    pub fn verify_confirmation(
+        &self,
+        draft_id: &str,
+        credential: &ConfirmationCredential,
+    ) -> Result<ConfirmationRecord, SessionError> {
+        let now = self.config.clock.now_unix_ms();
+        let state = self.load_state()?;
+        let record = state
+            .confirmations
+            .get(&credential.confirmation_id)
+            .cloned()
+            .ok_or_else(|| {
+                rejected(
+                    REASON_UNKNOWN,
+                    format!("未知确认凭证 {:?}", credential.confirmation_id),
+                )
+            })?;
+        check_credential_binding(&record, credential, now)?;
+        if record.draft_id != draft_id {
+            return Err(rejected(
+                REASON_DRAFT,
+                format!(
+                    "凭证绑定草稿 {:?}，本次要校验的是 {:?}",
+                    record.draft_id, draft_id
+                ),
+            ));
+        }
+        let draft = state
+            .drafts
+            .get(&record.draft_id)
+            .ok_or_else(|| SessionError::NotFound {
+                entity: "workflow_draft",
+                id: record.draft_id.clone(),
+            })?;
+        let status = draft.status();
+        if status != DraftStatus::Pending {
+            return Err(SessionError::InvalidTransition {
+                entity: format!("workflow_draft:{}", record.draft_id),
+                from: status.as_str(),
+                action: "verify_confirmation",
+            });
+        }
+        if draft_content_digest(draft) != record.draft_digest {
+            return Err(rejected(
+                REASON_DRAFT_CHANGED,
+                "签发之后草稿内容被改动，必须重新签发凭证".to_string(),
+            ));
+        }
+        Ok(record)
+    }
+
+    /// 用一次性凭证确认 pending 草稿（**唯一可审计的确认入口**）。
+    ///
+    /// 依次核对：凭证存在 → token 摘要 → 未被消费 / 吊销 → 未过期 → principal → draft →
+    /// scope → 草稿内容未被改动 → 草稿仍 pending。任何一项不通过都返回
+    /// `SessionError::ConfirmationRejected`（`code() == "session.confirmation_rejected"`，
+    /// 子码见 [`crate::confirm`] 的 `REASON_*`），且**不消费凭证、不改草稿**。
+    ///
+    /// 成功时把 confirmed 事实（principal、时间、confirmationId、scope、签发/过期时间）
+    /// 写入草稿记录，并把凭证标记为已消费；同一凭证再次确认返回 `replayed`。
     pub fn confirm_draft(
+        &self,
+        credential: &ConfirmationCredential,
+        note: Option<&str>,
+    ) -> Result<DraftWrite, SessionError> {
+        let credential = credential.clone();
+        let note = note.map(str::to_string);
+        let now = self.config.clock.now_unix_ms();
+        self.with_locked_state(move |state| {
+            let record = state
+                .confirmations
+                .get(&credential.confirmation_id)
+                .cloned()
+                .ok_or_else(|| {
+                    rejected(
+                        REASON_UNKNOWN,
+                        format!("未知确认凭证 {:?}", credential.confirmation_id),
+                    )
+                })?;
+            // 凭证与签发记录逐项核对（与 verify_confirmation 共用同一判据）。
+            check_credential_binding(&record, &credential, now)?;
+            let current_digest =
+                {
+                    let draft = state.drafts.get(&record.draft_id).ok_or_else(|| {
+                        SessionError::NotFound {
+                            entity: "workflow_draft",
+                            id: record.draft_id.clone(),
+                        }
+                    })?;
+                    let status = draft.status();
+                    if status != DraftStatus::Pending {
+                        return Err(SessionError::InvalidTransition {
+                            entity: format!("workflow_draft:{}", record.draft_id),
+                            from: status.as_str(),
+                            action: "confirm",
+                        });
+                    }
+                    draft_content_digest(draft)
+                };
+            if current_digest != record.draft_digest {
+                return Err(rejected(
+                    REASON_DRAFT_CHANGED,
+                    "签发之后草稿内容被改动，必须重新签发凭证".to_string(),
+                ));
+            }
+            let draft = state
+                .drafts
+                .get_mut(&record.draft_id)
+                .expect("草稿刚刚校验过，必然存在");
+            draft.confirmation = DraftConfirmation::Confirmed {
+                at_unix_ms: now,
+                by: record.principal.clone(),
+                note,
+                evidence: ConfirmationEvidence::Credential {
+                    confirmation_id: record.confirmation_id.clone(),
+                    scope: record.scope.clone(),
+                    issued_at_unix_ms: record.issued_at_unix_ms,
+                    expires_at_unix_ms: record.expires_at_unix_ms,
+                },
+            };
+            draft.updated_at_unix_ms = now;
+            let written = draft.clone();
+            if let Some(consumed) = state.confirmations.get_mut(&record.confirmation_id) {
+                consumed.state = ConfirmationState::Consumed { at_unix_ms: now };
+            }
+            Ok((
+                DraftWrite {
+                    draft: written,
+                    changed: true,
+                    redacted_fields: Vec::new(),
+                },
+                true,
+            ))
+        })
+    }
+
+    /// 旧路径：调用方直接声称「用户已确认」，**不校验任何凭证**。
+    ///
+    /// 保留只为兼容既有调用点与历史测试；它写下的确认事实被标成
+    /// [`ConfirmationEvidence::LegacyUnverified`]，审阅 / 验收时必须把它当作「不可审计」处理。
+    /// 新代码一律用 [`MemoryStore::begin_confirmation`] + [`MemoryStore::confirm_draft`]。
+    pub fn confirm_draft_unverified(
         &self,
         draft_id: &str,
         by: &str,
@@ -929,6 +1224,7 @@ impl MemoryStore {
                         at_unix_ms: now,
                         by: actor.clone(),
                         note: note.clone(),
+                        evidence: ConfirmationEvidence::LegacyUnverified,
                     };
                     draft.updated_at_unix_ms = now;
                     Ok((
@@ -955,6 +1251,57 @@ impl MemoryStore {
                 }),
             }
         })
+    }
+
+    /// 吊销一张尚未消费的凭证（用户取消 / 宿主撤销）；返回是否发生了状态变化。
+    pub fn revoke_confirmation(&self, confirmation_id: &str) -> Result<bool, SessionError> {
+        let confirmation_id = confirmation_id.to_string();
+        let now = self.config.clock.now_unix_ms();
+        self.with_locked_state(move |state| {
+            let record = match state.confirmations.get_mut(&confirmation_id) {
+                Some(record) => record,
+                None => return Ok((false, false)),
+            };
+            match record.state {
+                ConfirmationState::Issued => {
+                    record.state = ConfirmationState::Revoked { at_unix_ms: now };
+                    Ok((true, true))
+                }
+                _ => Ok((false, false)),
+            }
+        })
+    }
+
+    /// 读一张确认凭证的审计记录。
+    pub fn confirmation(
+        &self,
+        confirmation_id: &str,
+    ) -> Result<Option<ConfirmationRecord>, SessionError> {
+        Ok(self
+            .load_state()?
+            .confirmations
+            .get(confirmation_id)
+            .cloned())
+    }
+
+    /// 列出确认凭证（可按草稿过滤），按签发时间、id 升序。
+    pub fn list_confirmations(
+        &self,
+        draft_id: Option<&str>,
+    ) -> Result<Vec<ConfirmationRecord>, SessionError> {
+        let state = self.load_state()?;
+        let mut records: Vec<ConfirmationRecord> = state
+            .confirmations
+            .values()
+            .filter(|record| draft_id.map_or(true, |expected| record.draft_id == expected))
+            .cloned()
+            .collect();
+        records.sort_by(|left, right| {
+            left.issued_at_unix_ms
+                .cmp(&right.issued_at_unix_ms)
+                .then_with(|| left.confirmation_id.cmp(&right.confirmation_id))
+        });
+        Ok(records)
     }
 
     /// 拒绝 pending 草稿；重复拒绝幂等，确认后再拒绝返回 InvalidTransition。
@@ -1011,10 +1358,22 @@ impl MemoryStore {
     }
 
     /// 删除一个草稿；返回是否存在被删除项。
+    ///
+    /// 连带删除针对它的确认凭证（含已消费记录的审计副本）：草稿没了，凭证就不该还能用。
     pub fn delete_draft(&self, draft_id: &str) -> Result<bool, SessionError> {
         self.with_locked_state(|state| {
             let removed = state.drafts.remove(draft_id).is_some();
-            Ok((removed, removed))
+            let confirmation_ids: Vec<String> = state
+                .confirmations
+                .iter()
+                .filter(|(_, record)| record.draft_id == draft_id)
+                .map(|(confirmation_id, _)| confirmation_id.clone())
+                .collect();
+            for confirmation_id in &confirmation_ids {
+                state.confirmations.remove(confirmation_id);
+            }
+            let changed = removed || !confirmation_ids.is_empty();
+            Ok((removed, changed))
         })
     }
 
@@ -1088,13 +1447,17 @@ impl MemoryStore {
         self.with_locked_state(|state| {
             let preferences_removed = state.preferences.len();
             let drafts_removed = state.drafts.len();
-            let changed = preferences_removed > 0 || drafts_removed > 0;
+            let confirmations_removed = state.confirmations.len();
+            let changed =
+                preferences_removed > 0 || drafts_removed > 0 || confirmations_removed > 0;
             state.preferences.clear();
             state.drafts.clear();
+            state.confirmations.clear();
             Ok((
                 ClearOutcome {
                     preferences_removed,
                     drafts_removed,
+                    confirmations_removed,
                 },
                 changed,
             ))
@@ -1127,11 +1490,28 @@ impl MemoryStore {
             for draft_id in &draft_ids {
                 state.drafts.remove(draft_id);
             }
-            let changed = !preference_keys.is_empty() || !draft_ids.is_empty();
+            // 草稿被删了，针对它的确认挑战也必须一起消失（否则残留可被重放的凭证）。
+            let removed_confirmations: Vec<String> = state
+                .confirmations
+                .iter()
+                .filter(|(_, record)| {
+                    draft_ids
+                        .iter()
+                        .any(|draft_id| draft_id == &record.draft_id)
+                })
+                .map(|(confirmation_id, _)| confirmation_id.clone())
+                .collect();
+            for confirmation_id in &removed_confirmations {
+                state.confirmations.remove(confirmation_id);
+            }
+            let changed = !preference_keys.is_empty()
+                || !draft_ids.is_empty()
+                || !removed_confirmations.is_empty();
             Ok((
                 ClearOutcome {
                     preferences_removed: preference_keys.len(),
                     drafts_removed: draft_ids.len(),
+                    confirmations_removed: removed_confirmations.len(),
                 },
                 changed,
             ))
@@ -1245,6 +1625,8 @@ struct MemoryState {
     revision: u64,
     preferences: BTreeMap<String, Preference>,
     drafts: BTreeMap<String, WorkflowDraft>,
+    /// 已签发 / 已消费 / 已吊销的确认挑战（token 只有摘要）。
+    confirmations: BTreeMap<String, ConfirmationRecord>,
 }
 
 impl MemoryState {
@@ -1265,6 +1647,96 @@ impl MemoryState {
 
 fn generate_draft_id() -> String {
     format!("draft_{}", fresh_hex(24))
+}
+
+fn generate_confirmation_id() -> String {
+    format!("conf_{}", fresh_hex(24))
+}
+
+/// 草稿内容摘要：签发时的内容与确认时的内容必须一致。
+///
+/// 覆盖草稿的全部持久化字段（标题、IR、来源、时间戳）：任何一处被 `update_pending_draft`
+/// 改过都会让旧凭证失效，避免「用户批准的是 A，最后确认的是 B」。
+fn draft_content_digest(draft: &WorkflowDraft) -> String {
+    kitx_standard::sha256::sha256_hex(to_json_string(&draft.to_json()).as_bytes())
+}
+
+/// 凭证与签发记录逐项核对（不改状态；`verify_confirmation` 与 `confirm_draft` 共用）。
+///
+/// 顺序：token 形态 → token 摘要（常量时间）→ 一次性状态 → 过期 → principal → draft → scope。
+/// 失败**不消费凭证、不改草稿**（消费只发生在 `confirm_draft` 的后半段）。
+fn check_credential_binding(
+    record: &ConfirmationRecord,
+    credential: &ConfirmationCredential,
+    now: i64,
+) -> Result<(), SessionError> {
+    if !is_hex_token(&credential.token) {
+        return Err(rejected(
+            REASON_FORGED,
+            "凭证 token 不是合法的一次性随机串".to_string(),
+        ));
+    }
+    if !constant_time_eq(
+        token_digest(&credential.token).as_bytes(),
+        record.token_sha256.as_bytes(),
+    ) {
+        return Err(rejected(
+            REASON_FORGED,
+            "凭证 token 与签发记录不匹配".to_string(),
+        ));
+    }
+    match record.state {
+        ConfirmationState::Consumed { at_unix_ms } => {
+            return Err(rejected(
+                REASON_REPLAYED,
+                format!("凭证已在 {at_unix_ms} 被消费，重放被拒绝"),
+            ))
+        }
+        ConfirmationState::Revoked { at_unix_ms } => {
+            return Err(rejected(
+                REASON_REVOKED,
+                format!("凭证已在 {at_unix_ms} 被吊销"),
+            ))
+        }
+        ConfirmationState::Issued => {}
+    }
+    if now > record.expires_at_unix_ms {
+        return Err(rejected(
+            REASON_EXPIRED,
+            format!(
+                "凭证已过期（expiresAtUnixMs {} < now {}）",
+                record.expires_at_unix_ms, now
+            ),
+        ));
+    }
+    if credential.principal != record.principal {
+        return Err(rejected(
+            REASON_PRINCIPAL,
+            format!(
+                "凭证签发给 {:?}，本次确认人 {:?}",
+                record.principal, credential.principal
+            ),
+        ));
+    }
+    if credential.draft_id != record.draft_id {
+        return Err(rejected(
+            REASON_DRAFT,
+            format!(
+                "凭证绑定草稿 {:?}，本次要确认 {:?}",
+                record.draft_id, credential.draft_id
+            ),
+        ));
+    }
+    if credential.scope != record.scope || record.scope != CONFIRM_DRAFT_SCOPE {
+        return Err(rejected(
+            REASON_SCOPE,
+            format!(
+                "凭证范围 {:?} 不能用于草稿确认（期望 {CONFIRM_DRAFT_SCOPE}）",
+                record.scope
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_preference_key(key: &str) -> Result<(), String> {
@@ -1320,6 +1792,105 @@ fn draft_matches(draft: &WorkflowDraft, needle: &str) -> bool {
             .contains(needle)
 }
 
+fn encode_confirmation_evidence(evidence: &ConfirmationEvidence) -> JsonValue {
+    match evidence {
+        ConfirmationEvidence::Credential {
+            confirmation_id,
+            scope,
+            issued_at_unix_ms,
+            expires_at_unix_ms,
+        } => object(vec![
+            ("kind", string(evidence.as_str())),
+            ("confirmationId", string(confirmation_id.as_str())),
+            ("scope", string(scope.as_str())),
+            ("issuedAtUnixMs", i64_value(*issued_at_unix_ms)),
+            ("expiresAtUnixMs", i64_value(*expires_at_unix_ms)),
+        ]),
+        ConfirmationEvidence::LegacyUnverified => object(vec![("kind", string(evidence.as_str()))]),
+    }
+}
+
+fn decode_confirmation_evidence(value: &JsonValue) -> Result<ConfirmationEvidence, String> {
+    require_object(value, "draft confirmation evidence")?;
+    let kind = req_str(value, "kind")?;
+    match kind {
+        "credential" => Ok(ConfirmationEvidence::Credential {
+            confirmation_id: req_str(value, "confirmationId")?.to_string(),
+            scope: req_str(value, "scope")?.to_string(),
+            issued_at_unix_ms: req_i64(value, "issuedAtUnixMs")?,
+            expires_at_unix_ms: req_i64(value, "expiresAtUnixMs")?,
+        }),
+        "legacy-unverified" => Ok(ConfirmationEvidence::LegacyUnverified),
+        other => Err(format!("unknown confirmation evidence kind {other:?}")),
+    }
+}
+
+fn encode_confirmation_record(record: &ConfirmationRecord) -> JsonValue {
+    // token 只落摘要；报文里不出现明文 token。
+    let mut pairs: Vec<(&str, JsonValue)> = vec![
+        ("confirmationId", string(record.confirmation_id.as_str())),
+        ("draftId", string(record.draft_id.as_str())),
+        ("principal", string(record.principal.as_str())),
+        ("scope", string(record.scope.as_str())),
+        ("tokenSha256", string(record.token_sha256.as_str())),
+        ("draftDigest", string(record.draft_digest.as_str())),
+        ("acknowledgeReview", bool_value(record.acknowledge_review)),
+        ("issuedAtUnixMs", i64_value(record.issued_at_unix_ms)),
+        ("expiresAtUnixMs", i64_value(record.expires_at_unix_ms)),
+        ("state", string(record.state.as_str())),
+    ];
+    if let Some(digest) = &record.display_digest {
+        pairs.push(("displayDigest", string(digest.as_str())));
+    }
+    if let Some(at_unix_ms) = record.state.at_unix_ms() {
+        pairs.push(("stateAtUnixMs", i64_value(at_unix_ms)));
+    }
+    object(pairs)
+}
+
+fn decode_confirmation_record(value: &JsonValue) -> Result<ConfirmationRecord, String> {
+    require_object(value, "confirmation record")?;
+    let confirmation_id = req_str(value, "confirmationId")?.to_string();
+    validate_token_field(&confirmation_id, MAX_CONFIRMATION_ID_LEN)
+        .map_err(|reason| format!("invalid confirmationId: {reason}"))?;
+    let draft_id = req_str(value, "draftId")?.to_string();
+    validate_token_field(&draft_id, MAX_DRAFT_ID_LEN)
+        .map_err(|reason| format!("invalid confirmation draftId: {reason}"))?;
+    let principal = req_str(value, "principal")?.to_string();
+    validate_actor(&principal)?;
+    let scope = req_str(value, "scope")?.to_string();
+    validate_confirmation_scope(&scope)?;
+    let token_sha256 = req_str(value, "tokenSha256")?.to_string();
+    let draft_digest = req_str(value, "draftDigest")?.to_string();
+    let acknowledge_review = opt_bool(value, "acknowledgeReview")?.unwrap_or(false);
+    let display_digest = opt_str(value, "displayDigest")?.map(str::to_string);
+    let issued_at_unix_ms = req_i64(value, "issuedAtUnixMs")?;
+    let expires_at_unix_ms = req_i64(value, "expiresAtUnixMs")?;
+    let state_at_unix_ms = opt_i64(value, "stateAtUnixMs")?;
+    let state = match (req_str(value, "state")?, state_at_unix_ms) {
+        ("issued", _) => ConfirmationState::Issued,
+        ("consumed", Some(at_unix_ms)) => ConfirmationState::Consumed { at_unix_ms },
+        ("revoked", Some(at_unix_ms)) => ConfirmationState::Revoked { at_unix_ms },
+        ("consumed" | "revoked", None) => {
+            return Err("confirmation record state requires stateAtUnixMs".to_string())
+        }
+        (other, _) => return Err(format!("unknown confirmation record state {other:?}")),
+    };
+    Ok(ConfirmationRecord {
+        confirmation_id,
+        draft_id,
+        principal,
+        scope,
+        token_sha256,
+        draft_digest,
+        acknowledge_review,
+        display_digest,
+        issued_at_unix_ms,
+        expires_at_unix_ms,
+        state,
+    })
+}
+
 fn encode_memory_state(state: &MemoryState) -> JsonValue {
     let preferences: Vec<JsonValue> = state
         .preferences
@@ -1333,11 +1904,17 @@ fn encode_memory_state(state: &MemoryState) -> JsonValue {
             .then_with(|| left.draft_id.cmp(&right.draft_id))
     });
     let drafts: Vec<JsonValue> = drafts.iter().map(|draft| draft.to_json()).collect();
+    let confirmations: Vec<JsonValue> = state
+        .confirmations
+        .values()
+        .map(encode_confirmation_record)
+        .collect();
     object(vec![
         ("schemaVersion", u32_value(MEMORY_SCHEMA_VERSION)),
         ("revision", u64_value(state.revision)),
         ("preferences", JsonValue::Array(preferences)),
         ("drafts", JsonValue::Array(drafts)),
+        ("confirmations", JsonValue::Array(confirmations)),
     ])
 }
 
@@ -1369,9 +1946,27 @@ fn decode_memory_state(value: &JsonValue) -> Result<MemoryState, String> {
             return Err("duplicate draftId in memory snapshot".to_string());
         }
     }
+    // `confirmations` 是后加的段：旧快照没有它，按空表读入（向后兼容，但不伪造审计）。
+    let mut confirmations: BTreeMap<String, ConfirmationRecord> = BTreeMap::new();
+    match value.lookup("confirmations") {
+        None | Some(JsonValue::Null) => {}
+        Some(JsonValue::Array(items)) => {
+            for item in items {
+                let record = decode_confirmation_record(item)?;
+                if confirmations
+                    .insert(record.confirmation_id.clone(), record)
+                    .is_some()
+                {
+                    return Err("duplicate confirmationId in memory snapshot".to_string());
+                }
+            }
+        }
+        Some(_) => return Err("field confirmations must be an array".to_string()),
+    }
     Ok(MemoryState {
         revision,
         preferences,
         drafts,
+        confirmations,
     })
 }

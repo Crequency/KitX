@@ -1,7 +1,7 @@
 //! M3 身份层最小测试计划的可执行版本（本轮**未运行**；只落代码）。
 //!
 //! 运行前提：集成 owner 把 runtime/identity 加入根 workspace 且在根 Cargo.toml / 锁文件
-//! 解析了 ed25519-dalek 等依赖。命令见 records/m3-identity.md。
+//! 解析了 ed25519-dalek 等依赖。命令见仓库外 relaunch 记录。
 //! 测试内使用本文件的 `TestKeyStore`（仅测试），不依赖库的 `test-support` feature。
 
 use std::sync::Mutex;

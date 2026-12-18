@@ -606,6 +606,21 @@ impl Node {
         self
     }
 
+    /// 给 approval 节点声明"它审批的是哪个能力"（IR 的 approvalCapability）；
+    /// 对其它节点种类是空操作。
+    ///
+    /// 声明之后，该校验要求它声明的 capability@major 与它实际门禁的 effectful 节点一致；
+    /// 不声明 = 通用审批（对任意需要审批的节点有效）。
+    pub fn with_approval_target(mut self, capability: CapabilityRef) -> Self {
+        if let NodeKind::Approval {
+            capability: slot, ..
+        } = &mut self.kind
+        {
+            *slot = Some(capability);
+        }
+        self
+    }
+
     /// 给 select 节点声明输出类型；对其它节点种类是空操作。
     pub fn with_select_type(mut self, ty: PortType) -> Self {
         if let NodeKind::Select { ty: slot, .. } = &mut self.kind {

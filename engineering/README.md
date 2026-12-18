@@ -2,7 +2,7 @@
 
 本目录是 KitX Relaunch M0 的 **CI / 工程编排配置** 入口，责任人 `m0-ci-engineering`，覆盖 `m0-foundation.md` 的 §6 与 `kickoff.md` 的 D 工作包。
 
-写范围：`.github/workflows/**`、`engineering/**`，以及 Lead 后续授权的 `.cheese/**`（用于落盘 `KitX/.cheese/workspace.json`）；Cheese、runtime、hello-kitx 与其他模块的文件只读。工程计划与进度记录在仓库外工作区的 `.meta/crequency/kitx/relaunch/`（相对工作区根）。
+写范围：`.github/workflows/**`、`engineering/**`，以及 Lead 后续授权的 `.cheese/**`（用于落盘 `KitX/.cheese/workspace.json`）；Cheese、runtime、hello-kitx 与其他模块的文件只读。工程计划与进度记录在仓库外工作区的 relaunch 记录中（不随仓库分发）。
 
 ## 当前内容
 
@@ -22,13 +22,13 @@
 
 ## 状态（2026-12-18）
 
-- **M0 CI 已写入并跑通；本模块未在本地执行编译/构建/测试。** m0-cheese 22:21–22:28 获 Lead 授权完成 Cheese 首次 build（0 警告 0 错误）、单测 25/25、安装冒烟 v2，并用最终 workspace 配置通过 `cheese bootstrap` 与 `check --dry-run`（详见 `records/m0-ci-engineering.md` §9）。
-- **Cheese 固定获取已就绪：** Lead 授权下 Cheese M0 已提交并推送至 `Crequency/Cheese` 的 `dev=launch-pad`（commit `e8c56b78042b8cb628b5d23b1568120f82e189a6`，短 `e8c56b7`，GPG 有效）；`engineering/ci/cheese.lock.json` 已回填 `status: ready`、`version: 0.1.0`。**无硬阻塞；M0 CI 已实跑通过。** 统一提交 `b4fdc929` 触发的 run 50091925670 首跑失败（预检查误用 `dotnet --version` 取到 11.0.101），修复 commit `4531db4e` 的 run 50092983738 success（五步 exit 0，28 tests passed，冷缓存）；手动 `clean_rebuild=true` 的 run 50093793865 success（8 步，暖缓存命中）。详见 `records/m0-ci-engineering.md` §13–§15。 M1 统一提交后的 M0 run 50116666751 亦 success（head 2d9b5891）。
+- **M0 CI 已写入并跑通；本模块未在本地执行编译/构建/测试。** m0-cheese 22:21–22:28 获 Lead 授权完成 Cheese 首次 build（0 警告 0 错误）、单测 25/25、安装冒烟 v2，并用最终 workspace 配置通过 `cheese bootstrap` 与 `check --dry-run`（详见仓库外 relaunch 记录 §9）。
+- **Cheese 固定获取已就绪：** Lead 授权下 Cheese M0 已提交并推送至 `Crequency/Cheese` 的 `dev=launch-pad`（commit `e8c56b78042b8cb628b5d23b1568120f82e189a6`，短 `e8c56b7`，GPG 有效）；`engineering/ci/cheese.lock.json` 已回填 `status: ready`、`version: 0.1.0`。**无硬阻塞；M0 CI 已实跑通过。** 统一提交 `b4fdc929` 触发的 run 50091925670 首跑失败（预检查误用 `dotnet --version` 取到 11.0.101），修复 commit `4531db4e` 的 run 50092983738 success（五步 exit 0，28 tests passed，冷缓存）；手动 `clean_rebuild=true` 的 run 50093793865 success（8 步，暖缓存命中）。详见仓库外 relaunch 记录 §13–§15。 M1 统一提交后的 M0 run 50116666751 亦 success（head 2d9b5891）。
 - Cheese workspace 配置已按 Lead 授权落盘：[.cheese/workspace.json](../.cheese/workspace.json)（tools：rustup / rustc 1.99.0 / cargo 1.99.0；restore / check / build / test；check 含 `cargo fmt` 与 `cargo check`；lockfiles / artifacts / clean）。
 - 工具链已由 m0-runtime 落盘：`rust-toolchain.toml` 固定 Rust `1.99.0`，根 `Cargo.toml` / `Cargo.lock` / `.cargo/config.toml` 已存在，workspace members 已含 `examples/hello-kitx/*`。m0-runtime 已获授权完成首次 Rust 验证：build exit 0、test exit 0（28 passed / 0 failed）、fmt exit 0（见记录 §11）；M0 CI 已跑通。
 - `cargo fmt --all -- --check` 在 m0-hello-kitx 格式化后已通过（复测 exit 0）；check 已包含该步骤。
-- 入口、命令、退出码与缓存约定详见 [engineering/ci/README.md](ci/README.md)；逐项假设与待决策见该文件与 `records/m0-ci-engineering.md`。
-- **M1 Standard CI 已跑通（2026-12-18）**：[.github/workflows/m1-standard.yml](../.github/workflows/m1-standard.yml) + `engineering/ci/Invoke-M1Conformance.ps1` + `engineering/ci/Compare-ConformanceReports.ps1` + `engineering/ci/m1-dotnet/global.json`。三语言各跑一次 kitx-conformance，逐 `{id,result,observed.code}` 与 summary 比对，不一致 exit 1。首次 M1 run 50116093261 因 `.gitignore` 漏跟踪 `sdk/rust/src/bin/kitx-adapter.rs` 失败；修复 commit `2d9b5891` 后 **run 50116666868 success**（三语言 40/40、comparison pass、19 steps；artifact `m1-standard-evidence-50116666868-1`）。M0 run 50116666751 success；详见 `records/m1-ci-engineering.md` §6。
+- 入口、命令、退出码与缓存约定详见 [engineering/ci/README.md](ci/README.md)；逐项假设与待决策见该文件与仓库外 relaunch 记录。
+- **M1 Standard CI 已跑通（2026-12-18）**：[.github/workflows/m1-standard.yml](../.github/workflows/m1-standard.yml) + `engineering/ci/Invoke-M1Conformance.ps1` + `engineering/ci/Compare-ConformanceReports.ps1` + `engineering/ci/m1-dotnet/global.json`。三语言各跑一次 kitx-conformance，逐 `{id,result,observed.code}` 与 summary 比对，不一致 exit 1。首次 M1 run 50116093261 因 `.gitignore` 漏跟踪 `sdk/rust/src/bin/kitx-adapter.rs` 失败；修复 commit `2d9b5891` 后 **run 50116666868 success**（当时三语言 40/40、comparison pass、19 steps；artifact `m1-standard-evidence-50116666868-1`）。M0 run 50116666751 success；详见仓库外 relaunch 记录 §6。 **当前 standard conformance 共 51 例（valid 25 / invalid 22 / incompatible 4）**：M4 第二波新增 4 条 valid；Compare-ConformanceReports.ps1 按报告实际 case 动态比较，不硬编码 40，M1 三语言将覆盖 51 例。
 
 ## 边界
 
@@ -36,8 +36,8 @@
 - 不引用旧 `Reference/`、旧部署流程或旧 NuGet 版 Cheese；CI 不做部署、发布、commit 或 push。
 - 不缓存构建产物；缓存只做可重建下载内容的加速，缓存完全失效也必须能复现。
 
-- **M2 Kernel CI 已跑通（2026-12-18，commit `86ef0658`）**：[.github/workflows/m2-kernel.yml](../.github/workflows/m2-kernel.yml) + `engineering/ci/Invoke-M2Acceptance.ps1`。同 push 三 runs：M2 **50138391687 success**（13 steps，smoke 36/36，108 passed / 0 failed / 1 ignored）；M1 **50138391279 success**；M0 **50138391346 success**。详见 `records/m2-ci-engineering.md` 第 7 节。
+- **M2 Kernel CI 已跑通（2026-12-18，commit `86ef0658`）**：[.github/workflows/m2-kernel.yml](../.github/workflows/m2-kernel.yml) + `engineering/ci/Invoke-M2Acceptance.ps1`。同 push 三 runs：M2 **50138391687 success**（13 steps，smoke 36/36，108 passed / 0 failed / 1 ignored）；M1 **50138391279 success**；M0 **50138391346 success**。详见仓库外 relaunch 记录第 7 节。
 
-- **M3 Network CI 已跑通（2026-12-18；上一轮 run 50176479202 success，commit `02592352`）**：`.github/workflows/m3-network.yml` + `engineering/ci/Test-M3GateResults.ps1`；R9 最终门禁 **333 passed / 0 failed / 2 ignored**（58 批）、FFI 24、node+cli 36、gate 8/8 pass；真实自签 HTTPS CLI account e2e 与真实 CAP 撤销经 CLI NodeListener live e2e 已跑 PASS（review round8/9）。**Roadmap M3 尚未签收**（核心 TLS/撤销闭环；真 LAN/手机等仍缺）；详见 `records/m3-ci-engineering.md`。
+- **M3 Network CI 已跑通（2026-12-18；上一轮 run 50176479202 success，commit `02592352`）**：`.github/workflows/m3-network.yml` + `engineering/ci/Test-M3GateResults.ps1`；R9 最终门禁 **333 passed / 0 failed / 2 ignored**（58 批）、FFI 24、node+cli 36、gate 8/8 pass；真实自签 HTTPS CLI account e2e 与真实 CAP 撤销经 CLI NodeListener live e2e 已跑 PASS（review round8/9）。**Roadmap M3 尚未签收**（核心 TLS/撤销闭环；真 LAN/手机等仍缺）；详见仓库外 relaunch 记录。
 
-- **M4 Intelligence CI 已接入（2026-12-18）**：`.github/workflows/m4-intelligence.yml` + `engineering/ci/Test-M4GateResults.ps1`；最终门禁 **572 passed / 0 failed / 2 ignored**（83 批）、`kitx-workflow --features test-support` **102 passed**（41 单元 + 61 集成）、FFI test-support 24、gate **7/7** pass。m4-review round3 **P0=0 / P1=0**（工程门禁已签收；**roadmap M4 验收仍未签收**：真实 Node/CLI 链路、真实契约/Provider/模型、确认与审批可审计性仍缺）；详见 `records/m4-ci-engineering.md`。
+- **M4 Intelligence CI 已接入（2026-12-18）**：`.github/workflows/m4-intelligence.yml` + `engineering/ci/Test-M4GateResults.ps1`；最终门禁 **640 passed / 0 failed / 2 ignored**（92 批）、`kitx-workflow --features test-support` **104 passed**（41 单元 + 63 集成）、FFI test-support 24、kitx-cli workflow 31、gate **8/8** pass。m4-review round6 **P0=0 / P1=0**（R5-A 关闭，工程门禁已签收；**roadmap M4 验收仍未签收**：真实 Node/CLI 链路、真实契约/Provider/模型、确认与审批可审计性仍缺）；详见仓库外 relaunch 记录。

@@ -1,7 +1,7 @@
 name: M0 · Clean-room CI
 
 # M0 D / §6 的最小 clean-room CI：已跑通（冷缓存 run 50092983738；clean_rebuild run 50093793865；M1 push 后 run 50116666751 success）。
-# 设计、假设与跨模块待接点：engineering/ci/README.md；进度：records/m0-ci-engineering.md。
+# 设计、假设与跨模块待接点：engineering/ci/README.md；进度见仓库外 relaunch 记录。
 # Cheese 固定获取：engineering/ci/cheese.lock.json 已 ready（commit e8c56b78042b8cb628b5d23b1568120f82e189a6，version 0.1.0）。
 # Cheese workspace 配置：KitX/.cheese/workspace.json（已落盘；check 含 cargo fmt 与 cargo check）。
 # 初始只覆盖 windows-latest 一个宿主；三个桌面系统 / Android / iOS 待后续阶段逐一验证后加入。

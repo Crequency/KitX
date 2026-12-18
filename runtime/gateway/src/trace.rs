@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use crate::budget::Usage;
 use crate::error::{escape_json, ErrorCode};
 use crate::message::FinishReason;
-use crate::model::ModelLocality;
+use crate::model::{LocationEvidence, LocationEvidenceSource, ModelLocality};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallOutcome {
@@ -67,6 +67,21 @@ pub struct ModelCallRecord {
 impl ModelCallRecord {
     pub fn is_success(&self) -> bool {
         self.outcome.is_success()
+    }
+
+    /// 从已落盘 Trace 事实还原的执行端位置证据（`source = Trace`，不是模型自述）。
+    pub fn location_evidence(&self) -> LocationEvidence {
+        LocationEvidence {
+            source: LocationEvidenceSource::Trace,
+            gateway: self.gateway_id.clone(),
+            node: self.device_id.clone(),
+            provider: Some(self.provider_id.clone()),
+            model: Some(self.model_id.clone()),
+            locality: Some(self.locality),
+            binding_source: None,
+            binding_digest: None,
+            call_id: Some(self.call_id.clone()),
+        }
     }
 
     /// 稳定 camelCase JSON（供 Trace 存储 / harness / 测试断言用）。

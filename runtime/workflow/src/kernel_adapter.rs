@@ -181,7 +181,7 @@ fn map_kernel_error(result: &kitx_kernel::InvocationResult) -> InvokeError {
                 .unwrap_or_else(|| "Kernel 调用失败".to_string());
             if code.starts_with("permission.") {
                 InvokeError::Denied { code, message }
-            } else if code == "capability.unbound" || code == "capability.unavailable" {
+            } else if code == "capability.unbound" || code == "capability_unavailable" {
                 InvokeError::Unavailable { message }
             } else {
                 InvokeError::Failed { code, message }

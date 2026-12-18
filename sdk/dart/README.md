@@ -1,7 +1,7 @@
 # KitX Standard · Dart SDK（M1 最小实现）
 
 > 标准版本：`1.0.0-draft.1` · 状态：M1 最小实现已可运行（2026-12-18）· 零外部依赖
-> 写范围：`KitX/sdk/dart/**`；记录：`.meta/crequency/kitx/relaunch/records/m1-dart-binding.md`
+> 写范围：`KitX/sdk/dart/**`；设计记录见仓库外 relaunch 记录（不随仓库分发）
 
 本目录是 KitX Standard 的 Dart 侧最小实现：KTM 类型表达式解析与值校验、严格 JSON 解析、
 KCJ（RFC 8785 JCS）与 SHA-256 摘要、Capability Contract / Provider Manifest / Invocation / Result /
@@ -17,9 +17,12 @@ Error / ResourceRef / Principal+Grant 校验，以及 `conformance/runner-contra
 | `dart run tool/self_check.dart --standard <standard>` | 0 | self-check OK |
 | `dart run tool/generate_bindings.dart --standard <standard>` | 0 | 2 份契约绑定生成；二次生成文件哈希不变（幂等） |
 | Rust runner（AOT 适配器，默认 2s 超时，errata E6/E7 后） | 0 | **total 47 / passed 47 / failed 0 / skipped 0** |
+| Rust runner（**预编译** AOT 适配器，M4 场景契约后 2026-12-18） | 0 | **total 51 / passed 51 / failed 0 / skipped 0** |
 
-最终报告在工作区 `.meta` 目录（与仓库 `KitX/` 同级）：`.meta/crequency/kitx/relaunch/records/logs/m1-dart-conformance-report-47.json`
+最终报告保存在仓库外 relaunch 记录目录（不随仓库分发）。
 （adapter = `sdk/dart/build/kitx_conformance_adapter.exe`，standardVersion = `1.0.0-draft.1`）。
+
+**M4 更新（2026-12-18）**：新增 3 条 contract + 1 条 manifest 的 valid 用例后共 **51 条**（25 valid / 22 invalid / 4 incompatible）；用预编译 AOT adapter 复跑 **51/51 pass、exit 0**，报告保存在仓库外 relaunch 记录目录（不随仓库分发）。历史 47 例报告仍保留。
 
 ## 目录
 
@@ -61,13 +64,13 @@ dart run tool/kitx_conformance_adapter.dart --standard ../../standard
 dart compile exe tool/kitx_conformance_adapter.dart -o build/kitx_conformance_adapter.exe
 ```
 
-在仓库 `KitX` 根目录运行一致性套件（`--out` 指向与 `KitX/` 同级的工作区 `.meta/` 记录目录）：
+在仓库 `KitX` 根目录运行一致性套件（`--out` 指向自定义的报告输出目录）：
 
 ```powershell
 tools\kitx-conformance\target\release\kitx-conformance.exe run `
   --standard standard `
   --adapter "sdk\dart\build\kitx_conformance_adapter.exe" `
-  --out "..\.meta\crequency\kitx\relaunch\records\logs\m1-dart-conformance-report-47.json"
+  --out "<output-dir>\m1-dart-conformance-report.json"
 ```
 
 适配器协议：stdin 每行一个 NDJSON（`caseId`/`subject`/`input`/可选 `type`）；`input.kind` 只接受 `value` 与 `text`

@@ -16,6 +16,12 @@ kitx-standard = { path = "../../sdk/rust" }
 kitx-network = { path = "../network" }
 kitx-remote = { path = "../remote" }
 kitx-account = { path = "../account" }
+# M4：workflow 真实链路（Engine 的 Catalog/Invoker 适配 capability-index 与 Kernel）。
+kitx-workflow = { path = "../workflow", features = ["kernel-adapter"] }
+kitx-capability-index = { path = "../capability-index" }
+# M4：Node 侧 ConfirmationAuthority 适配（harness trait → session 一次性凭证）
+kitx-agent-session = { path = "../session" }
+kitx-harness = { path = "../harness" }
 
 [dev-dependencies]
 kitx-identity = { path = "../identity" }

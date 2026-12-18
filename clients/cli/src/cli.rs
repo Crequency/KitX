@@ -7,6 +7,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use kitx_node::protocol::{self, CancelTarget, Request, StatusWire};
@@ -21,6 +22,7 @@ pub const USAGE: &str = r#"kitx · KitX M2 命令行（无头 Node / 本地 IPC�
 
 用法:
   kitx capabilities [选项]
+  kitx capabilities search <query> [选项]   按意图检索能力（capability-index）
   kitx invoke <capability>@<major> [选项]
   kitx status --idempotency-key <key> [选项]
   kitx status --invocation-id <id> [选项]
@@ -28,6 +30,8 @@ pub const USAGE: &str = r#"kitx · KitX M2 命令行（无头 Node / 本地 IPC�
   kitx packages list|install <path>|remove <packageId> <version> [选项]
   kitx account show|devices|changes|submit|sync|init [选项]   最小 Account Resolver（AccountReplica）
   kitx node [--stdio] [--listen <addr>] [选项]   启动 stdio NDJSON Node；可选 TCP 监听入口
+  kitx workflow validate <file> [选项]           校验 workflow IR（真实 Kernel 契约 + capability-index）
+  kitx workflow run <file> [选项]                在真实 Kernel 上执行（每节点走 governance 授权）
 
 node --listen 选项:
   --listen <addr>              监听 KSH-1 会话（如 127.0.0.1:56895；127.0.0.1:0 由 OS 分配端口）
@@ -57,6 +61,8 @@ account 选项:
                                缺省：在进程内组装无头 Node（无 UI、无网络）
   --identity <label>           使用隔离测试身份（u-kitx-test-<label>；只显式启用）
   --grant <pattern>            该身份的能力模式（可重复；缺省 "*"；"none" 表示不授予）
+  --grant-resource <spec>     该测试身份 Grant 的资源模式（可重复；如 media:image/*；仅与 --identity 同用）
+  --with-scenario-providers   显式启用 testOnly 场景模拟 Provider（gallery/style-transfer/set-wallpaper；默认关）
   --state-dir <dir>            隔离状态目录（包存储默认 <dir>/kxp-store）
   --store <dir>                包 store 根（覆盖 state-dir 推导；也读 KITX_STORE_DIR）
   --without-provider           M0 兼容：不注册任何 Provider（验证 capability_unavailable）
@@ -78,6 +84,24 @@ invoke 选项:
 
 capabilities 选项:
   --all | --include-test-only  包含 flags.testOnly 的能力（默认不显示）
+
+capabilities search 选项:
+  --limit <n>                 最大匹配数（缺省 8）
+  --include-unavailable       把「契约在但当前无可用实现」的能力也列出
+  --include-test-only | --all 包含 flags.testOnly 的契约（--with-scenario-providers 时默认包含）
+
+workflow 选项:
+  --input <json>              工作流输入对象（键为 workflow 声明的 input 名）
+  --input-file <path>         从文件读输入对象（"-" 读 stdin）
+  --run-id <id>               显式 runId
+  --trace-id <id>             显式 traceId
+  --timeout-ms <ms>           运行级相对期限
+  --approve-node <nodeId>     只批准列出的 Approval 节点（可重复；其余拒绝）
+  --approval-script <file>    从 JSON 文件读审批决定：{"default":"deny","nodes":{"approve":"approve"}}
+  --approval-env <VAR>        从环境变量读同形状 JSON（只有显式给出变量名才生效）
+  --approval-interactive      每个审批节点打印审批卡并读 stdin 一行（y/yes 批准，其余拒绝）
+  默认不批准任何 Approval 节点（DenyAll）；以上四种 opt-in 互斥。审批卡从 stderr 打印。
+  workflow 仅支持进程内 Node（不支持 --ipc）；--identity/--grant/--without-provider 同 invoke。
 
 packages 选项:
   --require-signature          M2 未验签：任何包都会被拒装（lifecycle.package_signature_required）
@@ -175,6 +199,7 @@ pub fn run(args: Vec<String>) -> CliOutcome {
         "packages" => run_packages(&args[1..]),
         "account" => run_account(&args[1..]),
         "node" => run_node(&args[1..]),
+        "workflow" => run_workflow(&args[1..]),
         other => CliOutcome::error(
             2,
             format!("error [invalid_argument]: 未知子命令：{other}\n"),
@@ -297,6 +322,9 @@ struct CommonOptions {
     ipc: Option<String>,
     identity: Option<String>,
     grants: Vec<String>,
+    grant_resources: Vec<String>,
+    with_scenario_providers: bool,
+    approval_recorder: Option<Arc<kitx_node::approval::RuntimeApprovalRecorder>>,
     state_dir: Option<PathBuf>,
     store_dir: Option<PathBuf>,
     without_providers: bool,
@@ -306,6 +334,9 @@ fn headless_options(common: &CommonOptions) -> HeadlessOptions {
     HeadlessOptions {
         identity: common.identity.clone(),
         grant_patterns: common.grants.clone(),
+        grant_resources: common.grant_resources.clone(),
+        with_scenario_providers: common.with_scenario_providers,
+        approval_recorder: common.approval_recorder.clone(),
         without_providers: common.without_providers,
         state_dir: common.state_dir.clone(),
         store_dir: common.store_dir.clone(),
@@ -340,6 +371,15 @@ fn consume_common_flag(
         "--ipc" => common.ipc = Some(next_value(args, index, "--ipc")?),
         "--identity" => common.identity = Some(next_value(args, index, "--identity")?),
         "--grant" => common.grants.push(next_value(args, index, "--grant")?),
+        "--grant-resource" => {
+            common
+                .grant_resources
+                .push(next_value(args, index, "--grant-resource")?)
+        }
+        "--with-scenario-providers" => {
+            common.with_scenario_providers = true;
+            *index += 1;
+        }
         "--state-dir" => {
             common.state_dir = Some(PathBuf::from(next_value(args, index, "--state-dir")?))
         }
@@ -531,6 +571,9 @@ fn layer_for_code(code: &str) -> &'static str {
 // ---------------------------------------------------------------------------
 
 fn run_capabilities(args: &[String]) -> CliOutcome {
+    if args.first().map(String::as_str) == Some("search") {
+        return run_capabilities_search(&args[1..]);
+    }
     let mut common = CommonOptions::default();
     let mut include_test_only = false;
     let mut index = 0usize;
@@ -606,6 +649,774 @@ fn render_capabilities(payload: &JsonValue) -> String {
             .and_then(JsonValue::as_str)
             .unwrap_or("");
         output.push_str(&format!("{id}\t{provider}\t{summary}\n"));
+    }
+    output
+}
+
+// ---------------------------------------------------------------------------
+// capabilities search（capability-index）
+// ---------------------------------------------------------------------------
+
+fn capability_string_list(payload: &JsonValue, key: &str) -> Vec<String> {
+    payload
+        .lookup(key)
+        .and_then(JsonValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn run_capabilities_search(args: &[String]) -> CliOutcome {
+    let mut common = CommonOptions::default();
+    let mut include_unavailable = false;
+    let mut include_test_only = false;
+    let mut limit: usize = 0;
+    let mut words: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    let mut as_json = args.iter().any(|flag| flag == "--json");
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--help" | "-h" => return CliOutcome::help(),
+            "--include-unavailable" => {
+                include_unavailable = true;
+                index += 1;
+            }
+            "--include-test-only" | "--all" => {
+                include_test_only = true;
+                index += 1;
+            }
+            "--limit" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.parse::<usize>() {
+                    Ok(parsed) if parsed > 0 => limit = parsed,
+                    _ => {
+                        return render_failure(
+                            Failure::invalid_argument("--limit 必须是正整数"),
+                            as_json,
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            _ => {
+                if flag.starts_with("--") {
+                    match consume_common_flag(&mut common, args, &mut index) {
+                        Ok(true) => as_json = common.json,
+                        Ok(false) => {
+                            return render_failure(
+                                Failure::invalid_argument(format!("未知选项：{flag}")),
+                                as_json,
+                            )
+                        }
+                        Err(failure) => return render_failure(failure, as_json),
+                    }
+                } else {
+                    words.push(flag.to_string());
+                    index += 1;
+                }
+            }
+        }
+    }
+    let result = (|| -> Result<JsonValue, Failure> {
+        if common.ipc.is_some() {
+            return Err(Failure::invalid_argument(
+                "capabilities search 仅支持进程内 Node（不支持 --ipc）",
+            ));
+        }
+        let intent = words.join(" ");
+        if intent.trim().is_empty() {
+            return Err(Failure::invalid_argument(
+                "缺少检索词；用法为 kitx capabilities search <query>",
+            ));
+        }
+        let session = Session::open(&common)?;
+        let kernel = match &session {
+            Session::Embedded(node) => node.kernel().clone(),
+            Session::Ipc(_) => {
+                return Err(Failure::invalid_argument(
+                    "capabilities search 仅支持进程内 Node（不支持 --ipc）",
+                ))
+            }
+        };
+        let payload = kitx_node::workflow::search_capabilities(
+            kernel.as_ref(),
+            &intent,
+            limit,
+            include_unavailable,
+            // 显式打开场景模拟 Provider 就是 opt-in 到 testOnly 沙箱；否则要 --include-test-only。
+            include_test_only || common.with_scenario_providers,
+        )
+        .map_err(|message| Failure::internal(format!("capability-index 构建失败：{message}")))?;
+        session.close();
+        Ok(payload)
+    })();
+    match result {
+        Ok(payload) => {
+            if as_json {
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: format!("{}\n", wire::to_line(&payload)),
+                    stderr: String::new(),
+                }
+            } else {
+                let mut output = String::new();
+                let matches = payload
+                    .lookup("matches")
+                    .and_then(JsonValue::as_array)
+                    .map(|items| items.len())
+                    .unwrap_or(0);
+                if matches == 0 {
+                    output.push_str("(no capabilities matched)\n");
+                }
+                if let Some(items) = payload.lookup("matches").and_then(JsonValue::as_array) {
+                    for item in items.iter() {
+                        let id = item
+                            .lookup("capabilityId")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("?");
+                        let score = item
+                            .lookup("score")
+                            .and_then(JsonValue::as_integer)
+                            .unwrap_or(0);
+                        let available = item
+                            .lookup("available")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        let summary = item
+                            .lookup("summary")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("");
+                        output.push_str(&format!(
+                            "{id}\tscore={score}\tavailable={available}\t{summary}\n"
+                        ));
+                    }
+                }
+                if let Some(items) = payload.lookup("gaps").and_then(JsonValue::as_array) {
+                    for gap in items.iter() {
+                        let reason = gap
+                            .lookup("reason")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("gap");
+                        let description = gap
+                            .lookup("description")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("");
+                        output.push_str(&format!("gap [{reason}] {description}\n"));
+                    }
+                }
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: output,
+                    stderr: String::new(),
+                }
+            }
+        }
+        Err(failure) => render_failure(failure, as_json),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// workflow（M4：kitx_workflow::Engine 的真实 Node 链路）
+// ---------------------------------------------------------------------------
+
+fn run_workflow(args: &[String]) -> CliOutcome {
+    let Some(subcommand) = args.first() else {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: 缺少 workflow 子命令（validate | run）\n",
+        );
+    };
+    match subcommand.as_str() {
+        "validate" => run_workflow_validate(&args[1..]),
+        "run" => run_workflow_run(&args[1..]),
+        "--help" | "-h" => CliOutcome::help(),
+        other => CliOutcome::error(
+            2,
+            format!("error [invalid_argument]: 未知 workflow 子命令：{other}（validate | run）\n"),
+        ),
+    }
+}
+
+fn workflow_exit_code(code: &str) -> i32 {
+    if let Some(exit_code) = kitx_standard::error::exit_code_for(code) {
+        return i32::from(exit_code);
+    }
+    match code {
+        "workflow.invalid"
+        | "workflow.missing_input"
+        | "workflow.input_unresolved"
+        | "workflow.input_type_mismatch"
+        | "workflow.output_missing"
+        | "workflow.output_type_mismatch"
+        | "workflow.condition_type"
+        | "workflow.condition_unresolved"
+        | "workflow.compare_failed"
+        | "workflow.map_input_not_list"
+        | "workflow.map_input_missing"
+        | "workflow.map_limit_exceeded" => 2,
+        "capability.unknown" => 4,
+        "workflow.node_failed" | "workflow.budget_exceeded" => 5,
+        "workflow.cancelled" => 6,
+        "workflow.node_deadline_exceeded" | "workflow.deadline_exceeded" => 7,
+        "workflow.approval_denied" => 8,
+        _ => 70,
+    }
+}
+
+fn load_workflow_file(path: &Path) -> Result<kitx_workflow::Workflow, Failure> {
+    let text = if path == Path::new("-") {
+        let mut buffer = String::new();
+        io::stdin()
+            .read_to_string(&mut buffer)
+            .map_err(|error| Failure::invalid_argument(format!("无法读取 stdin：{error}")))?;
+        buffer
+    } else {
+        std::fs::read_to_string(path).map_err(|error| {
+            Failure::invalid_argument(format!("无法读取 workflow 文件：{error}"))
+        })?
+    };
+    kitx_workflow::Workflow::from_json_text(&text)
+        .map_err(|error| Failure::invalid_argument(format!("workflow IR 无效：{error}")))
+}
+
+fn workflow_inputs(
+    input_text: Option<String>,
+    input_file: Option<String>,
+) -> Result<Vec<(String, JsonValue)>, Failure> {
+    let value = match (input_text, input_file) {
+        (Some(_), Some(_)) => {
+            return Err(Failure::invalid_argument(
+                "--input 与 --input-file 只能给一个",
+            ))
+        }
+        (Some(text), None) => {
+            let value = kitx_standard::json::parse_json(text.trim()).map_err(|error| {
+                Failure::invalid_argument(format!("--input 不是合法 JSON：{error}"))
+            })?;
+            if value.as_object().is_none() {
+                return Err(Failure::invalid_argument("--input 必须是 JSON 对象"));
+            }
+            value
+        }
+        (None, Some(path)) => read_input_json(&path)?,
+        (None, None) => JsonValue::Object(Vec::new()),
+    };
+    match value {
+        JsonValue::Object(entries) => Ok(entries),
+        _ => Err(Failure::invalid_argument("--input 必须是 JSON 对象")),
+    }
+}
+
+fn run_workflow_validate(args: &[String]) -> CliOutcome {
+    let mut common = CommonOptions::default();
+    let mut file: Option<String> = None;
+    let mut index = 0usize;
+    let mut as_json = args.iter().any(|flag| flag == "--json");
+    while index < args.len() {
+        let flag = args[index].as_str();
+        if flag == "--help" || flag == "-h" {
+            return CliOutcome::help();
+        }
+        if !flag.starts_with('-') || flag == "-" {
+            if file.is_some() {
+                return render_failure(
+                    Failure::invalid_argument("只能给一个 workflow 文件"),
+                    as_json,
+                );
+            }
+            file = Some(flag.to_string());
+            index += 1;
+            continue;
+        }
+        match consume_common_flag(&mut common, args, &mut index) {
+            Ok(true) => as_json = common.json,
+            Ok(false) => {
+                return render_failure(
+                    Failure::invalid_argument(format!("未知选项：{flag}")),
+                    as_json,
+                )
+            }
+            Err(failure) => return render_failure(failure, as_json),
+        }
+    }
+    let result = (|| -> Result<JsonValue, Failure> {
+        let file = file.ok_or_else(|| {
+            Failure::invalid_argument(
+                "缺少 workflow 文件路径；用法为 kitx workflow validate <file>",
+            )
+        })?;
+        if common.ipc.is_some() {
+            return Err(Failure::invalid_argument(
+                "workflow 仅支持进程内 Node（不支持 --ipc）",
+            ));
+        }
+        let workflow = load_workflow_file(Path::new(&file))?;
+        let session = Session::open(&common)?;
+        let kernel = match &session {
+            Session::Embedded(node) => node.kernel().clone(),
+            Session::Ipc(_) => {
+                return Err(Failure::invalid_argument(
+                    "workflow 仅支持进程内 Node（不支持 --ipc）",
+                ))
+            }
+        };
+        let report = kitx_node::workflow::validate_workflow(kernel.as_ref(), &workflow).map_err(
+            |message| Failure::internal(format!("capability-index 构建失败：{message}")),
+        )?;
+        session.close();
+        let valid = report.is_valid();
+        let mut entries: Vec<(String, JsonValue)> = vec![
+            (
+                "workflowId".to_string(),
+                JsonValue::String(workflow.id.clone()),
+            ),
+            (
+                "workflowRevision".to_string(),
+                wire::number(workflow.revision as i64),
+            ),
+        ];
+        if let JsonValue::Object(report_entries) = report.to_json() {
+            entries.extend(report_entries);
+        }
+        if !valid {
+            entries.push((
+                "error".to_string(),
+                wire::object(vec![
+                    ("code", wire::string("workflow.invalid")),
+                    (
+                        "message",
+                        wire::string(
+                            &report
+                                .first_error()
+                                .unwrap_or_else(|| "workflow validation failed".to_string()),
+                        ),
+                    ),
+                ]),
+            ));
+        }
+        Ok(JsonValue::Object(entries))
+    })();
+    match result {
+        Ok(payload) => {
+            let valid = payload
+                .lookup("valid")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let exit_code = if valid { 0 } else { 2 };
+            if as_json {
+                CliOutcome {
+                    exit_code,
+                    stdout: format!("{}\n", wire::to_line(&payload)),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome {
+                    exit_code,
+                    stdout: render_workflow_validation(&payload),
+                    stderr: String::new(),
+                }
+            }
+        }
+        Err(failure) => render_failure(failure, as_json),
+    }
+}
+
+fn render_workflow_validation(payload: &JsonValue) -> String {
+    let valid = payload
+        .lookup("valid")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let errors = payload
+        .lookup("errorCount")
+        .and_then(JsonValue::as_integer)
+        .unwrap_or(0);
+    let warnings = payload
+        .lookup("warningCount")
+        .and_then(JsonValue::as_integer)
+        .unwrap_or(0);
+    let normalized = payload
+        .lookup("normalizedEdges")
+        .and_then(JsonValue::as_integer)
+        .unwrap_or(0);
+    let workflow_id = payload
+        .lookup("workflowId")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("?");
+    let revision = payload
+        .lookup("workflowRevision")
+        .and_then(JsonValue::as_integer)
+        .unwrap_or(0);
+    let mut output = format!(
+        "workflow {workflow_id} (revision {revision}): {} (errors={errors}, warnings={warnings}, normalizedEdges={normalized})\n",
+        if valid { "valid" } else { "invalid" }
+    );
+    if let Some(issues) = payload.lookup("issues").and_then(JsonValue::as_array) {
+        for issue in issues.iter() {
+            let severity = issue
+                .lookup("severity")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("info");
+            let code = issue
+                .lookup("code")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("?");
+            let message = issue
+                .lookup("message")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let at = match issue.lookup("nodeId").and_then(JsonValue::as_str) {
+                Some(node_id) => format!(" [node {node_id}]"),
+                None => match issue.lookup("path").and_then(JsonValue::as_str) {
+                    Some(path) => format!(" [{path}]"),
+                    None => String::new(),
+                },
+            };
+            output.push_str(&format!("  [{severity}] {code}: {message}{at}\n"));
+        }
+    }
+    let order = capability_string_list(payload, "order");
+    if !order.is_empty() {
+        output.push_str(&format!("order: {}\n", order.join(" -> ")));
+    }
+    if let Some(requirements) = payload.lookup("requirements") {
+        output.push_str(&format!("requirements: {}\n", wire::to_line(requirements)));
+    }
+    output
+}
+
+fn run_workflow_run(args: &[String]) -> CliOutcome {
+    let mut common = CommonOptions::default();
+    let mut file: Option<String> = None;
+    let mut input_text: Option<String> = None;
+    let mut input_file: Option<String> = None;
+    let mut run_id: Option<String> = None;
+    let mut trace_id: Option<String> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut approve_nodes: Vec<String> = Vec::new();
+    let mut approval_interactive = false;
+    let mut approval_script: Option<String> = None;
+    let mut approval_env: Option<String> = None;
+    let mut index = 0usize;
+    let mut as_json = args.iter().any(|flag| flag == "--json");
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--help" | "-h" => return CliOutcome::help(),
+            "--input" => match next_value(args, &mut index, flag) {
+                Ok(value) => input_text = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--input-file" => match next_value(args, &mut index, flag) {
+                Ok(value) => input_file = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--run-id" => match next_value(args, &mut index, flag) {
+                Ok(value) => run_id = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--trace-id" => match next_value(args, &mut index, flag) {
+                Ok(value) => trace_id = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--timeout-ms" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.parse::<u64>() {
+                    Ok(parsed) => timeout_ms = Some(parsed),
+                    Err(_) => {
+                        return render_failure(
+                            Failure::invalid_argument("--timeout-ms 必须是非负整数"),
+                            as_json,
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--approve-node" => match next_value(args, &mut index, flag) {
+                Ok(value) => approve_nodes.push(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--approval-script" => match next_value(args, &mut index, flag) {
+                Ok(value) => approval_script = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--approval-env" => match next_value(args, &mut index, flag) {
+                Ok(value) => approval_env = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--approval-interactive" => {
+                approval_interactive = true;
+                index += 1;
+            }
+            _ if flag == "-" || !flag.starts_with('-') => {
+                if file.is_some() {
+                    return render_failure(
+                        Failure::invalid_argument("只能给一个 workflow 文件"),
+                        as_json,
+                    );
+                }
+                file = Some(flag.to_string());
+                index += 1;
+            }
+            _ => match consume_common_flag(&mut common, args, &mut index) {
+                Ok(true) => as_json = common.json,
+                Ok(false) => {
+                    return render_failure(
+                        Failure::invalid_argument(format!("未知选项：{flag}")),
+                        as_json,
+                    )
+                }
+                Err(failure) => return render_failure(failure, as_json),
+            },
+        }
+    }
+    let mut approval_modes = 0usize;
+    if !approve_nodes.is_empty() {
+        approval_modes += 1;
+    }
+    if approval_interactive {
+        approval_modes += 1;
+    }
+    if approval_script.is_some() {
+        approval_modes += 1;
+    }
+    if approval_env.is_some() {
+        approval_modes += 1;
+    }
+    if approval_modes > 1 {
+        return render_failure(
+            Failure::invalid_argument(
+                "--approve-node / --approval-interactive / --approval-script / --approval-env 只能选一种",
+            ),
+            as_json,
+        );
+    }
+    let approval_opt_in = approval_modes == 1;
+    if approval_interactive && input_file.as_deref() == Some("-") {
+        return render_failure(
+            Failure::invalid_argument(
+                "--approval-interactive 不能与 --input-file - 同时使用（stdin 已被输入 JSON 占用）",
+            ),
+            as_json,
+        );
+    }
+    let result = (|| -> Result<JsonValue, Failure> {
+        let file = file.ok_or_else(|| {
+            Failure::invalid_argument("缺少 workflow 文件路径；用法为 kitx workflow run <file>")
+        })?;
+        if common.ipc.is_some() {
+            return Err(Failure::invalid_argument(
+                "workflow 仅支持进程内 Node（不支持 --ipc）",
+            ));
+        }
+        let workflow = load_workflow_file(Path::new(&file))?;
+        // P1-R4-C / R5-A 边界：只有「显式 CLI approval opt-in + 本次 scenario providers 启用」
+        // 才向 Kernel governance 注入 handler；且 handler 的 allow-list 只能来自本次运行 broker
+        // 实际 Approved 的记录。不再扫描 workflow 的 Approval 节点做静态 capability 集合。
+        let approval_recorder = if approval_opt_in && common.with_scenario_providers {
+            let recorder = Arc::new(kitx_node::approval::RuntimeApprovalRecorder::new());
+            common.approval_recorder = Some(Arc::clone(&recorder));
+            Some(recorder)
+        } else {
+            None
+        };
+        let inputs = workflow_inputs(input_text, input_file)?;
+        let session = Session::open(&common)?;
+        let (kernel, principal) = match &session {
+            Session::Embedded(node) => (node.kernel().clone(), node.principal_json().clone()),
+            Session::Ipc(_) => {
+                return Err(Failure::invalid_argument(
+                    "workflow 仅支持进程内 Node（不支持 --ipc）",
+                ))
+            }
+        };
+        let actor = kitx_node::workflow::actor_from_principal(&principal)
+            .ok_or_else(|| Failure::internal("Node 的默认 principal 缺少 kind/id"))?;
+        let mut options = kitx_workflow::RunOptions::new(actor);
+        for (name, value) in inputs {
+            options = options.with_input(name, value);
+        }
+        if let Some(id) = run_id {
+            options = options.with_run_id(id);
+        }
+        if let Some(id) = trace_id {
+            options = options.with_trace_id(id);
+        }
+        if let Some(ms) = timeout_ms {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0);
+            options = options.with_deadline_ms(now_ms.saturating_add(ms));
+        }
+        // 默认仍然是 DenyAllBroker（fail-closed）。只有显式给出以下 opt-in 才会构造别的 broker。
+        let broker: Box<dyn kitx_workflow::ApprovalBroker> = if approval_interactive {
+            Box::new(kitx_node::approval::InteractiveApprovalBroker)
+        } else if let Some(variable) = approval_env {
+            let broker = kitx_node::approval::ScriptedApprovalBroker::from_env(&variable)
+                .map_err(|message| Failure::invalid_argument(message))?;
+            Box::new(broker)
+        } else if let Some(path) = approval_script {
+            let text = std::fs::read_to_string(&path).map_err(|error| {
+                Failure::invalid_argument(format!("无法读取审批脚本 {path:?}：{error}"))
+            })?;
+            let broker = kitx_node::approval::ScriptedApprovalBroker::from_text(&text)
+                .map_err(|message| Failure::invalid_argument(message))?;
+            Box::new(broker)
+        } else if !approve_nodes.is_empty() {
+            Box::new(kitx_node::approval::NodeAllowlistBroker::new(approve_nodes))
+        } else {
+            Box::new(kitx_workflow::DenyAllBroker)
+        };
+        // R5-A：包一层 recording broker —— 只有真正 Approved 的 (run, node, capability)
+        // 才进入本次 governance bridge 的 allow-list；Denied / skipped / 未执行的节点不进入。
+        let broker: Box<dyn kitx_workflow::ApprovalBroker> = match &approval_recorder {
+            Some(recorder) => Box::new(kitx_node::approval::RecordingApprovalBroker::new(
+                broker,
+                Arc::clone(recorder),
+            )),
+            None => broker,
+        };
+        let result = kitx_node::workflow::run_workflow_with_broker(
+            kernel.as_ref(),
+            &workflow,
+            &options,
+            broker.as_ref(),
+        )
+        .map_err(|message| Failure::internal(format!("capability-index 构建失败：{message}")))?;
+        session.close();
+        Ok(result.to_json())
+    })();
+    match result {
+        Ok(payload) => {
+            let succeeded =
+                payload.lookup("status").and_then(JsonValue::as_str) == Some("succeeded");
+            let exit_code = if succeeded {
+                0
+            } else {
+                payload
+                    .lookup("error")
+                    .and_then(|error| error.lookup("code"))
+                    .and_then(JsonValue::as_str)
+                    .map(workflow_exit_code)
+                    .unwrap_or(70)
+            };
+            if as_json {
+                CliOutcome {
+                    exit_code,
+                    stdout: format!("{}\n", wire::to_line(&payload)),
+                    stderr: String::new(),
+                }
+            } else {
+                let stderr = if succeeded {
+                    String::new()
+                } else {
+                    let error = payload.lookup("error").cloned().unwrap_or(JsonValue::Null);
+                    let code = error
+                        .lookup("code")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("failed");
+                    let message = error
+                        .lookup("message")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    format!("error [{code}]: {message}\n")
+                };
+                CliOutcome {
+                    exit_code,
+                    stdout: render_workflow_run(&payload),
+                    stderr,
+                }
+            }
+        }
+        Err(failure) => render_failure(failure, as_json),
+    }
+}
+
+fn render_workflow_run(payload: &JsonValue) -> String {
+    let status = payload
+        .lookup("status")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("failed");
+    let run_id = payload
+        .lookup("runId")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("?");
+    let mut output = format!("workflow run {run_id}: {status}\n");
+    if let Some(error) = payload.lookup("error") {
+        let code = error
+            .lookup("code")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("?");
+        let message = error
+            .lookup("message")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        match error.lookup("nodeId").and_then(JsonValue::as_str) {
+            Some(node_id) => {
+                output.push_str(&format!("error [{code}] at node {node_id}: {message}\n"))
+            }
+            None => output.push_str(&format!("error [{code}]: {message}\n")),
+        }
+    }
+    if let Some(outputs) = payload.lookup("outputs") {
+        output.push_str(&format!("outputs: {}\n", wire::to_line(outputs)));
+    }
+    if let Some(nodes) = payload
+        .lookup("record")
+        .and_then(|record| record.lookup("nodes"))
+        .and_then(JsonValue::as_array)
+    {
+        output.push_str("nodes:\n");
+        for node in nodes.iter() {
+            let id = node
+                .lookup("nodeId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("?");
+            let node_status = node
+                .lookup("status")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("?");
+            let attempts = node
+                .lookup("attempts")
+                .and_then(JsonValue::as_integer)
+                .unwrap_or(0);
+            let invocation = node
+                .lookup("invocationId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("-");
+            let mut line =
+                format!("  {id} {node_status} attempts={attempts} invocation={invocation}");
+            if let Some(binding) = node.lookup("binding") {
+                let provider = binding
+                    .lookup("providerId")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("-");
+                let version = binding
+                    .lookup("providerVersion")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("-");
+                line.push_str(&format!(" provider={provider}@{version}"));
+            }
+            if let Some(error) = node.lookup("error") {
+                let code = error
+                    .lookup("code")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("?");
+                let message = error
+                    .lookup("message")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                line.push_str(&format!(" error=[{code}] {message}"));
+            }
+            if let Some(reason) = node.lookup("skippedReason").and_then(JsonValue::as_str) {
+                line.push_str(&format!(" skipped={reason}"));
+            }
+            output.push_str(&line);
+            output.push('\n');
+        }
     }
     output
 }

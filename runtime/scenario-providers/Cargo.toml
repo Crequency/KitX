@@ -1,0 +1,18 @@
+[package]
+name = "kitx-scenario-providers"
+version = "0.1.0-m4"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "M4 验收场景的 testOnly 确定性模拟 Provider：gallery.latest-image / image.style-transfer / desktop.set-wallpaper"
+
+[lib]
+name = "kitx_scenario_providers"
+path = "src/lib.rs"
+
+[dependencies]
+kitx-provider-runtime = { path = "../provider" }
+kitx-standard = { path = "../../sdk/rust" }
+
+[lints.rust]
+unsafe_code = "forbid"

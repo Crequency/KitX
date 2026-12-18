@@ -21,15 +21,44 @@ use kitx_kernel::{
 };
 
 use crate::{
-    AuthorizationDecision, AuthorizeRequest, Authorizer as GovernanceAuthorizerApi,
-    Effects as GovEffects, ParentScope, PreviewDecision, PrincipalKind as GovPrincipalKind,
-    ResourcePattern, TimeContext,
+    ApprovalChallenge, Authorization, AuthorizationDecision, AuthorizeRequest,
+    Authorizer as GovernanceAuthorizerApi, Effects as GovEffects, ParentScope, PreviewDecision,
+    PrincipalKind as GovPrincipalKind, ResourcePattern, TimeContext,
 };
 
 /// 可直接安装到 Kernel 的授权器。
 pub struct GovernanceAuthorizer {
     authorizer: Arc<GovernanceAuthorizerApi>,
     local_time: Option<TimeContext>,
+    approval: Option<Arc<dyn GovernanceApproval>>,
+}
+
+/// 宿主显式注入的 Kernel 审批 handler（P1-R4-C / R5-A）。
+///
+/// 没有 handler 时，`ApprovalRequired` 仍按原 M2 行为消费挑战并拒绝（fail-closed）。
+/// handler 只返回「这次治理挑战是否批准」；真正的 resolve/占额度仍由 governance 完成。
+pub trait GovernanceApproval: Send + Sync {
+    fn approve(&self, challenge: &ApprovalChallenge) -> bool;
+}
+
+/// 按能力 `name@major` allow-list 批准的显式 handler（CLI testOnly scenario 桥的最小实现）。
+pub struct CapabilityAllowlistApproval {
+    allowed: Vec<String>,
+}
+
+impl CapabilityAllowlistApproval {
+    pub fn new(allowed: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            allowed: allowed.into_iter().collect(),
+        }
+    }
+}
+
+impl GovernanceApproval for CapabilityAllowlistApproval {
+    fn approve(&self, challenge: &ApprovalChallenge) -> bool {
+        let key = format!("{}@{}", challenge.capability, challenge.major);
+        self.allowed.iter().any(|allowed| allowed == &key)
+    }
 }
 
 impl GovernanceAuthorizer {
@@ -37,7 +66,35 @@ impl GovernanceAuthorizer {
         Self {
             authorizer,
             local_time: None,
+            approval: None,
         }
+    }
+
+    /// 仅由显式宿主 opt-in（如 CLI scenario approval）安装；默认不安装 → 仍拒绝。
+    pub fn with_approval(mut self, approval: Arc<dyn GovernanceApproval>) -> Self {
+        self.approval = Some(approval);
+        self
+    }
+
+    fn lease_for(&self, authorization: Authorization, major: u32) -> AuthorizationLease {
+        // 子调用可继承的范围：本次匹配到的能力模式/资源/到期时刻；余量由 Kernel 按预算覆写。
+        let child_scope = ParentAuthorization::new(
+            vec![authorization.matched_capability_pattern().to_string()],
+            major,
+            authorization
+                .matched_resources()
+                .iter()
+                .map(|resource| resource.as_spec())
+                .collect(),
+        )
+        .with_expires_at_unix_ms(authorization.expires_at().map(|value| value.max(0) as u64));
+        let authority = Arc::clone(&self.authorizer);
+        AuthorizationLease::new()
+            .with_parent(child_scope)
+            .on_complete(move || {
+                // 调用终态释放并发槽；用量计数已在 authorize 时累计。
+                let _ = authority.complete(&authorization);
+            })
     }
 
     /// 为无 timeZone 的 timeWindow 提供宿主本地时区上下文（偏移分钟，东为正）。
@@ -231,29 +288,26 @@ impl kitx_kernel::Authorizer for GovernanceAuthorizer {
             .authorize(&authorize_request, crate::now_unix_ms())
         {
             Ok(AuthorizationDecision::Allowed(authorization)) => {
-                // 子调用可继承的范围：本次匹配到的能力模式/资源/到期时刻；余量由 Kernel 按预算覆写。
-                let child_scope = ParentAuthorization::new(
-                    vec![authorization.matched_capability_pattern().to_string()],
-                    request.major,
-                    authorization
-                        .matched_resources()
-                        .iter()
-                        .map(|resource| resource.as_spec())
-                        .collect(),
-                )
-                .with_expires_at_unix_ms(
-                    authorization.expires_at().map(|value| value.max(0) as u64),
-                );
-                let authority = Arc::clone(&self.authorizer);
-                Ok(AuthorizationLease::new()
-                    .with_parent(child_scope)
-                    .on_complete(move || {
-                        // 调用终态释放并发槽；用量计数已在 authorize 时累计。
-                        let _ = authority.complete(&authorization);
-                    }))
+                Ok(self.lease_for(authorization, request.major))
             }
             Ok(AuthorizationDecision::ApprovalRequired(challenge)) => {
-                // M2 没有 approval broker：消费挑战并显式拒绝，不留下悬挂的 pending。
+                // 只有宿主显式注入 handler 且 handler 明确批准，才 resolve(true) 并走 Allowed 路径。
+                // 否则仍消费挑战并拒绝（fail-closed），不留下悬挂 pending。
+                if let Some(handler) = &self.approval {
+                    if handler.approve(&challenge) {
+                        match self.authorizer.resolve_approval(
+                            &challenge.approval_id,
+                            true,
+                            crate::now_unix_ms(),
+                        ) {
+                            Ok(AuthorizationDecision::Allowed(authorization)) => {
+                                return Ok(self.lease_for(authorization, request.major));
+                            }
+                            Ok(AuthorizationDecision::ApprovalRequired(_)) => {}
+                            Err(error) => return Err(to_kernel_error(&error)),
+                        }
+                    }
+                }
                 let _ = self.authorizer.resolve_approval(
                     &challenge.approval_id,
                     false,

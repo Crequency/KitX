@@ -13,12 +13,16 @@
 //! 6. 类型检查按引脚契约做；发现缺失/不一致写成 blocking 诊断，**不允许**带着它确认。
 
 use std::collections::HashMap;
+use std::fmt;
 
 use crate::capability::{BindingInfo, BindingPolicy, CapabilityCard, DeviceRole, PinSpec};
 use crate::json::Json;
 use crate::model::ModelPlacement;
 use crate::trace::{InputSource, Span, SpanKind, SpanStatus, Trace};
-use crate::traits::CapabilityIndex;
+use crate::traits::{
+    ApprovalClaims, CapabilityIndex, ConfirmationAuthority, ConfirmationCredential,
+    ConfirmationRejection,
+};
 use crate::value::{looks_like_path, types_compatible, Value};
 use crate::workflow::{Workflow, WorkflowNode, WorkflowParam};
 
@@ -516,29 +520,182 @@ pub struct WorkflowDraft {
     pub created_at_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConfirmRequest {
-    pub user_confirmed: bool,
-    /// 用户已阅读并接受 Warning 级审查项。
-    pub acknowledge_review: bool,
+/// 草稿确认的固定范围（凭证里的 `scope` 必须等于它）。
+pub const DRAFT_CONFIRM_SCOPE: &str = "draft.confirm";
+
+/// 一次草稿确认请求。
+///
+/// 这里**没有** `user_confirmed: bool` 之类可由调用方自证「用户同意了」的字段：
+/// 确认必须由宿主权威校验一次性凭证（[`ConfirmationAuthority`]）后才被承认。
+/// 模型只能搬运凭证字符串；伪造的 token / 过期凭证 / 重放都会被拒绝。
+#[derive(Clone)]
+pub struct ConfirmRequest<'a> {
+    /// 宿主签发的一次性凭证。
+    pub credential: &'a ConfirmationCredential,
+    /// 校验凭证的宿主权威（生产实现接 kitx-agent-session）。
+    pub authority: &'a dyn ConfirmationAuthority,
+    /// 本次确认的时间（宿主时钟；harness 用它再查一次过期）。
+    pub now_ms: u64,
+    /// 目标 workflow id（None 时用 `wf-<draftId>`）。
     pub workflow_id: Option<String>,
+    /// 覆盖草稿的策略（None 时沿用它）。
     pub policy_override: Option<BindingPolicy>,
 }
 
-impl Default for ConfirmRequest {
-    fn default() -> Self {
+impl fmt::Debug for ConfirmRequest<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // authority 是 trait object（不要求 Debug），凭证的 Debug 已脱敏 token。
+        formatter
+            .debug_struct("ConfirmRequest")
+            .field("credential", self.credential)
+            .field("authority", &"<confirmation authority>")
+            .field("now_ms", &self.now_ms)
+            .field("workflow_id", &self.workflow_id)
+            .field("policy_override", &self.policy_override)
+            .finish()
+    }
+}
+
+impl<'a> ConfirmRequest<'a> {
+    /// 最小请求：凭证 + 权威 + 时间。
+    pub fn new(
+        credential: &'a ConfirmationCredential,
+        authority: &'a dyn ConfirmationAuthority,
+        now_ms: u64,
+    ) -> Self {
         Self {
-            user_confirmed: false,
-            acknowledge_review: false,
+            credential,
+            authority,
+            now_ms,
             workflow_id: None,
             policy_override: None,
         }
+    }
+
+    /// 指定目标 workflow id。
+    pub fn with_workflow_id(mut self, workflow_id: impl Into<String>) -> Self {
+        self.workflow_id = Some(workflow_id.into());
+        self
+    }
+
+    /// 覆盖绑定策略。
+    pub fn with_policy(mut self, policy: BindingPolicy) -> Self {
+        self.policy_override = Some(policy);
+        self
+    }
+}
+
+/// 通过宿主确认权威校验后的批准事实。
+///
+/// 字段私有、只能由 [`WorkflowDraft::confirm`] 构造：调用方无法凭空造一个「已批准」。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmedApproval {
+    confirmation_id: String,
+    principal: String,
+    draft_id: String,
+    scope: String,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    approved_at_ms: u64,
+    acknowledged_review: bool,
+    display_digest: Option<String>,
+}
+
+impl ConfirmedApproval {
+    fn from_claims(claims: &ApprovalClaims, approved_at_ms: u64) -> Self {
+        Self {
+            confirmation_id: claims.confirmation_id.clone(),
+            principal: claims.principal.clone(),
+            draft_id: claims.draft_id.clone(),
+            scope: claims.scope.clone(),
+            issued_at_ms: claims.issued_at_ms,
+            expires_at_ms: claims.expires_at_ms,
+            approved_at_ms,
+            acknowledged_review: claims.acknowledge_review,
+            display_digest: claims.display_digest.clone(),
+        }
+    }
+
+    /// 被消费的确认 id。
+    pub fn confirmation_id(&self) -> &str {
+        &self.confirmation_id
+    }
+
+    /// 确认主体。
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+
+    /// 被批准的草稿 id（重跑时必须仍等于 workflow.from_draft）。
+    pub fn draft_id(&self) -> &str {
+        &self.draft_id
+    }
+
+    /// 确认范围。
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+
+    /// 凭证签发时间。
+    pub fn issued_at_ms(&self) -> u64 {
+        self.issued_at_ms
+    }
+
+    /// 凭证过期时间。
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
+    }
+
+    /// 本次确认时间。
+    pub fn approved_at_ms(&self) -> u64 {
+        self.approved_at_ms
+    }
+
+    /// 宿主是否声明用户已接受 Warning 审查项。
+    pub fn acknowledged_review(&self) -> bool {
+        self.acknowledged_review
+    }
+
+    /// 宿主展示摘要（审批卡 id / 输入摘要等）。
+    pub fn display_digest(&self) -> Option<&str> {
+        self.display_digest.as_deref()
+    }
+
+    /// 审计用 JSON。
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("confirmationId", Json::str(self.confirmation_id.clone())),
+            ("principal", Json::str(self.principal.clone())),
+            ("draftId", Json::str(self.draft_id.clone())),
+            ("scope", Json::str(self.scope.clone())),
+            ("issuedAtMs", Json::int(self.issued_at_ms as i64)),
+            ("expiresAtMs", Json::int(self.expires_at_ms as i64)),
+            ("approvedAtMs", Json::int(self.approved_at_ms as i64)),
+            ("acknowledgedReview", Json::bool(self.acknowledged_review)),
+            (
+                "displayDigest",
+                self.display_digest
+                    .as_ref()
+                    .map(|digest| Json::str(digest.clone()))
+                    .unwrap_or(Json::Null),
+            ),
+        ])
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DraftError {
-    NotConfirmed,
+    /// 确认凭证被宿主权威拒绝（伪造 / 过期 / 重放 / 吊销 / 主体或草稿不符）。
+    ConfirmationRejected {
+        /// 稳定子码（见 `traits::confirm_reason`）。
+        code: String,
+        detail: String,
+    },
+    /// 凭证通过校验，但与本次要确认的草稿不一致（跨草稿复用 / 范围不符等）。
+    ConfirmationMismatch {
+        /// 人类可读细节。
+        detail: String,
+    },
     BlockingDiagnostics(Vec<String>),
     ReviewNotAcknowledged(Vec<String>),
     EmptyDraft,
@@ -548,7 +705,12 @@ pub enum DraftError {
 impl DraftError {
     pub fn message(&self) -> String {
         match self {
-            DraftError::NotConfirmed => "草稿尚未获得用户确认".to_string(),
+            DraftError::ConfirmationRejected { code, detail } => {
+                format!("确认凭证被拒绝（{code}）：{detail}")
+            }
+            DraftError::ConfirmationMismatch { detail } => {
+                format!("确认凭证与本次草稿不匹配：{detail}")
+            }
             DraftError::BlockingDiagnostics(items) => format!("存在阻塞诊断：{}", items.join("；")),
             DraftError::ReviewNotAcknowledged(items) => {
                 format!("审查项未确认：{}", items.join("；"))
@@ -1177,11 +1339,49 @@ impl WorkflowDraft {
         select_guard_diagnostics(&self.nodes)
     }
 
-    /// 用户确认后提升为 Workflow。阻塞诊断永远不能确认；Warning 审查项必须被明示接受。
-    pub fn confirm(&self, request: &ConfirmRequest) -> Result<Workflow, DraftError> {
-        if !request.user_confirmed {
-            return Err(DraftError::NotConfirmed);
+    /// 用户确认后提升为 Workflow。
+    ///
+    /// 确认凭证由宿主签发、由宿主权威校验（[`ConfirmationAuthority`]）。本函数**分两阶段**调用权威：
+    ///
+    /// 1. `verify`（只读）：校验凭证，得到批准声明（含 `acknowledge_review` / 过期时间）。
+    /// 2. 本函数自己的三道门禁 —— 阻塞诊断（含现场重算的 select 守卫）、Warning 审查项是否被
+    ///    声明已读、节点绑定是否完整 —— **全部在消费凭证之前**判定。
+    /// 3. 只有门禁全过、紧接着就要返回 `Workflow` 时才 `consume`：消费凭证 + 宿主落 confirmed 事实。
+    ///
+    /// 因此草稿被 harness 拒绝时凭证**不被烧掉**（P1-R4-A）：宿主存储里仍是 `issued`、草稿仍是
+    /// `pending`，用户修正草稿 / 重新确认审查项后仍可（在有效期内）用原凭证确认，或重新签发。
+    ///
+    /// 凭证不匹配、伪造、过期、重放都不是「再试一次」的临时错误：一律 fail-closed。
+    pub fn confirm(&self, request: &ConfirmRequest<'_>) -> Result<Workflow, DraftError> {
+        let credential = request.credential;
+        if credential.draft_id != self.draft_id {
+            return Err(DraftError::ConfirmationMismatch {
+                detail: format!(
+                    "凭证绑定草稿 {}，本次确认 {}",
+                    credential.draft_id, self.draft_id
+                ),
+            });
         }
+        if credential.scope != DRAFT_CONFIRM_SCOPE {
+            return Err(DraftError::ConfirmationMismatch {
+                detail: format!(
+                    "凭证范围 {} 不能用于草稿确认（期望 {DRAFT_CONFIRM_SCOPE}）",
+                    credential.scope
+                ),
+            });
+        }
+
+        // 第一阶段：只读校验，不消费。实现不得改任何状态 —— 本函数随后还可能拒绝。
+        let claims = match request.authority.verify(&self.draft_id, credential) {
+            Ok(claims) => claims,
+            Err(ConfirmationRejection { code, detail }) => {
+                return Err(DraftError::ConfirmationRejected { code, detail })
+            }
+        };
+        self.check_claims(&claims, credential, request.now_ms)?;
+
+        // 三道门禁全部前移到消费之前（P1-R4-A）：草稿被拒绝时不得已经消耗凭证、
+        // 也不得让宿主存储提前变成 confirmed（否则 session 与 harness 的审计不一致）。
         let mut blocking = self.blocking_messages();
         for diagnostic in self.select_guard_diagnostics() {
             if diagnostic.blocking && !blocking.contains(&diagnostic.message) {
@@ -1194,7 +1394,7 @@ impl WorkflowDraft {
         if self.nodes.is_empty() {
             return Err(DraftError::EmptyDraft);
         }
-        if !request.acknowledge_review {
+        if !claims.acknowledge_review {
             let warnings: Vec<String> = self
                 .warnings()
                 .into_iter()
@@ -1213,6 +1413,15 @@ impl WorkflowDraft {
             .collect();
         if !missing.is_empty() {
             return Err(DraftError::MissingBinding(missing));
+        }
+        // 绑定完整性已确认：后面 `node.binding.clone().expect(...)` 必然成立，不再有可失败的校验。
+
+        // 第二阶段：门禁全过、马上就要返回 Workflow 了，才消费凭证。
+        // consume 不再返回声明（批准事实就是已校验的 `claims`）；成功之后没有任何可失败步骤。
+        if let Err(ConfirmationRejection { code, detail }) =
+            request.authority.consume(&self.draft_id, credential)
+        {
+            return Err(DraftError::ConfirmationRejected { code, detail });
         }
 
         let policy = request.policy_override.unwrap_or(self.policy);
@@ -1264,7 +1473,59 @@ impl WorkflowDraft {
             policy,
             review: self.review.clone(),
             created_at_ms: self.created_at_ms,
+            approval: ConfirmedApproval::from_claims(&claims, request.now_ms),
         })
+    }
+
+    /// 复核权威返回的批准声明与本次请求逐项自洽（含 harness 侧的过期复检）。
+    ///
+    /// 权威实现也可能串数据：`draft_id` / `confirmation_id` / `principal` / `scope` 任一不符，
+    /// 或 `now_ms > expires_at_ms`，都按 fail-closed 拒绝（不构造 Workflow）。
+    fn check_claims(
+        &self,
+        claims: &ApprovalClaims,
+        credential: &ConfirmationCredential,
+        now_ms: u64,
+    ) -> Result<(), DraftError> {
+        if claims.draft_id != self.draft_id {
+            return Err(DraftError::ConfirmationMismatch {
+                detail: format!(
+                    "权威返回的草稿 {} 与本次 {}",
+                    claims.draft_id, self.draft_id
+                ),
+            });
+        }
+        if claims.confirmation_id != credential.confirmation_id {
+            return Err(DraftError::ConfirmationMismatch {
+                detail: format!(
+                    "权威返回的 confirmationId {} 与凭证 {}",
+                    claims.confirmation_id, credential.confirmation_id
+                ),
+            });
+        }
+        if claims.principal != credential.principal {
+            return Err(DraftError::ConfirmationMismatch {
+                detail: format!(
+                    "权威返回的确认主体 {} 与凭证 {}",
+                    claims.principal, credential.principal
+                ),
+            });
+        }
+        if claims.scope != DRAFT_CONFIRM_SCOPE {
+            return Err(DraftError::ConfirmationMismatch {
+                detail: format!("权威返回的范围 {} 不是 {DRAFT_CONFIRM_SCOPE}", claims.scope),
+            });
+        }
+        if now_ms > claims.expires_at_ms {
+            return Err(DraftError::ConfirmationRejected {
+                code: crate::traits::confirm_reason::EXPIRED.to_string(),
+                detail: format!(
+                    "凭证已过期（expiresAtMs {} < nowMs {}）",
+                    claims.expires_at_ms, now_ms
+                ),
+            });
+        }
+        Ok(())
     }
 
     pub fn to_json(&self) -> Json {

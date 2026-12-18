@@ -32,6 +32,7 @@ mod goal;
 mod host;
 mod json;
 mod model;
+mod observability;
 mod runtime;
 mod state;
 mod trace;
@@ -54,8 +55,12 @@ pub use error::{AgentError, AgentErrorCode, AgentResult};
 pub use goal::Goal;
 pub use host::{BaselineGuard, BaselineReport, HostBridge};
 pub use model::{
-    AutonomyRequest, ModelClient, ModelDecision, ModelLocation, ModelPurpose, ModelRequest,
-    ModelRequirement, ModelTurn, ModelUsage, TranscriptEntry,
+    AutonomyRequest, LocationEvidence, LocationEvidenceSource, ModelClient, ModelDecision,
+    ModelLocality, ModelLocation, ModelPurpose, ModelRequest, ModelRequirement, ModelTurn,
+    ModelUsage, TranscriptEntry,
+};
+pub use observability::{
+    sanitized_trace_json, trace_event_envelope, trace_event_envelope_with, SanitizedTraceSink,
 };
 pub use runtime::{
     is_valid_trace_id, AgentRunResult, AgentRuntime, AgentRuntimeConfig, BlockedOutcome,

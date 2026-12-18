@@ -14,6 +14,8 @@ use crate::error::AgentResult;
 use crate::goal::Goal;
 use crate::json::{digest, Obj};
 
+pub use kitx_model_gateway::{LocationEvidence, LocationEvidenceSource, ModelLocality};
+
 /// 模型需求（06 §2 的 `ModelRequirement` 最小子集）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelRequirement {
@@ -67,8 +69,11 @@ pub struct ModelLocation {
     pub node: String,
     /// 模型标识。
     pub model: String,
-    /// 是否在本地设备运行（privacy 验收项）。
+    /// 适配器声明的「是否在本地设备运行」。**仅为声明**，不得作为验收证据；
+    /// 判定请用 `effective_locality()`（无证据或来源不可信 → "unknown"）。
     pub local: bool,
+    /// 执行端位置证据（gateway 绑定快照 / 已落盘 Trace）。`None` → locality = "unknown"。
+    pub evidence: Option<LocationEvidence>,
 }
 
 impl ModelLocation {
@@ -83,7 +88,14 @@ impl ModelLocation {
             node: node.into(),
             model: model.into(),
             local,
+            evidence: None,
         }
+    }
+
+    /// 附上执行端证据（gateway 的 `ModelResponse.location_evidence` 等）。
+    pub fn with_evidence(mut self, evidence: LocationEvidence) -> Self {
+        self.evidence = Some(evidence);
+        self
     }
 
     pub fn is_complete(&self) -> bool {
@@ -92,12 +104,51 @@ impl ModelLocation {
             && !self.model.trim().is_empty()
     }
 
+    /// 位置判定：只有来源可信（execution / trace）、带 locality 且与声明字段不冲突时才返回
+    /// 证据位置；否则一律 "unknown"，绝不回退到自报的 `local`。
+    pub fn effective_locality(&self) -> &'static str {
+        match &self.evidence {
+            Some(evidence) => match evidence.verified_locality() {
+                Some(locality) if !self.evidence_conflicts(evidence) => locality.as_str(),
+                _ => "unknown",
+            },
+            None => "unknown",
+        }
+    }
+
+    fn evidence_conflicts(&self, evidence: &LocationEvidence) -> bool {
+        if let Some(model) = &evidence.model {
+            if !model.trim().is_empty() && model != &self.model {
+                return true;
+            }
+        }
+        if let Some(gateway) = &evidence.gateway {
+            if !gateway.trim().is_empty() && gateway != &self.gateway {
+                return true;
+            }
+        }
+        if let Some(node) = &evidence.node {
+            if !node.trim().is_empty() && node != &self.node {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn to_json(&self) -> JsonValue {
         Obj::new()
             .str("gateway", self.gateway.clone())
             .str("node", self.node.clone())
             .str("model", self.model.clone())
             .bool("local", self.local)
+            .str("locality", self.effective_locality().to_string())
+            .value(
+                "evidence",
+                match &self.evidence {
+                    Some(evidence) => evidence.to_json(),
+                    None => JsonValue::Null,
+                },
+            )
             .build()
     }
 }
@@ -348,6 +399,8 @@ pub struct ModelTurn {
     pub decision: ModelDecision,
     pub location: ModelLocation,
     pub usage: ModelUsage,
+    /// 执行端位置证据（与 `location` 的声明分开存；None → Trace 显示 unknown）。
+    pub evidence: Option<LocationEvidence>,
 }
 
 impl ModelTurn {
@@ -356,11 +409,18 @@ impl ModelTurn {
             decision,
             location,
             usage: ModelUsage::default(),
+            evidence: None,
         }
     }
 
     pub fn with_usage(mut self, usage: ModelUsage) -> Self {
         self.usage = usage;
+        self
+    }
+
+    /// 附上执行端证据（如 gateway `ModelResponse.location_evidence` 经适配器传入）。
+    pub fn with_evidence(mut self, evidence: LocationEvidence) -> Self {
+        self.evidence = Some(evidence);
         self
     }
 }

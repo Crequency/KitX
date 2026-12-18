@@ -9,6 +9,7 @@ use kitx_standard::json::JsonValue;
 
 use crate::error::{AgentError, AgentResult};
 use crate::json::{digest, number_u64, strings, Obj};
+use crate::model::{LocationEvidence, LocationEvidenceSource};
 
 /// 能力契约引用：`id@major`。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -405,6 +406,21 @@ impl ToolBinding {
             .str("contractDigest", self.contract_digest.clone())
             .build()
     }
+
+    /// 执行端给出的工具绑定证据（node / provider / contract digest；无 model / locality）。
+    pub fn location_evidence(&self) -> LocationEvidence {
+        LocationEvidence {
+            source: LocationEvidenceSource::Execution,
+            gateway: None,
+            node: Some(self.node.clone()),
+            provider: Some(self.provider_id.clone()),
+            model: None,
+            locality: None,
+            binding_source: None,
+            binding_digest: Some(self.contract_digest.clone()),
+            call_id: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -414,6 +430,8 @@ pub struct ToolOutcome {
     pub output: Option<JsonValue>,
     pub failure: Option<ToolFailure>,
     pub binding: Option<ToolBinding>,
+    /// 执行端给出的位置 / 绑定证据（Kernel 调用回执）；None → 未验证。
+    pub evidence: Option<LocationEvidence>,
     pub duration_ms: u64,
 }
 
@@ -430,6 +448,7 @@ impl ToolOutcome {
             output: Some(output),
             failure: None,
             binding,
+            evidence: None,
             duration_ms,
         }
     }
@@ -446,8 +465,15 @@ impl ToolOutcome {
             output: None,
             failure: Some(failure),
             binding: None,
+            evidence: None,
             duration_ms,
         }
+    }
+
+    /// 附上执行端给出的位置 / 绑定证据（由 Kernel 回执填写，不是自报）。
+    pub fn with_evidence(mut self, evidence: LocationEvidence) -> Self {
+        self.evidence = Some(evidence);
+        self
     }
 
     pub fn is_success(&self) -> bool {
@@ -478,6 +504,10 @@ impl ToolOutcome {
             .opt_value("output", self.output.clone())
             .opt_value("failure", self.failure.as_ref().map(ToolFailure::to_json))
             .opt_value("binding", self.binding.as_ref().map(ToolBinding::to_json))
+            .opt_value(
+                "evidence",
+                self.evidence.as_ref().map(LocationEvidence::to_json),
+            )
             .u64("durationMs", self.duration_ms)
             .build()
     }

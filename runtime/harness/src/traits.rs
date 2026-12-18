@@ -4,6 +4,8 @@
 //! 真实模块接线时用薄适配器实现它们（映射表见 README §7）。
 //! 所有实现都在单线程内存假实现里验证；真实实现必须自己保证线程安全。
 
+use std::fmt;
+
 use crate::autonomy::{
     ActionClass, ActionFacts, ApprovalDecision, ApprovalRequest, ApprovalScope, AutonomyLevel,
     PolicyOutcome,
@@ -128,6 +130,177 @@ pub trait AutonomyPolicy {
 
 pub trait Approver {
     fn review(&mut self, request: &ApprovalRequest) -> ApprovalDecision;
+}
+
+// ---------------------------------------------------------------------------
+// 用户确认权威（P1-5：确认必须可审计）
+// ---------------------------------------------------------------------------
+
+/// 一次性确认凭证。
+///
+/// 凭证由宿主签发（真实实现 = `kitx-agent-session` 的 `MemoryStore::begin_confirmation`），
+/// 模型 / 调用方**只能搬运**这五个字段，无法自签有效凭证：token 是 32 字节随机材料，
+/// 宿主存储里只有它的摘要，且只能成功消费一次。
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConfirmationCredential {
+    /// 宿主签发的确认 id。
+    pub confirmation_id: String,
+    /// 一次性随机 token（64 hex）。
+    pub token: String,
+    /// 断言：本次确认人。
+    pub principal: String,
+    /// 断言：本次确认的草稿 id。
+    pub draft_id: String,
+    /// 断言：确认范围（草稿确认固定 `draft.confirm`）。
+    pub scope: String,
+}
+
+impl ConfirmationCredential {
+    /// 组装凭证（宿主从挑战里取字段用；伪造的 token 会在校验时被拒）。
+    pub fn new(
+        confirmation_id: impl Into<String>,
+        token: impl Into<String>,
+        principal: impl Into<String>,
+        draft_id: impl Into<String>,
+        scope: impl Into<String>,
+    ) -> Self {
+        Self {
+            confirmation_id: confirmation_id.into(),
+            token: token.into(),
+            principal: principal.into(),
+            draft_id: draft_id.into(),
+            scope: scope.into(),
+        }
+    }
+}
+
+impl fmt::Debug for ConfirmationCredential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // token 就是凭证本身：Debug 必须脱敏，避免被日志 / Trace 带出去。
+        formatter
+            .debug_struct("ConfirmationCredential")
+            .field("confirmation_id", &self.confirmation_id)
+            .field("token", &"<redacted>")
+            .field("principal", &self.principal)
+            .field("draft_id", &self.draft_id)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+/// 权威实现核对通过后的批准声明（此时 token 已被消费）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalClaims {
+    /// 被消费的确认 id。
+    pub confirmation_id: String,
+    /// 凭证绑定的草稿。
+    pub draft_id: String,
+    /// 确认主体。
+    pub principal: String,
+    /// 确认范围。
+    pub scope: String,
+    /// 凭证签发时间。
+    pub issued_at_ms: u64,
+    /// 凭证过期时间。
+    pub expires_at_ms: u64,
+    /// 宿主声明「用户已读并接受 Warning 审查项」。
+    pub acknowledge_review: bool,
+    /// 宿主展示给用户的材料摘要（审批卡 id / 输入摘要等，可选）。
+    pub display_digest: Option<String>,
+}
+
+/// 确认被拒绝：`code` 是稳定子码（见 [`confirm_reason`]），`detail` 只描述事实、不含 token。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmationRejection {
+    /// 稳定子码。
+    pub code: String,
+    /// 人类可读细节。
+    pub detail: String,
+}
+
+impl ConfirmationRejection {
+    /// 构造一次拒绝。
+    pub fn new(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfirmationRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "confirmation rejected ({}): {}",
+            self.code, self.detail
+        )
+    }
+}
+
+/// 宿主确认权威：唯一能把「用户点了确认」变成可审计事实的缝。
+///
+/// **两阶段**（P1-R4-A 修复后）：`verify` 只校验、不改任何状态；`consume` 才真正消费凭证并落
+/// confirmed 事实。harness 的 `WorkflowDraft::confirm` 会先 `verify` → 跑完自己的三道门禁
+/// （阻塞诊断 / Warning 审查项 / 绑定完整）→ 只有在确定能返回 `Workflow` 时才 `consume`。
+/// 所以草稿被 harness 拒绝时凭证不会被烧掉：宿主存储仍是 issued、草稿仍是 pending。
+///
+/// 两个实现都必须逐项核对：凭证存在、token 摘要匹配、未被消费 / 吊销、未过期、principal、
+/// draft、scope 一致（`consume` 还应重核草稿内容摘要，因为消费与确认落盘在同一事务里）。
+///
+/// 生产实现是 Node 侧适配器，内部调 `kitx-agent-session` 的
+/// `MemoryStore::begin_confirmation` + `verify_confirmation`（= verify，只读）/ `confirm_draft`
+/// （= consume，原子重校验 + 消费 + 落盘审计事实）。harness 只依赖这个 trait，因此不引入对
+/// session crate 的依赖；`fakes.rs` 里的
+/// [`crate::fakes::DemoConfirmationAuthority`] 只是演示用的同语义替身。
+pub trait ConfirmationAuthority {
+    /// 第一阶段（只读）：校验凭证并返回批准声明。
+    ///
+    /// 实现**不得**消费凭证、不得修改任何状态；同一张未消费凭证可以被 `verify` 多次。
+    fn verify(
+        &self,
+        draft_id: &str,
+        credential: &ConfirmationCredential,
+    ) -> Result<ApprovalClaims, ConfirmationRejection>;
+
+    /// 第二阶段（一次性）：消费凭证，把 confirmed 事实写入宿主存储。
+    ///
+    /// 实现必须原子地**重新**校验（状态 / 过期 / 草稿内容摘要），重放返回 `replayed`、
+    /// 过期返回 `expired`；未过期且未被消费才置 consumed。
+    ///
+    /// 不返回新的声明：批准事实取自已通过 `verify` 的 [`ApprovalClaims`]（签发记录里
+    /// principal / draft / scope / expiresAt 一旦签发就不变，只有状态从 issued 变 consumed）。
+    /// 这样 harness 在 `consume` 成功后**再没有可失败的步骤**，直接构造 `Workflow`。
+    ///
+    /// harness 只在「三门禁全过、马上返回 `Workflow`」时才调用本方法；若本方法失败，
+    /// harness 不会返回 Workflow（实现保证失败时凭证不被置为 consumed）。
+    fn consume(
+        &self,
+        draft_id: &str,
+        credential: &ConfirmationCredential,
+    ) -> Result<(), ConfirmationRejection>;
+}
+
+/// 确认拒绝子码（与 `kitx-agent-session::confirm::REASON_*` 保持同一组字符串）。
+pub mod confirm_reason {
+    /// 未知 confirmationId。
+    pub const UNKNOWN: &str = "unknown";
+    /// token 伪造 / 摘要不匹配。
+    pub const FORGED: &str = "forged";
+    /// 凭证过期。
+    pub const EXPIRED: &str = "expired";
+    /// 确认主体不符。
+    pub const PRINCIPAL: &str = "principal_mismatch";
+    /// 草稿不符。
+    pub const DRAFT: &str = "draft_mismatch";
+    /// 范围不符。
+    pub const SCOPE: &str = "scope_mismatch";
+    /// 凭证已被消费（重放）。
+    pub const REPLAYED: &str = "replayed";
+    /// 凭证已被吊销。
+    pub const REVOKED: &str = "revoked";
+    /// 签发后草稿内容被改动。
+    pub const DRAFT_CHANGED: &str = "draft_changed";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
