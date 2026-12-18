@@ -1,0 +1,18 @@
+[package]
+name = "kitx-model-gateway"
+version = "0.1.0-m4"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M4 distributed AI Gateway abstraction: model requests/responses, tools, usage/budget, deterministic mocks, and model-location trace (06 §2)."
+
+[lib]
+name = "kitx_model_gateway"
+path = "src/lib.rs"
+
+[dependencies]
+# 零第三方依赖；纯 std 的确定性抽象，不发网络请求、不加载模型。
+
+# 本轮不改根 Cargo.toml（由后续集成 owner 统一纳管 runtime/gateway）。
+# 为了让本 crate 在加入根 workspace 之前也能独立解析，这里声明自己的 [workspace]；
+# 集成 owner 把 "runtime/gateway" 加入根 Cargo.toml 的 members 时，请删除下面这个表。

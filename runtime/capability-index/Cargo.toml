@@ -1,0 +1,20 @@
+[package]
+name = "kitx-capability-index"
+version = "0.1.0-m4"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M4 能力索引：契约/schema 汇总、动态工具发现、设备选择（只读预检）"
+
+[lib]
+name = "kitx_capability_index"
+path = "src/lib.rs"
+
+[dependencies]
+kitx-standard = { path = "../../sdk/rust" }
+kitx-kernel = { path = "../kernel" }
+kitx-governance = { path = "../governance" }
+kitx-remote = { path = "../remote" }
+
+[lints.rust]
+unsafe_code = "forbid"

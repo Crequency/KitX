@@ -1,0 +1,178 @@
+# kitx-harness · M4 Trace→Workflow 与最小 Harness
+
+> 责任人：`m4-trace-harness`（收尾 `m4-harness-select-fix`）｜2026-12-18｜状态：**P1-6 Select 守卫 + P1-R2-C 导出 Approval 已落盘；本轮未编译、未运行测试**（M4 共同约束，由集成 owner 收口）。
+> 写范围：`runtime/harness/**`（package `kitx-harness`）与记录 `records/m4-trace-harness.md`；未改其它模块、未改 `standard/**`。
+> 依据：`roadmap.md` M4 验收、`06-ai-native-runtime.md` §1–§6、`capability-and-workflow.md` §3–§5、`08-kernel-execution-roadmap.md` §4–§7。
+
+## 0. 一句话
+
+`kitx-harness` 把「一次成功执行」变成「可复用、可审查、可重跑的工作流」：Agent 按能力索引规划 → 解析绑定并指出缺失实现 → 按 AutonomyLevel 申请安装/授权 → 执行并写结构化 Trace → **从 Trace 提取 Workflow 草稿**（脱敏、标注敏感与非确定性）→ 用户确认后提升为 Workflow（锁定绑定）→ 换一张照片实例化重跑并核对模型位置、权限与实际绑定。
+
+## 1. 代码地图
+
+| 文件 | 内容 |
+|---|---|
+| `src/json.rs` | 零依赖 JSON 编码（Trace/Draft 导出与演示输出；正式实现应复用 `kitx-standard` 的 `JsonValue`） |
+| `src/value.rs` | `Value` / `ResourceRef`、FNV-1a 64 位摘要（**不是**密码学，`DIGEST_SCHEME` 显式标注）、`types_compatible`、路径启发式 |
+| `src/model.rs` | `ModelLocation`（local / remote-node / cloud）、`ModelPlacement`、`ModelDescriptor`、`ModelRunRequest/Response`、`ModelUsage` |
+| `src/capability.rs` | `CapabilityCard`（含 `traits.selection`）、`Device`、`Implementation`、`BindingInfo`、`PackageOffer`、`Requirement/Constraints`、`Resolution`、`BindingPolicy` |
+| `src/autonomy.rs` | `AutonomyLevel` 三档、`ActionClass`、`ActionFacts`、`PolicyOutcome`、`ApprovalRequest/Decision/Scope`、`AutonomyPolicySet` |
+| `src/trace.rs` | 结构化 Trace：`Span`（capability/binding/inputs/outputs/approval/control/modelUsage/cost/耗时）、`InputSource`、`ApprovalRef`、`ControlInfo`、`Trace` 与 JSON/文本渲染 |
+| `src/traits.rs` | 与外部模块的缝：`CapabilityIndex`、`Registry`、`DeviceDirectory`、`BindingResolver`、`ModelGateway`、`Installer`、`GrantStore`、`AutonomyPolicy`、`Approver`、`Session`、`Executor`、`Clock` |
+| `src/draft.rs` | **Trace → WorkflowDraft 提取器** + 审查项/诊断 + `confirm()` 守卫 + JSON/文本渲染 |
+| `src/workflow.rs` | 确认后的 `Workflow`、`WorkflowInstance`（重跑：重验绑定、重查 Grant、select 值汇合 + when 守卫/Skipped 事实、写 Trace）、`RunError` |
+| `src/export.rs` | `Workflow::to_engine_workflow()`：把 `NodeRole::Select` 展开为 `kitx_workflow` 四件套（compare IsProvided → branch → `when=gate.else` → select），缺守卫报错；写副作用/需审批节点生成 `<n>__approval` Approval（`approvalCapability` 指向该能力、节点 `when=approval.approved`；原守卫移到 Approval 上） |
+| `src/fakes.rs` | 内存假实现：能力索引、设备、Provider 注册表、规则解析器、本地模型网关、安装器、Grant、自主性策略、审批日志、执行器、相册/桌面、`FakeWorld` 组合体 |
+| `src/harness.rs` | `Agent`/`KeywordAgent`/`Plan`、`Harness`（检索 → 解析 → 补装 → 审批 → 执行 → Trace） |
+| `src/scenario.rs` | 验收场景编排与 24 项检查、文本/JSON 报告 |
+| `src/bin/kitx-harness-demo.rs` | `cargo run --bin kitx-harness-demo` 打印完整过程；检查失败时非零退出 |
+| `tests/draft_extraction.rs` | 提取器单测（8 个，未运行） |
+| `tests/scenario.rs` | 验收/重跑/绑定篡改测试（6 个，未运行） |
+| `tests/select_guard.rs` | P1-6：显式照片跳过 gallery / 未给照片执行 / 缺守卫阻塞 / 导出 JSON 与 `kitx_workflow::Engine` 对拍 / 确认后守卫仍在；P1-R2-C：验收图导出 validate 通过且 setWallpaper 有 Approval 祖先、denied 时 setWallpaper invoker 0 次（7 个，未运行） |
+
+## 2. 契约（trait 表）
+
+| trait | 谁实现（本轮 / 真实） | 说明 |
+|---|---|---|
+| `CapabilityIndex::search/card` | `InMemoryIndex` / M4 `capability-index` | 按**契约**检索卡片；不充当权限依据，不编造能力 |
+| `Registry::implementations/offers` | `InMemoryRegistry` / kernel catalogue + packages | Provider × 设备可用性、可安装包 |
+| `DeviceDirectory` | `InMemoryDevices` / M3 identity + network directory | 设备角色、信任等级、在线状态 |
+| `BindingResolver::resolve` | `RuleResolver` / kernel router | 硬约束过滤（隐私、角色、模型、成本）→ 绑定或明确缺口 |
+| `ModelGateway::catalog/run` | `LocalModelGateway` / M4 `model-gateway` | 模型目录与推理；`ModelPlacement` 记录落点 |
+| `Installer::propose/install` | `InMemoryInstaller` / M2 `kitx-packages` | 安装必须带用户批准；签名/信任等级在审批卡展示 |
+| `GrantStore::status/record` | `InMemoryGrants` / governance | Grant 与 AutonomyLevel 分开；AI 不能自己发 Grant |
+| `AutonomyPolicy::level/decide` | `DemoAutonomy` / M4 `agent-runtime` | 三档；`ModelDecides` 自动决定必须留痕 |
+| `Approver::review` | `ApprovalLog`（模拟用户）/ Console/Harness UI | 挂起 → 审批卡 → 决定 + Scope |
+| `Session::id/append/messages` | `InMemorySession` / M4 `session-memory` | 消息与审批记录；持久化/会话锁不在本 crate |
+| `Executor::binding_status/execute` | `FakeExecutor` / kernel + provider runtime | 执行前核验绑定仍有效；执行后返回输出/费用/模型用量 |
+| `Agent::plan` | `KeywordAgent` / M4 `agent-runtime` | 意图 → 步骤（Requirement + 参数 + 依赖） |
+| `Clock` | `ManualClock` / 真实时钟 | 演示可复现的时间线 |
+
+## 3. Trace → WorkflowDraft 规则
+
+提取是确定性的：同一 Trace + 同一索引必得同一草稿（`tests/scenario.rs::extraction_is_deterministic_for_the_same_trace`）。
+
+| # | 规则 | 依据 |
+|---|---|---|
+| 1 | 只保留 `Succeeded` 的 capability span；Agent 对话 / 纯模型规划 span 丢弃；审批、安装 span 不是工作流节点 | 06 §6「去掉纯聊天内容」 |
+| 2 | 输入 `Upstream` → 连线；若上游是 `select` 控制节点 → 按当次 `selected` 还原：`if_true` 生成显式输入 + `provided-input` 审查项，`if_false` 连到该支能力节点 | Trace `InputSource` + `Span.control` |
+| 3 | 输入 `UtteranceDerived` → 常量 + Info 审查项（说明来自用户原话，确认后固化） | 06 §6「自由参数提炼为 inputs」 |
+| 4 | 输入 `Constant` / `Environment` → 常量（`Environment` 另加审查项） | 同上 |
+ | 5 | 契约 `traits.selection`（如 `media.latestPhoto`）且输出被下游消费 → 节点标 `NodeRole::Select{input}` + **`guard = SelectElse{自己}`**，输出提炼为带 `default_selector` 的输入；导出为四件套（见 §5） | 01 §4「不确定部分保留显式节点」/ engine `NodeKind::Select` |
+| 6 | 引脚类型按契约检查；不兼容写成 **blocking** `type-mismatch` 诊断 | 01 §3.1 类型检查 |
+| 7 | 上游 span 不在草稿中 → **blocking** `unresolved-input`（不允许悄悄丢依赖） | 同上 |
+| 8 | 读个人数据 / 模型推理 / 写副作用 → Warning 审查项；模型落点写成 Info | 08 §7.3「脱敏 Trace」 |
+| 9 | 路径类文本与「非机器可读」的个人数据文本脱敏；枚举/模式类 token 与资源摘要保留 | 08 §7.3、用户全局「内容卫生」 |
+| 10 | 含模型或副作用 → `BindingPolicy::Pinned`；否则 `Compatible` | 08 §5 绑定策略 |
+| 11 | 节点超过上限 → blocking `too-many-nodes`；空 Trace → blocking `empty-draft` | 本 crate 防御 |
+
+诊断码：`empty-draft` / `too-many-nodes` / `type-mismatch` / `unknown-capability` / `missing-binding` / `unresolved-input` / `select.unselected_branch_runs`（缺守卫，**blocking**）/ `select.guard_invalid`（守卫引用不对，blocking）。
+
+`confirm()` 的守卫顺序：未确认 → `NotConfirmed`；有 blocking 诊断（含 `confirm()` 现场重算的 `select_guard_diagnostics()`，防手改草稿绕过）→ `BlockingDiagnostics`（**不可绕过**）；Warning 未确认 → `ReviewNotAcknowledged`；节点缺绑定 → `MissingBinding`；通过后生成 `Workflow`（每节点锁定实际绑定与守卫）。
+
+## 4. 验收场景（`scenario::run_acceptance`）
+
+```text
+用户：把手机最新照片用电脑本地模型处理成水彩画，设为电脑壁纸
+  ① KeywordAgent 用索引检索三段能力（并记录查询→命中）
+       media.latestPhoto@1 (phone) / image.styleTransfer@1 (pc) / desktop.setWallpaper@1 (pc)
+  ② RuleResolver 解析：
+       s1 → phone-1 内置实现
+       s2 → 手机实现 unavailable（显存不足）；云端实现被 PersonalDevicesOnly 排除；pc-1 无实现但有可安装包
+       s3 → pc-1 内置实现
+  ③ AutonomyLevel：InstallPackage=Ask / GrantPermission=Ask / ModelInvocation=ModelDecides
+       审批 #1 安装 kitx.styles.watercolor（Isolated、签名、权限、体积）
+       审批 #2 允许读手机相册（media.read）
+       模型调用：ModelDecides 自动放行（本地、零费用、无写副作用），写审计 span
+       审批 #3 允许写桌面壁纸（desktop.wallpaper.write）
+  ④ 执行 s1→s2→s3，写 Trace（capability + binding + inputs来源 + outputs + 费用 + 模型用量）
+  ⑤ WorkflowDraft::extract → 3 节点 / photo 输入（默认「手机最新」）/ 脱敏 / 三类审查标注
+  ⑥ confirm() 必须 user_confirmed=true 且 acknowledge_review=true → Workflow（Pinned 绑定）
+  ⑦ 换一张照片：RunInputs{ photo: 相册最早一张 } → select 走 if_true；gallery 带 `guard=SelectElse` → when=false → `Skipped(condition_false)`、执行器 0 次、`not_executed=[n1]` → 重验绑定 → 复用 Grant（无审批）→ 写 trace-m4-2
+```
+
+`scenario::AcceptanceReport` 提供 24 项 `Check`（能力检索、缺失实现、设备选择、审批策略、Trace 覆盖、草稿结构、脱敏、确认守卫、换照片、模型位置、权限复用、绑定一致、壁纸实际状态、重跑再提炼 …）。`AcceptanceReport::passed()` 为真才是一次通过的预览。
+
+## 5. 重跑语义（对应验收句后半段）
+
+- **不硬编码照片**：`photo` 是 Workflow 输入；首次运行由选择器取「手机最新」，重跑由调用方给显式值（演示用相册最早一张）。
+- **select 只做值汇合**：`NodeRole::Select{input}` 在输入已提供时走 `if_true`，否则走 `if_false`；两种情形都写 `SpanKind::Control` 的 `selected`，与引擎 `node.succeeded.detail.selected` 同形。**是否执行取数能力由该节点的 `guard: Option<NodeGuard>` 决定**：`SelectElse{select_node}` 等价于引擎的 `when = gate.else`，只在输入未显式提供时执行；没有守卫时 `if_true` 也照常执行取数节点。
+- **P1-6｜内存运行时已与引擎对齐**：`if_true` 且有守卫 → gallery 记录 `SpanKind::Capability + SpanStatus::Skipped + skip_reason="condition_false"`（不再调用 Executor），Control 仍为 `selected="if_true"`；`if_true` 无守卫 → gallery 正常执行，`not_executed` 为空。`RunOutcome.not_executed` **只由 skip 事实得出**，不再由 select 分支推断。
+- **P1-6｜导出四件套**：`Workflow::to_engine_workflow() -> Result<kitx_workflow::Workflow, ExportError>` 对每个 Select 节点生成：`compare("<n>__provided", IsProvided, Input(photo))` → `branch("<n>__gate", ref(provided,"result"))` → 能力节点 `<n>.when = ref(gate,"else")` → `select("<n>__pick", condition=ref(gate,"then"), ifTrue=Input(photo), ifFalse=ref(<n>, <output pin>), type=<pin 类型>)`；下游连线改指 `pick.value`。缺守卫返回 `ExportError::MissingGuard`；草稿阶段对应 blocking `select.unselected_branch_runs`。导出 JSON 与 `kitx_workflow::Workflow` 双向一致，`tests/select_guard.rs` 用同一个 `kitx_workflow::Engine` 对拍显式/未给照片两路。
+- **P1-R2-C｜写副作用节点显式带 Approval**：引擎要求 effectful 节点有 Approval 祖先，但 harness `NodeRole` 只有 Step|Select。导出时为 `flags.writes_side_effects`、effects 呈 `writes|external|destructive|write:*`（或显式 `requires_approval` 且非读个人数据/模型）的节点生成 `<n>__approval`：`NodeKind::Approval{prompt, approvalCapability=该能力}`，并把节点改为 `when = ref(approval, "approved")`。若原节点已有 `when`（如 SelectElse），守卫先挂到 Approval 上（条件不成立时审批也跳过）。读个人数据/模型仍走 harness 运行期 Grant/ModelDecides，不注入引擎写门禁（保持 P1-6 的 gallery `Skipped/condition_false` 对拍）。导出验收图在最小 catalog（gallery/style=`reads`，setWallpaper=`writes`）下 `validate` 通过；`DenyAllBroker` 拒绝时 setWallpaper invoker 0 次，`AllowAllBroker` 时三能力各执行一次。
+- **绑定必须重新核验**：`Executor::binding_status` 比较 Provider 版本与契约 revision；不一致返回 `NeedsRebind`，运行失败而不是静默换实现（`tests/scenario.rs::pinned_binding_detects_provider_upgrade`）。
+- **权限复用**：Grant 记录 Scope（`Session`/`Always`）；第二次运行命中既有 Grant，不再弹审批（`manual_approvals` 为空）。
+- **模型位置核对**：`RunChecks.model` 记录模型 id / 设备 / 位置，并与绑定的 pin 比对（`matched`）。
+
+## 6. 明确没做的事（本轮边界）
+
+1. **没有接内核**：路由、授权、取消、幂等、资源租约都在真实 Kernel / governance；本 crate 的 `Executor` 是内存假执行器。
+2. **没有真实模型**：`LocalModelGateway` 用 (模型 id, 输入摘要, style, strength, 设备) 生成确定性输出摘要；它是「假模型」，不是水彩画。
+3. **没有真实密码学**：资源摘要 FNV-1a 64 位；包签名是固定字符串；没有验签、没有隔离、没有沙箱。
+4. **没有持久化**：Workflow / Session / Grant 都在内存；重启即丢。
+5. **没有 UI**：审批卡由 `ApprovalLog` 模拟「用户点批准」。
+6. **没有并发**：全部 `RefCell` + 单线程；trait 未加 `Send`/`Sync` 约束。
+7. **重跑草稿会少一个节点**：显式照片重跑走 `select.if_true` 且 gallery 被守卫跳过（Trace 里有 `Skipped/condition_false` 的 gallery span），提取器不把 Skipped 能力调用当节点，因此 `draft2` 只有 2 个节点；提取器据 `select` 控制 span 生成 **无默认值的 `photo` 显式输入**（`provided-input`），不产生悬空上游或阻塞诊断。若 `if_true` 分支的取数节点本身读个人数据，`draft2` 的输入敏感标记会退化为「无」（该节点没跑、Trace 里没有它的契约）；`draft1` 仍标记为个人数据。
+8. **「用户确认」不可验证（P1-5，已知限制）**：`ConfirmRequest.user_confirmed / acknowledge_review` 是调用方可构造的布尔，没有 principal / approval_id / 一次性 nonce，不能审计。后续改为确认凭证（approval_id + principal + nonce，由 Node 校验并在 session 记忆落一条带 principal/时间的事实）。
+
+## 7. 接线映射（交给 Lead 协调）
+
+| 本 crate | 应替换为 | 需要的接口 |
+|---|---|---|
+| `CapabilityIndex` | `m4-capability-index` 的检索器 | `search(query, limit) -> Vec<Card>`、`card(cap, major) -> Option<Card>`；卡片需带 `traits.selection` |
+| `Registry` | `kitx-kernel` catalogue + `kitx-packages` | 按契约列实现（含设备、版本、revision、模型落点）与可安装包 |
+| `BindingResolver` | kernel 路由 / 08 §5 候选过滤 | `resolve(requirement) -> Bound/Missing(reasons, offers)/NoCandidate` |
+| `Executor` | kernel `invoke` + provider runtime | 执行返回 outputs/cost/modelUsage；并暴露「绑定是否仍有效」的只读检查 |
+| `ModelGateway` | `m4-model-gateway` | `catalog()` 与 `run()`；返回 `ModelUsage{model,node,location}` |
+| `Installer` | `kitx-packages` | `propose/install`，安装前后都要审批与签名校验 |
+| `GrantStore` | governance | `status/record`；生产实现要处理 `Once` 的消费与撤销 |
+| `AutonomyPolicy` | `m4-agent-runtime` | 三档 + `decide()`；自动决定写审计 |
+| `Session` | `m4-session-memory` | 追加消息/审批；host 单写者在 session crate |
+| `Trace` | `m4-trace-harness`（本 crate）+ `kitx_workflow` 的 `RunRecord`/`TraceEvent` | `sources[{port,source}]` → `InputSource`（`Ref→Upstream`、`Input→UserChosen`、`Literal→Constant`）；`binding.model` → `ModelPlacement`；`approval.decided.automatic→auto` |
+| `WorkflowDraft/Workflow` | `kitx_workflow::WorkflowDraft`（`from_run`/`from_trace` + `validate`→`accept`） | 导出入口 `Workflow::to_engine_workflow()`（`src/export.rs`）：节点只写 inputs 绑定、不手写 edges；`NodeRole::Select` 展开为 `compare(IsProvided)` + `branch` + `when=gate.else` + `select{condition, ifTrue, ifFalse, type}`，下游读 `pick.value` |
+
+跨模块请求（需要 Lead 转）：
+1. **`m4-workflow-engine`**：已对齐（2026-12-18 两轮消息）：来源、模型落点/用量、审批 scope/auto、跳过节点值、权限/副作用均由 `kitx_workflow` Trace 自证；仅剩「用户原话派生参数」无标注（降级为常量）；`Select/IsProvided` 四件套已按 16:20 回传定稿导出（§5）。
+2. **`m4-agent-runtime`**：确认 AutonomyLevel 的落点与审计格式；`ActionFacts` 的字段是否够写审批卡。
+3. **`m4-capability-index`**：卡片需要 `traits.selection`、`effects`、`permissions`、`revision` 四项（提取器直接依赖）。
+4. **集成 owner**：`runtime/harness` 已在根 workspace；本 crate 现仅新增 workspace 内 `kitx-workflow` 依赖（用于导出类型与引擎对拍），无外部包。
+
+## 8. 构建 / 测试（重任务，必须限流）
+
+```powershell
+(Get-Process -Id $PID).PriorityClass = 'BelowNormal'
+cargo test -j 4 -p kitx-harness -- --test-threads=4
+cargo test -j 4 -p kitx-harness --test draft_extraction -- --test-threads=4
+cargo test -j 4 -p kitx-harness --test scenario -- --test-threads=4
+cargo test -j 4 -p kitx-harness --test select_guard -- --test-threads=4
+cargo run -j 4 -p kitx-harness --bin kitx-harness-demo
+```
+
+> 本轮（P1-6 收尾 + P1-R2-C 第二轮）按约束**没有编译/没有运行任何测试**：新增 `kitx-workflow` 依赖与 `src/export.rs`、`tests/select_guard.rs`、`workflow.rs` 运行期改动都只做了人工静态核对。上面命令由集成 owner 执行；若 add dependency 后出现编译问题，优先检查 `export.rs` 的类型映射、Approval 节点构造与 `record_select_control` 的借用。
+
+## 9. 风险与待定
+
+| 风险 | 说明 | 处理 |
+|---|---|---|
+| 未编译 | 本轮约束下没跑 `cargo`；新增 `kitx-workflow` 依赖、`export.rs` 与运行时改动虽已人工核对，仍可能有编译错误 | 集成 owner 一次 `cargo check -j 4 -p kitx-harness` + 上述测试命令收口 |
+| 真实模型位置 | `ModelLocation` 只记录声明位置，无法证明 provider 真在本机跑 | 生产需 kernel 侧校验（进程/设备）并把证据写 trace |
+| Grant 一次性 | 内存 `GrantStore` 不消费 `Once` | 真实实现必须在用后作废（governance） |
+| select 语义 | 显式输入重跑后草稿少一步（gallery 被守卫 `Skipped/condition_false`，提取器丢弃 Skipped 节点） | 见 §6.7；`if_true` 下的输入敏感标记会退化为「无」，需要 engine 侧 `select` 事件补 type/契约信息（P2-14） |
+| **P1-6 select 语义差** | 引擎 Select 只做值汇合；旧 harness 在 if_true 短路取数节点 | **已修**：Select 节点带 `guard=SelectElse`，运行时记录 Skipped/condition_false 且 `not_executed` 由 skip 得出；`to_engine_workflow()` 导出四件套并拒绝缺守卫（草稿 blocking） |
+| **P1-R2-C 导出无 Approval** | 引擎新规则要求 effectful 节点有 Approval 祖先；旧导出无 Approval，验收图 validate 报 `node.missing_approval_gate` | **已修**：写副作用/需审批节点导出为 `<n>__approval` Approval（`approvalCapability` 指回该能力）并令节点 `when=approval.approved`；验收图 validate 通过、denied 时 invoker 0 次 |
+| 导出仅图语义 | `to_engine_workflow()` 生成节点/连线/类型，但不写引擎 `BindingDecl` 的 provider pin（harness `BindingInfo` 仍保存在原 `Workflow`） | 绑定冻结/重验仍由 harness 的 `WorkflowInstance::run` 负责；接入真实引擎路由前需另做 `BindingSnapshot` 映射，见 §7 |
+| **用户确认不可验证（P1-5）** | `ConfirmRequest` 的 `user_confirmed` 是调用方可构造的布尔 | 已知限制，见 §6.8；凭证化（approval_id+principal+nonce）留待后续 |
+| 审批卡信息量 | `ActionFacts` 字段可展示但未做 UI 布局 | 交给 Harness UI（M5） |
+
+## 10. 与验收句的对照
+
+| 验收要素 | 本 crate 的落点 |
+|---|---|
+| 检索能力 | `Plan.searches` + `CapabilityIndex::search` |
+| 选择设备 | `RuleResolver` + `Implementation`/`Device` + `RunChecks.binding_notes` |
+| 指出缺失实现 | `Resolution::Missing{reasons, offers}` + 审批卡「为什么需要」 |
+| 按策略申请安装和授权 | `Harness::ask` + `AutonomyPolicy` + `ApprovalLog` |
+| 展示结果与 Trace | `Trace::render_lines` / `to_json`、`PlanExecution::render_text` |
+| 提取 Workflow 草稿 | `WorkflowDraft::extract` + 审查项/诊断 |
+| 确认后换照片重复运行 | `WorkflowDraft::confirm` → `Workflow::instantiate` → `WorkflowInstance::run` |
+| 核对模型位置、权限、绑定 | `RunChecks{model, permissions, binding_notes}` + 壁纸实际状态 |

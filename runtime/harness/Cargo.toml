@@ -1,0 +1,26 @@
+[package]
+name = "kitx-harness"
+version = "0.1.0-m4"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M4 最小 Harness：Trace → WorkflowDraft 提取、确认后实例化重跑；Agent/能力索引/模型网关/执行器/Session 的 trait 接线与内存假实现"
+
+[lib]
+name = "kitx_harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kitx-harness-demo"
+path = "src/bin/kitx-harness-demo.rs"
+
+[dependencies]
+# P1-6：用 kitx-workflow 的 IR 类型导出 NodeRole::Select 四件套，并在测试里与真实引擎对拍。
+kitx-workflow = { workspace = true }
+
+[dev-dependencies]
+# harness tests use kitx-workflow's test-only AllowAllBroker.
+kitx-workflow = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

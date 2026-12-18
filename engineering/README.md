@@ -12,6 +12,7 @@
 | [.github/workflows/m1-standard.yml](../.github/workflows/m1-standard.yml) | M1 Standard CI：Rust / C# / Dart 三语言 conformance 构建、运行与比对（windows-latest；见 [ci/README.md](ci/README.md)） |
 | [.github/workflows/m2-kernel.yml](../.github/workflows/m2-kernel.yml) | M2 Kernel CI：workspace cargo check/test/build + M2 acceptance smoke（临时 store；windows-latest；见 [ci/README.md](ci/README.md)） |
 | [.github/workflows/m3-network.yml](../.github/workflows/m3-network.yml) | M3 Network CI：workspace gate + FFI test-support + fmt + loopback e2e（windows-latest；见 [ci/README.md](ci/README.md)） |
+| [.github/workflows/m4-intelligence.yml](../.github/workflows/m4-intelligence.yml) | M4 Intelligence CI：workspace gate（--all-targets）+ FFI test-support + kitx-workflow test-support + fmt（windows-latest；见 [ci/README.md](ci/README.md)） |
 | [engineering/ci/README.md](ci/README.md) | CI 约定、退出码、缓存、证据、跨模块待接点与验收步骤 |
 | [engineering/ci/Invoke-CheesePipeline.ps1](ci/Invoke-CheesePipeline.ps1) | 顺序执行 Cheese 命令，固定日志与 result.json，原样传递失败退出码 |
 | [engineering/ci/Write-CiContext.ps1](ci/Write-CiContext.ps1) | 记录源提交、系统、工具链版本等上下文（运行前 / 运行后各一次） |
@@ -38,3 +39,5 @@
 - **M2 Kernel CI 已跑通（2026-12-18，commit `86ef0658`）**：[.github/workflows/m2-kernel.yml](../.github/workflows/m2-kernel.yml) + `engineering/ci/Invoke-M2Acceptance.ps1`。同 push 三 runs：M2 **50138391687 success**（13 steps，smoke 36/36，108 passed / 0 failed / 1 ignored）；M1 **50138391279 success**；M0 **50138391346 success**。详见 `records/m2-ci-engineering.md` 第 7 节。
 
 - **M3 Network CI 已跑通（2026-12-18；上一轮 run 50176479202 success，commit `02592352`）**：`.github/workflows/m3-network.yml` + `engineering/ci/Test-M3GateResults.ps1`；R9 最终门禁 **333 passed / 0 failed / 2 ignored**（58 批）、FFI 24、node+cli 36、gate 8/8 pass；真实自签 HTTPS CLI account e2e 与真实 CAP 撤销经 CLI NodeListener live e2e 已跑 PASS（review round8/9）。**Roadmap M3 尚未签收**（核心 TLS/撤销闭环；真 LAN/手机等仍缺）；详见 `records/m3-ci-engineering.md`。
+
+- **M4 Intelligence CI 已接入（2026-12-18）**：`.github/workflows/m4-intelligence.yml` + `engineering/ci/Test-M4GateResults.ps1`；最终门禁 **572 passed / 0 failed / 2 ignored**（83 批）、`kitx-workflow --features test-support` **102 passed**（41 单元 + 61 集成）、FFI test-support 24、gate **7/7** pass。m4-review round3 **P0=0 / P1=0**（工程门禁已签收；**roadmap M4 验收仍未签收**：真实 Node/CLI 链路、真实契约/Provider/模型、确认与审批可审计性仍缺）；详见 `records/m4-ci-engineering.md`。

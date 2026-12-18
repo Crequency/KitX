@@ -1,0 +1,439 @@
+//! harness Workflow → `kitx_workflow::Workflow` 导出（P1-6）。
+//!
+//! `NodeRole::Select` 不是引擎的内建特例：引擎的 `Select` 只做值汇合，未选分支的源节点仍会执行。
+//! 因此导出时把每个 Select 节点展开为规范四件套：
+//!
+//! ```text
+//! compare(id="<n>__provided", op=IsProvided, left=Input("photo")) → result: Bool
+//! branch(id="<n>__gate", condition=ref(<n>__provided, "result")) → then / else
+//! <capability node n>.when = ref(<n>__gate, "else")      // 关键守卫：显式输入时不执行取数节点
+//! select(id="<n>__pick", condition=ref(<n>__gate, "then"),
+//!        ifTrue=Input("photo"), ifFalse=ref(<n>, <output pin>), type=<pin 类型>)
+//! ```
+//!
+//! 下游连线从 `<n>.<pin>` 改指 `<n>__pick.value`；缺守卫的 Select 节点在导出前直接报错
+//! （草稿阶段对应的阻塞诊断是 `select.unselected_branch_runs`）。
+//!
+//! 写副作用 / 需审批节点（`flags.writes_side_effects`、`requires_approval` 且非读/模型、
+//! 或 effects 形如 `writes|write:*|external|destructive`）会额外生成 `<n>__approval`：
+//! `NodeKind::Approval` 的 `approvalCapability` 指向该能力，`<n>.when = ref(<n>__approval, "approved")`。
+//! 若该节点原本有 `when` 守卫（例如 SelectElse），守卫改挂到 Approval 上：守卫不成立时审批也跳过，
+//! 节点再依赖 `approval.approved`。这样引擎的 `node.missing_approval_gate` 不会命中导出的写节点。
+
+use std::collections::HashMap;
+
+use kitx_workflow::{
+    CapabilityRef as EngineCapabilityRef, CompareOp, InputDecl, Node, NodeKind, OutputDecl,
+    PortType, Source, Workflow as EngineWorkflow,
+};
+
+use crate::draft::{NodeGuard, NodeRole, Selector, WiringSource};
+use crate::value::Value;
+use crate::workflow::{Workflow, WorkflowNode};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportError {
+    /// Select 的缺省取数节点没有 when 守卫（显式输入时仍会执行）。
+    MissingGuard { node_id: String },
+    /// 守卫引用的 Select 节点不存在。
+    MissingGuardTarget {
+        node_id: String,
+        select_node: String,
+    },
+    /// 守卫引用的节点不是 Select。
+    GuardTargetNotSelect {
+        node_id: String,
+        select_node: String,
+    },
+    /// Select 节点的守卫必须引用它自己的条件（`gallery.when = gate.else`）。
+    GuardNotOwnSelect {
+        node_id: String,
+        select_node: String,
+    },
+    /// Select 节点没有可用于 ifFalse 的输出引脚。
+    MissingOutput { node_id: String },
+}
+
+impl ExportError {
+    pub fn message(&self) -> String {
+        match self {
+            ExportError::MissingGuard { node_id } => format!(
+                "节点 {node_id} 是 Select 的缺省取数节点但没有 when 守卫（select.unselected_branch_runs）；导出被拒绝"
+            ),
+            ExportError::MissingGuardTarget {
+                node_id,
+                select_node,
+            } => format!("节点 {node_id} 的守卫引用了不存在的 Select 节点 {select_node}"),
+            ExportError::GuardTargetNotSelect {
+                node_id,
+                select_node,
+            } => format!("节点 {node_id} 的守卫引用的 {select_node} 不是 Select 节点"),
+            ExportError::GuardNotOwnSelect {
+                node_id,
+                select_node,
+            } => format!("Select 节点 {node_id} 的守卫必须引用自己的条件，而不是 {select_node}"),
+            ExportError::MissingOutput { node_id } => {
+                format!("Select 节点 {node_id} 没有输出引脚，无法生成 ifFalse")
+            }
+        }
+    }
+}
+
+struct SelectExpansion {
+    provided: String,
+    gate: String,
+    pick: String,
+    pin: String,
+}
+
+impl Workflow {
+    /// 导出为引擎 IR（类型化 `kitx_workflow::Workflow`）。
+    ///
+    /// 只导出图语义与类型；绑定策略与实际绑定仍由 harness 的 `Workflow` 保存与复验。
+    /// 缺守卫的 Select 节点会返回 `ExportError::MissingGuard`（不会悄悄生成一张会取照片的图）。
+    pub fn to_engine_workflow(&self) -> Result<EngineWorkflow, ExportError> {
+        let mut used_ids: Vec<String> =
+            self.nodes.iter().map(|node| node.node_id.clone()).collect();
+        let mut expansions: HashMap<String, SelectExpansion> = HashMap::new();
+
+        for node in &self.nodes {
+            if let NodeRole::Select { input } = &node.role {
+                if node.guard.is_none() {
+                    return Err(ExportError::MissingGuard {
+                        node_id: node.node_id.clone(),
+                    });
+                }
+                let pin = node
+                    .outputs
+                    .iter()
+                    .find(|pin| pin.name == *input)
+                    .or_else(|| node.outputs.first())
+                    .ok_or_else(|| ExportError::MissingOutput {
+                        node_id: node.node_id.clone(),
+                    })?;
+                let provided = derived_node_id(&node.node_id, "__provided", &mut used_ids);
+                let gate = derived_node_id(&node.node_id, "__gate", &mut used_ids);
+                let pick = derived_node_id(&node.node_id, "__pick", &mut used_ids);
+                expansions.insert(
+                    node.node_id.clone(),
+                    SelectExpansion {
+                        provided,
+                        gate,
+                        pick,
+                        pin: pin.name.clone(),
+                    },
+                );
+            }
+        }
+
+        for node in &self.nodes {
+            let Some(guard) = &node.guard else {
+                continue;
+            };
+            let target =
+                self.node(guard.select_node())
+                    .ok_or_else(|| ExportError::MissingGuardTarget {
+                        node_id: node.node_id.clone(),
+                        select_node: guard.select_node().to_string(),
+                    })?;
+            if !matches!(target.role, NodeRole::Select { .. }) {
+                return Err(ExportError::GuardTargetNotSelect {
+                    node_id: node.node_id.clone(),
+                    select_node: guard.select_node().to_string(),
+                });
+            }
+            if matches!(node.role, NodeRole::Select { .. })
+                && (guard.select_node() != node.node_id
+                    || !matches!(guard, NodeGuard::SelectElse { .. }))
+            {
+                return Err(ExportError::GuardNotOwnSelect {
+                    node_id: node.node_id.clone(),
+                    select_node: guard.select_node().to_string(),
+                });
+            }
+        }
+
+        let mut engine = EngineWorkflow::new(self.workflow_id.clone(), self.title.clone());
+        if !self.intent.is_empty() {
+            engine = engine.with_description(self.intent.clone());
+        }
+        for input in &self.inputs {
+            let mut decl = InputDecl::new(input.name.clone(), port_type(&input.ty));
+            if input.produced_by.is_some() || !matches!(input.default_selector, Selector::Explicit)
+            {
+                // 默认来源在图上（Select 的 if_false）；显式提供与否由 IsProvided 判定。
+                decl = decl.into_optional();
+            }
+            if !input.description.is_empty() {
+                decl = decl.with_description(input.description.clone());
+            }
+            engine = engine.with_input(decl);
+        }
+
+        for node in &self.nodes {
+            // 写副作用/需审批节点：引擎新规则要求 effectful 节点有 Approval 祖先。
+            // 若节点本来有 when 守卫（如 SelectElse），把守卫挪到 Approval 上：
+            // 条件不成立时审批也跳过，节点改为依赖 approval.approved（不再直接引用 gate.else）。
+            let approval_id = if node_requires_approval(node) {
+                let approval_id = derived_node_id(&node.node_id, "__approval", &mut used_ids);
+                let mut approval = Node::approval(approval_id.clone(), approval_prompt(node));
+                if let NodeKind::Approval {
+                    capability: target, ..
+                } = &mut approval.kind
+                {
+                    *target = Some(EngineCapabilityRef::new(
+                        node.capability.clone(),
+                        node.major,
+                    ));
+                }
+                if let Some(guard) = &node.guard {
+                    approval = approval.with_when(guard_source(node, guard, &expansions)?);
+                }
+                engine = engine.with_node(approval);
+                Some(approval_id)
+            } else {
+                None
+            };
+
+            if let Some(expansion) = expansions.get(&node.node_id) {
+                let input = select_input(node);
+                engine = engine.with_node(
+                    Node::compare(
+                        expansion.provided.clone(),
+                        CompareOp::IsProvided,
+                        Source::input(input.clone()),
+                        None,
+                    )
+                    .with_label(format!("{}：是否显式提供 {}", node.node_id, input)),
+                );
+                engine = engine.with_node(
+                    Node::branch(
+                        expansion.gate.clone(),
+                        Source::reference(expansion.provided.clone(), "result"),
+                    )
+                    .with_label(format!("{}：IsProvided 分支", node.node_id)),
+                );
+            }
+
+            let mut capability = Node::capability(
+                node.node_id.clone(),
+                EngineCapabilityRef::new(node.capability.clone(), node.major),
+            )
+            .with_label(node.title.clone());
+            for param in &node.params {
+                capability = capability.with_binding(
+                    param.name.clone(),
+                    Source::Literal(value_to_engine_json(&param.value)),
+                );
+            }
+            for wiring in &node.wiring {
+                let source = match &wiring.source {
+                    WiringSource::Input(name) => Source::input(name.clone()),
+                    WiringSource::Node { node_id, field } => match expansions.get(node_id) {
+                        Some(expansion) => Source::reference(expansion.pick.clone(), "value"),
+                        None => Source::reference(node_id.clone(), field.clone()),
+                    },
+                };
+                capability = capability.with_binding(wiring.field.clone(), source);
+            }
+            if let Some(approval_id) = &approval_id {
+                capability =
+                    capability.with_when(Source::reference(approval_id.clone(), "approved"));
+            } else if let Some(guard) = &node.guard {
+                capability = capability.with_when(guard_source(node, guard, &expansions)?);
+            }
+            engine = engine.with_node(capability);
+
+            if let Some(expansion) = expansions.get(&node.node_id) {
+                let input = select_input(node);
+                let pin_ty = node
+                    .outputs
+                    .iter()
+                    .find(|pin| pin.name == expansion.pin)
+                    .map(|pin| pin.ty.clone())
+                    .unwrap_or_else(|| "Json".to_string());
+                let pick = Node::select(
+                    expansion.pick.clone(),
+                    Source::reference(expansion.gate.clone(), "then"),
+                    Source::input(input.clone()),
+                    Source::reference(node.node_id.clone(), expansion.pin.clone()),
+                )
+                .with_select_type(port_type(&pin_ty))
+                .with_label(format!("{}：汇合显式 {} 与默认取数", node.node_id, input));
+                engine = engine.with_node(pick);
+            }
+        }
+
+        let consumed: Vec<(String, String)> = self
+            .edges
+            .iter()
+            .map(|edge| (edge.from_node.clone(), edge.from_field.clone()))
+            .collect();
+        let mut output_names: Vec<String> = Vec::new();
+        for node in &self.nodes {
+            if let Some(expansion) = expansions.get(&node.node_id) {
+                let pin = node
+                    .outputs
+                    .iter()
+                    .find(|pin| pin.name == expansion.pin)
+                    .ok_or_else(|| ExportError::MissingOutput {
+                        node_id: node.node_id.clone(),
+                    })?;
+                if consumed.contains(&(node.node_id.clone(), pin.name.clone())) {
+                    continue;
+                }
+                let name = unique_output_name(&pin.name, &node.node_id, &mut output_names);
+                engine = engine.with_output(OutputDecl::new(
+                    name,
+                    port_type(&pin.ty),
+                    expansion.pick.clone(),
+                    "value",
+                ));
+                continue;
+            }
+            for pin in &node.outputs {
+                if consumed.contains(&(node.node_id.clone(), pin.name.clone())) {
+                    continue;
+                }
+                let name = unique_output_name(&pin.name, &node.node_id, &mut output_names);
+                engine = engine.with_output(OutputDecl::new(
+                    name,
+                    port_type(&pin.ty),
+                    node.node_id.clone(),
+                    pin.name.clone(),
+                ));
+            }
+        }
+
+        Ok(engine)
+    }
+}
+
+fn select_input(node: &WorkflowNode) -> String {
+    match &node.role {
+        NodeRole::Select { input } => input.clone(),
+        NodeRole::Step => String::new(),
+    }
+}
+
+fn guard_source(
+    node: &WorkflowNode,
+    guard: &NodeGuard,
+    expansions: &HashMap<String, SelectExpansion>,
+) -> Result<Source, ExportError> {
+    let target =
+        expansions
+            .get(guard.select_node())
+            .ok_or_else(|| ExportError::MissingGuardTarget {
+                node_id: node.node_id.clone(),
+                select_node: guard.select_node().to_string(),
+            })?;
+    Ok(Source::reference(target.gate.clone(), guard.branch()))
+}
+
+/// 写副作用 / 需审批的节点：引擎会要求它有一个 Approval 祖先。
+///
+/// 读个人数据与模型调用在 harness 里也会 `requires_approval`（Grant / ModelDecides），
+/// 但不属于引擎的 effectful 写门禁；这里只给写类节点注入 Approval，避免改变 Select 的跳过原因
+/// 以及把模型自动放行误变成人工 denial。
+fn node_requires_approval(node: &WorkflowNode) -> bool {
+    node.flags.writes_side_effects
+        || node
+            .effects
+            .iter()
+            .any(|effect| effect_requires_approval(effect))
+        || (node.flags.requires_approval
+            && !node.flags.reads_personal_data
+            && !node.flags.uses_model)
+}
+
+fn effect_requires_approval(effect: &str) -> bool {
+    let effect = effect.trim();
+    matches!(effect, "writes" | "external" | "destructive")
+        || effect.starts_with("write:")
+        || effect.starts_with("external:")
+        || effect.starts_with("destructive:")
+}
+
+fn approval_prompt(node: &WorkflowNode) -> String {
+    format!(
+        "允许执行「{}」（{}@{}）？",
+        node.title, node.capability, node.major
+    )
+}
+
+fn derived_node_id(base: &str, suffix: &str, used: &mut Vec<String>) -> String {
+    let max_base = kitx_workflow::MAX_NODE_ID.saturating_sub(suffix.chars().count());
+    let stem: String = base.chars().take(max_base).collect();
+    let mut candidate = format!("{stem}{suffix}");
+    let mut counter = 2u32;
+    while used.contains(&candidate) {
+        let tail = format!("{suffix}{counter}");
+        let max_base = kitx_workflow::MAX_NODE_ID.saturating_sub(tail.chars().count());
+        let stem: String = base.chars().take(max_base).collect();
+        candidate = format!("{stem}{tail}");
+        counter += 1;
+    }
+    used.push(candidate.clone());
+    candidate
+}
+
+fn unique_output_name(base: &str, node_id: &str, used: &mut Vec<String>) -> String {
+    if !used.iter().any(|existing| existing == base) {
+        used.push(base.to_string());
+        return base.to_string();
+    }
+    let candidate = format!("{base}_{node_id}");
+    if !used.iter().any(|existing| existing == &candidate) {
+        used.push(candidate.clone());
+        return candidate;
+    }
+    let mut counter = 2u32;
+    loop {
+        let candidate = format!("{base}_{node_id}_{counter}");
+        if !used.iter().any(|existing| existing == &candidate) {
+            used.push(candidate.clone());
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+/// harness 的字符串类型名 → 引擎 `PortType`。未知类型退化为 `Json`（类型已由 harness 校验过）。
+fn port_type(name: &str) -> PortType {
+    let trimmed = name.trim();
+    match trimmed {
+        "Text" | "String" => PortType::string(),
+        "Bool" => PortType::bool_(),
+        "Int" | "Int64" => PortType::i64_(),
+        "UInt32" => PortType::u32_(),
+        "UInt64" => PortType::u64_(),
+        "Float" | "Float64" => PortType::f64_(),
+        "Unit" => PortType::unit(),
+        other => match other
+            .strip_prefix("ResourceRef<")
+            .and_then(|rest| rest.strip_suffix('>'))
+        {
+            Some(media) => {
+                let media_type = if media.contains('/') {
+                    media.to_string()
+                } else {
+                    format!("{media}/*")
+                };
+                PortType::resource_ref(Some(media_type.as_str()))
+            }
+            None => PortType::json(),
+        },
+    }
+}
+
+fn value_to_engine_json(value: &Value) -> kitx_workflow::JsonValue {
+    let text = value.to_plain_json().render();
+    kitx_workflow::kitx_standard::json::parse_json(&text).unwrap_or(kitx_workflow::JsonValue::Null)
+}
+
+// 让编译器检查 NodeGuard 的两种分支名与引擎端口一致。
+#[allow(dead_code)]
+fn guard_branch_name(guard: &NodeGuard) -> &'static str {
+    guard.branch()
+}

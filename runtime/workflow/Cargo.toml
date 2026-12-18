@@ -1,0 +1,28 @@
+[package]
+name = "kitx-workflow"
+version = "0.1.0-m4"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M4 Workflow IR 与执行引擎：类型化数据流图、图校验、确定性调度、运行记录与 Workflow 草稿"
+
+[lib]
+name = "kitx_workflow"
+path = "src/lib.rs"
+
+[dependencies]
+kitx-standard = { path = "../../sdk/rust" }
+kitx-kernel = { path = "../kernel", optional = true }
+
+[features]
+default = []
+# 接入 Kernel：启用 KernelCatalog / KernelInvoker 适配器。
+kernel-adapter = ["dep:kitx-kernel"]
+# 仅供测试/演示：启用 AllowAllBroker（无条件批准）。生产构建不要开。
+test-support = []
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# 已并入根 workspace（members 含 "runtime/workflow"，workspace.dependencies 含 kitx-workflow）。
+# 依赖按 M2/M3 既有风格用相对 path 直写；若后续统一到 workspace = true，改这里两行即可。

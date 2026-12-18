@@ -1,0 +1,21 @@
+[package]
+name = "kitx-agent-session"
+version = "0.1.0-m4"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M4 Agent Runtime session transcripts, host single-writer locks, context window trimming, redaction hook and long-term memory."
+
+# 新 crate：尚未加入根 Cargo.toml 的 workspace members；由 M4 集成 owner 统一纳管。
+# 本轮（轻量写码）不运行 cargo，不修改根清单 / Cargo.lock。
+
+[lib]
+name = "kitx_agent_session"
+path = "src/lib.rs"
+
+[dependencies]
+# 仓库内的零第三方依赖标准库：复用 JsonValue 严格解析 / 序列化与 SHA-256（仅用于生成不透明 id）。
+kitx-standard = { path = "../../sdk/rust" }
+
+[lints]
+workspace = true

@@ -51,6 +51,8 @@ bld/
 !examples/hello-kitx/client/src/bin/**
 !sdk/rust/src/bin/
 !sdk/rust/src/bin/**
+!runtime/harness/src/bin/
+!runtime/harness/src/bin/**
 
 [Ll]og/
 [Ll]ogs/

@@ -1,0 +1,18 @@
+[package]
+name = "kitx-agent-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "KitX Node 的 M4 Agent Runtime：目标→计划→工具调用→观察循环、自主性/审批、Trace 事件"
+
+[lib]
+name = "kitx_agent_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+kitx-standard = { workspace = true }
+kitx-kernel = { workspace = true }
+
+[lints]
+workspace = true

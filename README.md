@@ -25,6 +25,7 @@
   <a href="https://github.com/Crequency/KitX/actions/workflows/m1-standard.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/m1-standard.yml?branch=dev=main&label=M1%20Standard" alt="M1 Standard"></a>
   <a href="https://github.com/Crequency/KitX/actions/workflows/m2-kernel.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/m2-kernel.yml?branch=dev=main&label=M2%20Kernel" alt="M2 Kernel"></a>
   <a href="https://github.com/Crequency/KitX/actions/workflows/m3-network.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/m3-network.yml?branch=dev=main&label=M3%20Network" alt="M3 Network"></a>
+  <a href="https://github.com/Crequency/KitX/actions/workflows/m4-intelligence.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/m4-intelligence.yml?branch=dev=main&label=M4%20Intelligence" alt="M4 Intelligence"></a>
 </p>
 
 <p align="center">

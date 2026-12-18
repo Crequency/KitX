@@ -1,4 +1,4 @@
-# KitX Relaunch M3 · Rust workspace
+# KitX Relaunch M4 · Rust workspace
 #
 # 依赖方向：clients/cli → runtime/node → runtime/kernel → kitx-standard（sdk/rust）；
 # provider 经 runtime/provider/kernel-adapter 适配为 kitx_kernel::Provider；governance 独立 crate
@@ -15,6 +15,12 @@ members = [
     "runtime/remote",
     "runtime/account",
     "runtime/ffi",
+    "runtime/workflow",
+    "runtime/capability-index",
+    "runtime/gateway",
+    "runtime/agent",
+    "runtime/session",
+    "runtime/harness",
     "runtime/packages/kitx-packages",
     "runtime/provider",
     "runtime/provider/kernel-adapter",
@@ -45,6 +51,12 @@ kitx-network = { path = "runtime/network" }
 kitx-remote = { path = "runtime/remote" }
 kitx-account = { path = "runtime/account" }
 kitx-node-ffi = { path = "runtime/ffi" }
+kitx-workflow = { path = "runtime/workflow" }
+kitx-capability-index = { path = "runtime/capability-index" }
+kitx-model-gateway = { path = "runtime/gateway" }
+kitx-agent-runtime = { path = "runtime/agent" }
+kitx-agent-session = { path = "runtime/session" }
+kitx-harness = { path = "runtime/harness" }
 kitx-packages = { path = "runtime/packages/kitx-packages" }
 kitx-provider-runtime = { path = "runtime/provider" }
 kitx-builtin-providers = { path = "runtime/providers" }

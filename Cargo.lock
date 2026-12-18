@@ -268,10 +268,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitx-agent-runtime"
+version = "0.1.0-m0"
+dependencies = [
+ "kitx-kernel",
+ "kitx-standard",
+]
+
+[[package]]
+name = "kitx-agent-session"
+version = "0.1.0-m4"
+dependencies = [
+ "kitx-standard",
+]
+
+[[package]]
 name = "kitx-builtin-providers"
 version = "0.1.0-m2"
 dependencies = [
  "kitx-provider-runtime",
+ "kitx-standard",
+]
+
+[[package]]
+name = "kitx-capability-index"
+version = "0.1.0-m4"
+dependencies = [
+ "kitx-governance",
+ "kitx-kernel",
+ "kitx-remote",
  "kitx-standard",
 ]
 
@@ -300,6 +325,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitx-harness"
+version = "0.1.0-m4"
+dependencies = [
+ "kitx-workflow",
+]
+
+[[package]]
 name = "kitx-identity"
 version = "0.1.0-m3"
 dependencies = [
@@ -318,6 +350,10 @@ version = "0.1.0-m0"
 dependencies = [
  "kitx-standard",
 ]
+
+[[package]]
+name = "kitx-model-gateway"
+version = "0.1.0-m4"
 
 [[package]]
 name = "kitx-network"
@@ -391,6 +427,14 @@ dependencies = [
 [[package]]
 name = "kitx-standard"
 version = "1.0.0-draft.1"
+
+[[package]]
+name = "kitx-workflow"
+version = "0.1.0-m4"
+dependencies = [
+ "kitx-kernel",
+ "kitx-standard",
+]
 
 [[package]]
 name = "libc"
