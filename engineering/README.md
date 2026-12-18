@@ -37,4 +37,4 @@
 
 - **M2 Kernel CI 已跑通（2026-12-18，commit `86ef0658`）**：[.github/workflows/m2-kernel.yml](../.github/workflows/m2-kernel.yml) + `engineering/ci/Invoke-M2Acceptance.ps1`。同 push 三 runs：M2 **50138391687 success**（13 steps，smoke 36/36，108 passed / 0 failed / 1 ignored）；M1 **50138391279 success**；M0 **50138391346 success**。详见 `records/m2-ci-engineering.md` 第 7 节。
 
-- **M3 Network CI 已跑通（2026-12-18；上一轮 run 50176479202 success，commit `02592352`）**：`.github/workflows/m3-network.yml` + `engineering/ci/Test-M3GateResults.ps1`；第八轮 TLS 最终门禁 **332 passed / 0 failed / 2 ignored**、FFI 24、node+cli 35、gate 8/8 pass；真实自签 HTTPS CLI account e2e 已跑 PASS（review round8）。**Roadmap M3 尚未签收**（TLS 核心已闭；真 LAN/手机等仍缺）；详见 `records/m3-ci-engineering.md`。
+- **M3 Network CI 已跑通（2026-12-18；上一轮 run 50176479202 success，commit `02592352`）**：`.github/workflows/m3-network.yml` + `engineering/ci/Test-M3GateResults.ps1`；R9 最终门禁 **333 passed / 0 failed / 2 ignored**（58 批）、FFI 24、node+cli 36、gate 8/8 pass；真实自签 HTTPS CLI account e2e 与真实 CAP 撤销经 CLI NodeListener live e2e 已跑 PASS（review round8/9）。**Roadmap M3 尚未签收**（核心 TLS/撤销闭环；真 LAN/手机等仍缺）；详见 `records/m3-ci-engineering.md`。
