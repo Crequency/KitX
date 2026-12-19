@@ -6,7 +6,8 @@
 //! - ScriptedGatewayModel：Agent 的 ModelClient -> kitx_model_gateway；后端是
 //!   DeterministicMockBackend 的 scripted 决定（JSON 文本），明确 simulated，不是真实 LLM；
 //! - NodeHostBridge：安装/Grant 特权动作暂不开放，均拒绝（Host 由宿主持有）；
-//! - NodeBaselineGuard：最小放行（签名/吊销/平台/权限清单检查仍未接，记录为剩余）。
+//! - NodeBaselineGuard：从 Kernel 契约 + capability-index offers（ProviderRuntime manifest 已汇入）
+//!   提取基线事实，交 kitx_agent_runtime::evaluate_baseline 判四维；未知/缺事实一律阻断。
 //!
 //! CLI `kitx agent run` 是这些适配器的第一个消费方。AgentRuntime 返回 AwaitingApproval 时，
 //! 由 CLI 逐卡回调决定（exact approvalId，或交互 y）；未列出的默认 Denied。批准后才把该
@@ -15,18 +16,20 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub use kitx_agent_runtime::{ActionClass, AutonomyLevel, AutonomyPolicy, RunLimits};
 use kitx_agent_runtime::{
-    ActionRequest, AgentError, AgentErrorCode, AgentResult, AgentRuntime, AgentRuntimeConfig,
-    ApprovalResolution, BaselineGuard, BaselineReport, CancelToken,
-    CapabilityCard as AgentCapabilityCard, CapabilityGap, CapabilityIndex as AgentCapabilityIndex,
+    host_arch_for_manifest, host_os_for_manifest, provider_base_id, ActionRequest, AgentError,
+    AgentErrorCode, AgentResult, AgentRuntime, AgentRuntimeConfig, ApprovalResolution,
+    BaselineFactSource, BaselineFacts, CancelToken, CapabilityCard as AgentCapabilityCard,
+    CapabilityGap, CapabilityIndex as AgentCapabilityIndex,
     CapabilityQuery as AgentCapabilityQuery, CapabilityRef as AgentCapabilityRef,
-    CapabilitySchema as AgentCapabilitySchema, Goal, GrantOutcome, GrantRequest, HostBridge,
-    InstallOutcome, InstallRequest, ModelClient, ModelDecision, ModelLocation,
-    ModelRequest as AgentModelRequest, ModelTurn, ModelUsage, RunOutcome, RunStatus, ToolBinding,
-    ToolCall, ToolFailure, ToolInvoker, ToolOutcome, ToolStatus, TraceEventKind,
+    CapabilitySchema as AgentCapabilitySchema, EvaluatedBaselineGuard, Goal, GrantOutcome,
+    GrantRequest, HostBridge, InstallOutcome, InstallRequest, ModelClient, ModelDecision,
+    ModelLocation, ModelRequest as AgentModelRequest, ModelTurn, ModelUsage, PermissionFacts,
+    PlatformFacts, ProviderOrigin, RevocationFacts, RunOutcome, RunStatus, SignatureFacts,
+    ToolBinding, ToolCall, ToolFailure, ToolInvoker, ToolOutcome, ToolStatus, TraceEventKind,
 };
-use kitx_capability_index::{CapabilityKey, ContractRecord};
+pub use kitx_agent_runtime::{ActionClass, AutonomyLevel, AutonomyPolicy, RunLimits};
+use kitx_capability_index::{CapabilityKey, ContractRecord, OfferOrigin};
 use kitx_kernel::{Kernel, Principal};
 use kitx_model_gateway::{
     CallControl, DeterministicMockBackend, Message, ModelDescriptor, ModelGateway, ModelLocality,
@@ -632,18 +635,181 @@ impl HostBridge for NodeHostBridge {
     }
 }
 
-/// 最小 BaselineGuard：当前不读取签名/吊销/平台/权限清单事实，故只返回带注记的 clear。
-/// 注记会进入 ActionRequest/审批卡；这是明确剩余，不是已经完成的安全基线。
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NodeBaselineGuard;
+/// Node 侧的系统底线事实源：从真实 Kernel 契约、capability-index offers（含已汇入的
+/// Provider manifest）与安装请求提取事实，再由 `kitx_agent_runtime::evaluate_baseline` 统一判据。
+///
+/// 不在 Node 侧自写通过结论：无法确认的来源/平台/签名/吊销都是 Unknown（阻断）。内建/仓内
+/// Provider 的签名与吊销维度由 evaluator 判 NotApplicable；KXP 包缺验签回执时保持 Unknown。
+#[derive(Clone)]
+pub struct NodeBaselineGuard {
+    kernel: Arc<Kernel>,
+    index: kitx_capability_index::CapabilityIndex,
+}
 
-impl BaselineGuard for NodeBaselineGuard {
-    fn check(&self, _action: &ActionRequest) -> BaselineReport {
-        let mut report = BaselineReport::clear();
-        report
-            .notes
-            .push("Node 最小基线：签名/吊销/平台/权限清单校验尚未接入 agent 适配器".to_string());
-        report
+impl NodeBaselineGuard {
+    pub fn new(kernel: Arc<Kernel>, index: kitx_capability_index::CapabilityIndex) -> Self {
+        Self { kernel, index }
+    }
+
+    fn install_facts(&self, action: &ActionRequest) -> BaselineFacts {
+        let Some(install) = &action.install else {
+            return BaselineFacts::unknown(None, "ProviderInstall 动作缺少 install 请求");
+        };
+        let provider_id = install.provider_id.clone();
+        let Some(digest) = install.package_digest.as_deref() else {
+            return BaselineFacts::unknown(
+                Some(provider_id),
+                format!(
+                    "安装请求缺少 packageDigest：无法验证 {} 的候选包签名/摘要/平台/权限",
+                    install.provider_id
+                ),
+            );
+        };
+        BaselineFacts {
+            provider_id: Some(provider_id),
+            origin: ProviderOrigin::Package {
+                package_digest: Some(digest.to_string()),
+            },
+            signature: SignatureFacts::Unknown {
+                reason: "安装前没有取得该包的验签回执（HostBridge 未接 PackageStore 验签）"
+                    .to_string(),
+            },
+            revocation: RevocationFacts::NoRevocationSource {
+                reason: "没有可查询的发布者吊销源".to_string(),
+            },
+            platform: None,
+            permissions: PermissionFacts::default(),
+            notes: vec![
+                "安装请求尚无已校验的候选 manifest（平台/权限声明未知），基线阻断".to_string(),
+            ],
+        }
+    }
+
+    fn tool_facts(&self, action: &ActionRequest) -> BaselineFacts {
+        let Some(capability) = &action.capability else {
+            return BaselineFacts::unknown(
+                action
+                    .provider
+                    .as_deref()
+                    .map(|provider| provider_base_id(provider).to_string()),
+                "工具动作没有 capability 事实",
+            );
+        };
+        let Some(provider_id) = action
+            .provider
+            .as_deref()
+            .map(provider_base_id)
+            .map(str::to_string)
+        else {
+            return BaselineFacts::unknown(None, "工具动作没有 provider 标识，无法绑定基线事实");
+        };
+        let Some(contract) = self.kernel.contract(&capability.id, capability.major) else {
+            return BaselineFacts::unknown(
+                Some(provider_id),
+                format!(
+                    "Kernel 契约 {}@{} 不存在，权限清单无法解析",
+                    capability.id, capability.major
+                ),
+            );
+        };
+        let key = CapabilityKey::new(capability.id.clone(), capability.major);
+        let offers = self.index.offers_for(&key);
+        let Some(offer) = offers.iter().find(|offer| {
+            offer.provider_id.as_deref() == Some(provider_id.as_str())
+                && offer.contract_digest == contract.digest
+        }) else {
+            return BaselineFacts::unknown(
+                Some(provider_id.clone()),
+                format!("capability-index 没有 {provider_id} 的匹配 offer（来源/平台事实未知）"),
+            );
+        };
+        // 只有 ProviderRuntime manifest 已汇入的 offer 才能证明来源类别；仅来自
+        // kernel.catalogue 的 offer（platform 空、packageDigest None）不能猜成 Builtin。
+        let has_manifest_evidence = offer.sources.contains(&OfferOrigin::ProviderManifest);
+        let origin = if !has_manifest_evidence {
+            ProviderOrigin::Unknown {
+                reason: format!(
+                    "offer 来源仅 {:?}：没有 Provider manifest 的平台/来源事实",
+                    offer.sources
+                ),
+            }
+        } else if let Some(package_digest) = offer.package_digest.clone() {
+            ProviderOrigin::Package {
+                package_digest: Some(package_digest),
+            }
+        } else {
+            ProviderOrigin::BuiltinOrInRepo {
+                kind: "in_repo_or_builtin".to_string(),
+                test_only: offer.test_only,
+            }
+        };
+        let (signature, revocation) = match &origin {
+            ProviderOrigin::Package { .. } => (
+                SignatureFacts::Unknown {
+                    reason: "Node 尚未取得该 KXP 包的验签回执（PackageStore 未接入 agent 基线）"
+                        .to_string(),
+                },
+                RevocationFacts::NoRevocationSource {
+                    reason: "没有可查询的发布者吊销源".to_string(),
+                },
+            ),
+            _ => (
+                // 内建/仓内来源在 evaluator 里 signature/source_revocation 固定 NotApplicable；
+                // 这里不声称已验签，也不声称从吊销源查过。
+                SignatureFacts::Absent,
+                RevocationFacts::NoRevocationSource {
+                    reason: "内建/仓内来源没有发布者吊销源".to_string(),
+                },
+            ),
+        };
+        let platform = if offer.platform_os.is_empty() || offer.platform_arch.is_empty() {
+            // 内建/仓内实现编译进宿主：evaluator 对 platform=None 给 NotApplicable（构建保证）。
+            // KXP 包缺平台声明则保留 None → evaluator 的 Unknown（阻断）。
+            if matches!(&origin, ProviderOrigin::BuiltinOrInRepo { .. }) {
+                None
+            } else {
+                Some(PlatformFacts {
+                    declared_os: offer.platform_os.clone(),
+                    declared_arch: offer.platform_arch.clone(),
+                    host_os: host_os_for_manifest(),
+                    host_arch: host_arch_for_manifest(),
+                })
+            }
+        } else {
+            Some(PlatformFacts {
+                declared_os: offer.platform_os.clone(),
+                declared_arch: offer.platform_arch.clone(),
+                host_os: host_os_for_manifest(),
+                host_arch: host_arch_for_manifest(),
+            })
+        };
+        let permissions = PermissionFacts {
+            declarations_parsed: Some(true),
+            declared: Some(contract.permission_scopes()),
+            effective: action.permissions.clone(),
+            notes: Vec::new(),
+        };
+        BaselineFacts {
+            provider_id: Some(provider_id),
+            origin,
+            signature,
+            revocation,
+            platform,
+            permissions,
+            notes: Vec::new(),
+        }
+    }
+}
+
+impl BaselineFactSource for NodeBaselineGuard {
+    fn facts_for(&self, action: &ActionRequest) -> BaselineFacts {
+        match action.class {
+            ActionClass::GrantRequest | ActionClass::WorkflowSave => {
+                BaselineFacts::unknown(None, "该动作不执行 Provider 代码：代码信任基线不适用")
+            }
+            ActionClass::ProviderInstall => self.install_facts(action),
+            ActionClass::ReadOnlyTool | ActionClass::SideEffectTool => self.tool_facts(action),
+        }
     }
 }
 
@@ -705,6 +871,10 @@ pub struct AgentRunOptions {
     pub approval_recorder: Option<Arc<crate::approval::RuntimeApprovalRecorder>>,
     /// 可选：把脱敏的 kitx.trace/v1 信封逐行写入该 JSONL 文件。
     pub trace_out: Option<PathBuf>,
+    /// CLI 的 ProviderRuntime 已注册 Provider manifest 文档。Node 把它们作为本机 manifests
+    /// 汇入 capability-index，供 NodeBaselineGuard 取平台/来源/packageDigest 的真实事实。
+    /// 空 -> 没有基线事实时 evaluator 返回 Unknown（阻断 Provider 动作）。
+    pub provider_manifests: Vec<JsonValue>,
 }
 
 pub struct AgentRunReport {
@@ -796,8 +966,21 @@ where
     let approval_recorder = options.approval_recorder.clone();
     let trace_out = options.trace_out.clone();
 
-    let index = NodeCapabilityIndex::new(kernel.as_ref(), options.include_test_only)
+    let mut index = NodeCapabilityIndex::new(kernel.as_ref(), options.include_test_only)
         .map_err(AgentRunError::internal)?;
+    // BaselineGuard 的事实：把 CLI ProviderRuntime 的真实 manifest 汇入 index offers。
+    // 仅 kernel.catalogue 的 offer 没有 platform/packageDigest，不能拿来猜来源。
+    for manifest in &options.provider_manifests {
+        index
+            .index
+            .ingest_local_manifest(manifest)
+            .map_err(|error| {
+                AgentRunError::internal(format!(
+                    "Provider manifest 无法汇入基线 capability-index：{error:?}"
+                ))
+            })?;
+    }
+    let baseline_index = index.index.clone();
     let model = ScriptedGatewayModel::new(kernel.node_id(), &trace_id, &script)
         .map_err(AgentRunError::internal)?;
     let call_context = KernelCallContext::new();
@@ -812,7 +995,10 @@ where
         Box::new(model),
         Box::new(index),
         Box::new(tools),
-        Box::new(NodeBaselineGuard),
+        Box::new(EvaluatedBaselineGuard::new(NodeBaselineGuard::new(
+            Arc::clone(kernel),
+            baseline_index,
+        ))),
         Box::new(NodeHostBridge),
     )
     .with_policy(options.policy)
@@ -968,6 +1154,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kitx_agent_runtime::{BaselineCheck, BaselineGuard};
 
     #[test]
     fn default_script_parses_to_search_call_finish() {
@@ -1012,11 +1199,198 @@ mod tests {
     }
 
     #[test]
-    fn baseline_reports_are_clear_with_a_residual_note() {
+    fn baseline_guard_blocks_without_provider_facts_instead_of_clear() {
+        let kernel = Arc::new(Kernel::new("node-baseline-empty"));
+        let index = kitx_capability_index::CapabilityIndex::new("node-baseline-empty");
+        let guard = EvaluatedBaselineGuard::new(NodeBaselineGuard::new(kernel, index));
         let action = ActionRequest::new(ActionClass::ReadOnlyTool, "test");
-        let report = NodeBaselineGuard.check(&action);
-        assert!(report.is_clear());
-        assert!(!report.notes.is_empty());
+        let report = guard.check(&action);
+        assert!(!report.is_clear());
+        assert_eq!(report.signature, BaselineCheck::Unknown);
+        assert_eq!(report.platform, BaselineCheck::Unknown);
+        assert!(report.notes.iter().any(|note| note.contains("provider")));
+    }
+
+    #[test]
+    fn baseline_guard_reports_real_builtin_manifest_facts_as_clear() {
+        let manifest = baseline_system_info_manifest();
+        let (kernel, index) = baseline_system_info_index(&manifest);
+        let guard = EvaluatedBaselineGuard::new(NodeBaselineGuard::new(kernel, index));
+        let report = guard.check(&baseline_system_info_action());
+        assert!(report.is_clear(), "notes: {:?}", report.notes);
+        assert_eq!(report.signature, BaselineCheck::NotApplicable);
+        assert_eq!(report.source_revocation, BaselineCheck::NotApplicable);
+        assert_eq!(report.platform, BaselineCheck::Pass);
+        assert_eq!(report.permissions, BaselineCheck::Pass);
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("in_repo_or_builtin")));
+        assert!(report.notes.iter().any(|note| note.contains("平台兼容")));
+    }
+
+    #[test]
+    fn baseline_guard_unknown_when_manifest_was_not_ingested() {
+        let kernel = baseline_system_info_kernel();
+        let index = NodeCapabilityIndex::new(&kernel, false)
+            .expect("index")
+            .index
+            .clone();
+        let guard = EvaluatedBaselineGuard::new(NodeBaselineGuard::new(kernel, index));
+        let report = guard.check(&baseline_system_info_action());
+        assert!(!report.is_clear());
+        assert_eq!(report.platform, BaselineCheck::Unknown);
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("LocalCatalogue")));
+    }
+
+    #[test]
+    fn baseline_guard_fails_platform_mismatch_from_manifest_declaration() {
+        let mut manifest = baseline_system_info_manifest();
+        if let JsonValue::Object(root) = &mut manifest {
+            for (key, value) in root.iter_mut() {
+                if key != "platform" {
+                    continue;
+                }
+                if let JsonValue::Object(platform) = value {
+                    for (field, declared) in platform.iter_mut() {
+                        if field == "os" || field == "arch" {
+                            *declared = JsonValue::Array(vec![JsonValue::String(
+                                "not-the-host-platform".to_string(),
+                            )]);
+                        }
+                    }
+                }
+            }
+        }
+        let (kernel, index) = baseline_system_info_index(&manifest);
+        let guard = EvaluatedBaselineGuard::new(NodeBaselineGuard::new(kernel, index));
+        let report = guard.check(&baseline_system_info_action());
+        assert!(!report.is_clear());
+        assert_eq!(report.platform, BaselineCheck::Fail);
+        assert!(report.notes.iter().any(|note| note.contains("平台不兼容")));
+    }
+
+    #[test]
+    fn baseline_guard_unknown_when_action_permissions_do_not_match_contract() {
+        let manifest = baseline_system_info_manifest();
+        let (kernel, index) = baseline_system_info_index(&manifest);
+        let guard = EvaluatedBaselineGuard::new(NodeBaselineGuard::new(kernel, index));
+        let action = baseline_system_info_action()
+            .with_permissions(vec!["not.declared.permission".to_string()]);
+        let report = guard.check(&action);
+        assert!(!report.is_clear());
+        assert_eq!(report.permissions, BaselineCheck::Unknown);
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("动作权限清单与契约声明不一致")));
+    }
+
+    #[test]
+    fn baseline_guard_blocks_install_without_verified_package_facts() {
+        let kernel = Arc::new(Kernel::new("node-baseline-install"));
+        let index = kitx_capability_index::CapabilityIndex::new("node-baseline-install");
+        let guard = EvaluatedBaselineGuard::new(NodeBaselineGuard::new(kernel, index));
+
+        let missing_digest = ActionRequest::for_install(
+            InstallRequest::new("example.provider", "缺少实现"),
+            "安装 example.provider",
+        );
+        let report = guard.check(&missing_digest);
+        assert!(!report.is_clear());
+        assert_eq!(report.signature, BaselineCheck::Unknown);
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("packageDigest")));
+
+        let with_digest = ActionRequest::for_install(
+            InstallRequest::new("example.provider", "缺少实现").with_package_digest("sha256:aaaa"),
+            "安装 example.provider",
+        );
+        let report = guard.check(&with_digest);
+        assert!(!report.is_clear());
+        assert_eq!(report.signature, BaselineCheck::Unknown);
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("签名状态未知")));
+    }
+
+    struct BaselineSystemInfoProvider {
+        digest: String,
+    }
+
+    impl Provider for BaselineSystemInfoProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            ProviderDescriptor::new(
+                "kitx.builtin.system",
+                "0.1.0-m2",
+                vec![CapabilityClaim::new(
+                    "kitx.system.info",
+                    1,
+                    self.digest.clone(),
+                )],
+            )
+        }
+
+        fn invoke(&self, _call: ProviderCall<'_>) -> Result<JsonValue, KernelError> {
+            Err(KernelError::internal(
+                "baseline test provider is not invoked",
+            ))
+        }
+    }
+
+    fn baseline_system_info_manifest() -> JsonValue {
+        parse_json(include_str!(
+            "../../providers/manifests/kitx.builtin.system.provider.json"
+        ))
+        .expect("builtin system provider manifest")
+    }
+
+    fn baseline_system_info_kernel() -> Arc<Kernel> {
+        let kernel = Arc::new(Kernel::new("node-baseline-system-info"));
+        let standard = test_standard();
+        kernel
+            .load_standard_contracts(&standard)
+            .expect("load standard contracts");
+        let digest = kernel
+            .contract("kitx.system.info", 1)
+            .expect("system.info contract")
+            .digest
+            .clone();
+        let provider: Arc<dyn Provider> = Arc::new(BaselineSystemInfoProvider { digest });
+        kernel
+            .register_provider(provider)
+            .expect("register baseline test provider");
+        kernel
+    }
+
+    fn baseline_system_info_index(
+        manifest: &JsonValue,
+    ) -> (Arc<Kernel>, kitx_capability_index::CapabilityIndex) {
+        let kernel = baseline_system_info_kernel();
+        let mut index = NodeCapabilityIndex::new(&kernel, false).expect("agent index");
+        index
+            .index
+            .ingest_local_manifest(manifest)
+            .expect("ingest baseline manifest");
+        (kernel, index.index.clone())
+    }
+
+    fn baseline_system_info_action() -> ActionRequest {
+        ActionRequest::for_tool(
+            AgentCapabilityRef::new("kitx.system.info", 1),
+            "调用 kitx.system.info@1",
+            kitx_kernel::Effects::Pure,
+            false,
+        )
+        .with_provider("kitx.builtin.system@0.1.0-m2")
+        .with_node("node-baseline-system-info")
+        .with_input(JsonValue::Null)
     }
 
     use kitx_kernel::{

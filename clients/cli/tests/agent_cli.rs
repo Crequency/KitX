@@ -167,6 +167,12 @@ fn agent_run_system_info_with_explicit_readonly_approval_completes() {
     assert!(stderr.contains("permissions:"), "{stderr}");
     assert!(stderr.contains("effects: pure"), "{stderr}");
     assert!(stderr.contains("resources:"), "{stderr}");
+    assert!(
+        stderr.contains(
+            "baseline: signature=not_applicable sourceRevocation=not_applicable platform=pass permissions=pass clear=true"
+        ),
+        "{stderr}"
+    );
     let payload = stdout_json(&output);
     let trace_document = payload.lookup("trace").expect("trace document");
     assert_eq!(

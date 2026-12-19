@@ -167,6 +167,8 @@ pub struct AssembledNode {
     pub node: Node,
     pub kernel: Arc<Kernel>,
     pub governance: Arc<kitx_governance::Authorizer>,
+    /// ProviderRuntime 快照：agent BaselineGuard 只读其已注册 Provider manifests（平台/来源事实）。
+    pub provider_runtime: Option<Arc<kitx_provider_runtime::ProviderRuntime>>,
 }
 
 /// 组装一个 ready 前的无头 Node（调用方负责 `node.start()`）。
@@ -374,6 +376,7 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
         }
     }
 
+    let provider_runtime_for_result = provider_runtime.clone();
     if let Some(store_root) = store_root {
         node.set_package_host(Arc::new(StorePackageHost {
             store_root,
@@ -386,6 +389,7 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
         node,
         kernel: Arc::clone(&kernel),
         governance,
+        provider_runtime: provider_runtime_for_result,
     })
 }
 

@@ -164,20 +164,21 @@ impl ToolInvoker for FakeTools {
 struct ClearBaseline;
 
 impl BaselineGuard for ClearBaseline {
-    fn check(&self, _action: &ActionRequest) -> crate::host::BaselineReport {
-        crate::host::BaselineReport::clear()
+    fn check(&self, _action: &ActionRequest) -> crate::baseline::BaselineReport {
+        crate::baseline::BaselineReport::clear()
     }
 }
 
 struct BrokenSignature;
 
 impl BaselineGuard for BrokenSignature {
-    fn check(&self, _action: &ActionRequest) -> crate::host::BaselineReport {
-        crate::host::BaselineReport {
-            signature_valid: false,
-            source_not_revoked: true,
-            platform_compatible: true,
-            permissions_parseable: true,
+    fn check(&self, _action: &ActionRequest) -> crate::baseline::BaselineReport {
+        use crate::baseline::BaselineCheck;
+        crate::baseline::BaselineReport {
+            signature: BaselineCheck::Fail,
+            source_revocation: BaselineCheck::Pass,
+            platform: BaselineCheck::Pass,
+            permissions: BaselineCheck::Pass,
             notes: vec!["示例：签名无效".to_string()],
         }
     }
@@ -770,17 +771,18 @@ fn baseline_is_rechecked_after_the_approval_wait() {
         calls: Cell<u32>,
     }
     impl BaselineGuard for FlipBaseline {
-        fn check(&self, _action: &ActionRequest) -> crate::host::BaselineReport {
+        fn check(&self, _action: &ActionRequest) -> crate::baseline::BaselineReport {
+            use crate::baseline::BaselineCheck;
             let calls = self.calls.get();
             self.calls.set(calls + 1);
             if calls == 0 {
-                crate::host::BaselineReport::clear()
+                crate::baseline::BaselineReport::clear()
             } else {
-                crate::host::BaselineReport {
-                    signature_valid: false,
-                    source_not_revoked: true,
-                    platform_compatible: true,
-                    permissions_parseable: true,
+                crate::baseline::BaselineReport {
+                    signature: BaselineCheck::Fail,
+                    source_revocation: BaselineCheck::Pass,
+                    platform: BaselineCheck::Pass,
+                    permissions: BaselineCheck::Pass,
                     notes: vec!["审批等待期间签名被吊销".to_string()],
                 }
             }

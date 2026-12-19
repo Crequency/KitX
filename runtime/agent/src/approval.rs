@@ -7,8 +7,8 @@ use kitx_kernel::Effects;
 use kitx_standard::json::JsonValue;
 
 use crate::autonomy::ActionClass;
+use crate::baseline::BaselineReport;
 use crate::capability::{CapabilityRef, GrantRequest, InstallRequest};
-use crate::host::BaselineReport;
 use crate::json::{digest, strings, Obj};
 
 /// 审批 / 自主判断 / Trace 共用的动作事实。

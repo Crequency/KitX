@@ -25,6 +25,7 @@
 
 mod approval;
 mod autonomy;
+mod baseline;
 mod budget;
 mod capability;
 mod error;
@@ -45,6 +46,11 @@ pub use autonomy::{
     ActionClass, AutonomyAdvice, AutonomyJudgment, AutonomyLevel, AutonomyPolicy, PolicySource,
     PolicyVerdict,
 };
+pub use baseline::{
+    evaluate_baseline, host_arch_for_manifest, host_os_for_manifest, provider_base_id,
+    BaselineCheck, BaselineFactSource, BaselineFacts, BaselineReport, EvaluatedBaselineGuard,
+    PermissionFacts, PlatformFacts, ProviderOrigin, RevocationFacts, SignatureFacts,
+};
 pub use budget::{BudgetSnapshot, LimitKind, RunBudget, RunLimits};
 pub use capability::{
     CapabilityCard, CapabilityGap, CapabilityIndex, CapabilityQuery, CapabilityRef,
@@ -53,7 +59,7 @@ pub use capability::{
 };
 pub use error::{AgentError, AgentErrorCode, AgentResult};
 pub use goal::Goal;
-pub use host::{BaselineGuard, BaselineReport, HostBridge};
+pub use host::{BaselineGuard, HostBridge};
 /// 共享 JSONL sink（gateway 定义）的便捷再导出，供 Node/CLI 直接调用。
 pub use kitx_model_gateway::observability::JsonlTraceEnvelopeSink;
 pub use model::{

@@ -462,12 +462,20 @@ enum Session {
 
 impl Session {
     fn open(common: &CommonOptions) -> Result<Session, Failure> {
+        Ok(Self::open_with_provider_runtime(common)?.0)
+    }
+
+    /// 同 open，但保留 build_assembled 的 ProviderRuntime 快照：`kitx agent run` 的
+    /// BaselineGuard 需要它来读已注册 Provider 的真实 manifest（平台/来源事实）。
+    fn open_with_provider_runtime(
+        common: &CommonOptions,
+    ) -> Result<(Session, Option<Arc<kitx_provider_runtime::ProviderRuntime>>), Failure> {
         if let Some(command_line) = &common.ipc {
             let client = IpcClient::spawn_command_line(command_line).map_err(ipc_failure)?;
-            return Ok(Session::Ipc(client));
+            return Ok((Session::Ipc(client), None));
         }
         let options = headless_options(common);
-        let node = assembly::build_node(&options).map_err(|error| {
+        let assembled = assembly::build_assembled(&options).map_err(|error| {
             let exit_code = error.exit_code;
             let code = error.code.clone();
             let layer = layer_for_code(&code);
@@ -476,9 +484,14 @@ impl Session {
                 error: WireError::new(code, layer, false, error.message).to_json(),
             }
         })?;
+        let assembly::AssembledNode {
+            node,
+            provider_runtime,
+            ..
+        } = assembled;
         node.start()
             .map_err(|error| Failure::internal(format!("node failed to start: {error}")))?;
-        Ok(Session::Embedded(node))
+        Ok((Session::Embedded(node), provider_runtime))
     }
 
     fn capabilities(&mut self, include_test_only: bool) -> Result<JsonValue, Failure> {
@@ -3018,7 +3031,7 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
         common.approval_run_id = Some(trace_id.clone());
         let approval_recorder = Arc::new(kitx_node::approval::RuntimeApprovalRecorder::new());
         common.approval_recorder = Some(Arc::clone(&approval_recorder));
-        let session = Session::open(&common)?;
+        let (session, provider_runtime) = Session::open_with_provider_runtime(&common)?;
         let (kernel, principal_json) = match &session {
             Session::Embedded(node) => (node.kernel().clone(), node.principal_json().clone()),
             Session::Ipc(_) => {
@@ -3027,6 +3040,17 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
                 ))
             }
         };
+        // BaselineGuard 的真实事实来源：本次会话已注册 Provider 的 manifest（platform/来源/packageDigest）。
+        let provider_manifests: Vec<JsonValue> = provider_runtime
+            .as_ref()
+            .map(|runtime| {
+                runtime
+                    .providers()
+                    .iter()
+                    .map(|provider| provider.manifest().document().clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let user_principal =
             kitx_kernel::Principal::from_json(&principal_json).map_err(|error| {
                 Failure::internal(format!(
@@ -3097,6 +3121,7 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
             limits: kitx_node::agent::RunLimits::default(),
             approval_recorder: Some(Arc::clone(&approval_recorder)),
             trace_out: trace_out.map(PathBuf::from),
+            provider_manifests,
         };
         let report =
             kitx_node::agent::run_agent(&kernel, options, &mut decide).map_err(|error| {
@@ -3214,6 +3239,30 @@ fn format_agent_approval_card(card: &JsonValue) -> String {
             .and_then(JsonValue::as_integer)
             .unwrap_or(0)
     ));
+    if let Some(baseline) = action.lookup("baseline") {
+        let check = |name: &str| {
+            baseline
+                .lookup(name)
+                .and_then(JsonValue::as_str)
+                .unwrap_or("-")
+        };
+        output.push_str(&format!(
+            "  baseline: signature={} sourceRevocation={} platform={} permissions={} clear={}\n",
+            check("signature"),
+            check("sourceRevocation"),
+            check("platform"),
+            check("permissions"),
+            baseline
+                .lookup("clear")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+        ));
+        if let Some(notes) = baseline.lookup("notes").and_then(JsonValue::as_array) {
+            for note in notes.iter().filter_map(JsonValue::as_str) {
+                output.push_str(&format!("    baselineNote: {note}\n"));
+            }
+        }
+    }
     output
 }
 

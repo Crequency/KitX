@@ -179,6 +179,22 @@ jobs:
           Write-Host "kitx-harness import suite exit=$code"
           exit $code
 
+      - name: M4 agent runtime library suite (kitx-agent-runtime)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-agent-runtime --lib --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/14-agent-runtime-lib.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-agent-runtime lib suite exit=$code"
+          exit $code
+
+      - name: M4 node library suite (kitx-node)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-node --lib --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/15-node-lib.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-node lib suite exit=$code"
+          exit $code
+
       - name: Summarize and assert M4 gate logs
         run: pwsh -NoProfile -File engineering/ci/Test-M4GateResults.ps1 -LogDirectory $env:M4_OUT_DIR/logs -OutputDirectory $env:M4_OUT_DIR
 
