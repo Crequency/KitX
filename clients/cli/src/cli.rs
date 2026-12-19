@@ -32,6 +32,7 @@ pub const USAGE: &str = r#"kitx · KitX M2 命令行（无头 Node / 本地 IPC�
   kitx node [--stdio] [--listen <addr>] [选项]   启动 stdio NDJSON Node；可选 TCP 监听入口
   kitx workflow validate <file> [选项]           校验 workflow IR（真实 Kernel 契约 + capability-index）
   kitx workflow run <file> [选项]                在真实 Kernel 上执行（每节点走 governance 授权）
+  kitx agent run --goal <text> [选项]            AgentRuntime 最小真实循环（scripted 模型→审批→Kernel 工具）
 
 node --listen 选项:
   --listen <addr>              监听 KSH-1 会话（如 127.0.0.1:56895；127.0.0.1:0 由 OS 分配端口）
@@ -102,6 +103,20 @@ workflow 选项:
   --approval-interactive      每个审批节点打印审批卡并读 stdin 一行（y/yes 批准，其余拒绝）
   默认不批准任何 Approval 节点（DenyAll）；以上四种 opt-in 互斥。审批卡从 stderr 打印。
   workflow 仅支持进程内 Node（不支持 --ipc）；--identity/--grant/--without-provider 同 invoke。
+
+ agent run 选项:
+   --goal <text>                目标文本（必填）
+   --goal-id <id>               goalId（缺省 agent-goal-1）
+   --trace-id <id>              traceId（缺省 agent-trace-1）
+   --agent-session <id>         AgentSession 主体 id（缺省 as-kitx-test-<identity>）
+   --script <file>              scripted ModelDecision JSON 数组（缺省内置 system.info 演示脚本）
+   --approve-action <class>     对列出的 ActionClass 审批请求回答 Approved{Once}（可重复；
+                                read_only_tool / side_effect_tool / provider_install / grant_request /
+                                workflow_save）；未列出的审批卡一律 Denied（默认拒绝）。
+   --autonomy <class>=<level>   覆盖 AgentRuntime 的 AutonomyPolicy（可重复；level=forbidden|ask|
+                                model_decides；缺省全 ask）。审批仍由 AgentRuntime::gate 决定。
+   scripted 模型经 kitx-model-gateway 的 DeterministicMockBackend 运行，simulated，不是真实 LLM。
+   agent run 仅支持进程内 Node，且需要 --identity（宿主预置测试身份 Grant；--grant/--grant-resource 同 invoke）。
 
 packages 选项:
   --require-signature          M2 未验签：任何包都会被拒装（lifecycle.package_signature_required）
@@ -200,6 +215,7 @@ pub fn run(args: Vec<String>) -> CliOutcome {
         "account" => run_account(&args[1..]),
         "node" => run_node(&args[1..]),
         "workflow" => run_workflow(&args[1..]),
+        "agent" => run_agent_command(&args[1..]),
         other => CliOutcome::error(
             2,
             format!("error [invalid_argument]: 未知子命令：{other}\n"),
@@ -325,6 +341,8 @@ struct CommonOptions {
     grant_resources: Vec<String>,
     with_scenario_providers: bool,
     approval_recorder: Option<Arc<kitx_node::approval::RuntimeApprovalRecorder>>,
+    /// 仅 `kitx agent run` 用：本次 CLI 进程预置的 AgentSession 主体 id（--identity 宿主给它的测试 Grant）。
+    agent_session: Option<String>,
     state_dir: Option<PathBuf>,
     store_dir: Option<PathBuf>,
     without_providers: bool,
@@ -337,6 +355,7 @@ fn headless_options(common: &CommonOptions) -> HeadlessOptions {
         grant_resources: common.grant_resources.clone(),
         with_scenario_providers: common.with_scenario_providers,
         approval_recorder: common.approval_recorder.clone(),
+        agent_session: common.agent_session.clone(),
         without_providers: common.without_providers,
         state_dir: common.state_dir.clone(),
         store_dir: common.store_dir.clone(),
@@ -2587,6 +2606,256 @@ fn run_account(args: &[String]) -> CliOutcome {
         },
         Err(failure) => render_failure(failure, as_json),
     }
+}
+
+// ---------------------------------------------------------------------------
+// kitx agent run：AgentRuntime -> Node 最小真实接线
+// ---------------------------------------------------------------------------
+
+fn run_agent_command(args: &[String]) -> CliOutcome {
+    let Some(subcommand) = args.first() else {
+        return CliOutcome::error(2, "error [invalid_argument]: 缺少 agent 子命令（run）\n");
+    };
+    match subcommand.as_str() {
+        "run" => run_agent_run(&args[1..]),
+        "--help" | "-h" => CliOutcome::help(),
+        other => CliOutcome::error(
+            2,
+            format!("error [invalid_argument]: 未知 agent 子命令：{other}（run）\n"),
+        ),
+    }
+}
+
+fn run_agent_run(args: &[String]) -> CliOutcome {
+    let mut common = CommonOptions::default();
+    let mut goal: Option<String> = None;
+    let mut goal_id: Option<String> = None;
+    let mut trace_id: Option<String> = None;
+    let mut agent_session: Option<String> = None;
+    let mut script_path: Option<String> = None;
+    let mut approve_actions: Vec<String> = Vec::new();
+    let mut policy = kitx_node::agent::AutonomyPolicy::default();
+    let mut index = 0usize;
+    let mut as_json = args.iter().any(|flag| flag == "--json");
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--help" | "-h" => return CliOutcome::help(),
+            "--goal" => match next_value(args, &mut index, flag) {
+                Ok(value) => goal = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--goal-id" => match next_value(args, &mut index, flag) {
+                Ok(value) => goal_id = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--trace-id" => match next_value(args, &mut index, flag) {
+                Ok(value) => trace_id = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--agent-session" => match next_value(args, &mut index, flag) {
+                Ok(value) => agent_session = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--script" => match next_value(args, &mut index, flag) {
+                Ok(value) => script_path = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--approve-action" => match next_value(args, &mut index, flag) {
+                Ok(value) => match kitx_node::agent::ActionClass::parse(&value) {
+                    Some(class) => approve_actions.push(class.as_str().to_string()),
+                    None => {
+                        return render_failure(
+                            Failure::invalid_argument(format!(
+                                "未知的 --approve-action：{value}（read_only_tool / side_effect_tool / provider_install / grant_request / workflow_save）"
+                            )),
+                            as_json,
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--autonomy" => match next_value(args, &mut index, flag) {
+                Ok(value) => {
+                    let Some((class_text, level_text)) = value.split_once('=') else {
+                        return render_failure(
+                            Failure::invalid_argument(
+                                "--autonomy 形状必须是 <class>=<forbidden|ask|model_decides>",
+                            ),
+                            as_json,
+                        );
+                    };
+                    let Some(class) = kitx_node::agent::ActionClass::parse(class_text) else {
+                        return render_failure(
+                            Failure::invalid_argument(format!(
+                                "未知的 --autonomy action class：{class_text}"
+                            )),
+                            as_json,
+                        );
+                    };
+                    let Some(level) = kitx_node::agent::AutonomyLevel::parse(level_text) else {
+                        return render_failure(
+                            Failure::invalid_argument(format!(
+                                "未知的 --autonomy level：{level_text}"
+                            )),
+                            as_json,
+                        );
+                    };
+                    policy.set_level(class, level);
+                }
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            _ => match consume_common_flag(&mut common, args, &mut index) {
+                Ok(true) => as_json = common.json,
+                Ok(false) => {
+                    return render_failure(
+                        Failure::invalid_argument(format!("未知选项：{flag}")),
+                        as_json,
+                    )
+                }
+                Err(failure) => return render_failure(failure, as_json),
+            },
+        }
+    }
+
+    let result = (|| -> Result<kitx_node::agent::AgentRunReport, Failure> {
+        if common.ipc.is_some() {
+            return Err(Failure::invalid_argument(
+                "agent run 仅支持进程内 Node（不支持 --ipc）",
+            ));
+        }
+        let Some(goal) = goal else {
+            return Err(Failure::invalid_argument(
+                "缺少 --goal；用法为 kitx agent run --goal <text> --identity <label> [--json]",
+            ));
+        };
+        let Some(identity) = common.identity.clone() else {
+            return Err(Failure::invalid_argument(
+                "agent run 需要 --identity <label>（宿主测试身份 Grant）；不预置身份不会授权任何能力",
+            ));
+        };
+        let session_id = agent_session.unwrap_or_else(|| format!("as-kitx-test-{identity}"));
+        let script = match &script_path {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|error| {
+                    Failure::invalid_argument(format!("无法读取 agent 脚本 {path:?}：{error}"))
+                })?;
+                let value = kitx_standard::json::parse_json(&text).map_err(|error| {
+                    Failure::invalid_argument(format!("agent 脚本不是合法 JSON：{error}"))
+                })?;
+                match value {
+                    JsonValue::Array(items) => items,
+                    _ => {
+                        return Err(Failure::invalid_argument(
+                            "agent 脚本必须是 ModelDecision 对象的 JSON 数组",
+                        ))
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+        // 只有这一条 CLI 命令会设置它：assembly 为 agent_session 预置与 --identity 同范围的
+        // 宿主测试 Grant（subject = agent_session + on_behalf_of 用户；issuer 是测试身份）。
+        common.agent_session = Some(session_id.clone());
+        let session = Session::open(&common)?;
+        let (kernel, principal_json) = match &session {
+            Session::Embedded(node) => (node.kernel().clone(), node.principal_json().clone()),
+            Session::Ipc(_) => {
+                return Err(Failure::invalid_argument(
+                    "agent run 仅支持进程内 Node（不支持 --ipc）",
+                ))
+            }
+        };
+        let user_principal =
+            kitx_kernel::Principal::from_json(&principal_json).map_err(|error| {
+                Failure::internal(format!(
+                    "Node default principal 不是合法 kernel principal：{}",
+                    error.message()
+                ))
+            })?;
+        let agent_principal =
+            kitx_kernel::Principal::agent_session(session_id).with_on_behalf_of(user_principal);
+        let options = kitx_node::agent::AgentRunOptions {
+            goal,
+            goal_id: goal_id.unwrap_or_else(|| "agent-goal-1".to_string()),
+            trace_id: trace_id.unwrap_or_else(|| "agent-trace-1".to_string()),
+            principal: agent_principal,
+            script,
+            include_test_only: common.with_scenario_providers,
+            approve_actions,
+            policy,
+            limits: kitx_node::agent::RunLimits::default(),
+        };
+        let report = kitx_node::agent::run_agent(&kernel, options).map_err(|error| {
+            if error.code == "invalid_argument" {
+                Failure::invalid_argument(error.message)
+            } else {
+                Failure::internal(error.message)
+            }
+        })?;
+        session.close();
+        Ok(report)
+    })();
+
+    match result {
+        Ok(report) => {
+            if as_json {
+                CliOutcome {
+                    exit_code: report.exit_code,
+                    stdout: format!("{}\n", wire::to_line(&report.payload)),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome {
+                    exit_code: report.exit_code,
+                    stdout: render_agent_run(&report.payload),
+                    stderr: String::new(),
+                }
+            }
+        }
+        Err(failure) => render_failure(failure, as_json),
+    }
+}
+
+fn render_agent_run(payload: &JsonValue) -> String {
+    let status = payload
+        .lookup("status")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("unknown");
+    let summary = payload
+        .lookup("summary")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let mut output = format!("agent run {status}: {summary}\n");
+    if let Some(state) = payload.lookup("state") {
+        let steps = state
+            .lookup("steps")
+            .and_then(JsonValue::as_integer)
+            .unwrap_or(0);
+        let tool_calls = state
+            .lookup("toolCalls")
+            .and_then(JsonValue::as_integer)
+            .unwrap_or(0);
+        let model_calls = state
+            .lookup("modelCalls")
+            .and_then(JsonValue::as_integer)
+            .unwrap_or(0);
+        output.push_str(&format!(
+            "steps={steps} toolCalls={tool_calls} modelCalls={model_calls}\n"
+        ));
+    }
+    if let Some(error) = payload.lookup("error") {
+        output.push_str(&format!("error: {}\n", wire::to_line(error)));
+    }
+    if let Some(blocked) = payload.lookup("blocked") {
+        output.push_str(&format!("blocked: {}\n", wire::to_line(blocked)));
+    }
+    if let Some(result) = payload.lookup("result") {
+        output.push_str(&format!("result: {}\n", wire::to_line(result)));
+    }
+    output
+        .push_str("model: simulated scripted decisions via kitx-model-gateway (not a real LLM)\n");
+    output
 }
 
 fn now_unix_ms() -> i64 {

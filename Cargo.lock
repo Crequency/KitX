@@ -331,6 +331,7 @@ dependencies = [
 name = "kitx-harness"
 version = "0.1.0-m4"
 dependencies = [
+ "kitx-model-gateway",
  "kitx-workflow",
 ]
 
@@ -378,12 +379,14 @@ name = "kitx-node"
 version = "0.1.0-m0"
 dependencies = [
  "kitx-account",
+ "kitx-agent-runtime",
  "kitx-agent-session",
  "kitx-capability-index",
  "kitx-governance",
  "kitx-harness",
  "kitx-identity",
  "kitx-kernel",
+ "kitx-model-gateway",
  "kitx-network",
  "kitx-remote",
  "kitx-standard",
@@ -451,6 +454,7 @@ name = "kitx-workflow"
 version = "0.1.0-m4"
 dependencies = [
  "kitx-kernel",
+ "kitx-model-gateway",
  "kitx-standard",
 ]
 

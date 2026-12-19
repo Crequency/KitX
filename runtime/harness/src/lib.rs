@@ -17,7 +17,7 @@
 //! - 用户确认（P1-5）不再有 `user_confirmed: bool`：`WorkflowDraft::confirm` 必须拿到宿主
 //!   权威校验过的一次性凭证（[`ConfirmationAuthority`]），并把批准事实绑进 `Workflow.approval`；
 //!   生产权威实现是 Node 适配器 → `kitx-agent-session` 的可审计确认（见 README §6.8）。
-//! - 本 crate 只依赖 `kitx-workflow`（导出/对拍用 Type 与引擎 IR），是根 workspace 成员。
+//! - 本 crate 依赖 `kitx-workflow`（导出/对拍用 Type 与引擎 IR）与 `kitx-model-gateway`（第三波：统一 Trace 信封/默认脱敏），是根 workspace 成员。
 //!
 //! 入口：`scenario::run_acceptance_demo()`（演示程序 `cargo run --bin kitx-harness-demo`）。
 
@@ -29,6 +29,7 @@ pub mod fakes;
 pub mod harness;
 pub mod json;
 pub mod model;
+pub mod observability;
 pub mod scenario;
 pub mod trace;
 pub mod traits;
@@ -50,6 +51,11 @@ pub use draft::{
 pub use export::ExportError;
 pub use harness::{Agent, Harness, Intent, KeywordAgent, Plan, PlanExecution};
 pub use model::{ModelLocation, ModelPlacement};
+pub use observability::{
+    emit_trace_envelope, emit_trace_envelopes, sanitized_harness_trace_json, span_envelope,
+    trace_envelope, trace_span_envelopes, HARNESS_SPAN_ENVELOPE_KIND_PREFIX,
+    HARNESS_TRACE_ENVELOPE_KIND,
+};
 pub use scenario::{run_acceptance, run_acceptance_demo, AcceptanceReport, Check};
 pub use trace::{Origin, Span, SpanKind, SpanStatus, Trace};
 pub use traits::{

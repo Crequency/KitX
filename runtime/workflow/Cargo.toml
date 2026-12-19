@@ -13,6 +13,7 @@ path = "src/lib.rs"
 [dependencies]
 kitx-standard = { path = "../../sdk/rust" }
 kitx-kernel = { path = "../kernel", optional = true }
+kitx-model-gateway = { workspace = true }
 
 [features]
 default = []

@@ -28,6 +28,7 @@ mod engine;
 mod error;
 mod ir;
 mod json_util;
+pub mod observability;
 mod ports;
 mod run;
 mod text;
@@ -45,6 +46,13 @@ pub use ir::{
     NodeSignature, OnError, OutputDecl, PortBinding, Provenance, RetryPolicy, RunPolicy, Source,
     VariableDecl, Workflow, DEP_PORT, MAX_EDGES, MAX_NODES, MAX_NODE_ID, WHEN_PORT,
     WORKFLOW_SCHEMA,
+};
+pub use observability::{
+    emit_run_result_envelope, emit_run_result_envelopes, run_record_envelope,
+    run_record_trace_envelopes, run_result_envelope, run_result_trace_envelopes,
+    sanitized_run_record_json, sanitized_run_result_json, sanitized_workflow_trace_json,
+    trace_event_envelope, trace_event_envelope_with, WORKFLOW_RECORD_ENVELOPE_KIND,
+    WORKFLOW_RUN_ENVELOPE_KIND,
 };
 pub use ports::{
     ActorRef, ApprovalBroker, ApprovalDecision, ApprovalReport, ApprovalRequest, BindingSnapshot,

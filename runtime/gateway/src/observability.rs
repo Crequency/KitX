@@ -625,7 +625,7 @@ fn looks_like_path(text: &str) -> bool {
         }
         index += 1;
     }
-    if text.contains("file://") || text.contains("http://") || text.contains("https://") {
+    if text.contains("://") {
         return true;
     }
     if text.starts_with("~/") || text.contains(" ~/") {
@@ -818,7 +818,7 @@ mod tests {
     #[test]
     fn value_patterns_cover_nested_strings_inside_reasons() {
         let mut payload = parse_json(
-            r#"{"reason":"读取 /home/alice/secret.png 失败","nested":[{"note":"联系 demo@example.com"},{"count":3}]}"#,
+            r#"{"reason":"读取 /home/alice/secret.png 失败","nested":[{"note":"联系 demo@example.com"},{"count":3}],"uri":"kitx-fs://phone/photos/latest.jpg"}"#,
         )
         .expect("valid fixture");
         let report = TraceRedactionPolicy::default()
@@ -829,6 +829,8 @@ mod tests {
         assert!(!text.contains("demo@example.com"), "{text}");
         assert!(report.fields.contains(&"/reason".to_string()));
         assert!(report.fields.contains(&"/nested/0/note".to_string()));
+        assert!(report.fields.contains(&"/uri".to_string()));
+        assert!(!text.contains("kitx-fs://"), "{text}");
         assert!(text.contains("count"));
     }
 

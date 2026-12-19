@@ -3,8 +3,9 @@
 类型化数据流图的 IR、图校验与确定性执行引擎。**IR 是唯一真相**：蓝图编辑器、
 文本 DSL、Trace 提取、AI 生成，产出的都是同一种 `Workflow` JSON。
 
-- 只依赖 `kitx-standard`（JSON 与 KTM 类型校验）；与 Kernel / Provider / Remote 全部
-  通过 trait 解耦，kernel 适配器在 `kernel-adapter` feature 后提供。
+-- 只依赖 `kitx-standard`（JSON 与 KTM 类型校验）与 `kitx-model-gateway`（仅统一 Trace
+  信封/默认脱敏契约，见第三波）；与 Kernel / Provider / Remote 全部通过 trait 解耦，
+  kernel 适配器在 `kernel-adapter` feature 后提供。
 - 零第三方依赖，风格与 `runtime/kernel`、`sdk/rust` 一致（手写 JSON、无 serde）。
 
 ## 模块
@@ -20,6 +21,7 @@
 | `src/draft.rs` | `WorkflowDraft`：Trace/Agent 提取的候选图，确认后才 `accept` |
 | `src/ports.rs` | 四个接缝 trait + `Budget` / `Usage` / `CancelToken` / `ActorRef` |
 | `src/kernel_adapter.rs` | `KernelCatalog` / `KernelInvoker`（feature `kernel-adapter`） |
+| `src/observability.rs` | 第三波：`TraceEvent` / `RunRecord` / `RunResult` → `kitx.trace/v1` 信封 + 默认脱敏 + digest（见「第三波」） |
 
 ## 图模型要点
 
@@ -140,3 +142,30 @@ cargo test -j 4 -p kitx-workflow -- --test-threads=4
 - 绑定解析（`pinned/compatible/dynamic` 只做声明与记录，实际选 Provider 归 capability-index
   与 Kernel）。
 - 命名类型 `ref` 的展开（需要契约的 `types` 表；当前按 KTM 表达式原样比较）。
+
+## 第三波：统一 Trace 信封（`src/observability.rs`）
+
+> 2026-12-19 · `m4-observability` · 轻量写码（未运行 cargo）。
+
+- 新增依赖：`kitx-model-gateway = { workspace = true }`（仅用 `kitx_model_gateway::observability`；无第三方依赖、无 cycle）。
+- 新增 `pub mod observability`，并从 crate 根 re-export 主要函数。
+- **单条事件**：`trace_event_envelope(&TraceEvent)` / `trace_event_envelope_with(..., &dyn TraceRedactor)`。
+  `kind = TraceEventKind::as_str()`（`node.skipped` 等），`trace_id = event.trace_id`，`at_ms = event.at_ms`；
+  payload 是 `TraceEvent::to_json()` 再加 `detailDigest`（脱敏前 `detail` 的 KCJ/`sha256:` 摘要），随后走默认 redactor。
+- **整次运行**：`run_result_envelope(&RunResult)`（kind=`workflow.run`）、`run_record_envelope(&RunRecord)`
+  （kind=`workflow.record`）；payload 是 `to_json()` + 摘要：`outputsDigest`、`inputsDigest` / `portsDigest` /
+  `outputDigest`（每节点）、`traceDigest`、`detailDigest`（每条 trace），**再**脱敏。
+- **事件列表**：`run_record_trace_envelopes(&RunRecord)` / `run_result_trace_envelopes(&RunResult)`
+  （每条 trace 一个信封，任一条失败 → 整体 Err，不返回部分结果）。
+- **脱敏兼容视图**（与现有 `to_json()` 同形，追加 `redaction`）：
+  - `sanitized_workflow_trace_json(&RunRecord)` → `{traceId, runId, events:[脱敏后的 TraceEvent], redaction:{policy,fields}}`；
+  - `sanitized_run_result_json(&RunResult)` → 与 `RunResult::to_json()` 同形（outputs / nodes / record / validation 全部脱敏）；
+  - `sanitized_run_record_json(&RunRecord)`；以上都有 `_with(redactor)` 变体。
+- **统一 sink 写入**：`emit_run_result_envelopes(&RunResult, &dyn TraceEnvelopeSink)`、`emit_run_result_envelope(...)`；
+  先全部构造（任一条脱敏失败 → 一条都不写，fail-closed），再逐条 `sink.write`。
+- 原始 `TraceEvent::to_json()` / `RunRecord::to_json()` / `RunResult::to_json()` **不变**（Harness 提取草稿仍读原值）；
+  对外展示 / 落盘 / 跨设备导出应走脱敏视图或统一 sink。
+- 脱敏策略复用 gateway 的 `TraceRedactionPolicy`（字段名 + 值模式：token/password/路径/邮箱/手机号/…）；
+  `TraceEvent.detail` 中的 `resolvedInputs`、`RunRecord.nodes[].inputs/ports/output`、`RunResult.outputs` 里的
+  路径/凭据/个人信息会被替换为 `[REDACTED]` / `[REDACTED:<rule>]`，敏感原文不落脱敏结果；摘要保留以便对账。
+- 测试（未运行）：`tests/observability.rs` 5 个 `#[test]`（事件脱敏 + digest、RunResult 信封、兼容视图、全量脱敏 + emit、失败 redactor fail-closed）。

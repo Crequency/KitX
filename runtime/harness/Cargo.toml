@@ -17,6 +17,8 @@ path = "src/bin/kitx-harness-demo.rs"
 [dependencies]
 # P1-6：用 kitx-workflow 的 IR 类型导出 NodeRole::Select 四件套，并在测试里与真实引擎对拍。
 kitx-workflow = { workspace = true }
+# 第三波：统一 Trace 信封 / 默认脱敏（kitx.trace/v1）复用 gateway 的 observability 契约。
+kitx-model-gateway = { workspace = true }
 
 [dev-dependencies]
 # harness tests use kitx-workflow's test-only AllowAllBroker.

@@ -78,6 +78,9 @@ pub struct HeadlessOptions {
     /// 仅 testOnly scenario + CLI 显式审批 opt-in：本次运行的 actual-approval recorder。
     /// None → 不安装 governance approval handler（默认 fail-closed）；没有静态 allow-list。
     pub approval_recorder: Option<Arc<kitx_node::approval::RuntimeApprovalRecorder>>,
+    /// 仅 kitx agent run：为这个 AgentSession 主体（onBehalfOf 测试身份）追加同等范围的测试 Grant。
+    /// 它是 CLI 宿主显式预置的测试身份权限，不是 Agent 自己签发。
+    pub agent_session: Option<String>,
     /// 不注册任何内置/示例 Provider（M0 `--without-provider` 迁移；验证 capability_unavailable）。
     pub without_providers: bool,
     /// 隔离状态目录（可选；包存储默认放 `<state-dir>/kxp-store`）。
@@ -250,12 +253,27 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
                 grant_id,
                 identity.principal().clone(),
                 identity.principal().clone(),
-                patterns,
-                resource_patterns,
+                patterns.clone(),
+                resource_patterns.clone(),
             );
             store.insert(grant).map_err(|error| {
                 AssemblyError::new(error.code_str(), error.message().to_string())
             })?;
+            if let Some(session_id) = &options.agent_session {
+                let agent_subject = GovernancePrincipal::agent_session(session_id.clone())
+                    .with_on_behalf_of(default_principal.clone());
+                let grant_id = format!("grant-agent-{}-{}", identity.label(), session_id);
+                let grant = Grant::new(
+                    grant_id,
+                    identity.principal().clone(),
+                    agent_subject,
+                    patterns,
+                    resource_patterns,
+                );
+                store.insert(grant).map_err(|error| {
+                    AssemblyError::new(error.code_str(), error.message().to_string())
+                })?;
+            }
         }
     }
     // 仅测试 fixture：--listen-e2e-grant-peer 给远程 peer 下 Grant（capability * + Resource acct-photo）。

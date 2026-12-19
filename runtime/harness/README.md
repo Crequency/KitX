@@ -18,6 +18,7 @@
 | `src/capability.rs` | `CapabilityCard`（含 `traits.selection`）、`Device`、`Implementation`、`BindingInfo`、`PackageOffer`、`Requirement/Constraints`、`Resolution`、`BindingPolicy` |
 | `src/autonomy.rs` | `AutonomyLevel` 三档、`ActionClass`、`ActionFacts`、`PolicyOutcome`、`ApprovalRequest/Decision/Scope`、`AutonomyPolicySet` |
 | `src/trace.rs` | 结构化 Trace：`Span`（capability/binding/inputs/outputs/approval/control/modelUsage/cost/耗时）、`InputSource`、`ApprovalRef`、`ControlInfo`、`Trace` 与 JSON/文本渲染 |
+| `src/observability.rs` | 第三波：`Trace`/`Span` → `kitx.trace/v1` 信封 + 默认脱敏 + `valueDigest`/`intentDigest`；`sanitized_harness_trace_json`（见「第三波」） |
 | `src/traits.rs` | 与外部模块的缝：`CapabilityIndex`、`Registry`、`DeviceDirectory`、`BindingResolver`、`ModelGateway`、`Installer`、`GrantStore`、`AutonomyPolicy`、`Approver`、`Session`、`Executor`、`Clock` |
 | `src/draft.rs` | **Trace → WorkflowDraft 提取器** + 审查项/诊断 + `confirm()` 守卫 + JSON/文本渲染 |
 | `src/workflow.rs` | 确认后的 `Workflow`、`WorkflowInstance`（重跑：重验绑定、重查 Grant、select 值汇合 + when 守卫/Skipped 事实、写 Trace）、`RunError` |
@@ -29,6 +30,7 @@
 | `tests/draft_extraction.rs` | 提取器单测（8 个，未运行） |
 | `tests/scenario.rs` | 验收/重跑/绑定篡改测试（6 个，未运行） |
 | `tests/select_guard.rs` | P1-6：显式照片跳过 gallery / 未给照片执行 / 缺守卫阻塞 / 导出 JSON 与 `kitx_workflow::Engine` 对拍 / 确认后守卫仍在；P1-R2-C：验收图导出 validate 通过且 set-wallpaper 有 Approval 祖先、denied 时 set-wallpaper invoker 0 次（7 个，未运行） |
+| `tests/observability.rs` | 第三波：Span/Trace 信封脱敏 + digest、兼容视图、fail-closed、统一 sink（5 个，未运行） |
 
 ## 2. 契约（trait 表）
 
@@ -186,3 +188,26 @@ cargo run -j 4 -p kitx-harness --bin kitx-harness-demo
 | 提取 Workflow 草稿 | `WorkflowDraft::extract` + 审查项/诊断 |
 | 确认后换照片重复运行 | `WorkflowDraft::confirm` → `Workflow::instantiate` → `WorkflowInstance::run` |
 | 核对模型位置、权限、绑定 | `RunChecks{model, permissions, binding_notes}` + 壁纸实际状态 |
+
+## 11. 第三波：统一 Trace 信封（`src/observability.rs`）
+
+> 2026-12-19 · `m4-observability` · 轻量写码（未运行 cargo）。
+
+- 新增依赖：`kitx-model-gateway = { workspace = true }`（仅用 `kitx_model_gateway::observability`；无第三方依赖、无 cycle）。
+- 新增 `pub mod observability`，crate 根 re-export `trace_envelope`、`span_envelope`、`trace_span_envelopes`、
+  `sanitized_harness_trace_json`、`emit_trace_envelope`、`emit_trace_envelopes` 等。
+- **Span 信封**：`span_envelope(trace_id, &Span)` / `span_envelope_with(..., &dyn TraceRedactor)`；
+  kind=`harness.span.<SpanKind>`（如 `harness.span.capability`），`trace_id` 由调用方给；`at_ms = span.started_ms`。
+- **Trace 信封**：`trace_envelope(&Trace)`（kind=`harness.trace`）；`trace_span_envelopes(&Trace)` 每个 Span 一个。
+- **脱敏前摘要**：每个 input/output 条目加 `valueDigest`（`sha256:`，基于 harness `Json::render()` 原始值），
+  Trace 顶层加 `intentDigest`；脱敏后仍保留这些最小审计事实。
+- **harness `inputs`/`outputs` 的 name 脱敏**：harness 的输入形状是 `{name, source, value}` 数组（`name` 是值不是键），
+  默认按字段名的策略看不到它；适配器先用同一 `TraceRedactionPolicy::is_sensitive_key` 判断条目 `name`，
+  命中（如 `token`/`password`/`path`/`email`）就把该条目的 `value` 整体替换为 `[REDACTED]` 并记入 `redaction.fields`，
+  然后再跑 redactor 做值级脱敏（路径/邮箱/手机号/…）。
+- **脱敏兼容视图**：`sanitized_harness_trace_json(&Trace)` → 与 `Trace::to_json()` 同形（spans 全部脱敏）
+  + 顶层 `redaction`；`_with(redactor)` 变体可注入。原始 `Trace::to_json()` / `Span::to_json()` **不变**。
+- **统一 sink**：`emit_trace_envelopes(&Trace, &dyn TraceEnvelopeSink)`（先构造全部信封，任一条失败 → 不写任何一条）、
+  `emit_trace_envelope(&Trace, ...)`；失败返回 `TraceSinkError`（`trace_redaction_failed`）。
+- 测试（未运行）：`tests/observability.rs` 5 个 `#[test]`（Span 脱敏 + digest、兼容视图、Trace/Span 信封、
+  fail-closed + emit、harness Json 过标准 JSON）。
