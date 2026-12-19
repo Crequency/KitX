@@ -1062,6 +1062,186 @@ fn draft_cli_extract_scenario_wallpaper_with_select_approval_then_confirm_rerun(
         assert!(!node_statuses.is_empty());
         assert!(node_statuses.iter().all(|status| *status == "succeeded"));
     }
+
+    // 第七波 R10-P2-1：在确认后的 select 图上用 --input 提供第二个（不同的）ResourceRef，
+    // 验证显式照片走 if_true（gallery 被 when=gate.else 跳过）。
+    let original_image = run_payload
+        .lookup("outputs")
+        .and_then(|outputs| outputs.lookup("image"))
+        .expect("initial scenario outputs.image")
+        .clone();
+    let original_digest = original_image
+        .lookup("digest")
+        .and_then(JsonValue::as_str)
+        .expect("initial image digest")
+        .to_string();
+    let second_digest = format!(
+        "sha256:{}",
+        kitx_standard::sha256::sha256_hex(b"kitx.scenario.simulated/second-photo/v1")
+    );
+    assert_ne!(second_digest, original_digest);
+    let mut second_image = original_image.clone();
+    *json_member_mut(&mut second_image, "fileId").expect("image.fileId") =
+        JsonValue::String("6f0c6f8e-2b6e-4b61-9e0a-2f4a4f5c00aa".to_string());
+    *json_member_mut(&mut second_image, "revision").expect("image.revision") =
+        JsonValue::String("2".to_string());
+    *json_member_mut(&mut second_image, "digest").expect("image.digest") =
+        JsonValue::String(second_digest.clone());
+    *json_member_mut(&mut second_image, "size").expect("image.size") =
+        JsonValue::String("24576".to_string());
+    let input_text = format!(
+        r#"{{"image":{}}}"#,
+        kitx_standard::json::to_json_string(&second_image)
+    );
+    let explicit_confirmed = out_dir.join("wallpaper-trace-confirmed.json");
+    let explicit_confirmed_str = explicit_confirmed
+        .to_str()
+        .expect("explicit confirmed path");
+    let explicit = run_kitx(&[
+        "workflow",
+        "run",
+        explicit_confirmed_str,
+        "--identity",
+        "tester",
+        "--with-scenario-providers",
+        "--grant-resource",
+        "media:image/*",
+        "--approve-node",
+        approval_id.as_str(),
+        "--json",
+        "--input",
+        input_text.as_str(),
+    ]);
+    assert_eq!(
+        explicit.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&explicit)
+    );
+    let explicit_payload = stdout_json(&explicit);
+    assert_eq!(
+        explicit_payload
+            .lookup("status")
+            .and_then(JsonValue::as_str),
+        Some("succeeded")
+    );
+    assert_eq!(
+        explicit_payload
+            .lookup("outputs")
+            .and_then(|outputs| outputs.lookup("applied"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        explicit_payload
+            .lookup("record")
+            .and_then(|record| record.lookup("usage"))
+            .and_then(|usage| usage.lookup("calls"))
+            .and_then(JsonValue::as_integer),
+        Some(2)
+    );
+    assert_eq!(
+        explicit_payload
+            .lookup("record")
+            .and_then(|record| record.lookup("usage"))
+            .and_then(|usage| usage.lookup("nodes"))
+            .and_then(JsonValue::as_integer),
+        Some(6)
+    );
+    assert!(explicit_payload.lookup("error").is_none());
+    let explicit_record = explicit_payload
+        .lookup("record")
+        .expect("explicit rerun record");
+    let explicit_nodes = explicit_record
+        .lookup("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("explicit rerun record.nodes");
+    let n1 = explicit_nodes
+        .iter()
+        .find(|node| node.lookup("nodeId").and_then(JsonValue::as_str) == Some("n1"))
+        .expect("gallery node n1");
+    assert_eq!(
+        n1.lookup("status").and_then(JsonValue::as_str),
+        Some("skipped")
+    );
+    assert_eq!(
+        n1.lookup("skippedReason").and_then(JsonValue::as_str),
+        Some("condition_false")
+    );
+    assert!(
+        n1.lookup("invocationId").is_none(),
+        "skipped gallery must not have an invocation: {n1:?}"
+    );
+    let n2 = explicit_nodes
+        .iter()
+        .find(|node| node.lookup("nodeId").and_then(JsonValue::as_str) == Some("n2"))
+        .expect("style node n2");
+    assert_eq!(
+        n2.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded")
+    );
+    let style_image = n2
+        .lookup("inputs")
+        .and_then(|inputs| inputs.lookup("image"));
+    assert_eq!(
+        style_image
+            .and_then(|image| image.lookup("digest"))
+            .and_then(JsonValue::as_str),
+        Some(second_digest.as_str())
+    );
+    assert_eq!(
+        style_image
+            .and_then(|image| image.lookup("fileId"))
+            .and_then(JsonValue::as_str),
+        Some("6f0c6f8e-2b6e-4b61-9e0a-2f4a4f5c00aa")
+    );
+    let explicit_trace = explicit_record
+        .lookup("trace")
+        .and_then(JsonValue::as_array)
+        .expect("explicit rerun record.trace");
+    let skipped_event = explicit_trace
+        .iter()
+        .find(|event| {
+            event.lookup("kind").and_then(JsonValue::as_str) == Some("node.skipped")
+                && event.lookup("nodeId").and_then(JsonValue::as_str) == Some("n1")
+        })
+        .expect("node.skipped event for gallery");
+    assert_eq!(
+        skipped_event
+            .lookup("detail")
+            .and_then(|detail| detail.lookup("reason"))
+            .and_then(JsonValue::as_str),
+        Some("condition_false")
+    );
+    let pick_event = explicit_trace
+        .iter()
+        .find(|event| {
+            event.lookup("kind").and_then(JsonValue::as_str) == Some("node.succeeded")
+                && event.lookup("nodeId").and_then(JsonValue::as_str) == Some("n1__pick")
+        })
+        .expect("node.succeeded event for pick");
+    assert_eq!(
+        pick_event
+            .lookup("detail")
+            .and_then(|detail| detail.lookup("selected"))
+            .and_then(JsonValue::as_str),
+        Some("if_true")
+    );
+    assert!(
+        !explicit_trace.iter().any(|event| {
+            event.lookup("kind").and_then(JsonValue::as_str) == Some("node.succeeded")
+                && event.lookup("nodeId").and_then(JsonValue::as_str) == Some("n1")
+        }),
+        "gallery must not succeed on the explicit-image path"
+    );
+    let non_gallery_statuses: Vec<&str> = explicit_nodes
+        .iter()
+        .filter(|node| node.lookup("nodeId").and_then(JsonValue::as_str) != Some("n1"))
+        .filter_map(|node| node.lookup("status").and_then(JsonValue::as_str))
+        .collect();
+    assert!(non_gallery_statuses
+        .iter()
+        .all(|status| *status == "succeeded"));
 }
 
 fn json_member_mut<'a>(value: &'a mut JsonValue, name: &str) -> Option<&'a mut JsonValue> {
