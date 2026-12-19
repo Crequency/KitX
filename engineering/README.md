@@ -19,6 +19,27 @@
 | [engineering/ci/Install-PinnedCheese.ps1](ci/Install-PinnedCheese.ps1) | 按固定 commit 浅取 Cheese 源码，调用 Cheese 自带安装脚本并放入 PATH |
 | [engineering/ci/cheese.lock.json](ci/cheese.lock.json) | Cheese 固定获取清单（已回填：`commit e8c56b78…` / `version 0.1.0` / `status: ready`） |
 | [.cheese/workspace.json](../.cheese/workspace.json) | 正式的 Cheese workspace 配置（Lead 授权后落盘）：tools / restore / check（含 fmt）/ build / test / lockfiles / artifacts / clean |
+| [engineering/ci/wsl-local-build.sh](ci/wsl-local-build.sh) | WSL 本地构建辅助：tar 拷贝仓库到 WSL 原生盘后构建 `kitx-cli`，支持 `--musl`；target 默认也在 WSL 本地（不参与 CI） |
+
+## WSL 本地构建（原生盘副本，Linux / musl）
+
+**WSL 中不要从 `/mnt/d` 直接 `cargo build`；先 tar 拷到 WSL 原生盘，target 也在 WSL 本地。** 跨 Windows 文件系统的构建 IO 很慢，`engineering/ci/wsl-local-build.sh` 把已验证流程固化为可复用脚本：默认从脚本所在仓库根取源码，用 `tar` 复制到 `$HOME/kitx-wsl-src`（排除 `.git` / `target` / `.cheese`），再在副本里运行 `cargo build --locked -p kitx-cli --bin kitx -j4`（`nice -n 10`）；默认 `CARGO_TARGET_DIR=$HOME/.cache/kitx-linux-target`。
+
+在 WSL 的仓库根目录执行：
+
+```bash
+# 默认 host 目标
+bash engineering/ci/wsl-local-build.sh
+
+# Linux musl（先在 WSL 安装：rustup target add x86_64-unknown-linux-musl）
+bash engineering/ci/wsl-local-build.sh --musl
+
+# 等价于 --target x86_64-unknown-linux-musl；也可传其他 Rust target triple
+bash engineering/ci/wsl-local-build.sh --target x86_64-unknown-linux-musl
+```
+
+可用环境变量覆盖：`KITX_SRC`（默认仓库根）、`KITX_WSL_SRC`（默认 `$HOME/kitx-wsl-src`）、`KITX_WSL_TARGET_DIR`（未设时若已有 `CARGO_TARGET_DIR` 则沿用）；带 target 的默认目标目录为 `$HOME/.cache/kitx-linux-target-<triple>`。脚本复制是覆盖式的，不会清理副本中已删除的旧文件；需要干净副本时可先删除 `KITX_WSL_SRC` 再运行。该脚本是本地 WSL 构建辅助，不参与 Windows CI，也不改 Rust 源码或 CI workflow。
+
 
 ## 状态（2026-12-18）
 

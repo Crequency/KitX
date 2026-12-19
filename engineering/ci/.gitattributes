@@ -1,0 +1,2 @@
+# Keep shell helpers LF so they remain executable in WSL.
+*.sh text eol=lf
