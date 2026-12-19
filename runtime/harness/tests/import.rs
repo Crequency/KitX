@@ -7,11 +7,15 @@
 //! - `[REDACTED:…]` 不被当成常量；
 //! - 草稿可导出引擎 IR（四件套 + 守卫）而不产生确认事实。
 
-use kitx_harness::draft::{ExtractionOptions, NodeRole, WorkflowDraft};
+use std::rc::Rc;
+
+use kitx_harness::draft::{ConfirmRequest, DraftError, ExtractionOptions, NodeRole, WorkflowDraft};
+use kitx_harness::fakes::{DemoConfirmationAuthority, ManualClock};
 use kitx_harness::import::{
     import_run_json, import_run_result, import_trace_jsonl, CatalogCapabilityIndex, ImportOptions,
 };
 use kitx_harness::value::Value;
+use kitx_harness::{ExportError, SpanKind};
 use kitx_workflow::kitx_standard::json::parse_json;
 use kitx_workflow::{
     CapabilityRef as EngineCapabilityRef, CapabilitySignature, CompareOp, InputDecl, Node,
@@ -70,6 +74,54 @@ fn catalog() -> StaticCatalog {
     catalog
 }
 
+/// `--with-scenario-providers` 的真实三能力契约（ID 与 CLI fixture 一致）。
+fn scenario_signatures() -> Vec<CapabilitySignature> {
+    let gallery = CapabilitySignature::new(
+        "kitx.gallery.latest-image",
+        1,
+        PortType::json(),
+        PortType::record(vec![
+            RecordField::new("image", resource_type()),
+            RecordField::new("capturedAt", PortType::datetime()),
+        ])
+        .unwrap(),
+    )
+    .with_effects(&["reads"])
+    .with_permissions(&["media.read"])
+    .with_contract_digest("sha256:scenario-gallery");
+    let style = CapabilitySignature::new(
+        "kitx.image.style-transfer",
+        1,
+        PortType::record(vec![
+            RecordField::new("image", resource_type()),
+            RecordField::new("style", PortType::string()),
+            RecordField::new("strength", PortType::f64_()),
+        ])
+        .unwrap(),
+        PortType::record(vec![RecordField::new("image", resource_type())]).unwrap(),
+    )
+    .with_effects(&["reads"])
+    .with_permissions(&["model.invoke.local"])
+    .with_contract_digest("sha256:scenario-style");
+    let wallpaper = CapabilitySignature::new(
+        "kitx.desktop.set-wallpaper",
+        1,
+        PortType::record(vec![RecordField::new("image", resource_type())]).unwrap(),
+        PortType::record(vec![RecordField::new("applied", PortType::bool_())]).unwrap(),
+    )
+    .with_effects(&["writes"])
+    .with_permissions(&["desktop.wallpaper.write"])
+    .with_contract_digest("sha256:scenario-wallpaper");
+    vec![gallery, style, wallpaper]
+}
+
+fn scenario_index() -> CatalogCapabilityIndex {
+    CatalogCapabilityIndex::from_engine_signatures(scenario_signatures())
+}
+
+/// 用已构建 CLI 真实跑出来的 `workflow run --json`（`--with-scenario-providers`，
+/// 含 select / approval / ResourceRef），不是手写形状。
+const SCENARIO_RUN: &str = include_str!("fixtures/scenario-select-run.json");
 fn run_json(style_param: &str) -> String {
     format!(
         r#"{{
@@ -403,4 +455,132 @@ fn unknown_top_level_fields_do_not_break_import() {
     let imported = import_run_json(&text, None, &ImportOptions::default()).expect("import");
     assert_eq!(imported.run_id(), "run-style-1");
     assert_eq!(imported.report.capability_spans, 3);
+}
+
+/// 真实 `--with-scenario-providers` trace：select + approval + ResourceRef 都能导入并提取，
+/// 且安全值（`watercolor`/`0.6`/fileId+digest）不被一刀切。
+#[test]
+fn real_scenario_trace_imports_select_approval_and_resource_ref() {
+    let imported = import_run_json(SCENARIO_RUN, None, &ImportOptions::default()).expect("import");
+    assert_eq!(imported.report.capability_spans, 3);
+    assert_eq!(imported.report.control_spans, 1);
+    assert_eq!(imported.report.approvals, 1);
+    assert!(
+        imported
+            .trace
+            .spans
+            .iter()
+            .any(|span| span.kind == SpanKind::Approval && span.approval.is_some()),
+        "approval 事实应保留为 span"
+    );
+
+    let style_span = imported
+        .trace
+        .spans
+        .iter()
+        .find(|span| span.span_id == "style")
+        .expect("style span");
+    match style_span.output("image") {
+        Some(Value::Resource(resource)) => {
+            assert_eq!(resource.media_type, "image/png");
+            assert!(resource.digest.starts_with("sha256:"), "digest 应保留");
+        }
+        other => panic!("style.image 应为 ResourceRef，实际 {other:?}"),
+    }
+
+    let draft = WorkflowDraft::extract(
+        &imported.trace,
+        &scenario_index(),
+        &ExtractionOptions::default(),
+    );
+    assert_eq!(draft.nodes.len(), 3, "gallery/style/wallpaper");
+    assert!(
+        draft.redacted_value_diagnostics().is_empty(),
+        "验收图没有脱敏参数，不应被阻塞：{:?}",
+        draft.redacted_value_diagnostics()
+    );
+    let gallery = draft
+        .nodes
+        .iter()
+        .find(|node| node.capability == "kitx.gallery.latest-image")
+        .expect("gallery");
+    assert_eq!(
+        gallery.role,
+        NodeRole::Select {
+            input: "image".to_string()
+        }
+    );
+    let style = draft
+        .nodes
+        .iter()
+        .find(|node| node.capability == "kitx.image.style-transfer")
+        .expect("style");
+    assert!(
+        style
+            .params
+            .iter()
+            .any(|param| param.name == "style" && param.value == Value::text("watercolor")),
+        "style 参数应保留 watercolor"
+    );
+    assert!(
+        style
+            .params
+            .iter()
+            .any(|param| param.name == "strength" && param.value == Value::Float(0.6)),
+        "strength 参数应保留 0.6"
+    );
+    assert!(
+        !draft
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.blocking),
+        "安全 trace 不应有 blocking：{:?}",
+        draft.diagnostics
+    );
+    draft
+        .to_engine_workflow_unconfirmed()
+        .expect("安全草稿应可导出引擎 IR");
+}
+
+/// R9-P2-1：含 `Value::Redacted` 参数的草稿不能确认，也不能导出为字面量。
+#[test]
+fn redacted_param_blocks_confirm_and_export() {
+    let imported = import_run_json(
+        &run_json("[REDACTED:personal-data]"),
+        None,
+        &ImportOptions::default(),
+    )
+    .expect("import");
+    let draft = WorkflowDraft::extract(&imported.trace, &index(), &ExtractionOptions::default());
+    assert_eq!(draft.redacted_value_diagnostics().len(), 1);
+    assert!(
+        draft
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code.as_str() == "redacted-value" && diagnostic.blocking),
+        "extract 必须产出 blocking 诊断：{:?}",
+        draft.diagnostics
+    );
+    assert!(
+        draft
+            .blocking_messages()
+            .iter()
+            .any(|message| message.contains("脱敏占位")),
+        "blocking_messages 必须包含脱敏事实"
+    );
+    assert!(matches!(
+        draft.to_engine_workflow_unconfirmed(),
+        Err(ExportError::UnresolvedRedacted { .. })
+    ));
+
+    let clock = Rc::new(ManualClock::new(10_000));
+    let authority = DemoConfirmationAuthority::new(clock);
+    let credential = authority.issue(&draft.draft_id, "user-1", 60_000, true);
+    let error = draft
+        .confirm(&ConfirmRequest::new(&credential, &authority, 10_000))
+        .expect_err("含 Redacted 的草稿必须被拒绝");
+    assert!(
+        matches!(error, DraftError::BlockingDiagnostics(_)),
+        "{error:?}"
+    );
 }

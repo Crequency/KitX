@@ -154,6 +154,16 @@ impl Value {
         matches!(self, Value::Redacted { .. })
     }
 
+    /// 递归判断是否含脱敏占位。脱敏值不能作为常量/字面量进入可确认的 Workflow。
+    pub fn contains_redacted(&self) -> bool {
+        match self {
+            Value::Redacted { .. } => true,
+            Value::Record(items) => items.iter().any(|(_, value)| value.contains_redacted()),
+            Value::List(items) => items.iter().any(Value::contains_redacted),
+            _ => false,
+        }
+    }
+
     /// 人类可读摘要（可安全放进演示输出）。
     pub fn describe(&self) -> String {
         match self {

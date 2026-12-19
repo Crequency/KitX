@@ -1,6 +1,6 @@
 # kitx-harness · M4 Trace→Workflow 与最小 Harness
 
-> 责任人：`m4-trace-harness`（收尾 `m4-harness-select-fix`）｜2026-12-20｜状态：**第五波：真实执行结果 → Trace → Draft 已落盘；未编译、未运行测试**（M4 共同约束，由集成 owner 收口）。
+> 责任人：`m4-trace-harness`（收尾 `m4-harness-select-fix`）｜2026-12-20｜状态：**第五/六波：真实执行结果 → Draft + R9-P2-1 Redacted fail-closed 已落盘；未编译、未运行测试**（M4 共同约束，由集成 owner 收口）。
 > 写范围：`runtime/harness/**`（package `kitx-harness`）与本模块记录（仓库外的 relaunch 记录，不随仓库分发）；未改其它模块、未改 `standard/**`。
 > 依据：`roadmap.md` M4 验收、`06-ai-native-runtime.md` §1–§6、`capability-and-workflow.md` §3–§5、`08-kernel-execution-roadmap.md` §4–§7。
 
@@ -32,7 +32,7 @@
 | `tests/scenario.rs` | 验收/重跑/绑定篡改测试（6 个，未运行） |
 | `tests/select_guard.rs` | P1-6：显式照片跳过 gallery / 未给照片执行 / 缺守卫阻塞 / 导出 JSON 与 `kitx_workflow::Engine` 对拍 / 确认后守卫仍在；P1-R2-C：验收图导出 validate 通过且 set-wallpaper 有 Approval 祖先、denied 时 set-wallpaper invoker 0 次（7 个，未运行） |
 | `tests/observability.rs` | 第三波：Span/Trace 信封脱敏 + digest、兼容视图、fail-closed、统一 sink（5 个，未运行） |
-| `tests/import.rs` | 第五波：run JSON 无 workflow / 有 workflow / JSONL envelope / 脱敏占位 / typed `RunResult` / 未知顶层字段（`workflowDefinition`）导入（6 个，未运行） |
+| `tests/import.rs` | 第五/六波：run JSON 无 workflow / 有 workflow / JSONL envelope / 脱敏占位 / typed `RunResult` / 未知顶层字段 / 真实 scenario trace（select+approval+ResourceRef）/ Redacted 拒绝确认与导出（8 个，未运行） |
 
 ## 2. 契约（trait 表）
 
@@ -70,7 +70,7 @@
 | 10 | 含模型或副作用 → `BindingPolicy::Pinned`；否则 `Compatible` | 08 §5 绑定策略 |
 | 11 | 节点超过上限 → blocking `too-many-nodes`；空 Trace → blocking `empty-draft` | 本 crate 防御 |
 
-诊断码：`empty-draft` / `too-many-nodes` / `type-mismatch` / `unknown-capability` / `missing-binding` / `unresolved-input` / `select.unselected_branch_runs`（缺守卫，**blocking**）/ `select.guard_invalid`（守卫引用不对，blocking）。
+诊断码：`empty-draft` / `too-many-nodes` / `type-mismatch` / `unknown-capability` / `missing-binding` / `unresolved-input` / `select.unselected_branch_runs`（缺守卫，**blocking**）/ `select.guard_invalid`（守卫引用不对，blocking）/ `redacted-value`（参数是脱敏占位，**blocking**；见 §12.6）。
 
 `confirm()` 的顺序（**两阶段调权威**，P1-R4-A 修复后）：凭证与本草稿不匹配（跨草稿 / 错 scope）→ `ConfirmationMismatch`；宿主权威 `verify`（**只读**，不消费）拒绝（伪造 / 未知 / 过期 / 重放 / 吊销 / 主体或草稿不符）→ `ConfirmationRejected { code, detail }`；权威返回的 claims 与请求不自洽、或 harness 侧过期复检不通过 → `ConfirmationMismatch` / `ConfirmationRejected{code:"expired"}`；然后是**三道门禁**（全部在消费之前判定）：有 blocking 诊断（含 `confirm()` 现场重算的 `select_guard_diagnostics()`，防手改草稿绕过）→ `BlockingDiagnostics`（**不可绕过**）；空草稿 → `EmptyDraft`；Warning 未确认（看 claims.acknowledge_review）→ `ReviewNotAcknowledged`；节点缺绑定 → `MissingBinding`；**门禁全过、马上就能返回 `Workflow` 时才 `consume`**（消费凭证 + 宿主落 confirmed 事实；`consume` 只返回 `Result<(), ConfirmationRejection>`，批准事实取自已校验的 `claims`，消费成功后没有可失败步骤）；通过后生成 `Workflow`（每节点锁定实际绑定与守卫，并把批准事实写进 `workflow.approval`）。
 
@@ -286,7 +286,7 @@ import → `WorkflowDraft::extract` → `to_engine_workflow_unconfirmed()` → `
 `run --json` / `workflow.run` envelope 里的 `workflowDefinition` 由 CLI 解析后作为 `Some(&Workflow)` 传入，
 导入端不需要 schema 版本或未知字段白名单。
 
-### 12.5 测试（未运行，6 个）
+### 12.5 测试（未运行，8 个）
 
 `tests/import.rs`：
 
@@ -296,10 +296,26 @@ import → `WorkflowDraft::extract` → `to_engine_workflow_unconfirmed()` → `
 4. `sanitized_values_are_not_treated_as_constants`
 5. `typed_run_result_import_smoke`
 6. `unknown_top_level_fields_do_not_break_import`
+7. `real_scenario_trace_imports_select_approval_and_resource_ref`（`tests/fixtures/scenario-select-run.json`，已构建 CLI `--with-scenario-providers` 真实跑出）
+8. `redacted_param_blocks_confirm_and_export`
 
 第 1/2 个用例断言：3 个 capability span + 1 个 control span、3 个草稿节点、gallery 为
 `Select{input:"photo"}` 且有守卫、无 blocking 诊断、可导出 `gallery__provided/__gate/__pick` 四件套。
 
 第 6 个用例覆盖 CLI 新输出：顶层 `workflowDefinition`（以及未来其它未知字段）被忽略，`record` 照常导入。
+
+### 12.6 R9-P2-1：脱敏占位不得进入草稿/IR
+
+- `Value::contains_redacted()` 递归识别 `Redacted`（含 Record/List 内嵌）。
+- `WorkflowDraft::extract` 对每个含 Redacted 的参数产出 **blocking** 诊断
+  `redacted-value`（消息注明 capability/参数名）；`blocking_messages()` 与 `is_blocking()` 会
+  **现场重算**该事实，手改草稿/清空 diagnostics 也不能绕过。
+- `confirm()` 因此直接 `BlockingDiagnostics`，不会消费凭证；`to_engine_workflow_unconfirmed()` /
+  `Workflow::to_engine_workflow()` 经 `export_graph` 返回 `ExportError::UnresolvedRedacted{node_id,param}`，
+  不再把 `{"redacted":...}` 写进 IR。
+- 安全值不受影响：`watercolor`/`0.6` 与 ResourceRef 的 `fileId`/`digest`/`mediaType` 仍按原值进入草稿。
+- 真实 trace 回归：`tests/fixtures/scenario-select-run.json` 由已构建 CLI 以
+  `--with-scenario-providers --approve-node approve --trace-out ... --json` 跑出（select=if_false、
+  gallery/style/wallpaper 全 succeeded、approval.decided 带 approvalId），用于验证 select/approval/ResourceRef。
 
 > 本轮按 Lead 约束**没有编译、没有运行测试**；上面的命令由集成 owner 执行。

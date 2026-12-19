@@ -508,4 +508,70 @@ mod tests {
         )]);
         assert!(PortType::from_ktm(stream).is_err());
     }
+
+    /// 带数值约束的 UInt32（minimum..=maximum）——KTM primitive + constraints。
+    fn constrained_u32(minimum: u64, maximum: u64) -> PortType {
+        PortType::from_ktm(
+            Obj::new()
+                .str("kind", "primitive")
+                .str("name", "UInt32")
+                .value(
+                    "constraints",
+                    Obj::new()
+                        .u64("minimum", minimum)
+                        .u64("maximum", maximum)
+                        .build(),
+                )
+                .build(),
+        )
+        .expect("带约束的 UInt32 是合法 KTM")
+    }
+
+    #[test]
+    fn unconstrained_primitive_target_accepts_constrained_source() {
+        // 正向：目标端无 constraints 的 primitive，可接同 name 的带约束来源（KTM 子类型放宽）。
+        let target = PortType::u32_();
+        let source = constrained_u32(1, 65535);
+        assert!(target.accepts(&source));
+        assert!(assignable(&source, &target));
+        // 更窄的约束同样接受（规则只比 primitive 名，不计算区间包含）。
+        assert!(target.accepts(&constrained_u32(7, 9)));
+
+        // 反向：目标带约束、来源无约束 → 拒绝。
+        assert!(!source.accepts(&target));
+        // 目标带更宽约束、来源带更窄约束 → 也**不**放宽（有约束就按 KTM 全等比较）。
+        assert!(!source.accepts(&constrained_u32(7, 9)));
+        // 同约束（KTM 全等）本来就有 → 接受。
+        assert!(source.accepts(&constrained_u32(1, 65535)));
+    }
+
+    #[test]
+    fn unconstrained_primitive_target_accepts_constrained_string_source() {
+        let constrained_string = PortType::from_ktm(
+            Obj::new()
+                .str("kind", "primitive")
+                .str("name", "String")
+                .value(
+                    "constraints",
+                    Obj::new().u64("minLength", 3).u64("maxLength", 32).build(),
+                )
+                .build(),
+        )
+        .expect("带长度约束的 String 是合法 KTM");
+        assert!(PortType::string().accepts(&constrained_string));
+        assert!(!constrained_string.accepts(&PortType::string()));
+    }
+
+    #[test]
+    fn primitive_relaxation_does_not_leak_across_names_or_optional() {
+        // 不同 primitive 名：不放宽（不做数值/字符串转换）。
+        assert!(!PortType::string().accepts(&constrained_u32(1, 10)));
+        assert!(!PortType::u64_().accepts(&constrained_u32(1, 10)));
+        // 无约束 primitive 不接受 optional 来源（null 不该混进来）。
+        assert!(!PortType::u32_().accepts(&PortType::optional(constrained_u32(1, 10))));
+        // 目标 optional<无约束> 仍按 inner 判定 → 接受窄来源；
+        assert!(PortType::optional(PortType::u32_()).accepts(&constrained_u32(1, 10)));
+        // 目标 optional<带约束> 反而拒绝无约束来源。
+        assert!(!PortType::optional(constrained_u32(1, 10)).accepts(&PortType::u32_()));
+    }
 }

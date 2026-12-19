@@ -56,6 +56,8 @@ pub enum ExportError {
     MissingOutput { node_id: String },
     /// 草稿节点没有绑定（未确认的草稿可能还没补全绑定）。
     DraftMissingBinding { node_id: String },
+    /// 参数里仍有脱敏占位，不能导出为字面量。
+    UnresolvedRedacted { node_id: String, param: String },
 }
 
 impl ExportError {
@@ -82,6 +84,9 @@ impl ExportError {
             ExportError::DraftMissingBinding { node_id } => {
                 format!("草稿节点 {node_id} 没有绑定，无法导出")
             }
+            ExportError::UnresolvedRedacted { node_id, param } => format!(
+                "节点 {node_id} 的参数 {param} 是脱敏占位，不能导出为字面量；请重新提供该值"
+            ),
         }
     }
 }
@@ -126,6 +131,14 @@ pub fn export_graph(
     let mut expansions: HashMap<String, SelectExpansion> = HashMap::new();
 
     for node in nodes {
+        for param in &node.params {
+            if param.value.contains_redacted() {
+                return Err(ExportError::UnresolvedRedacted {
+                    node_id: node.node_id.clone(),
+                    param: param.name.clone(),
+                });
+            }
+        }
         if let NodeRole::Select { input } = &node.role {
             if node.guard.is_none() {
                 return Err(ExportError::MissingGuard {

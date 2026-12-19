@@ -11,14 +11,14 @@
     11-workflow-kernel-adapter.log, 12-governance-kernel-adapter.log,
     13-harness-import.log
   Asserts:
-    - workspace tests: >= 699 passed, 0 failed, no non-ok blocks (observed baseline 699/0/2, 101 blocks)
+    - workspace tests: >= 706 passed, 0 failed, no non-ok blocks (observed baseline 706/0/2, 101 blocks)
     - FFI --features test-support: >= 24 passed, 0 failed (observed 24/0/0)
-    - kitx-workflow --features test-support: >= 113 passed, 0 failed and the AllowAllBroker gate test passed
-    - kitx-workflow --features kernel-adapter: >= 113 passed, 0 failed
+    - kitx-workflow --features test-support: >= 116 passed, 0 failed and the AllowAllBroker gate test passed
+    - kitx-workflow --features kernel-adapter: >= 116 passed, 0 failed (includes workflow lib 45)
     - kitx-governance --features kernel-adapter (governance + kernel_adapter): >= 29 passed, 0 failed
-    - kitx-cli target suites: >= 33 passed, 0 failed; per-target thresholds agent_cli>=10, draft_cli>=5, trace_privacy_cli>=1, workflow_cli>=7, workflow_scenario_cli>=10; CLI other targets >=28
+    - kitx-cli target suites: >= 35 passed, 0 failed; per-target thresholds agent_cli>=10, draft_cli>=7, trace_privacy_cli>=1, workflow_cli>=7, workflow_scenario_cli>=10; CLI other targets >=28
     - workflow/harness observability suites: >= 5 passed each, 0 failed
-    - kitx-harness import suite: >= 6 passed, 0 failed
+    - kitx-harness import suite: >= 8 passed, 0 failed
     - check/build logs contain cargo Finished lines and fmt log exists
   Writes gate-summary.json/.md and exits 1 on any failure.
 
@@ -113,19 +113,19 @@ $workflowKernel = Measure-TestLog $workflowKernelPath
 $governance = Measure-TestLog $governancePath
 $cliTargets = Measure-CliTargets $cli.text
 
-$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 699
-Add-Check 'workspace tests (>=699 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
+$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 706
+Add-Check 'workspace tests (>=706 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
 $ffiOk = $ffi.exists -and $ffi.failed -eq 0 -and $ffi.badBlocks -eq 0 -and $ffi.passed -ge 24
 Add-Check 'FFI test-support tests (>=24 passed, 0 failed)' $ffiOk "exists=$($ffi.exists) blocks=$($ffi.blocks) passed=$($ffi.passed) failed=$($ffi.failed) ignored=$($ffi.ignored) badBlocks=$($ffi.badBlocks)"
-$workflowOk = $workflowFeature.exists -and $workflowFeature.failed -eq 0 -and $workflowFeature.badBlocks -eq 0 -and $workflowFeature.passed -ge 113
-Add-Check 'kitx-workflow test-support suite (>=113 passed, 0 failed)' $workflowOk "exists=$($workflowFeature.exists) blocks=$($workflowFeature.blocks) passed=$($workflowFeature.passed) failed=$($workflowFeature.failed) ignored=$($workflowFeature.ignored) badBlocks=$($workflowFeature.badBlocks)"
+$workflowOk = $workflowFeature.exists -and $workflowFeature.failed -eq 0 -and $workflowFeature.badBlocks -eq 0 -and $workflowFeature.passed -ge 116
+Add-Check 'kitx-workflow test-support suite (>=116 passed, 0 failed)' $workflowOk "exists=$($workflowFeature.exists) blocks=$($workflowFeature.blocks) passed=$($workflowFeature.passed) failed=$($workflowFeature.failed) ignored=$($workflowFeature.ignored) badBlocks=$($workflowFeature.badBlocks)"
 
-$cliOk = $cli.exists -and $cli.failed -eq 0 -and $cli.badBlocks -eq 0 -and $cli.passed -ge 33
-Add-Check 'kitx-cli target suites (>=33 passed, 0 failed)' $cliOk "exists=$($cli.exists) blocks=$($cli.blocks) passed=$($cli.passed) failed=$($cli.failed) ignored=$($cli.ignored) badBlocks=$($cli.badBlocks)"
+$cliOk = $cli.exists -and $cli.failed -eq 0 -and $cli.badBlocks -eq 0 -and $cli.passed -ge 35
+Add-Check 'kitx-cli target suites (>=35 passed, 0 failed)' $cliOk "exists=$($cli.exists) blocks=$($cli.blocks) passed=$($cli.passed) failed=$($cli.failed) ignored=$($cli.ignored) badBlocks=$($cli.badBlocks)"
 $governanceOk = $governance.exists -and $governance.failed -eq 0 -and $governance.badBlocks -eq 0 -and $governance.passed -ge 29
 Add-Check 'kitx-governance kernel-adapter suite (>=29 passed, 0 failed)' $governanceOk "exists=$($governance.exists) blocks=$($governance.blocks) passed=$($governance.passed) failed=$($governance.failed) ignored=$($governance.ignored) badBlocks=$($governance.badBlocks)"
 
-$cliTargetExpected = [ordered]@{ agent_cli = 10; draft_cli = 5; trace_privacy_cli = 1; workflow_cli = 7; workflow_scenario_cli = 10 }
+$cliTargetExpected = [ordered]@{ agent_cli = 10; draft_cli = 7; trace_privacy_cli = 1; workflow_cli = 7; workflow_scenario_cli = 10 }
 $cliTargetSummary = [ordered]@{}
 $cliBreakdownOk = $true
 $cliBreakdownParts = @()
@@ -144,15 +144,15 @@ foreach ($name in $cliTargetExpected.Keys) {
         $cliBreakdownOk = $false
     }
 }
-Add-Check 'kitx-cli target breakdown (agent_cli>=10, draft_cli>=5, trace_privacy_cli>=1, workflow_cli>=7, workflow_scenario_cli>=10)' $cliBreakdownOk ($cliBreakdownParts -join ', ')
+Add-Check 'kitx-cli target breakdown (agent_cli>=10, draft_cli>=7, trace_privacy_cli>=1, workflow_cli>=7, workflow_scenario_cli>=10)' $cliBreakdownOk ($cliBreakdownParts -join ', ')
 $workflowObsOk = $workflowObs.exists -and $workflowObs.failed -eq 0 -and $workflowObs.badBlocks -eq 0 -and $workflowObs.passed -ge 5
 Add-Check 'kitx-workflow observability suite (>=5 passed, 0 failed)' $workflowObsOk "exists=$($workflowObs.exists) blocks=$($workflowObs.blocks) passed=$($workflowObs.passed) failed=$($workflowObs.failed) ignored=$($workflowObs.ignored) badBlocks=$($workflowObs.badBlocks)"
 $harnessObsOk = $harnessObs.exists -and $harnessObs.failed -eq 0 -and $harnessObs.badBlocks -eq 0 -and $harnessObs.passed -ge 5
 Add-Check 'kitx-harness observability suite (>=5 passed, 0 failed)' $harnessObsOk "exists=$($harnessObs.exists) blocks=$($harnessObs.blocks) passed=$($harnessObs.passed) failed=$($harnessObs.failed) ignored=$($harnessObs.ignored) badBlocks=$($harnessObs.badBlocks)"
-$harnessImportOk = $harnessImport.exists -and $harnessImport.failed -eq 0 -and $harnessImport.badBlocks -eq 0 -and $harnessImport.passed -ge 6
-Add-Check 'kitx-harness import suite (>=6 passed, 0 failed)' $harnessImportOk "exists=$($harnessImport.exists) blocks=$($harnessImport.blocks) passed=$($harnessImport.passed) failed=$($harnessImport.failed) ignored=$($harnessImport.ignored) badBlocks=$($harnessImport.badBlocks)"
-$workflowKernelOk = $workflowKernel.exists -and $workflowKernel.failed -eq 0 -and $workflowKernel.badBlocks -eq 0 -and $workflowKernel.passed -ge 113
-Add-Check 'kitx-workflow kernel-adapter suite (>=113 passed, 0 failed)' $workflowKernelOk "exists=$($workflowKernel.exists) blocks=$($workflowKernel.blocks) passed=$($workflowKernel.passed) failed=$($workflowKernel.failed) ignored=$($workflowKernel.ignored) badBlocks=$($workflowKernel.badBlocks)"
+$harnessImportOk = $harnessImport.exists -and $harnessImport.failed -eq 0 -and $harnessImport.badBlocks -eq 0 -and $harnessImport.passed -ge 8
+Add-Check 'kitx-harness import suite (>=8 passed, 0 failed)' $harnessImportOk "exists=$($harnessImport.exists) blocks=$($harnessImport.blocks) passed=$($harnessImport.passed) failed=$($harnessImport.failed) ignored=$($harnessImport.ignored) badBlocks=$($harnessImport.badBlocks)"
+$workflowKernelOk = $workflowKernel.exists -and $workflowKernel.failed -eq 0 -and $workflowKernel.badBlocks -eq 0 -and $workflowKernel.passed -ge 116
+Add-Check 'kitx-workflow kernel-adapter suite (>=116 passed, 0 failed)' $workflowKernelOk "exists=$($workflowKernel.exists) blocks=$($workflowKernel.blocks) passed=$($workflowKernel.passed) failed=$($workflowKernel.failed) ignored=$($workflowKernel.ignored) badBlocks=$($workflowKernel.badBlocks)"
 
 $allowAllTest = 'test ports::tests::allow_all_broker_is_test_only_and_keeps_its_semantics ... ok'
 $hasAllowAllTest = $workflowFeature.text.Contains($allowAllTest)
@@ -176,14 +176,14 @@ Add-Check 'fmt check log exists (exit 0 checked by workflow step)' $fmtOk 'missi
 
 $status = if ($script:failures.Count -eq 0) { 'pass' } else { 'fail' }
 $suites = @(
-    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 699; ok = $workspaceOk }
+    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 706; ok = $workspaceOk }
     [ordered]@{ name = 'ffi-test-support'; log = 'logs/04-ffi-test.log'; blocks = $ffi.blocks; passed = $ffi.passed; failed = $ffi.failed; ignored = $ffi.ignored; minimumPassed = 24; ok = $ffiOk }
-    [ordered]@{ name = 'workflow-test-support'; log = 'logs/06-workflow-test-support.log'; blocks = $workflowFeature.blocks; passed = $workflowFeature.passed; failed = $workflowFeature.failed; ignored = $workflowFeature.ignored; minimumPassed = 113; ok = $workflowOk }
-    [ordered]@{ name = 'cli-targets'; log = 'logs/07-cli.log'; blocks = $cli.blocks; passed = $cli.passed; failed = $cli.failed; ignored = $cli.ignored; minimumPassed = 33; ok = $cliOk }
+    [ordered]@{ name = 'workflow-test-support'; log = 'logs/06-workflow-test-support.log'; blocks = $workflowFeature.blocks; passed = $workflowFeature.passed; failed = $workflowFeature.failed; ignored = $workflowFeature.ignored; minimumPassed = 116; ok = $workflowOk }
+    [ordered]@{ name = 'cli-targets'; log = 'logs/07-cli.log'; blocks = $cli.blocks; passed = $cli.passed; failed = $cli.failed; ignored = $cli.ignored; minimumPassed = 35; ok = $cliOk }
     [ordered]@{ name = 'workflow-observability'; log = 'logs/09-workflow-observability.log'; blocks = $workflowObs.blocks; passed = $workflowObs.passed; failed = $workflowObs.failed; ignored = $workflowObs.ignored; minimumPassed = 5; ok = $workflowObsOk }
     [ordered]@{ name = 'harness-observability'; log = 'logs/10-harness-observability.log'; blocks = $harnessObs.blocks; passed = $harnessObs.passed; failed = $harnessObs.failed; ignored = $harnessObs.ignored; minimumPassed = 5; ok = $harnessObsOk }
-    [ordered]@{ name = 'harness-import'; log = 'logs/13-harness-import.log'; blocks = $harnessImport.blocks; passed = $harnessImport.passed; failed = $harnessImport.failed; ignored = $harnessImport.ignored; minimumPassed = 6; ok = $harnessImportOk }
-    [ordered]@{ name = 'workflow-kernel-adapter'; log = 'logs/11-workflow-kernel-adapter.log'; blocks = $workflowKernel.blocks; passed = $workflowKernel.passed; failed = $workflowKernel.failed; ignored = $workflowKernel.ignored; minimumPassed = 113; ok = $workflowKernelOk }
+    [ordered]@{ name = 'harness-import'; log = 'logs/13-harness-import.log'; blocks = $harnessImport.blocks; passed = $harnessImport.passed; failed = $harnessImport.failed; ignored = $harnessImport.ignored; minimumPassed = 8; ok = $harnessImportOk }
+    [ordered]@{ name = 'workflow-kernel-adapter'; log = 'logs/11-workflow-kernel-adapter.log'; blocks = $workflowKernel.blocks; passed = $workflowKernel.passed; failed = $workflowKernel.failed; ignored = $workflowKernel.ignored; minimumPassed = 116; ok = $workflowKernelOk }
     [ordered]@{ name = 'governance-kernel-adapter'; log = 'logs/12-governance-kernel-adapter.log'; blocks = $governance.blocks; passed = $governance.passed; failed = $governance.failed; ignored = $governance.ignored; minimumPassed = 29; ok = $governanceOk }
 )
 $summary = [ordered]@{

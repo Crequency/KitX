@@ -477,6 +477,8 @@ pub enum DiagnosticCode {
     SelectMissingGuard,
     /// 守卫引用的 Select 节点不存在、不是 Select，或不是本节点的条件。
     SelectGuardInvalid,
+    /// 参数是脱敏占位（`Value::Redacted`）：不能固化为字面量，必须重新提供或改成输入。
+    UnresolvedRedacted,
 }
 
 impl DiagnosticCode {
@@ -490,6 +492,7 @@ impl DiagnosticCode {
             DiagnosticCode::UnresolvedInput => "unresolved-input",
             DiagnosticCode::SelectMissingGuard => "select.unselected_branch_runs",
             DiagnosticCode::SelectGuardInvalid => "select.guard_invalid",
+            DiagnosticCode::UnresolvedRedacted => "redacted-value",
         }
     }
 }
@@ -1287,6 +1290,7 @@ impl WorkflowDraft {
         promote_selectors(&mut nodes, &mut inputs, &mut review);
         promote_control_selects(&mut nodes, &mut inputs, &mut review, &control_spans);
         diagnostics.extend(select_guard_diagnostics(&nodes));
+        diagnostics.extend(redacted_value_diagnostics(&nodes));
 
         if truncated {
             diagnostics.push(Diagnostic {
@@ -1348,14 +1352,28 @@ impl WorkflowDraft {
         self.diagnostics
             .iter()
             .any(|diagnostic| diagnostic.blocking)
+            || !self.redacted_value_diagnostics().is_empty()
     }
 
     pub fn blocking_messages(&self) -> Vec<String> {
-        self.diagnostics
+        let mut messages: Vec<String> = self
+            .diagnostics
             .iter()
             .filter(|diagnostic| diagnostic.blocking)
             .map(|diagnostic| diagnostic.message.clone())
-            .collect()
+            .collect();
+        // 防手改草稿：即使节点被直接改写、diagnostics 被清掉，含 Redacted 参数仍然阻塞。
+        for diagnostic in self.redacted_value_diagnostics() {
+            if !messages.contains(&diagnostic.message) {
+                messages.push(diagnostic.message);
+            }
+        }
+        messages
+    }
+
+    /// 现场扫描参数里的脱敏占位；`blocking_messages` / `confirm` / export 共用这一事实。
+    pub fn redacted_value_diagnostics(&self) -> Vec<Diagnostic> {
+        redacted_value_diagnostics(&self.nodes)
     }
 
     pub fn warnings(&self) -> Vec<&ReviewItem> {
@@ -1379,7 +1397,7 @@ impl WorkflowDraft {
     /// 确认凭证由宿主签发、由宿主权威校验（[`ConfirmationAuthority`]）。本函数**分两阶段**调用权威：
     ///
     /// 1. `verify`（只读）：校验凭证，得到批准声明（含 `acknowledge_review` / 过期时间）。
-    /// 2. 本函数自己的三道门禁 —— 阻塞诊断（含现场重算的 select 守卫）、Warning 审查项是否被
+    /// 2. 本函数自己的三道门禁 —— 阻塞诊断（含现场重算的 select 守卫与 Redacted 参数）、Warning 审查项是否被
     ///    声明已读、节点绑定是否完整 —— **全部在消费凭证之前**判定。
     /// 3. 只有门禁全过、紧接着就要返回 `Workflow` 时才 `consume`：消费凭证 + 宿主落 confirmed 事实。
     ///
@@ -1997,6 +2015,33 @@ fn promote_control_selects(
             ),
         });
     }
+}
+
+/// 参数含 `Value::Redacted` → blocking 诊断：脱敏占位不是可复用常量。
+///
+/// 这是 R9-P2-1 的 fail-closed 点之一：CLI `draft extract` 看到 blocking 就拒绝写入；
+/// 即使绕过 CLI，`confirm()` 也会经 `blocking_messages()` 现场重算而拒绝。
+fn redacted_value_diagnostics(nodes: &[DraftNode]) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for node in nodes {
+        for param in &node.params {
+            if !param.value.contains_redacted() {
+                continue;
+            }
+            diagnostics.push(Diagnostic {
+                code: DiagnosticCode::UnresolvedRedacted,
+                node_id: Some(node.node_id.clone()),
+                message: format!(
+                    "节点 {} 的参数 {} 是脱敏占位（{}），不能固化为字面量；请重新提供该值，或把它改成 Workflow 输入",
+                    node.capability,
+                    param.name,
+                    param.value.describe()
+                ),
+                blocking: true,
+            });
+        }
+    }
+    diagnostics
 }
 
 /// select 守卫校验：缺省取数节点必须是自己的 `SelectElse`，否则显式输入时仍会执行。

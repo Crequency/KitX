@@ -736,3 +736,424 @@ fn draft_cli_extract_rejects_invalid_json_and_traceless_input() {
         Some(0)
     );
 }
+
+const SCENARIO_SELECT_WORKFLOW: &str = include_str!("fixtures/scenario-select-workflow.json");
+
+fn approval_node_id(shown_payload: &JsonValue) -> String {
+    shown_payload
+        .lookup("workflow")
+        .and_then(|workflow| workflow.lookup("nodes"))
+        .and_then(JsonValue::as_array)
+        .expect("shown draft workflow.nodes")
+        .iter()
+        .find(|node| node.lookup("kind").and_then(JsonValue::as_str) == Some("approval"))
+        .and_then(|node| node.lookup("id"))
+        .and_then(JsonValue::as_str)
+        .expect("approval node id")
+        .to_string()
+}
+
+#[test]
+fn draft_cli_extract_scenario_wallpaper_with_select_approval_then_confirm_rerun() {
+    let workflow = temp_file("scenario-select-workflow", SCENARIO_SELECT_WORKFLOW);
+    let workflow_str = workflow.to_str().expect("workflow path");
+    let memory = temp_dir("scenario-select-memory");
+    let memory_str = memory.to_str().expect("memory path");
+    let out_dir = temp_dir("scenario-select-files");
+    let run_path = out_dir.join("wallpaper-run.json");
+    let trace_path = out_dir.join("wallpaper-trace.jsonl");
+    let trace_str = trace_path.to_str().expect("trace path");
+
+    let run = run_kitx(&[
+        "workflow",
+        "run",
+        workflow_str,
+        "--identity",
+        "tester",
+        "--with-scenario-providers",
+        "--grant-resource",
+        "media:image/*",
+        "--approve-node",
+        "approve",
+        "--json",
+        "--trace-out",
+        trace_str,
+    ]);
+    assert_eq!(run.status.code(), Some(0), "stderr: {}", stderr_text(&run));
+    let run_payload = stdout_json(&run);
+    assert_eq!(
+        run_payload.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded")
+    );
+    assert!(run_payload.lookup("workflowDefinition").is_some());
+    fs::write(&run_path, run.stdout.as_slice()).expect("write wallpaper run.json");
+    let run_str = run_path.to_str().expect("run path");
+
+    let from_run_json = run_kitx(&[
+        "draft",
+        "extract",
+        run_str,
+        "--with-scenario-providers",
+        "--memory-dir",
+        memory_str,
+        "--draft-id",
+        "draft-wallpaper-run",
+        "--json",
+    ]);
+    assert_eq!(
+        from_run_json.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&from_run_json)
+    );
+    let extracted = stdout_json(&from_run_json);
+    assert_eq!(
+        extracted.lookup("extracted").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        extracted.lookup("blocking").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        extracted
+            .lookup("nodeCount")
+            .and_then(JsonValue::as_integer),
+        Some(3)
+    );
+    assert_eq!(
+        extracted
+            .lookup("stats")
+            .and_then(|stats| stats.lookup("keptNodes"))
+            .and_then(JsonValue::as_integer),
+        Some(3)
+    );
+    assert_eq!(
+        extracted
+            .lookup("stats")
+            .and_then(|stats| stats.lookup("redactions"))
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(
+        extracted
+            .lookup("import")
+            .and_then(|import| import.lookup("capabilitySpans"))
+            .and_then(JsonValue::as_integer),
+        Some(3)
+    );
+    assert_eq!(
+        extracted
+            .lookup("import")
+            .and_then(|import| import.lookup("controlSpans"))
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        extracted
+            .lookup("import")
+            .and_then(|import| import.lookup("approvals"))
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        extracted
+            .lookup("import")
+            .and_then(|import| import.lookup("redactedValues"))
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    // 安全摘要不 dump 节点参数原文（参数值只存在 session 草稿的 workflow 里）。
+    let extracted_text = String::from_utf8_lossy(&from_run_json.stdout);
+    assert!(!extracted_text.contains("watercolor"), "{extracted_text}");
+    assert!(!extracted_text.contains("0.6"), "{extracted_text}");
+
+    let from_trace_out = run_kitx(&[
+        "draft",
+        "extract",
+        trace_str,
+        "--with-scenario-providers",
+        "--memory-dir",
+        memory_str,
+        "--draft-id",
+        "draft-wallpaper-trace",
+        "--json",
+    ]);
+    assert_eq!(
+        from_trace_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&from_trace_out)
+    );
+    let extracted_trace = stdout_json(&from_trace_out);
+    assert_eq!(
+        extracted_trace
+            .lookup("draftId")
+            .and_then(JsonValue::as_str),
+        Some("draft-wallpaper-trace")
+    );
+    assert_eq!(
+        extracted_trace
+            .lookup("nodeCount")
+            .and_then(JsonValue::as_integer),
+        Some(3)
+    );
+
+    let listed = run_kitx(&[
+        "draft",
+        "list",
+        "--status",
+        "pending",
+        "--memory-dir",
+        memory_str,
+        "--json",
+    ]);
+    assert_eq!(listed.status.code(), Some(0));
+    let listed_payload = stdout_json(&listed);
+    let mut listed_ids: Vec<&str> = listed_payload
+        .lookup("drafts")
+        .and_then(JsonValue::as_array)
+        .expect("listed drafts")
+        .iter()
+        .filter_map(|draft| draft.lookup("draftId").and_then(JsonValue::as_str))
+        .collect();
+    listed_ids.sort_unstable();
+    assert_eq!(
+        listed_ids,
+        vec!["draft-wallpaper-run", "draft-wallpaper-trace"]
+    );
+
+    let shown_run = run_kitx(&[
+        "draft",
+        "show",
+        "draft-wallpaper-run",
+        "--memory-dir",
+        memory_str,
+        "--json",
+    ]);
+    assert_eq!(shown_run.status.code(), Some(0));
+    let shown_run_payload = stdout_json(&shown_run);
+    assert_eq!(draft_state(&shown_run_payload), "pending");
+    let approval_id = approval_node_id(&shown_run_payload);
+    let kinds: Vec<&str> = shown_run_payload
+        .lookup("workflow")
+        .and_then(|workflow| workflow.lookup("nodes"))
+        .and_then(JsonValue::as_array)
+        .expect("shown draft workflow.nodes")
+        .iter()
+        .filter_map(|node| node.lookup("kind").and_then(JsonValue::as_str))
+        .collect();
+    assert_eq!(
+        kinds.iter().filter(|kind| **kind == "capability").count(),
+        3
+    );
+    assert_eq!(kinds.iter().filter(|kind| **kind == "approval").count(), 1);
+    assert_eq!(kinds.iter().filter(|kind| **kind == "select").count(), 1);
+    let shown_run_text = String::from_utf8_lossy(&shown_run.stdout);
+    assert!(
+        shown_run_text.contains("\"value\":\"watercolor\""),
+        "{shown_run_text}"
+    );
+    assert!(shown_run_text.contains("\"value\":0.6"), "{shown_run_text}");
+    assert!(
+        !shown_run_text.to_ascii_lowercase().contains("redacted"),
+        "safe scenario draft must not contain a redacted placeholder: {shown_run_text}"
+    );
+
+    let shown_trace = run_kitx(&[
+        "draft",
+        "show",
+        "draft-wallpaper-trace",
+        "--memory-dir",
+        memory_str,
+        "--json",
+    ]);
+    assert_eq!(shown_trace.status.code(), Some(0));
+    assert_eq!(draft_state(&stdout_json(&shown_trace)), "pending");
+
+    for (draft_id, file_name) in [
+        ("draft-wallpaper-run", "wallpaper-run-confirmed.json"),
+        ("draft-wallpaper-trace", "wallpaper-trace-confirmed.json"),
+    ] {
+        let confirmed_path = out_dir.join(file_name);
+        let confirmed_str = confirmed_path.to_str().expect("confirmed out path");
+        let confirmed = run_kitx_with_stdin(
+            &[
+                "draft",
+                "confirm",
+                draft_id,
+                "--principal",
+                "user:m4-reviewer",
+                "--out",
+                confirmed_str,
+                "--memory-dir",
+                memory_str,
+                "--json",
+            ],
+            "y\n",
+        );
+        assert_eq!(
+            confirmed.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr_text(&confirmed)
+        );
+        let confirmed_payload = stdout_json(&confirmed);
+        assert_eq!(
+            confirmed_payload
+                .lookup("status")
+                .and_then(JsonValue::as_str),
+            Some("confirmed")
+        );
+        assert!(parse_json(
+            fs::read_to_string(&confirmed_path)
+                .expect("confirmed workflow out")
+                .trim()
+        )
+        .is_ok());
+
+        let rerun = run_kitx(&[
+            "workflow",
+            "run",
+            confirmed_str,
+            "--identity",
+            "tester",
+            "--with-scenario-providers",
+            "--grant-resource",
+            "media:image/*",
+            "--approve-node",
+            approval_id.as_str(),
+            "--json",
+        ]);
+        assert_eq!(
+            rerun.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr_text(&rerun)
+        );
+        let rerun_payload = stdout_json(&rerun);
+        assert_eq!(
+            rerun_payload.lookup("status").and_then(JsonValue::as_str),
+            Some("succeeded")
+        );
+        assert_eq!(
+            rerun_payload
+                .lookup("outputs")
+                .and_then(|outputs| outputs.lookup("applied"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            rerun_payload
+                .lookup("record")
+                .and_then(|record| record.lookup("usage"))
+                .and_then(|usage| usage.lookup("calls"))
+                .and_then(JsonValue::as_integer),
+            Some(3)
+        );
+        let node_statuses: Vec<&str> = rerun_payload
+            .lookup("record")
+            .and_then(|record| record.lookup("nodes"))
+            .and_then(JsonValue::as_array)
+            .expect("rerun record.nodes")
+            .iter()
+            .filter_map(|node| node.lookup("status").and_then(JsonValue::as_str))
+            .collect();
+        assert!(!node_statuses.is_empty());
+        assert!(node_statuses.iter().all(|status| *status == "succeeded"));
+    }
+}
+
+fn json_member_mut<'a>(value: &'a mut JsonValue, name: &str) -> Option<&'a mut JsonValue> {
+    if let JsonValue::Object(pairs) = value {
+        for (key, item) in pairs.iter_mut() {
+            if key == name {
+                return Some(item);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn draft_cli_extract_rejects_redacted_scenario_param_as_blocking() {
+    let workflow = temp_file(
+        "scenario-select-redacted-workflow",
+        SCENARIO_SELECT_WORKFLOW,
+    );
+    let workflow_str = workflow.to_str().expect("workflow path");
+    let files = temp_dir("scenario-select-redacted-files");
+    let run = run_kitx(&[
+        "workflow",
+        "run",
+        workflow_str,
+        "--identity",
+        "tester",
+        "--with-scenario-providers",
+        "--grant-resource",
+        "media:image/*",
+        "--approve-node",
+        "approve",
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(0), "stderr: {}", stderr_text(&run));
+    let mut tampered = stdout_json(&run);
+
+    // 模拟 sanitized trace：记录中原本的 style 参数已被脱敏为 [REDACTED:...]。
+    // 实际 CLI 的 --json/--trace-out 会把敏感值打成这种占位；import 会映射成 Value::Redacted。
+    let record = json_member_mut(&mut tampered, "record").expect("record");
+    let nodes = json_member_mut(record, "nodes").expect("record.nodes");
+    let JsonValue::Array(nodes) = nodes else {
+        panic!("record.nodes must be an array");
+    };
+    let style_node = nodes
+        .iter_mut()
+        .find(|node| node.lookup("nodeId").and_then(JsonValue::as_str) == Some("style"))
+        .expect("style node");
+    let inputs = json_member_mut(style_node, "inputs").expect("style.inputs");
+    let style_param = json_member_mut(inputs, "style").expect("style.inputs.style");
+    *style_param = JsonValue::String("[REDACTED:personal-data]".to_string());
+
+    let redacted_run = files.join("scenario-wallpaper-redacted-run.json");
+    fs::write(
+        &redacted_run,
+        kitx_standard::json::to_json_string(&tampered),
+    )
+    .expect("write redacted run.json");
+    let memory = temp_dir("scenario-select-redacted-memory");
+    let memory_str = memory.to_str().expect("memory path");
+    let extracted = run_kitx(&[
+        "draft",
+        "extract",
+        redacted_run.to_str().expect("redacted run path"),
+        "--with-scenario-providers",
+        "--memory-dir",
+        memory_str,
+        "--draft-id",
+        "draft-wallpaper-redacted",
+        "--json",
+    ]);
+    assert_eq!(extracted.status.code(), Some(2));
+    let payload = stdout_json(&extracted);
+    assert_eq!(
+        payload.lookup("code").and_then(JsonValue::as_str),
+        Some("invalid_argument")
+    );
+    let message = payload
+        .lookup("message")
+        .and_then(JsonValue::as_str)
+        .expect("redacted extract message");
+    assert!(message.contains("脱敏"), "{message}");
+    assert!(message.contains("blocking"), "{message}");
+    assert!(message.contains("redacted-value"), "{message}");
+
+    // 被拒绝的 Redacted 草稿不得落进 MemoryStore。
+    let listed = run_kitx(&["draft", "list", "--memory-dir", memory_str, "--json"]);
+    assert_eq!(listed.status.code(), Some(0));
+    assert_eq!(
+        stdout_json(&listed)
+            .lookup("count")
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+}

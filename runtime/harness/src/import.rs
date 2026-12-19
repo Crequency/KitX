@@ -28,7 +28,7 @@ use crate::autonomy::{ApprovalKind, ApprovalOutcome, ApprovalScope};
 use crate::capability::{BindingInfo, CapabilityCard, CapabilityTraits, DeviceRole, PinSpec};
 use crate::model::{ModelLocation, ModelPlacement};
 use crate::trace::{
-    ApprovalRef, CapabilityRef, InputSource, Origin, Span, SpanStatus, Trace, TraceInput,
+    ApprovalRef, CapabilityRef, InputSource, Origin, Span, SpanKind, SpanStatus, Trace, TraceInput,
     TraceOutput,
 };
 use crate::traits::CapabilityIndex;
@@ -544,6 +544,11 @@ fn build(
                     trace.record(span);
                     continue;
                 }
+                // 审批节点在 run 事件里也带 capability，但它是 Approval 事实，不是能力执行；
+                // 留给后面的 Approval span 循环，避免误计为 capability span。
+                if approval_by_node.contains_key(&node.node_id) {
+                    continue;
+                }
                 let Some(capability) = capability_by_node.get(&node.node_id) else {
                     continue;
                 };
@@ -570,6 +575,33 @@ fn build(
                 trace.record(span);
             }
         }
+    }
+
+    // 审批节点本身不执行能力，但它是运行事实（谁批准了什么）；提取器会丢弃这个 span，
+    // 草稿不因此多节点，Trace 仍保留可审计的 Approval 证据。
+    for (node_id, approval) in &approval_by_node {
+        if trace
+            .spans
+            .iter()
+            .any(|span| span.span_id.as_str() == node_id.as_str())
+        {
+            continue;
+        }
+        let record = node_index.get(node_id.as_str()).copied();
+        let (status, started_ms, ended_ms, _, error_code, _) = span_status(record);
+        let mut span = Span::new(
+            node_id.clone(),
+            SpanKind::Approval,
+            Origin::Workflow,
+            started_ms,
+        );
+        span.status = status;
+        span.ended_ms = ended_ms;
+        span.approval = Some(approval.clone());
+        if let Some(code) = &error_code {
+            span.notes.push(format!("引擎错误：{code}"));
+        }
+        trace.record(span);
     }
 
     if trace.spans.is_empty() {
@@ -710,11 +742,19 @@ fn control_span(
             };
             span.inputs.push(input_with_source(port, value, source));
         }
-        if let Some((_, value)) = record
-            .inputs
+        let chosen = record
+            .ports
             .iter()
-            .find(|(name, _)| name.as_str() == selected)
-        {
+            .find(|(name, _)| name.as_str() == "value")
+            .map(|(_, value)| value)
+            .or_else(|| {
+                record
+                    .inputs
+                    .iter()
+                    .find(|(name, _)| name.as_str() == selected)
+                    .map(|(_, value)| value)
+            });
+        if let Some(value) = chosen {
             let (converted, _) = value_from_json(value, options.redact_values);
             span.outputs.push(TraceOutput::new("value", converted));
         }

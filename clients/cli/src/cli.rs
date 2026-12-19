@@ -4186,8 +4186,21 @@ fn draft_cli_extract(args: &[String]) -> CliOutcome {
                 }
             }
             if !blocking.is_empty() {
+                let mut codes: Vec<&str> = draft
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.blocking)
+                    .map(|diagnostic| diagnostic.code.as_str())
+                    .collect();
+                codes.sort_unstable();
+                codes.dedup();
+                let code_text = if codes.is_empty() {
+                    String::new()
+                } else {
+                    format!("［{}］", codes.join(", "))
+                };
                 return Err(Failure::invalid_argument(format!(
-                    "提取的草稿含 blocking 诊断，未写入 MemoryStore：{}",
+                    "提取的草稿含 blocking 诊断{code_text}，未写入 MemoryStore：{}",
                     blocking.join("；")
                 )));
             }
