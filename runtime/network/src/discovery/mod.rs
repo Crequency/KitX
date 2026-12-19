@@ -9,12 +9,16 @@
 //! Node 侧建议：独立线程按固定间隔（如 5s）广播 + 轮询接收，再调用 [DiscoveryService::tick]。
 
 pub mod announce;
+pub mod runner;
 pub mod socket;
 mod table;
 
 pub use announce::{
     Announce, ANNOUNCE_MAX_BYTES, ANNOUNCE_PROTOCOL_VERSION, ANNOUNCE_TIMESTAMP_WINDOW_MS,
     MAX_ANNOUNCE_ENDPOINTS,
+};
+pub use runner::{
+    spawn_discovery_runner, DiscoveryNotice, DiscoveryRunner, DiscoveryRunnerConfig, PeerSnapshot,
 };
 pub use socket::{DiscoverySocket, UdpDiscoverySocket};
 pub use table::{DiscoveryTable, PeerRecord};
@@ -120,7 +124,10 @@ impl DiscoveryService {
         if announce.node_id == self.local.view.node_id {
             return Ok(DiscoveryOutcome::Ignored(IgnoreReason::SelfAnnounce));
         }
-        if (now_unix_ms - announce.timestamp_unix_ms).abs() > self.window_ms {
+        // R10P2-01：不能做 i64 减法再 abs —— timestamp = i64::MIN 时溢出（debug panic / release 回绕）。
+        // 用 i128 求差，任意 i64 组合都安全。
+        let skew_ms = i128::from(now_unix_ms) - i128::from(announce.timestamp_unix_ms);
+        if skew_ms.abs() > i128::from(self.window_ms) {
             return Err(NetworkError::new(
                 ErrorCode::AnnounceStale,
                 format!(
@@ -394,5 +401,39 @@ mod tests {
             "restarted peer must be discovered again, got {:?}",
             outcome
         );
+    }
+
+    #[test]
+    fn extreme_timestamps_are_rejected_without_overflow() {
+        // R10P2-01：timestamp = i64::MIN / i64::MAX 时，(now - timestamp).abs() 会溢出。
+        // 攻击者可用自签 key 构造合法签名的极端时间公告；必须得到 AnnounceStale 而不是 panic。
+        let (mut receiver, _) = service(1);
+        let (mut sender, _) = service(2);
+
+        let min_datagram = sender.build_announce(vec![endpoint(2)], i64::MIN).unwrap();
+        let err = receiver
+            .handle_datagram(&min_datagram, endpoint(2), 0)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AnnounceStale);
+
+        let max_datagram = sender.build_announce(vec![endpoint(2)], i64::MAX).unwrap();
+        let err = receiver
+            .handle_datagram(&max_datagram, endpoint(2), 0)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AnnounceStale);
+
+        // now 取极端值同样不能溢出（合法时间戳的公告在极端 now 下只是 stale）。
+        let normal = sender.build_announce(vec![endpoint(2)], 1_000_000).unwrap();
+        let err = receiver
+            .handle_datagram(&normal, endpoint(2), i64::MIN)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AnnounceStale);
+        let err = receiver
+            .handle_datagram(&normal, endpoint(2), i64::MAX)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::AnnounceStale);
+
+        // 确认没有被上面的拒绝污染发现表。
+        assert!(receiver.table().is_empty());
     }
 }

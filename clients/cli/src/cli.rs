@@ -49,6 +49,16 @@ node --listen 选项:
   --listen-e2e-grant-peer <accountScope>|<nodeId>  仅测试 fixture：给远程 peer 下 Grant（cap *，Resource acct-photo）
   --listen-e2e-resource <text> 仅测试 fixture：发布 text/plain 资源并打印 "[kitx-cli] e2e resource <ResourceRef JSON>"
 
+node --discover 选项（自发现；需同时 --listen）:
+  --discover                   启用 UDP 自发现：后台线程周期发签名 Announce、收/验签/tick；
+                               每事件一行 stderr："[discovery] peer <nodeId> discovered endpoints=<tcp> ..."
+  --discover-bind <addr>       UDP 绑定地址（缺省跟随 --listen 的 IP + 端口 0：loopback 监听→127.0.0.1:0，
+                               否则→0.0.0.0:0 并在 stderr 打 warning；双进程演示请显式指定不同端口）
+  --discover-peer <addr>       引导 peer 的 UDP 地址（可重复，如 127.0.0.1:24041）
+  --discover-group <ip:port>   可选 IPv4 组播组（注意：同端口多进程需系统允许端口复用）
+  --discover-interval-ms <ms>  Announce 间隔，缺省 1000
+  --discover-ttl-ms <ms>       发现表 TTL，缺省 7000
+
 account 选项:
   --state <file>               账户状态 JSON（也读 KITX_ACCOUNT_STATE）；init 时创建
   --after <revision>           changes：只返回 revision 大于该值的 change
@@ -2134,6 +2144,16 @@ fn render_packages_human(subcommand: &str, payload: &JsonValue) -> String {
 // node（stdio NDJSON 服务）
 // ---------------------------------------------------------------------------
 
+/// 解析 discovery 的 socket 地址参数；失败返回带 flag 名的 invalid_argument（exit 2）。
+fn parse_discovery_socket_addr(flag: &str, text: &str) -> Result<std::net::SocketAddr, CliOutcome> {
+    text.parse::<std::net::SocketAddr>().map_err(|_| {
+        CliOutcome::error(
+            2,
+            format!("error [invalid_argument]: {flag} 不是合法 socket 地址：{text}\n"),
+        )
+    })
+}
+
 fn run_node(args: &[String]) -> CliOutcome {
     let mut common = CommonOptions::default();
     let mut listen: Option<String> = None;
@@ -2146,6 +2166,13 @@ fn run_node(args: &[String]) -> CliOutcome {
     let mut revocations_webpki_roots = false;
     let mut listen_e2e_grant_peers: Vec<(String, String)> = Vec::new();
     let mut listen_e2e_resource: Option<String> = None;
+    let mut discover = false;
+    let mut discover_bind: Option<String> = None;
+    let mut discover_peer_texts: Vec<String> = Vec::new();
+    let mut discover_group_text: Option<String> = None;
+    let mut discover_interval_ms: u64 =
+        kitx_network::discovery::runner::DEFAULT_ANNOUNCE_INTERVAL_MS;
+    let mut discover_ttl_ms: i64 = kitx_network::discovery::runner::DEFAULT_TABLE_TTL_MS;
     let mut index = 0usize;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -2209,6 +2236,46 @@ fn run_node(args: &[String]) -> CliOutcome {
                 Ok(value) => listen_e2e_resource = Some(value),
                 Err(failure) => return render_failure(failure, false),
             },
+            "--discover" => {
+                discover = true;
+                index += 1;
+            }
+            "--discover-bind" => match next_value(args, &mut index, flag) {
+                Ok(value) => discover_bind = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--discover-peer" => match next_value(args, &mut index, flag) {
+                Ok(value) => discover_peer_texts.push(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--discover-group" => match next_value(args, &mut index, flag) {
+                Ok(value) => discover_group_text = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--discover-interval-ms" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.parse::<u64>() {
+                    Ok(parsed) if parsed > 0 => discover_interval_ms = parsed,
+                    _ => {
+                        return CliOutcome::error(
+                            2,
+                            "error [invalid_argument]: --discover-interval-ms 必须是正整数\n",
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--discover-ttl-ms" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.parse::<i64>() {
+                    Ok(parsed) if parsed > 0 => discover_ttl_ms = parsed,
+                    _ => {
+                        return CliOutcome::error(
+                            2,
+                            "error [invalid_argument]: --discover-ttl-ms 必须是正整数\n",
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, false),
+            },
             "--help" | "-h" => return CliOutcome::help(),
             _ => match consume_common_flag(&mut common, args, &mut index) {
                 Ok(true) => {}
@@ -2222,6 +2289,46 @@ fn run_node(args: &[String]) -> CliOutcome {
             },
         }
     }
+    // M3 live：UDP 自发现选项校验（只有显式 --discover 才启动发现线程；不改既有 --listen/--stdio 语义）。
+    if discover && listen.is_none() {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: --discover 需要同时给出 --listen <addr>（Announce 里通告的是监听端点）\n",
+        );
+    }
+    let discover_bind_addr: Option<std::net::SocketAddr> = match discover_bind.as_deref() {
+        Some(text) => match parse_discovery_socket_addr("--discover-bind", text) {
+            Ok(addr) => Some(addr),
+            Err(outcome) => return outcome,
+        },
+        None => None,
+    };
+    let mut discover_peer_addrs: Vec<std::net::SocketAddr> =
+        Vec::with_capacity(discover_peer_texts.len());
+    for text in &discover_peer_texts {
+        match parse_discovery_socket_addr("--discover-peer", text) {
+            Ok(addr) => discover_peer_addrs.push(addr),
+            Err(outcome) => return outcome,
+        }
+    }
+    let discover_group_addr: Option<std::net::SocketAddr> = match discover_group_text.as_deref() {
+        Some(text) => {
+            let addr = match parse_discovery_socket_addr("--discover-group", text) {
+                Ok(addr) => addr,
+                Err(outcome) => return outcome,
+            };
+            if !addr.is_ipv4() {
+                return CliOutcome::error(
+                    2,
+                    format!(
+                        "error [invalid_argument]: --discover-group 需要 IPv4 的 ip:port：{text}\n"
+                    ),
+                );
+            }
+            Some(addr)
+        }
+        None => None,
+    };
     let mut options = headless_options(&common);
     options.listen_e2e_grants = listen_e2e_grant_peers;
     options.listen_e2e_resource = listen_e2e_resource;
@@ -2242,6 +2349,7 @@ fn run_node(args: &[String]) -> CliOutcome {
     // M3：可选 TCP 监听入口（KSH-1 握手 → NetworkTransport → 同一个 RemoteService）。
     let mut listener: Option<kitx_node::NodeListener> = None;
     let mut rev_refresher: Option<crate::revocation::RevocationRefresher> = None;
+    let mut discovery_runner: Option<kitx_network::discovery::runner::DiscoveryRunner> = None;
     if let Some(addr_text) = &listen {
         let addr: std::net::SocketAddr = match addr_text.parse() {
             Ok(addr) => addr,
@@ -2398,16 +2506,69 @@ fn run_node(args: &[String]) -> CliOutcome {
                 std::sync::Arc::clone(&adapter),
                 std::sync::Arc::clone(&oracle),
             ));
+        let network_crypto: std::sync::Arc<dyn kitx_network::CryptoSuite> =
+            std::sync::Arc::new(kitx_network::crypto::software::SoftwareCrypto::new());
+        let network_clock: std::sync::Arc<dyn kitx_network::Clock> =
+            std::sync::Arc::new(kitx_network::SystemClock);
         match kitx_node::NodeListener::start(
             config,
             service,
-            provider,
-            std::sync::Arc::new(kitx_network::crypto::software::SoftwareCrypto::new()),
-            std::sync::Arc::new(kitx_network::SystemClock),
+            provider.clone(),
+            network_crypto.clone(),
+            network_clock.clone(),
         ) {
             Ok(started) => {
                 eprintln!("[kitx-cli] listener bound on {}", started.local_addr());
+                let listener_local_addr = started.local_addr();
                 listener = Some(started);
+                // M3 live：可选 UDP 自发现线程（真实 UdpDiscoverySocket + DiscoveryService；
+                // 通告的 endpoint 就是上面这个监听地址）。事件打到 stderr，stdout 协议不变。
+                if discover {
+                    let mut discovery_config =
+                        kitx_network::discovery::runner::DiscoveryRunnerConfig::default();
+                    // R10P2-03：不再无条件绑 0.0.0.0。未显式 --discover-bind 时跟随 listener 的 IP：
+                    // loopback listener → 127.0.0.1:0；非 loopback → 0.0.0.0:0 并在下面打 warning。
+                    let bind_addr = match discover_bind_addr {
+                        Some(addr) => addr,
+                        None => {
+                            let ip = if listener_local_addr.ip().is_loopback() {
+                                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                            } else {
+                                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                            };
+                            std::net::SocketAddr::new(ip, 0)
+                        }
+                    };
+                    if !bind_addr.ip().is_loopback() {
+                        eprintln!(
+                            "[discovery] warning: UDP discovery bind {} is not loopback; announcements (nodeId + listener endpoint only, no account info) are visible to reachable networks; use --discover-bind 127.0.0.1:<port> for local-only",
+                            bind_addr
+                        );
+                    }
+                    discovery_config.bind_addr = bind_addr;
+                    discovery_config.advertised_endpoints = vec![listener_local_addr];
+                    discovery_config.bootstrap_peers = discover_peer_addrs.clone();
+                    discovery_config.multicast_group = discover_group_addr;
+                    discovery_config.announce_interval_ms = discover_interval_ms;
+                    discovery_config.table_ttl_ms = discover_ttl_ms;
+                    match kitx_network::discovery::runner::spawn_discovery_runner(
+                        discovery_config,
+                        network_crypto.clone(),
+                        provider.clone(),
+                        network_clock.clone(),
+                        Box::new(|notice| eprintln!("{}", notice.to_line())),
+                    ) {
+                        Ok(runner) => {
+                            discovery_runner = Some(runner);
+                        }
+                        Err(error) => {
+                            return CliOutcome::error(
+                                70,
+                                format!("[kitx-cli] discovery failed: {error}\n"),
+                            )
+                        }
+                    }
+                }
                 if oracle.has_source() {
                     let interval = revocations_interval_ms.unwrap_or_else(|| {
                         let half = (max_revocation_age_ms / 2).max(1_000);
@@ -2429,6 +2590,9 @@ fn run_node(args: &[String]) -> CliOutcome {
     }
 
     let serve = kitx_node::server::serve_stdio(node);
+    if let Some(mut runner) = discovery_runner.take() {
+        runner.stop();
+    }
     if let Some(mut refresher) = rev_refresher.take() {
         refresher.stop();
     }

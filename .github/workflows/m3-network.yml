@@ -1,8 +1,10 @@
 name: M3 · Network
 
-# M3 network-stack CI: workspace gate with --all-targets, FFI test-support, fmt, and
-# real loopback e2e suites (kitx-node listener / kitx-cli node --listen).
-# Existing m0/m1/m2 workflows remain separate and untouched.
+# M3 network-stack CI: workspace gate with --all-targets, FFI test-support, fmt,
+# real loopback e2e suites (kitx-node listener / kitx-cli node --listen), and
+# single-host discovery API / integrated library / independent remote-call live demos.
+# The live demos are single-host loopback only; they do not establish roadmap M3
+# acceptance or CLI automatic discovery dialing. Existing m0/m1/m2/m4 workflows untouched.
 # Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
 # Not included here: live_cap_ed25519 (needs the private KitX-Cloud CAP service),
 # real LAN / phone / Flutter, TLS — those remain open roadmap M3 acceptance items.
@@ -136,6 +138,43 @@ jobs:
           cargo test -p kitx-node -p kitx-cli --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/06-node-cli.log
           $code = $LASTEXITCODE
           Write-Host "kitx-node + kitx-cli loopback suite exit=$code"
+          exit $code
+
+      - name: M3 network crate suite (kitx-network)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-network --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/07-network.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-network suite exit=$code"
+          exit $code
+
+      # Single-host loopback live demos (real UDP/TCP sockets). They do not establish
+      # roadmap M3 acceptance or CLI automatic discovery dialing. Run serially with
+      # --nocapture so the gate can assert the snapshot dialing evidence.
+      # UDP loopback tests can be sensitive to CI scheduling; on failure read the
+      # uploaded log first and distinguish flake from regression before rerunning.
+      - name: M3 single-host discovery live (real UDP)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test m3_discovery_live -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/08-discovery-live.log
+          $code = $LASTEXITCODE
+          Write-Host "m3_discovery_live exit=$code"
+          exit $code
+
+      - name: M3 multi-node live (independent remote-call demo)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test m3_multi_node_live -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/09-multi-node-live.log
+          $code = $LASTEXITCODE
+          Write-Host "m3_multi_node_live exit=$code"
+          exit $code
+
+      - name: M3 discovery + remote integrated library demo (single-host)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test m3_discovery_remote_live -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/10-discovery-remote-live.log
+          $code = $LASTEXITCODE
+          Write-Host "m3_discovery_remote_live exit=$code"
           exit $code
 
       - name: Summarize and assert M3 gate logs

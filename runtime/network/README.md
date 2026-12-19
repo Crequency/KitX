@@ -46,6 +46,7 @@ src/
     announce.rs       Announce 编解码、KCJ 签名、验签
     table.rs          按 NodeId 合并的发现表与 TTL
     socket.rs         DiscoverySocket trait + UDP 实现
+    runner.rs         线程化驱动：真实 UDP socket + DiscoveryService 的广播/接收/tick 循环 + 可观察 Notice
   transport.rs        FrameReader/FrameWriter、Connection、TCP 实现
   test_support.rs     loopback 握手/连接辅助（feature test-support）
 ```
@@ -145,7 +146,47 @@ let mut discovery = DiscoveryService::new(7_000, crypto, identity)?;
 let datagram = discovery.build_announce(vec![local_addr], now_ms)?;
 discovery.handle_datagram(&datagram, source, now_ms)?;
 discovery.mark_session_verified(&session.info().peer, now_ms)?;          // 握手后回调
+
+// 发现（线程化驱动，CLI `kitx node --listen ... --discover` 用的就是这个）
+let runner = spawn_discovery_runner(
+    DiscoveryRunnerConfig { bind_addr: udp_bind, advertised_endpoints: vec![listener_local_addr],
+                            bootstrap_peers: vec![peer_udp], ..Default::default() },
+    crypto, identity, clock,
+    Box::new(|notice| eprintln!("{}", notice.to_line())),
+)?;
+// ... 运行结束后 runner.stop()（Drop 也会 stop+join）
+
+// 发现结果查询（拨号方用；snapshot 的 endpoints 只是线索，必须真握手 + 证书验证）
+let peer = runner.peer(&server_node_id)?;          // PeerSnapshot { node_id, endpoints, trust, seq,
+                                                  //   last_announced_unix_ms, expires_at_unix_ms, ... }
+assert_eq!(peer.trust, DeviceTrustState::Discovered);   // 握手前仍是 Discovered
+if peer.is_dialable() { let endpoint = peer.endpoints[0]; /* TcpFrameParts::connect -> handshake_as_client -> RemoteClient */ }
+runner.mark_session_verified(&session.info().peer, now_ms)?;  // 握手成功后由拨号方显式调用
 ```
+
+`DiscoveryRunner` 查询/更新 API：`snapshot() -> Vec<PeerSnapshot>`、`peer(&NodeId) -> Option<PeerSnapshot>`、
+`table_ttl_ms()`、`mark_session_verified(&PeerIdentity, now) -> Result<()>`（**循环不会自动调用**）、
+`mark_revoked(NodeId) -> bool`。`DiscoveryRunnerConfig.advertised_endpoints` 允许为空 = **被动模式**
+（只收公告/验签/tick，不发 Announce；客户端测试进程用它发现服务器）。
+`PeerSnapshot.expires_at_unix_ms = last_announced_unix_ms + table_ttl_ms`，`is_fresh(now)` / `is_dialable()`。
+
+CLI 用法（自发现，需同时 `--listen`）：
+
+```text
+kitx node --listen 127.0.0.1:56895 --state-dir <dir> \
+  --discover --discover-bind 127.0.0.1:24041 --discover-peer 127.0.0.1:24042 --discover-interval-ms 250
+```
+
+stderr 事件行（stdout 的 NDJSON 协议不变）：`[discovery] started ...`、
+`[discovery] peer <nodeId> discovered endpoints=<tcp> source=<udp> seq=<n> trust=discovered`、
+`updated`、`expired`、`rejected code=...`、`[discovery] stopped`。
+
+**`--discover-bind` 缺省不再无条件绑 0.0.0.0**（R10P2-03）：未显式给出时跟随 `--listen` 的 IP ——
+loopback 监听 → `127.0.0.1:0`；非 loopback → `0.0.0.0:0` 并在 stderr 打 `[discovery] warning: ... not loopback ...`。
+显式给非 loopback 地址同样会 warning（公告只含 nodeId + listener endpoint，不含账户信息）。
+
+双进程 live 测试：`clients/cli/tests/m3_discovery_live.rs`；脚本：`clients/cli/scripts/m3-discovery-live.ps1`。
+「发现 → 拨号 → system.info」集成 live：`clients/cli/tests/m3_discovery_remote_live.rs`（m3-remote 写；client 用 `runner.snapshot()` 的 endpoint 拨号）。
 
 **并发契约**：一条会话是有序可靠字节流。单线程用 `ActiveSession`；全双工用 `into_split()`，
 写端可用 `Arc<Mutex<SessionSender>>` 串行化。网络层保证同方向不重排、不重放，但**不提供请求/响应关联**——
