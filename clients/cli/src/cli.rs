@@ -33,7 +33,7 @@ pub const USAGE: &str = r#"kitx · KitX M2 命令行（无头 Node / 本地 IPC�
   kitx workflow validate <file> [选项]           校验 workflow IR（真实 Kernel 契约 + capability-index）
   kitx workflow run <file> [选项]                在真实 Kernel 上执行（每节点走 governance 授权）
   kitx agent run --goal <text> [选项]            AgentRuntime 最小真实循环（scripted 模型→审批→Kernel 工具）
-  kitx draft list|show|create|challenge|confirm [选项]  session MemoryStore 草稿查看与一次性凭证确认
+  kitx draft list|show|create|extract|challenge|confirm [选项]  session MemoryStore 草稿查看/提取与一次性凭证确认
 
 node --listen 选项:
   --listen <addr>              监听 KSH-1 会话（如 127.0.0.1:56895；127.0.0.1:0 由 OS 分配端口）
@@ -139,6 +139,11 @@ draft 选项（session MemoryStore 根：--memory-dir，或 --state-dir <dir> �
   --memory-dir <dir>          直接指定 MemoryStore 根目录
   --status pending|confirmed|rejected   list 过滤
   list / show <draftId> / create <workflow.json> [--draft-id <id>] [--title <text>]
+  extract <run.json|trace-out> [--workflow <file>] [--draft-id <id>] [--title <text>] [--json]
+                               从真实 kitx workflow run 的 --json 输出或 --trace-out JSONL，经 harness
+                               WorkflowDraft::extract 提取草稿并存入 session MemoryStore（pending）。
+                               输出 draftId/diagnostics；可用 --workflow 指定原图（输入自带脱敏
+                               workflowDefinition 时可省）。
   challenge <draftId> --principal <id> [--acknowledge-review] [--json]
                                宿主签发 ConfirmationChallenge（输出含一次性 token，只应交给宿主）
   confirm <draftId> --principal <id> [--note <text>] [--acknowledge-review] [--out <file>] [--json]
@@ -1361,10 +1366,22 @@ fn run_workflow_run(args: &[String]) -> CliOutcome {
                 failure.message, failure.code
             ))
         })?;
+        // 第五波：为 draft extract 嵌入原始工作流图（再走同一默认脱敏器，绝不回传 raw）。
+        let workflow_definition = kitx_node::workflow::sanitized_workflow_definition_json(
+            &workflow,
+        )
+        .map_err(|message| Failure::internal(format!("workflow 定义脱敏失败：{message}")))?;
+        if let JsonValue::Object(pairs) = &mut payload {
+            pairs.push(("workflowDefinition".to_string(), workflow_definition));
+        }
         if let Some(path) = &trace_out {
             // 只写 kitx.trace/v1 TraceEnvelope（逐事件 + 聚合 workflow.run）；写失败按失败处理。
-            let written = kitx_node::workflow::write_workflow_trace_jsonl(&result, Path::new(path))
-                .map_err(|message| Failure::internal(format!("trace-out 写入失败：{message}")))?;
+            let written = kitx_node::workflow::write_workflow_trace_jsonl(
+                &result,
+                &workflow,
+                Path::new(path),
+            )
+            .map_err(|message| Failure::internal(format!("trace-out 写入失败：{message}")))?;
             if let JsonValue::Object(pairs) = &mut payload {
                 pairs.push((
                     "traceOutEnvelopes".to_string(),
@@ -3268,19 +3285,20 @@ fn run_draft_command(args: &[String]) -> CliOutcome {
     let Some(subcommand) = args.first() else {
         return CliOutcome::error(
             2,
-            "error [invalid_argument]: 缺少 draft 子命令（list | show | create | challenge | confirm）\n",
+            "error [invalid_argument]: 缺少 draft 子命令（list | show | create | extract | challenge | confirm）\n",
         );
     };
     match subcommand.as_str() {
         "list" => draft_cli_list(&args[1..]),
         "show" => draft_cli_show(&args[1..]),
         "create" | "import" => draft_cli_create(&args[1..]),
+        "extract" => draft_cli_extract(&args[1..]),
         "challenge" => draft_cli_challenge(&args[1..]),
         "confirm" => draft_cli_confirm(&args[1..]),
         "--help" | "-h" => CliOutcome::help(),
         other => CliOutcome::error(
             2,
-            format!("error [invalid_argument]: 未知 draft 子命令：{other}（list | show | create | challenge | confirm）\n"),
+            format!("error [invalid_argument]: 未知 draft 子命令：{other}（list | show | create | extract | challenge | confirm）\n"),
         ),
     }
 }
@@ -3935,6 +3953,389 @@ fn draft_cli_confirm(args: &[String]) -> CliOutcome {
             note.as_deref(),
             wrote_out,
         ))
+    })();
+    match result {
+        Ok(payload) => CliOutcome {
+            exit_code: 0,
+            stdout: format!("{}\n", wire::to_line(&payload)),
+            stderr: String::new(),
+        },
+        Err(failure) => render_failure(failure, as_json),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// kitx draft extract：真实 workflow run 输出/--trace-out → harness Draft → session 草稿
+// ---------------------------------------------------------------------------
+
+/// 解析 “kitx workflow run --json” 输出：顶层有 record；也接受单行/多行 TraceEnvelope
+/// （--trace-out JSONL / trace document）里的 workflow.run payload。
+fn draft_extract_import_run(
+    text: &str,
+    workflow: Option<&kitx_workflow::Workflow>,
+    options: &kitx_harness::import::ImportOptions,
+) -> Result<kitx_harness::import::ImportedRun, Failure> {
+    if let Ok(value) = kitx_standard::json::parse_json(text) {
+        if let Some(envelopes) = value.lookup("envelopes").and_then(JsonValue::as_array) {
+            let mut document_lines = String::new();
+            for envelope in envelopes {
+                document_lines.push_str(&kitx_standard::json::to_json_string(envelope));
+                document_lines.push('\n');
+            }
+            if !document_lines.is_empty() {
+                return kitx_harness::import::import_trace_jsonl(
+                    &document_lines,
+                    workflow,
+                    options,
+                )
+                .map_err(|error| {
+                    Failure::invalid_argument(format!("无法解析 trace 文档：{}", error.message()))
+                });
+            }
+        }
+        if value.lookup("record").is_some() {
+            return kitx_harness::import::import_run_json(text, workflow, options).map_err(
+                |error| {
+                    Failure::invalid_argument(format!("无法解析 run.json：{}", error.message()))
+                },
+            );
+        }
+    }
+    match kitx_harness::import::import_run_json(text, workflow, options) {
+        Ok(imported) => Ok(imported),
+        Err(run_error) => match kitx_harness::import::import_trace_jsonl(text, workflow, options) {
+            Ok(imported) => Ok(imported),
+            Err(trace_error) => Err(Failure::invalid_argument(format!(
+                "无法解析 run.json / --trace-out JSONL（缺少可用的 workflow.run trace）：{}（run.json: {}）",
+                trace_error.message(),
+                run_error.message()
+            ))),
+        },
+    }
+}
+
+fn workflow_definition_from_value(value: &JsonValue) -> Option<JsonValue> {
+    if let Some(definition) = value.lookup("workflowDefinition") {
+        return Some(definition.clone());
+    }
+    if let Some(payload) = value.lookup("payload") {
+        if let Some(definition) = payload.lookup("workflowDefinition") {
+            return Some(definition.clone());
+        }
+    }
+    if let Some(envelopes) = value.lookup("envelopes").and_then(JsonValue::as_array) {
+        for envelope in envelopes {
+            if let Some(payload) = envelope.lookup("payload") {
+                if let Some(definition) = payload.lookup("workflowDefinition") {
+                    return Some(definition.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn workflow_from_definition_json(definition: &JsonValue) -> Option<kitx_workflow::Workflow> {
+    let text = kitx_standard::json::to_json_string(definition);
+    kitx_workflow::Workflow::from_json_text(&text).ok()
+}
+
+/// 优先用本次 run 输出里嵌入的脱敏 workflowDefinition（新输出）；老输出可另给 --workflow。
+fn embedded_workflow_for_extract(text: &str) -> Option<kitx_workflow::Workflow> {
+    if let Ok(value) = kitx_standard::json::parse_json(text) {
+        if let Some(definition) = workflow_definition_from_value(&value) {
+            if let Some(workflow) = workflow_from_definition_json(&definition) {
+                return Some(workflow);
+            }
+        }
+    }
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = kitx_standard::json::parse_json(line) else {
+            continue;
+        };
+        if let Some(definition) = workflow_definition_from_value(&value) {
+            if let Some(workflow) = workflow_from_definition_json(&definition) {
+                return Some(workflow);
+            }
+        }
+    }
+    None
+}
+
+fn safe_extracted_draft_id(default_id: &str, trace_id: &str) -> String {
+    let valid = !default_id.is_empty()
+        && default_id.len() <= 128
+        && default_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    if valid {
+        return default_id.to_string();
+    }
+    let digest = kitx_standard::sha256::sha256_hex(trace_id.as_bytes());
+    format!("draft-{}", &digest[..16])
+}
+
+fn draft_cli_extract(args: &[String]) -> CliOutcome {
+    let mut common = CommonOptions::default();
+    let mut memory_dir: Option<String> = None;
+    let mut draft_id: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut workflow_file: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    let mut as_json = args.iter().any(|flag| flag == "--json");
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--help" | "-h" => return CliOutcome::help(),
+            "--memory-dir" => match next_value(args, &mut index, flag) {
+                Ok(value) => memory_dir = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--draft-id" => match next_value(args, &mut index, flag) {
+                Ok(value) => draft_id = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--title" => match next_value(args, &mut index, flag) {
+                Ok(value) => title = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--workflow" => match next_value(args, &mut index, flag) {
+                Ok(value) => workflow_file = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            _ if !flag.starts_with('-') || flag == "-" => {
+                positionals.push(flag.to_string());
+                index += 1;
+            }
+            _ => match consume_common_flag(&mut common, args, &mut index) {
+                Ok(true) => as_json = common.json,
+                Ok(false) => {
+                    return render_failure(
+                        Failure::invalid_argument(format!("未知选项：{flag}")),
+                        as_json,
+                    )
+                }
+                Err(failure) => return render_failure(failure, as_json),
+            },
+        }
+    }
+    let result = (|| -> Result<JsonValue, Failure> {
+        if common.ipc.is_some() {
+            return Err(Failure::invalid_argument(
+                "draft extract 仅支持进程内 Node（不支持 --ipc）",
+            ));
+        }
+        if positionals.len() != 1 {
+            return Err(Failure::invalid_argument(
+                "用法：kitx draft extract <run.json|trace-out> [--workflow <file>] [--draft-id <id>] [--title <text>] [--json]",
+            ));
+        }
+        let input_path = &positionals[0];
+        let text = std::fs::read_to_string(input_path).map_err(|error| {
+            Failure::invalid_argument(format!("无法读取运行记录 {input_path:?}：{error}"))
+        })?;
+        if text.trim().is_empty() {
+            return Err(Failure::invalid_argument(
+                "输入为空：找不到 workflow.run 运行记录 trace",
+            ));
+        }
+        let explicit_workflow = match workflow_file.as_deref() {
+            Some(path) => Some(load_workflow_file(Path::new(path))?),
+            None => embedded_workflow_for_extract(&text),
+        };
+        let mut import_options = kitx_harness::import::ImportOptions::default();
+        // intent 只放固定说明，不从输入/原话取值；标题用 harness 生成的 capability 标题（安全词表）。
+        import_options.intent = Some("从 workflow 执行记录提取的草稿".to_string());
+        let imported =
+            draft_extract_import_run(&text, explicit_workflow.as_ref(), &import_options)?;
+
+        let session = Session::open(&common)?;
+        let prepared = (|| -> Result<JsonValue, Failure> {
+            let (kernel, _principal_json) = match &session {
+                Session::Embedded(node) => (node.kernel().clone(), node.principal_json().clone()),
+                Session::Ipc(_) => {
+                    return Err(Failure::invalid_argument(
+                        "draft extract 仅支持进程内 Node（不支持 --ipc）",
+                    ))
+                }
+            };
+            let capability_index =
+                kitx_node::workflow::capability_index(kernel.as_ref()).map_err(|message| {
+                    Failure::internal(format!("capability-index 构建失败：{message}"))
+                })?;
+            let catalog = kitx_node::workflow::IndexCatalog::new(&capability_index);
+            let harness_index = if let Some(workflow) = explicit_workflow.as_ref() {
+                kitx_harness::import::index_for_workflow(workflow, &catalog)
+            } else {
+                kitx_harness::import::index_for_trace(&imported.trace, &catalog)
+            };
+            let mut draft = kitx_harness::draft::WorkflowDraft::extract(
+                &imported.trace,
+                &harness_index,
+                &kitx_harness::draft::ExtractionOptions::default(),
+            );
+            let mut blocking = draft.blocking_messages();
+            for diagnostic in draft.select_guard_diagnostics() {
+                if diagnostic.blocking && !blocking.contains(&diagnostic.message) {
+                    blocking.push(diagnostic.message);
+                }
+            }
+            if !blocking.is_empty() {
+                return Err(Failure::invalid_argument(format!(
+                    "提取的草稿含 blocking 诊断，未写入 MemoryStore：{}",
+                    blocking.join("；")
+                )));
+            }
+            if draft.nodes.is_empty() {
+                return Err(Failure::invalid_argument(
+                    "提取的草稿为空：运行记录里没有可提取的 capability 节点",
+                ));
+            }
+            let harness_draft_id = draft.draft_id.clone();
+            let final_draft_id = match draft_id.clone() {
+                Some(value) => value,
+                None => safe_extracted_draft_id(&harness_draft_id, &draft.source_trace_id),
+            };
+            draft.draft_id = final_draft_id.clone();
+            if let Some(overridden_title) = title.clone() {
+                draft.title = overridden_title;
+            }
+            let final_title = draft.title.clone();
+            let engine_workflow = draft.to_engine_workflow_unconfirmed().map_err(|error| {
+                Failure::invalid_argument(format!(
+                    "无法把提取的草稿导出为 workflow IR：{}",
+                    error.message()
+                ))
+            })?;
+            let workflow_value = engine_workflow.to_json();
+
+            // 只输出安全摘要；不在 stdout 重复 dump 节点 params 原文（它们已在 session 草稿里）。
+            let diagnostics = JsonValue::Array(
+                draft
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| {
+                        let mut pairs: Vec<(String, JsonValue)> = vec![
+                            ("code".to_string(), wire::string(diagnostic.code.as_str())),
+                            ("blocking".to_string(), JsonValue::Bool(diagnostic.blocking)),
+                            ("message".to_string(), wire::string(&diagnostic.message)),
+                        ];
+                        if let Some(node_id) = &diagnostic.node_id {
+                            pairs.push(("nodeId".to_string(), wire::string(node_id)));
+                        }
+                        JsonValue::Object(pairs)
+                    })
+                    .collect(),
+            );
+            let review = JsonValue::Array(
+                draft
+                    .review
+                    .iter()
+                    .map(|item| {
+                        let severity = match item.severity {
+                            kitx_harness::draft::ReviewSeverity::Info => "info",
+                            kitx_harness::draft::ReviewSeverity::Warning => "warning",
+                        };
+                        let mut pairs: Vec<(String, JsonValue)> = vec![
+                            ("severity".to_string(), wire::string(severity)),
+                            ("kind".to_string(), wire::string(item.kind.as_str())),
+                            ("message".to_string(), wire::string(&item.message)),
+                        ];
+                        if let Some(node_id) = &item.node_id {
+                            pairs.push(("nodeId".to_string(), wire::string(node_id)));
+                        }
+                        JsonValue::Object(pairs)
+                    })
+                    .collect(),
+            );
+            let stats = wire::object(vec![
+                ("totalSpans", wire::number(draft.stats.total_spans as i64)),
+                (
+                    "capabilitySpans",
+                    wire::number(draft.stats.capability_spans as i64),
+                ),
+                ("keptNodes", wire::number(draft.stats.kept_nodes as i64)),
+                ("redactions", wire::number(draft.stats.redactions as i64)),
+            ]);
+            let import_report = wire::object(vec![
+                ("runId", wire::string(&imported.report.run_id)),
+                ("traceId", wire::string(&imported.report.trace_id)),
+                ("workflowId", wire::string(&imported.report.workflow_id)),
+                ("nodes", wire::number(imported.report.nodes as i64)),
+                ("spans", wire::number(imported.report.spans as i64)),
+                (
+                    "capabilitySpans",
+                    wire::number(imported.report.capability_spans as i64),
+                ),
+                (
+                    "controlSpans",
+                    wire::number(imported.report.control_spans as i64),
+                ),
+                (
+                    "skippedNodes",
+                    wire::number(imported.report.skipped_nodes as i64),
+                ),
+                ("approvals", wire::number(imported.report.approvals as i64)),
+                (
+                    "redactedValues",
+                    wire::number(imported.report.redacted_values as i64),
+                ),
+                (
+                    "warnings",
+                    JsonValue::Array(
+                        imported
+                            .report
+                            .warnings
+                            .iter()
+                            .map(|warning| wire::string(warning))
+                            .collect(),
+                    ),
+                ),
+            ]);
+
+            let memory_root = draft_memory_root(&common, memory_dir.as_deref())?;
+            let store = kitx_agent_session::MemoryStore::open(memory_root)
+                .map_err(draft_session_failure)?;
+            let source = kitx_agent_session::MemorySource::new("cli.draft.extract")
+                .with_trace(draft.source_trace_id.clone())
+                .with_detail(
+                    "kitx draft extract: harness WorkflowDraft::extract from workflow run trace",
+                );
+            let new_draft = kitx_agent_session::NewDraft {
+                draft_id: Some(final_draft_id.clone()),
+                title: final_title.clone(),
+                workflow: workflow_value,
+                source,
+            };
+            let write = store
+                .create_draft(new_draft)
+                .map_err(draft_session_failure)?;
+            let persisted = write.draft;
+
+            Ok(wire::object(vec![
+                ("extracted", JsonValue::Bool(true)),
+                ("draftId", wire::string(&persisted.draft_id)),
+                ("title", wire::string(&persisted.title)),
+                ("sourceTraceId", wire::string(&draft.source_trace_id)),
+                ("sessionId", wire::string(&draft.session_id)),
+                ("intent", wire::string(&draft.intent)),
+                ("policy", wire::string(draft.policy.as_str())),
+                ("blocking", JsonValue::Bool(false)),
+                ("diagnostics", diagnostics),
+                ("review", review),
+                ("stats", stats),
+                ("import", import_report),
+                ("nodeCount", wire::number(draft.nodes.len() as i64)),
+                ("status", wire::string("pending")),
+            ]))
+        })();
+        session.close();
+        prepared
     })();
     match result {
         Ok(payload) => CliOutcome {

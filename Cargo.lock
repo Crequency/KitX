@@ -308,6 +308,7 @@ dependencies = [
  "kitx-account",
  "kitx-agent-session",
  "kitx-governance",
+ "kitx-harness",
  "kitx-identity",
  "kitx-kernel",
  "kitx-network",

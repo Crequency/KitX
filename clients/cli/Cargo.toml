@@ -36,6 +36,8 @@ kitx-workflow = { path = "../../runtime/workflow", features = ["kernel-adapter"]
 kitx-scenario-providers = { path = "../../runtime/scenario-providers" }
 # M4 第四波：kitx draft ... 的 session MemoryStore / ConfirmationCredential 入口。
 kitx-agent-session = { path = "../../runtime/session" }
+# M4 第五波：kitx draft extract 用 harness 做 Trace → WorkflowDraft 提取（只写 session 草稿）。
+kitx-harness = { path = "../../runtime/harness" }
 
 [lints]
 workspace = true

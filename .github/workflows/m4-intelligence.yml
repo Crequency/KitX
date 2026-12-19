@@ -171,6 +171,14 @@ jobs:
           Write-Host "kitx-governance kernel-adapter exit=$code"
           exit $code
 
+      - name: M4 harness import suite (kitx-harness)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-harness --test import --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/13-harness-import.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-harness import suite exit=$code"
+          exit $code
+
       - name: Summarize and assert M4 gate logs
         run: pwsh -NoProfile -File engineering/ci/Test-M4GateResults.ps1 -LogDirectory $env:M4_OUT_DIR/logs -OutputDirectory $env:M4_OUT_DIR
 

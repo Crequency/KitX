@@ -820,7 +820,26 @@ impl WorkflowDraft {
                 None => capability.id(),
             };
             let outputs = match &card {
-                Some(card) => card.outputs.clone(),
+                Some(card) => {
+                    // 只把本次运行实际观察到的输出 pin 纳入草稿：契约里的 optional 字段
+                    // （例如 system.info.processId）缺席时，不能作为必产出 workflow output 导出，
+                    // 否则确认后重跑会 workflow.output_missing。若旧 Trace 没有输出证据，
+                    // 保持卡片的完整 pin 列表（兼容既有内存夹具）。
+                    let observed: Vec<&str> = span
+                        .outputs
+                        .iter()
+                        .map(|output| output.name.as_str())
+                        .collect();
+                    if observed.is_empty() {
+                        card.outputs.clone()
+                    } else {
+                        card.outputs
+                            .iter()
+                            .filter(|pin| observed.contains(&pin.name.as_str()))
+                            .cloned()
+                            .collect()
+                    }
+                }
                 None => Vec::new(),
             };
             output_types.insert(span.span_id.clone(), outputs.clone());
@@ -1224,12 +1243,27 @@ impl WorkflowDraft {
                 });
             }
 
+            // 真实引擎 trace 的 revision 可能只落在 binding.contractDigest 上；
+            // 索引里有契约 revision 时用它补齐，避免草稿导出空 revision。
+            let revision = if capability.revision.trim().is_empty() {
+                card.as_ref()
+                    .map(|card| card.revision.clone())
+                    .unwrap_or_default()
+            } else {
+                capability.revision.clone()
+            };
+            let mut binding = span.binding.clone();
+            if let Some(binding_value) = &mut binding {
+                if binding_value.revision.trim().is_empty() {
+                    binding_value.revision = revision.clone();
+                }
+            }
             nodes.push(DraftNode {
                 node_id,
                 span_id: span.span_id.clone(),
                 capability: capability.capability.clone(),
                 major: capability.major,
-                revision: capability.revision.clone(),
+                revision,
                 title,
                 role: NodeRole::Step,
                 guard: None,
@@ -1244,13 +1278,14 @@ impl WorkflowDraft {
                     .unwrap_or(false),
                 flags,
                 device,
-                binding: span.binding.clone(),
+                binding,
                 redactions,
                 notes: span.notes.clone(),
             });
         }
 
         promote_selectors(&mut nodes, &mut inputs, &mut review);
+        promote_control_selects(&mut nodes, &mut inputs, &mut review, &control_spans);
         diagnostics.extend(select_guard_diagnostics(&nodes));
 
         if truncated {
@@ -1791,6 +1826,17 @@ fn redact_value(
         }
         return (Value::Record(out), any_redacted);
     }
+    if let Value::List(items) = value {
+        let mut any_redacted = false;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let (redacted, changed) =
+                redact_value(item, reads_personal, options, field, redactions);
+            any_redacted |= changed;
+            out.push(redacted);
+        }
+        return (Value::List(out), any_redacted);
+    }
     (value.clone(), false)
 }
 
@@ -1873,6 +1919,81 @@ fn promote_selectors(
             message: format!(
                 "{} 提炼为 Workflow 输入 {}：if_false 分支，默认取最新值；显式提供时 select 走 if_true",
                 node.title, input_name
+            ),
+        });
+    }
+}
+
+/// 真实执行 trace 里的 select（引擎四件套）→ 草稿的 Select 角色与守卫。
+///
+/// 与 [`promote_selectors`] 的区别：这里不依赖能力卡片的 `traits.selection`，
+/// 而是读 Control span 的 `if_false` 上游引用——引擎已经用 `gallery.when = gate.else`
+/// 把「显式输入时跳过取数」写进了执行图，草稿必须原样保留这个事实。
+fn promote_control_selects(
+    nodes: &mut [DraftNode],
+    inputs: &mut Vec<WorkflowInput>,
+    review: &mut Vec<ReviewItem>,
+    controls: &HashMap<String, &Span>,
+) {
+    let mut implied: Vec<(String, String)> = Vec::new();
+    for span in controls.values() {
+        let Some(control) = &span.control else {
+            continue;
+        };
+        let Some(input) = control.input.clone() else {
+            continue;
+        };
+        if let Some(upstream) = span.inputs.iter().find(|item| item.name == "if_false") {
+            if let InputSource::Upstream { span_id, .. } = &upstream.source {
+                implied.push((span_id.clone(), input));
+            }
+        }
+    }
+    for node in nodes.iter_mut() {
+        let Some((_, input)) = implied
+            .iter()
+            .find(|(span_id, _)| span_id.as_str() == node.span_id.as_str())
+        else {
+            continue;
+        };
+        let input = input.clone();
+        if matches!(node.role, NodeRole::Select { .. }) {
+            continue;
+        }
+        let Some(pin) = node.outputs.first().cloned() else {
+            continue;
+        };
+        if !inputs.iter().any(|existing| existing.name == input) {
+            inputs.push(WorkflowInput {
+                name: input.clone(),
+                ty: pin.ty.clone(),
+                sensitivity: if node.flags.reads_personal_data {
+                    Sensitivity::PersonalData
+                } else {
+                    Sensitivity::None
+                },
+                default_selector: Selector::Explicit,
+                description: format!(
+                    "由执行 Trace 的 select 还原；if_false = {} 的输出",
+                    node.capability
+                ),
+                produced_by: Some(node.node_id.clone()),
+            });
+        }
+        node.role = NodeRole::Select {
+            input: input.clone(),
+        };
+        // 与引擎导出一致：取数节点只在显式输入未提供时执行（gallery.when = gate.else）。
+        node.guard = Some(NodeGuard::SelectElse {
+            select_node: node.node_id.clone(),
+        });
+        review.push(ReviewItem {
+            severity: ReviewSeverity::Info,
+            kind: ReviewKind::ProvidedInput,
+            node_id: Some(node.node_id.clone()),
+            message: format!(
+                "{} 是 select 的 if_false 分支（输入 {}）；显式提供时走 if_true",
+                node.title, input
             ),
         });
     }

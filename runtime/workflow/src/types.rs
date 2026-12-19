@@ -400,6 +400,17 @@ impl PortType {
         if self.ktm == from.ktm {
             return true;
         }
+        // 同一原始类型：声明端不带约束时，可接收来源端带更窄约束的值。
+        // 例：导入的真实 RunRecord 输出 schema 保留契约束（UInt32 minimum/maximum）；
+        // harness draft pin 只能记 "UInt32"，导出为无约束 primitive。两者仍是同一类型，
+        // 这不是隐式数值转换；反向（声明端更窄、来源端无约束）仍拒绝。
+        if self.ktm.lookup("kind").and_then(JsonValue::as_str) == Some("primitive")
+            && from.ktm.lookup("kind").and_then(JsonValue::as_str) == Some("primitive")
+            && self.ktm.lookup("name") == from.ktm.lookup("name")
+            && self.ktm.lookup("constraints").is_none()
+        {
+            return true;
+        }
         if self.is_unit() {
             return from.is_unit();
         }

@@ -1,6 +1,6 @@
 # kitx-harness · M4 Trace→Workflow 与最小 Harness
 
-> 责任人：`m4-trace-harness`（收尾 `m4-harness-select-fix`）｜2026-12-18｜状态：**P1-6 Select 守卫 + P1-R2-C 导出 Approval 已落盘；本轮未编译、未运行测试**（M4 共同约束，由集成 owner 收口）。
+> 责任人：`m4-trace-harness`（收尾 `m4-harness-select-fix`）｜2026-12-20｜状态：**第五波：真实执行结果 → Trace → Draft 已落盘；未编译、未运行测试**（M4 共同约束，由集成 owner 收口）。
 > 写范围：`runtime/harness/**`（package `kitx-harness`）与本模块记录（仓库外的 relaunch 记录，不随仓库分发）；未改其它模块、未改 `standard/**`。
 > 依据：`roadmap.md` M4 验收、`06-ai-native-runtime.md` §1–§6、`capability-and-workflow.md` §3–§5、`08-kernel-execution-roadmap.md` §4–§7。
 
@@ -21,6 +21,7 @@
 | `src/observability.rs` | 第三波：`Trace`/`Span` → `kitx.trace/v1` 信封 + 默认脱敏 + `valueDigest`/`intentDigest`；`sanitized_harness_trace_json`（见「第三波」） |
 | `src/traits.rs` | 与外部模块的缝：`CapabilityIndex`、`Registry`、`DeviceDirectory`、`BindingResolver`、`ModelGateway`、`Installer`、`GrantStore`、`AutonomyPolicy`、`Approver`、`Session`、`Executor`、`Clock` |
 | `src/draft.rs` | **Trace → WorkflowDraft 提取器** + 审查项/诊断 + `confirm()` 守卫 + JSON/文本渲染 |
+| `src/import.rs` | 第五波：`kitx_workflow::RunResult` / `run --json` / `--trace-out` JSONL → harness `Trace`；Control span 还原 select、`[REDACTED]` → `Value::Redacted`、workflow 可选、`CatalogCapabilityIndex`（见 §12） |
 | `src/workflow.rs` | 确认后的 `Workflow`、`WorkflowInstance`（重跑：重验绑定、重查 Grant、select 值汇合 + when 守卫/Skipped 事实、写 Trace）、`RunError` |
 | `src/export.rs` | `Workflow::to_engine_workflow()`：把 `NodeRole::Select` 展开为 `kitx_workflow` 四件套（compare IsProvided → branch → `when=gate.else` → select），缺守卫报错；写副作用/需审批节点生成 `<n>__approval` Approval（`approvalCapability` 指向该能力、节点 `when=approval.approved`；原守卫移到 Approval 上） |
 | `src/fakes.rs` | 内存假实现：能力索引、设备、Provider 注册表、规则解析器、本地模型网关、安装器、Grant、自主性策略、审批日志、执行器、相册/桌面、`FakeWorld` 组合体 |
@@ -31,6 +32,7 @@
 | `tests/scenario.rs` | 验收/重跑/绑定篡改测试（6 个，未运行） |
 | `tests/select_guard.rs` | P1-6：显式照片跳过 gallery / 未给照片执行 / 缺守卫阻塞 / 导出 JSON 与 `kitx_workflow::Engine` 对拍 / 确认后守卫仍在；P1-R2-C：验收图导出 validate 通过且 set-wallpaper 有 Approval 祖先、denied 时 set-wallpaper invoker 0 次（7 个，未运行） |
 | `tests/observability.rs` | 第三波：Span/Trace 信封脱敏 + digest、兼容视图、fail-closed、统一 sink（5 个，未运行） |
+| `tests/import.rs` | 第五波：run JSON 无 workflow / 有 workflow / JSONL envelope / 脱敏占位 / typed `RunResult` / 未知顶层字段（`workflowDefinition`）导入（6 个，未运行） |
 
 ## 2. 契约（trait 表）
 
@@ -60,7 +62,7 @@
 | 2 | 输入 `Upstream` → 连线；若上游是 `select` 控制节点 → 按当次 `selected` 还原：`if_true` 生成显式输入 + `provided-input` 审查项，`if_false` 连到该支能力节点 | Trace `InputSource` + `Span.control` |
 | 3 | 输入 `UtteranceDerived` → 常量 + Info 审查项（说明来自用户原话，确认后固化） | 06 §6「自由参数提炼为 inputs」 |
 | 4 | 输入 `Constant` / `Environment` → 常量（`Environment` 另加审查项） | 同上 |
- | 5 | 契约 `traits.selection`（如 `kitx.gallery.latest-image`）且输出被下游消费 → 节点标 `NodeRole::Select{input}` + **`guard = SelectElse{自己}`**，输出提炼为带 `default_selector` 的输入；导出为四件套（见 §5） | 01 §4「不确定部分保留显式节点」/ engine `NodeKind::Select` |
+| 5 | 契约 `traits.selection`（如 `kitx.gallery.latest-image`）且输出被下游消费 → 节点标 `NodeRole::Select{input}` + **`guard = SelectElse{自己}`**，输出提炼为带 `default_selector` 的输入；**真实执行 trace 里的 Control span（`if_false` 上游）同样触发该提升**，不依赖卡片 traits；导出为四件套（见 §5） | 01 §4「不确定部分保留显式节点」/ engine `NodeKind::Select` |
 | 6 | 引脚类型按契约检查；不兼容写成 **blocking** `type-mismatch` 诊断 | 01 §3.1 类型检查 |
 | 7 | 上游 span 不在草稿中 → **blocking** `unresolved-input`（不允许悄悄丢依赖） | 同上 |
 | 8 | 读个人数据 / 模型推理 / 写副作用 → Warning 审查项；模型落点写成 Info | 08 §7.3「脱敏 Trace」 |
@@ -211,3 +213,93 @@ cargo run -j 4 -p kitx-harness --bin kitx-harness-demo
   `emit_trace_envelope(&Trace, ...)`；失败返回 `TraceSinkError`（`trace_redaction_failed`）。
 - 测试（未运行）：`tests/observability.rs` 5 个 `#[test]`（Span 脱敏 + digest、兼容视图、Trace/Span 信封、
   fail-closed + emit、harness Json 过标准 JSON）。
+
+## 12. 第五波：真实执行结果导入（`src/import.rs`）
+
+> 2026-12-20 · `m4-trace-harness` · 轻量写码（未运行 cargo）。
+
+目标：CLI 的 `kitx workflow run` / `--trace-out` 产生的**真实执行结果**可以直接变成 harness 草稿，
+不再只有 harness 自己的内存 Trace 才能 `WorkflowDraft::extract`。
+
+### 12.1 接口
+
+```rust
+// crate::import
+pub fn import_run_result(run: &kitx_workflow::RunResult,
+                         workflow: Option<&kitx_workflow::Workflow>,
+                         options: &ImportOptions) -> Result<ImportedRun, ImportError>;
+pub fn import_run_json(text: &str,
+                       workflow: Option<&kitx_workflow::Workflow>,
+                       options: &ImportOptions) -> Result<ImportedRun, ImportError>;
+pub fn import_trace_jsonl(text: &str,
+                          workflow: Option<&kitx_workflow::Workflow>,
+                          options: &ImportOptions) -> Result<ImportedRun, ImportError>;
+```
+
+- `ImportedRun { trace, report }`；`report` 里有 run/trace/workflow id、capability/control span 数、
+  skipped、approvals、`redacted_values` 与 warnings。
+- **workflow 可选**：只有 run 文件时，从 `record.trace` 的 `node.*.capability` 与 select 的
+  `detail.selected` 还原节点；缺 `@major` 时按 `ImportOptions.default_major`（默认 1）并留 warning。
+  有 workflow 文件时用 `capability_ref()` / `NodeKind::Select` 得到精确 major 与 select 连线。
+- 输入来源只读 `record.nodes[].sources`：`ref → Upstream`、`input → UserChosen`、`literal → Constant`；
+  `var`/`template` 降级为常量（引擎没有「用户原话派生」概念）。
+- 落盘脱敏值 `[REDACTED:…]` → `Value::Redacted`，不会被当成常量写进草稿；`report.warnings` 记录数量。
+- 没有 binding 快照时按 `workflow.invoker@0` 占位并写 span note（不静默丢绑定）。
+- `run --json` 现在会嵌入脱敏后的 `workflowDefinition`；导入器只读 `record`，**未知顶层字段一律忽略**，
+  CLI 自行解析该字段后用 `Some(&Workflow)` 传入即可获得精确 major/select 连线。
+
+### 12.2 能力索引
+
+```rust
+pub struct CatalogCapabilityIndex { /* CapabilityCard[] */ }
+impl CatalogCapabilityIndex {
+    pub fn from_engine_signatures(sigs: impl IntoIterator<Item = CapabilitySignature>) -> Self;
+    pub fn insert(&mut self, card: CapabilityCard);
+}
+pub fn index_for_workflow(workflow: &Workflow, catalog: &dyn CapabilityCatalog) -> CatalogCapabilityIndex;
+pub fn index_for_trace(trace: &Trace, catalog: &dyn CapabilityCatalog) -> CatalogCapabilityIndex;
+```
+
+- 目录 trait 只能按 `(capability, major)` 解析，不能枚举；因此 `index_for_workflow/trace` 只解析
+  图中/trace 里实际出现过的契约。
+- `CapabilitySignature` 的 `request/response`（KTM `Record`）映射为 harness `PinSpec`；`ResourceRef`
+  在 `types_compatible` 里是媒体大类通配（裸 `ResourceRef` 也接受），`Float64/Int64/UInt64` 与
+  harness 的 `Float/Int` 按家族兼容——这些是引擎契约与 harness 值模型的桥。
+
+### 12.3 select 四件套的还原
+
+引擎的一次运行里，`select` 是独立节点（四件套之一）。导入时：
+
+- `select` 节点 → `SpanKind::Control`，**span_id 用引擎节点 id**（下游 `Source::Ref{node:"pick"}`
+  正好指向它）；`control.input` 从 `compare(IsProvided, left=Input(name))` 或 `select.if_true` 还原；
+  `if_true`/`if_false` 两个分支的来源与值进 span inputs；`selected` 取 `node.succeeded.detail.selected`。
+- 提取器在 `promote_control_selects` 里读 Control span 的 `if_false` 上游，把被选中的取数能力节点提升为
+  `NodeRole::Select{input}` + `guard = SelectElse{自己}`（与 `traits.selection` 路径同一语义），
+  因此真实 trace 不依赖能力卡片的 selection 标记也能导出一张带守卫的图。
+
+### 12.4 会话草稿 / CLI 接线
+
+`WorkflowDraft::to_engine_workflow_unconfirmed()`（`src/export.rs`）把草稿图导出为 `kitx.workflow/1`，
+**不产生确认事实**；只供 session pending draft 存储/预览，确认仍由宿主权威 + `confirm()` 负责。
+`kitx draft extract <run.json> [--workflow <file>] [--trace-out <jsonl>]` 由 `m4-node-link` 接线：
+import → `WorkflowDraft::extract` → `to_engine_workflow_unconfirmed()` → `NewDraft`；
+`run --json` / `workflow.run` envelope 里的 `workflowDefinition` 由 CLI 解析后作为 `Some(&Workflow)` 传入，
+导入端不需要 schema 版本或未知字段白名单。
+
+### 12.5 测试（未运行，6 个）
+
+`tests/import.rs`：
+
+1. `run_json_without_workflow_reconstructs_select_and_extracts_draft`
+2. `run_json_with_workflow_reconstructs_the_same_draft`
+3. `trace_out_envelope_payload_is_importable`
+4. `sanitized_values_are_not_treated_as_constants`
+5. `typed_run_result_import_smoke`
+6. `unknown_top_level_fields_do_not_break_import`
+
+第 1/2 个用例断言：3 个 capability span + 1 个 control span、3 个草稿节点、gallery 为
+`Select{input:"photo"}` 且有守卫、无 blocking 诊断、可导出 `gallery__provided/__gate/__pick` 四件套。
+
+第 6 个用例覆盖 CLI 新输出：顶层 `workflowDefinition`（以及未来其它未知字段）被忽略，`record` 照常导入。
+
+> 本轮按 Lead 约束**没有编译、没有运行测试**；上面的命令由集成 owner 执行。

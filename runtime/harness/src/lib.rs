@@ -27,6 +27,7 @@ pub mod draft;
 pub mod export;
 pub mod fakes;
 pub mod harness;
+pub mod import;
 pub mod json;
 pub mod model;
 pub mod observability;
@@ -48,8 +49,13 @@ pub use draft::{
     ConfirmRequest, ConfirmedApproval, Diagnostic, DraftError, ExtractionOptions, NodeGuard,
     NodeRole, ReviewKind, Selector, Sensitivity, WorkflowDraft, WorkflowInput, DRAFT_CONFIRM_SCOPE,
 };
-pub use export::ExportError;
+pub use export::{export_graph, ExportError};
 pub use harness::{Agent, Harness, Intent, KeywordAgent, Plan, PlanExecution};
+pub use import::{
+    card_from_engine_signature, import_run_json, import_run_result, import_trace_jsonl,
+    index_for_trace, index_for_workflow, CatalogCapabilityIndex, ImportError, ImportOptions,
+    ImportReport, ImportedRun,
+};
 pub use model::{ModelLocation, ModelPlacement};
 pub use observability::{
     emit_trace_envelope, emit_trace_envelopes, sanitized_harness_trace_json, span_envelope,

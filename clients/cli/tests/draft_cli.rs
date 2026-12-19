@@ -434,3 +434,305 @@ fn draft_cli_interactive_decline_leaves_draft_pending() {
     assert_eq!(still_pending.status.code(), Some(0));
     assert_eq!(draft_state(&stdout_json(&still_pending)), "pending");
 }
+
+const SYSTEM_INFO_WORKFLOW: &str = include_str!("fixtures/system-info-workflow.json");
+
+#[test]
+fn draft_cli_extract_from_real_workflow_run_json_and_trace_out_then_confirm_rerun() {
+    let workflow = temp_file("extract-workflow", SYSTEM_INFO_WORKFLOW);
+    let workflow_str = workflow.to_str().expect("workflow path");
+    let memory = temp_dir("extract-memory");
+    let memory_str = memory.to_str().expect("memory path");
+    let out_dir = temp_dir("extract-run-files");
+    let run_path = out_dir.join("run.json");
+    let trace_path = out_dir.join("trace.jsonl");
+    let trace_str = trace_path.to_str().expect("trace path");
+
+    let run = run_kitx(&[
+        "workflow",
+        "run",
+        workflow_str,
+        "--identity",
+        "tester",
+        "--json",
+        "--input",
+        r#"{"includeProcess":true}"#,
+        "--trace-out",
+        trace_str,
+    ]);
+    assert_eq!(run.status.code(), Some(0), "stderr: {}", stderr_text(&run));
+    let run_payload = stdout_json(&run);
+    assert_eq!(
+        run_payload.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded")
+    );
+    assert!(
+        run_payload.lookup("workflowDefinition").is_some(),
+        "workflow run --json should embed the redacted workflow definition"
+    );
+    fs::write(&run_path, run.stdout.as_slice()).expect("write run.json");
+    assert!(fs::read_to_string(&trace_path)
+        .expect("trace-out file")
+        .contains("workflow.run"));
+    let run_str = run_path.to_str().expect("run path");
+
+    let from_run_json = run_kitx(&[
+        "draft",
+        "extract",
+        run_str,
+        "--memory-dir",
+        memory_str,
+        "--draft-id",
+        "draft-extract-run",
+        "--json",
+    ]);
+    assert_eq!(
+        from_run_json.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&from_run_json)
+    );
+    let extracted = stdout_json(&from_run_json);
+    assert_eq!(
+        extracted.lookup("extracted").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        extracted.lookup("draftId").and_then(JsonValue::as_str),
+        Some("draft-extract-run")
+    );
+    assert_eq!(
+        extracted.lookup("status").and_then(JsonValue::as_str),
+        Some("pending")
+    );
+    assert_eq!(
+        extracted.lookup("blocking").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        extracted
+            .lookup("diagnostics")
+            .and_then(JsonValue::as_array)
+            .map(|diagnostics| diagnostics.iter().all(|diagnostic| diagnostic
+                .lookup("blocking")
+                .and_then(JsonValue::as_bool)
+                != Some(true))),
+        Some(true)
+    );
+    assert!(
+        extracted
+            .lookup("nodeCount")
+            .and_then(JsonValue::as_integer)
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(extracted
+        .lookup("title")
+        .and_then(JsonValue::as_str)
+        .map(|title| !title.is_empty())
+        .unwrap_or(false));
+    assert!(
+        extracted
+            .lookup("import")
+            .and_then(|import| import.lookup("capabilitySpans"))
+            .and_then(JsonValue::as_integer)
+            .unwrap_or(0)
+            >= 1
+    );
+
+    let from_trace_out = run_kitx(&[
+        "draft",
+        "extract",
+        trace_str,
+        "--workflow",
+        workflow_str,
+        "--memory-dir",
+        memory_str,
+        "--draft-id",
+        "draft-extract-trace",
+        "--json",
+    ]);
+    assert_eq!(
+        from_trace_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&from_trace_out)
+    );
+    assert_eq!(
+        stdout_json(&from_trace_out)
+            .lookup("draftId")
+            .and_then(JsonValue::as_str),
+        Some("draft-extract-trace")
+    );
+
+    let listed = run_kitx(&[
+        "draft",
+        "list",
+        "--status",
+        "pending",
+        "--memory-dir",
+        memory_str,
+        "--json",
+    ]);
+    assert_eq!(listed.status.code(), Some(0));
+    let listed_payload = stdout_json(&listed);
+    assert_eq!(
+        listed_payload
+            .lookup("count")
+            .and_then(JsonValue::as_integer),
+        Some(2)
+    );
+    assert_eq!(
+        listed_payload
+            .lookup("drafts")
+            .and_then(JsonValue::as_array)
+            .map(|drafts| drafts
+                .iter()
+                .filter_map(|draft| draft.lookup("draftId").and_then(JsonValue::as_str))
+                .collect::<Vec<_>>()),
+        Some(vec!["draft-extract-run", "draft-extract-trace"])
+    );
+
+    let shown = run_kitx(&[
+        "draft",
+        "show",
+        "draft-extract-run",
+        "--memory-dir",
+        memory_str,
+        "--json",
+    ]);
+    assert_eq!(shown.status.code(), Some(0));
+    let shown_payload = stdout_json(&shown);
+    assert_eq!(draft_state(&shown_payload), "pending");
+    assert_eq!(
+        shown_payload
+            .lookup("workflow")
+            .and_then(|workflow| workflow.lookup("schema"))
+            .and_then(JsonValue::as_str),
+        Some("kitx.workflow/1")
+    );
+
+    let confirmed_out = temp_dir("extract-confirmed").join("confirmed-workflow.json");
+    let confirmed_out_str = confirmed_out.to_str().expect("confirmed out path");
+    let confirmed = run_kitx_with_stdin(
+        &[
+            "draft",
+            "confirm",
+            "draft-extract-run",
+            "--principal",
+            "user:m4-reviewer",
+            "--out",
+            confirmed_out_str,
+            "--memory-dir",
+            memory_str,
+            "--json",
+        ],
+        "y\n",
+    );
+    assert_eq!(
+        confirmed.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&confirmed)
+    );
+    let confirmed_payload = stdout_json(&confirmed);
+    assert_eq!(
+        confirmed_payload
+            .lookup("status")
+            .and_then(JsonValue::as_str),
+        Some("confirmed")
+    );
+    assert_eq!(
+        draft_state(confirmed_payload.lookup("draft").expect("confirmed draft")),
+        "confirmed"
+    );
+
+    let run_out = fs::read_to_string(&confirmed_out).expect("confirmed workflow out");
+    assert!(run_out.contains("\"schema\""));
+    assert!(parse_json(run_out.trim()).is_ok());
+
+    // 真实 trace 提取的草稿确认后用 --out 重新运行（同一 system-info fixture；不涉及换图）。
+    let rerun = run_kitx(&[
+        "workflow",
+        "run",
+        confirmed_out_str,
+        "--identity",
+        "tester",
+        "--json",
+        "--input",
+        r#"{"includeProcess":true}"#,
+    ]);
+    assert_eq!(
+        rerun.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&rerun)
+    );
+    assert_eq!(
+        stdout_json(&rerun)
+            .lookup("status")
+            .and_then(JsonValue::as_str),
+        Some("succeeded")
+    );
+}
+
+#[test]
+fn draft_cli_extract_rejects_invalid_json_and_traceless_input() {
+    let memory = temp_dir("extract-invalid-memory");
+    let memory_str = memory.to_str().expect("memory path");
+    let invalid = temp_file("extract-invalid-json", "{ this is not json");
+    let invalid_out = run_kitx(&[
+        "draft",
+        "extract",
+        invalid.to_str().expect("invalid path"),
+        "--memory-dir",
+        memory_str,
+        "--json",
+    ]);
+    assert_eq!(invalid_out.status.code(), Some(2));
+    let invalid_payload = stdout_json(&invalid_out);
+    assert_eq!(
+        invalid_payload.lookup("code").and_then(JsonValue::as_str),
+        Some("invalid_argument")
+    );
+    let invalid_message = invalid_payload
+        .lookup("message")
+        .and_then(JsonValue::as_str)
+        .expect("invalid json message");
+    assert!(invalid_message.contains("无法解析"), "{invalid_message}");
+    assert!(invalid_message.contains("trace"), "{invalid_message}");
+
+    let traceless = temp_file("extract-traceless", r#"{"hello":"world"}"#);
+    let traceless_out = run_kitx(&[
+        "draft",
+        "extract",
+        traceless.to_str().expect("traceless path"),
+        "--memory-dir",
+        memory_str,
+        "--json",
+    ]);
+    assert_eq!(traceless_out.status.code(), Some(2));
+    let traceless_payload = stdout_json(&traceless_out);
+    assert_eq!(
+        traceless_payload.lookup("code").and_then(JsonValue::as_str),
+        Some("invalid_argument")
+    );
+    let traceless_message = traceless_payload
+        .lookup("message")
+        .and_then(JsonValue::as_str)
+        .expect("traceless message");
+    assert!(
+        traceless_message.contains("workflow.run"),
+        "{traceless_message}"
+    );
+    assert!(traceless_message.contains("trace"), "{traceless_message}");
+
+    let listed = run_kitx(&["draft", "list", "--memory-dir", memory_str, "--json"]);
+    assert_eq!(listed.status.code(), Some(0));
+    assert_eq!(
+        stdout_json(&listed)
+            .lookup("count")
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+}

@@ -19,6 +19,7 @@ use kitx_capability_index::{
     CapabilityGap, CapabilityIndex, CapabilityKey, CapabilityMatch, FieldBrief, PermissionSpec,
 };
 use kitx_kernel::Kernel;
+use kitx_model_gateway::observability::{TraceRedactionPolicy, TraceRedactor};
 use kitx_standard::json::JsonValue;
 use kitx_workflow::kernel_adapter::KernelInvoker;
 use kitx_workflow::{
@@ -151,16 +152,40 @@ pub fn run_workflow_with_broker(
     Ok(engine.run(workflow, options))
 }
 
-/// 把 workflow 运行 Trace 写成 JSONL TraceEnvelope（第四波 CLI --trace-out）。
+/// 默认脱敏后的 workflow 定义（第五波 draft extract 需要原图定义但不得回传 raw 敏感值）。
+///
+/// 这是与 run 输出同一套 `TraceRedactionPolicy`：命中敏感键/值模式的字符串会被
+/// 替换为 `[REDACTED]` 占位（只用于结构化提取，不用于执行授权）。
+pub fn sanitized_workflow_definition_json(workflow: &Workflow) -> Result<JsonValue, String> {
+    let mut value = workflow.to_json();
+    let policy = TraceRedactionPolicy::default();
+    policy
+        .redact(&mut value)
+        .map_err(|failure| format!("{}: {}", failure.code, failure.message))?;
+    Ok(value)
+}
+
+/// 把 workflow 运行 Trace 写成 JSONL TraceEnvelope（第四波 CLI --trace-out；第五波嵌入原图定义）。
 ///
 /// 每行一个已脱敏的 kitx.trace/v1 信封：先逐事件（workflow 的 trace 数组），最后整次
-/// 运行聚合的 workflow.run 信封。全部经 workflow observability 的默认脱敏器；
-/// 任一条脱敏/写入失败即 Err（调用方不得回退 raw）。返回写入的信封条数。
-pub fn write_workflow_trace_jsonl(result: &RunResult, path: &Path) -> Result<usize, String> {
+/// 运行聚合的 workflow.run 信封。聚合 payload 增加脱敏后的 workflowDefinition（仅结构 +
+/// 已脱敏值）供 `kitx draft extract` 还原能力图表；不含 raw 敏感输入。
+/// 全部经默认脱敏器；任一条脱敏/写入失败即 Err（调用方不得回退 raw）。返回写入信封条数。
+pub fn write_workflow_trace_jsonl(
+    result: &RunResult,
+    workflow: &Workflow,
+    path: &Path,
+) -> Result<usize, String> {
     let sink = kitx_model_gateway::observability::JsonlTraceEnvelopeSink::new(path);
     let events = kitx_workflow::emit_run_result_envelopes(result, &sink)
         .map_err(|error| format!("{}: {}", error.code, error.message))?;
-    kitx_workflow::emit_run_result_envelope(result, &sink)
+    let mut envelope = kitx_workflow::run_result_envelope(result)
+        .map_err(|failure| format!("{}: {}", failure.code, failure.message))?;
+    let definition = sanitized_workflow_definition_json(workflow)?;
+    if let JsonValue::Object(pairs) = &mut envelope.payload {
+        pairs.push(("workflowDefinition".to_string(), definition));
+    }
+    sink.write_all(&[envelope])
         .map_err(|error| format!("{}: {}", error.code, error.message))?;
     Ok(events.saturating_add(1))
 }

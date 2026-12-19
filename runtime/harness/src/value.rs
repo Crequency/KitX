@@ -87,6 +87,8 @@ pub enum Value {
     Bool(bool),
     Resource(ResourceRef),
     Record(Vec<(String, Value)>),
+    /// 数组值（来自引擎运行的 JSON 数组；草稿里按不透明列表处理）。
+    List(Vec<Value>),
     /// 脱敏后的占位值：保留「这里原本是什么类别」，不保留原值。
     Redacted {
         kind: String,
@@ -120,6 +122,7 @@ impl Value {
             Value::Int(_) => "Int".to_string(),
             Value::Bool(_) => "Bool".to_string(),
             Value::Record(_) => "Record".to_string(),
+            Value::List(_) => "List".to_string(),
             Value::Redacted { .. } => "Redacted".to_string(),
             Value::Resource(resource) => resource.type_name(),
         }
@@ -168,6 +171,14 @@ impl Value {
                     .join(", ");
                 format!("{{{fields}}}")
             }
+            Value::List(items) => {
+                let values = items
+                    .iter()
+                    .map(Value::describe)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("[{values}]")
+            }
             Value::Redacted { kind, hint } => format!("<已脱敏：{kind}；{hint}>"),
         }
     }
@@ -185,6 +196,9 @@ impl Value {
                     .map(|(key, value)| (key.clone(), value.redact(kind)))
                     .collect(),
             ),
+            Value::List(items) => {
+                Value::List(items.iter().map(|value| value.redact(kind)).collect())
+            }
             other => other.clone(),
         }
     }
@@ -224,6 +238,13 @@ impl Value {
                     ),
                 ),
             ]),
+            Value::List(items) => Json::obj(vec![
+                ("type", Json::str("List")),
+                (
+                    "items",
+                    Json::arr(items.iter().map(Value::to_json).collect()),
+                ),
+            ]),
             Value::Redacted { kind, hint } => Json::obj(vec![
                 ("type", Json::str("Redacted")),
                 ("kind", Json::str(kind.clone())),
@@ -247,6 +268,7 @@ impl Value {
                     .map(|(key, value)| (key.clone(), value.to_plain_json()))
                     .collect(),
             ),
+            Value::List(items) => Json::arr(items.iter().map(Value::to_plain_json).collect()),
             Value::Redacted { kind, .. } => Json::obj(vec![("redacted", Json::str(kind.clone()))]),
         }
     }
@@ -283,13 +305,32 @@ pub fn types_compatible(output_ty: &str, input_ty: &str) -> bool {
     if output_ty == input_ty {
         return true;
     }
+    // harness 的值类型是 Float/Int；引擎契约用 Float64/Int64/UInt64。
+    // 它们在线形状上都是 JSON number，草稿阶段按家族兼容。
+    if primitive_family(output_ty) == primitive_family(input_ty) {
+        return true;
+    }
     match (resource_family(output_ty), resource_family(input_ty)) {
-        (Some(left), Some(right)) => left == right,
+        // 裸 `ResourceRef`（例如引擎 `PortType::describe()` 的 resourceRef）视为任意媒体大类的通配。
+        (Some(left), Some(right)) => left.is_empty() || right.is_empty() || left == right,
         _ => false,
     }
 }
 
+fn primitive_family(ty: &str) -> &str {
+    match ty {
+        "Float" | "Float32" | "Float64" => "Float",
+        "Int" | "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" => {
+            "Int"
+        }
+        _ => ty,
+    }
+}
+
 fn resource_family(ty: &str) -> Option<&str> {
+    if ty == "ResourceRef" {
+        return Some("");
+    }
     let rest = ty.strip_prefix("ResourceRef<")?.strip_suffix('>')?;
     Some(rest.split('/').next().unwrap_or(rest))
 }
