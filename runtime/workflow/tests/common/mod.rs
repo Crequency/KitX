@@ -401,6 +401,7 @@ fn default_output(capability: &str, input: &JsonValue, index: usize) -> JsonValu
         "kitx.desktop.set-wallpaper" => {
             JsonValue::Object(vec![("applied".to_string(), boolean(true))])
         }
+        "kitx.fs.write" => json("{\"bytes\":\"23\"}"),
         _ => JsonValue::Object(vec![("echo".to_string(), input.clone())]),
     }
 }

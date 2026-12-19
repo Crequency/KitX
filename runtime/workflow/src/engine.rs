@@ -6,7 +6,7 @@
 //!
 //! 对外只有两个类型：Engine（注入四个 trait）与 RunOptions。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use kitx_standard::json::JsonValue;
 
@@ -15,9 +15,9 @@ use crate::ir::{
 };
 use crate::json_util::{num_u64, to_text, Obj};
 use crate::ports::{
-    ActorRef, ApprovalBroker, ApprovalDecision, ApprovalRequest, Budget, CancelToken,
-    CapabilityCatalog, CapabilityInvoker, Clock, DenyAllBroker, InvokeContext, InvokeError,
-    SystemClock, Usage,
+    approval_id_for, ActorRef, ApprovalBroker, ApprovalDecision, ApprovalInputSummary,
+    ApprovalRequest, ApprovalResourceSummary, Budget, CancelToken, CapabilityCatalog,
+    CapabilityInvoker, Clock, DenyAllBroker, InvokeContext, InvokeError, SystemClock, Usage,
 };
 use crate::run::{
     next_run_id, ports_to_object, NodeRunRecord, NodeStatus, RunError, RunRecord, RunResult,
@@ -960,6 +960,144 @@ impl<'a> Runner<'a> {
         Ok(out)
     }
 
+    // -- 审批卡材料 --------------------------------------------------------
+
+    /// 被这张 Approved 门禁的节点：从 approval 节点沿边可达、且需要审批的节点
+    /// （effectful = 非 pure/reads 或空 effects，或契约 `approval=required`）。
+    fn approval_gate_targets<'w>(
+        &self,
+        workflow: &'w Workflow,
+        approval_id: &str,
+    ) -> Vec<&'w Node> {
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for edge in workflow.edges.iter() {
+            children
+                .entry(edge.from_node.as_str())
+                .or_default()
+                .push(edge.to_node.as_str());
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&str> = vec![approval_id];
+        while let Some(current) = stack.pop() {
+            if let Some(next_nodes) = children.get(current) {
+                for next in next_nodes.iter() {
+                    if seen.insert(*next) {
+                        stack.push(*next);
+                    }
+                }
+            }
+        }
+        let mut targets: Vec<&Node> = Vec::new();
+        for node in workflow.nodes.iter() {
+            if !seen.contains(node.id.as_str()) {
+                continue;
+            }
+            let capability = match node.capability_ref() {
+                Some(capability) => capability,
+                None => continue,
+            };
+            let needs_approval = match self
+                .catalog
+                .resolve(&capability.capability, capability.major)
+            {
+                Some(signature) => {
+                    let contract_required = signature.requires_contract_approval();
+                    let effectful = signature.effects.is_empty()
+                        || signature
+                            .effects
+                            .iter()
+                            .any(|effect| !matches!(effect.as_str(), "pure" | "reads"));
+                    contract_required || effectful
+                }
+                None => false,
+            };
+            if needs_approval {
+                targets.push(node);
+            }
+        }
+        targets
+    }
+
+    /// 审批卡材料：被门禁节点的输入**摘要**（不含原文）。
+    ///
+    /// 每个输入一条：类型 / 来源 / 是否已求出 / 摘要（KCJ 规范化 sha256）/ 结构描述；
+    /// 是 ResourceRef 的输入另抽一份资源摘要（fileId / mediaType / size / revision / digest）。
+    /// 审批时来源节点还没成功的，只记引用（resolved=false）。
+    fn approval_material(&self, workflow: &Workflow, approval_id: &str) -> ApprovalMaterial {
+        let mut gates: Vec<String> = Vec::new();
+        let mut inputs: Vec<ApprovalInputSummary> = Vec::new();
+        let mut resources: Vec<ApprovalResourceSummary> = Vec::new();
+        for node in self.approval_gate_targets(workflow, approval_id) {
+            gates.push(node.id.clone());
+            let signature = node.resolved_signature(self.catalog);
+            for binding in node.flattened_bindings() {
+                let source = describe_approval_source(&binding.source);
+                match self.resolve(&binding.source) {
+                    Ok(value) => {
+                        if let Some(resource) =
+                            approval_resource_summary(&value, &node.id, &binding.port)
+                        {
+                            resources.push(resource);
+                        }
+                        let (type_name, description) = summarize_approval_value(&value);
+                        inputs.push(ApprovalInputSummary {
+                            node: node.id.clone(),
+                            port: binding.port.clone(),
+                            type_name,
+                            source,
+                            resolved: true,
+                            digest: Some(approval_value_digest(&value)),
+                            description,
+                        });
+                    }
+                    Err(_) => {
+                        let declared = signature
+                            .as_ref()
+                            .and_then(|signature| signature.request_port(&binding.port))
+                            .map(|ty| ty.describe())
+                            .unwrap_or_default();
+                        inputs.push(ApprovalInputSummary {
+                            node: node.id.clone(),
+                            port: binding.port.clone(),
+                            type_name: declared,
+                            source,
+                            resolved: false,
+                            digest: None,
+                            description: "未求出（来源节点尚未成功）".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        let digest = if gates.is_empty() {
+            None
+        } else {
+            let material = Obj::new()
+                .value("gates", crate::json_util::string_array(&gates))
+                .value(
+                    "inputs",
+                    JsonValue::Array(inputs.iter().map(|input| input.to_json()).collect()),
+                )
+                .value(
+                    "resources",
+                    JsonValue::Array(
+                        resources
+                            .iter()
+                            .map(|resource| resource.to_json())
+                            .collect(),
+                    ),
+                )
+                .build();
+            Some(approval_value_digest(&material))
+        };
+        ApprovalMaterial {
+            gates,
+            inputs,
+            resources,
+            digest,
+        }
+    }
+
     // -- 节点执行 ----------------------------------------------------------
 
     fn execute_node(&mut self, workflow: &Workflow, node: &Node) -> NodeStatus {
@@ -1247,7 +1385,12 @@ impl<'a> Runner<'a> {
                     .map(|signature| signature.effects.clone())
                     .unwrap_or_default();
                 let capability_key = capability.as_ref().map(|target| target.key());
+                // 审批实例 id + 审批卡材料（被门禁节点的输入摘要；不复制原文）。
+                let approval_id = approval_id_for(&self.run_id, &node.id);
+                let material = self.approval_material(workflow, &node.id);
+                let material_digest = material.digest.clone();
                 let request = ApprovalRequest {
+                    approval_id: approval_id.clone(),
                     run_id: self.run_id.clone(),
                     trace_id: self.trace_id.clone(),
                     node_id: node.id.clone(),
@@ -1255,6 +1398,10 @@ impl<'a> Runner<'a> {
                     capability: capability_key.clone(),
                     permissions,
                     effects,
+                    gates: material.gates,
+                    inputs: material.inputs,
+                    resources: material.resources,
+                    material_digest: material_digest.clone(),
                 };
                 self.emit(
                     TraceEventKind::ApprovalRequested,
@@ -1276,14 +1423,27 @@ impl<'a> Runner<'a> {
                     };
                     let decision = self.broker.decide(&request, &context);
                     // 审计信息（scope / automatic / reason）由 broker 决定；默认只带结论。
-                    self.broker.report(&request, &context, decision)
+                    // 引擎把同一个 approvalId 写进 report（approval.decided 的 detail 里就有）。
+                    self.broker
+                        .report(&request, &context, decision)
+                        .with_approval_id(approval_id.clone())
                 };
                 let approved = approval.is_approved();
+                // approval.decided 也带同一个 approvalId（+ materialDigest），可与 requested 对账。
+                let mut decided_detail = approval.to_json();
+                if let JsonValue::Object(pairs) = &mut decided_detail {
+                    if let Some(digest) = &material_digest {
+                        pairs.push((
+                            "materialDigest".to_string(),
+                            JsonValue::String(digest.clone()),
+                        ));
+                    }
+                }
                 self.emit(
                     TraceEventKind::ApprovalDecided,
                     Some(&node.id),
                     capability_key.as_deref(),
-                    approval.to_json(),
+                    decided_detail,
                 );
                 if approved {
                     self.finish_success(
@@ -1810,6 +1970,121 @@ fn is_empty_value(value: &JsonValue) -> bool {
         JsonValue::Object(pairs) => pairs.is_empty(),
         _ => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// 审批卡材料：摘要而不是原文
+// ---------------------------------------------------------------------------
+
+/// 一张审批卡的材料的内部装配结果（对外的字段在 `ApprovalRequest` 上）。
+struct ApprovalMaterial {
+    gates: Vec<String>,
+    inputs: Vec<ApprovalInputSummary>,
+    resources: Vec<ApprovalResourceSummary>,
+    digest: Option<String>,
+}
+
+fn describe_approval_source(source: &Source) -> String {
+    match source {
+        Source::Literal(_) => "literal".to_string(),
+        Source::Input { name } => format!("input.{name}"),
+        Source::Ref { node, port } => format!("{node}.{port}"),
+        Source::Var { name } => format!("var.{name}"),
+        Source::Template { .. } => "template".to_string(),
+        Source::Default => "default".to_string(),
+    }
+}
+
+/// 值的摘要：KCJ 规范化 JSON 的 sha256（`sha256:…`）；规范化失败时退回紧凑 JSON 的 sha256。
+fn approval_value_digest(value: &JsonValue) -> String {
+    match kitx_standard::kcj::canonicalize(value) {
+        Ok(canonical) => kitx_standard::kcj::digest_canonical(&canonical),
+        Err(_) => format!(
+            "sha256:{}",
+            kitx_standard::sha256::sha256_hex(to_text(value).as_bytes())
+        ),
+    }
+}
+
+/// 输入值的结构描述（**不复制原文**）。
+fn summarize_approval_value(value: &JsonValue) -> (String, String) {
+    match value {
+        JsonValue::Null => ("null".to_string(), "null".to_string()),
+        JsonValue::Bool(flag) => ("boolean".to_string(), format!("boolean · {flag}")),
+        JsonValue::Number(_) => ("number".to_string(), "number".to_string()),
+        JsonValue::String(text) => (
+            "string".to_string(),
+            format!("string · {} 字符", text.chars().count()),
+        ),
+        JsonValue::Array(items) => ("array".to_string(), format!("array · {} 项", items.len())),
+        JsonValue::Object(pairs) => {
+            if is_resource_ref(value) {
+                ("resourceRef".to_string(), describe_resource_ref(value))
+            } else {
+                (
+                    "object".to_string(),
+                    format!(
+                        "object · 字段 {}",
+                        pairs
+                            .iter()
+                            .map(|(key, _)| key.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// 粗判：像 ResourceRef 的对象（有 fileId 或 content digest）。
+fn is_resource_ref(value: &JsonValue) -> bool {
+    matches!(value, JsonValue::Object(_))
+        && (value.lookup("fileId").is_some() || value.lookup("digest").is_some())
+}
+
+fn approval_text_field(value: &JsonValue, key: &str) -> Option<String> {
+    match value.lookup(key) {
+        Some(JsonValue::String(text)) => Some(text.clone()),
+        Some(JsonValue::Number(number)) => Some(number.raw.clone()),
+        _ => None,
+    }
+}
+
+fn describe_resource_ref(value: &JsonValue) -> String {
+    let mut parts: Vec<String> = vec!["resourceRef".to_string()];
+    if let Some(media_type) = approval_text_field(value, "mediaType") {
+        parts.push(media_type);
+    }
+    if let Some(size) = approval_text_field(value, "size") {
+        parts.push(format!("{size} bytes"));
+    }
+    if let Some(revision) = approval_text_field(value, "revision") {
+        parts.push(format!("revision {revision}"));
+    }
+    if let Some(digest) = approval_text_field(value, "digest") {
+        parts.push(format!("digest {digest}"));
+    }
+    parts.join(" · ")
+}
+
+fn approval_resource_summary(
+    value: &JsonValue,
+    node: &str,
+    port: &str,
+) -> Option<ApprovalResourceSummary> {
+    if !is_resource_ref(value) {
+        return None;
+    }
+    Some(ApprovalResourceSummary {
+        node: node.to_string(),
+        port: port.to_string(),
+        file_id: approval_text_field(value, "fileId"),
+        media_type: approval_text_field(value, "mediaType"),
+        size: approval_text_field(value, "size"),
+        revision: approval_text_field(value, "revision"),
+        digest: approval_text_field(value, "digest"),
+    })
 }
 
 #[cfg(test)]

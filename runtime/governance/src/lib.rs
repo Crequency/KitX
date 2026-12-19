@@ -28,8 +28,9 @@ pub mod sha256;
 
 pub use audit::{AuditDecision, AuditRecord};
 pub use authorizer::{
-    ApprovalChallenge, Authorization, AuthorizationDecision, AuthorizeRequest, Authorizer, Effects,
-    ParentScope, PreviewDecision, TimeContext, APPROVAL_TTL_MS,
+    ApprovalChallenge, ApprovalContext, ApprovalContextFilter, Authorization,
+    AuthorizationDecision, AuthorizeRequest, Authorizer, Effects, ParentScope, PreviewDecision,
+    TimeContext, APPROVAL_TTL_MS,
 };
 pub use error::{ErrorCode, ErrorDetails, GovernanceError, Limit, LimitValue};
 pub use grant::{Constraints, Grant, GrantStore, TimeWindow, UsageSnapshot};

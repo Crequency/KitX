@@ -39,6 +39,10 @@ pub struct AuditRecord {
     pub approval_id: Option<String>,
     pub input_digest: Option<String>,
     pub binding: Option<String>,
+    /// 审批/追踪上下文（M4 R7-P2-1）；旧记录/旧构造方式不设置时为 None。
+    pub trace_id: Option<String>,
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
 }
 
 impl AuditRecord {

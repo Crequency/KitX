@@ -473,6 +473,14 @@ fn interactive_approval_reads_one_answer_from_stdin() {
         "stderr: {}",
         stderr_text(&approved)
     );
+    let card = stderr_text(&approved);
+    assert!(card.contains("approval required: approvalId="), "{card}");
+    assert!(card.contains("gates: wallpaper"), "{card}");
+    assert!(card.contains("permissions:"), "{card}");
+    assert!(card.contains("effects: writes"), "{card}");
+    assert!(card.contains("input "), "{card}");
+    assert!(card.contains("resource "), "{card}");
+    assert!(card.contains("materialDigest: sha256:"), "{card}");
 
     let deny_args = scenario_run_args(path_str, &["--approval-interactive"]);
     let denied = run_kitx_with_stdin(&deny_args, "n\n");

@@ -55,10 +55,10 @@ pub use observability::{
     WORKFLOW_RUN_ENVELOPE_KIND,
 };
 pub use ports::{
-    ActorRef, ApprovalBroker, ApprovalDecision, ApprovalReport, ApprovalRequest, BindingSnapshot,
-    Budget, CancelToken, CapabilityCatalog, CapabilityInvoker, CapabilitySignature, Clock,
-    DenyAllBroker, InvokeContext, InvokeError, InvokeOutcome, ModelSnapshot, StaticCatalog,
-    SystemClock, Usage,
+    approval_id_for, ActorRef, ApprovalBroker, ApprovalDecision, ApprovalInputSummary,
+    ApprovalReport, ApprovalRequest, ApprovalResourceSummary, BindingSnapshot, Budget, CancelToken,
+    CapabilityCatalog, CapabilityInvoker, CapabilitySignature, Clock, DenyAllBroker, InvokeContext,
+    InvokeError, InvokeOutcome, ModelSnapshot, StaticCatalog, SystemClock, Usage,
 };
 
 /// 无条件批准者：仅测试/演示用，默认构建里不存在（feature `test-support` 或 crate 内测试）。

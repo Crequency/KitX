@@ -8,22 +8,23 @@
 //! - NodeHostBridge：安装/Grant 特权动作暂不开放，均拒绝（Host 由宿主持有）；
 //! - NodeBaselineGuard：最小放行（签名/吊销/平台/权限清单检查仍未接，记录为剩余）。
 //!
-//! CLI `kitx agent run` 是这些适配器的第一个消费方。它只在 AgentRuntime 返回
-//! AwaitingApproval 时以 ApprovalResolution 作答：列在 --approve-action 的 ActionClass
-//! 批准 once，其余默认 Denied。Kernel 授权始终由真实 GovernanceAuthorizer 判定。
+//! CLI `kitx agent run` 是这些适配器的第一个消费方。AgentRuntime 返回 AwaitingApproval 时，
+//! 由 CLI 逐卡回调决定（exact approvalId，或交互 y）；未列出的默认 Denied。批准后才把该
+//! 审批上下文写入 recorder 供 GovernanceAuthorizer 的 challenge 全匹配，仍不绕过 Kernel 授权。
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub use kitx_agent_runtime::{ActionClass, AutonomyLevel, AutonomyPolicy, RunLimits};
 use kitx_agent_runtime::{
     ActionRequest, AgentError, AgentErrorCode, AgentResult, AgentRuntime, AgentRuntimeConfig,
-    ApprovalResolution, BaselineGuard, BaselineReport, CapabilityCard as AgentCapabilityCard,
-    CapabilityGap, CapabilityIndex as AgentCapabilityIndex,
+    ApprovalResolution, BaselineGuard, BaselineReport, CancelToken,
+    CapabilityCard as AgentCapabilityCard, CapabilityGap, CapabilityIndex as AgentCapabilityIndex,
     CapabilityQuery as AgentCapabilityQuery, CapabilityRef as AgentCapabilityRef,
     CapabilitySchema as AgentCapabilitySchema, Goal, GrantOutcome, GrantRequest, HostBridge,
     InstallOutcome, InstallRequest, ModelClient, ModelDecision, ModelLocation,
     ModelRequest as AgentModelRequest, ModelTurn, ModelUsage, RunOutcome, RunStatus, ToolBinding,
-    ToolCall, ToolFailure, ToolInvoker, ToolOutcome, ToolStatus,
+    ToolCall, ToolFailure, ToolInvoker, ToolOutcome, ToolStatus, TraceEventKind,
 };
 use kitx_capability_index::{CapabilityKey, ContractRecord};
 use kitx_kernel::{Kernel, Principal};
@@ -32,6 +33,7 @@ use kitx_model_gateway::{
     ModelOutput, ModelRef, ModelRequest as GatewayModelRequest, ModelTarget, PrivacyClass, Usage,
 };
 use kitx_standard::json::{parse_json, to_json_string, JsonValue};
+use std::path::PathBuf;
 
 use crate::wire;
 
@@ -162,8 +164,79 @@ impl AgentCapabilityIndex for NodeCapabilityIndex {
 }
 
 // ---------------------------------------------------------------------------
-// ToolInvoker：Kernel::invoke
+// ToolInvoker：Kernel::invoke + AgentRuntime 的取消/期限传播
 // ---------------------------------------------------------------------------
+
+/// 运行期 Kernel 调用的共享控制上下文。
+///
+/// run_agent 在 AgentRuntime 构造后调用 set_cancel_token(runtime.cancel_token())，并按
+/// runtime.budget_snapshot() 的剩余墙钟期限设置 deadline_unix_ms。KernelToolInvoker 在每次
+/// invoke 时把它翻译成 Kernel 的 CallControl 取消信号与 InvocationRequest.deadline_unix_ms。
+pub struct KernelCallContext {
+    cancel: Mutex<Option<CancelToken>>,
+    deadline_unix_ms: Mutex<Option<u64>>,
+    next_sequence: AtomicU64,
+}
+
+impl KernelCallContext {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancel: Mutex::new(None),
+            deadline_unix_ms: Mutex::new(None),
+            next_sequence: AtomicU64::new(0),
+        })
+    }
+
+    pub fn set_cancel_token(&self, token: CancelToken) {
+        if let Ok(mut cancel) = self.cancel.lock() {
+            *cancel = Some(token);
+        }
+    }
+
+    pub fn set_deadline_unix_ms(&self, deadline: u64) {
+        if let Ok(mut slot) = self.deadline_unix_ms.lock() {
+            *slot = Some(deadline);
+        }
+    }
+
+    fn cancel_token(&self) -> Option<CancelToken> {
+        self.cancel.lock().ok().and_then(|cancel| cancel.clone())
+    }
+
+    fn deadline_unix_ms(&self) -> Option<u64> {
+        self.deadline_unix_ms
+            .lock()
+            .ok()
+            .and_then(|deadline| *deadline)
+    }
+
+    fn next_request_id(&self, trace_id: &str) -> String {
+        let sequence = self.next_sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        format!("agent-{trace_id}-{sequence}")
+    }
+
+    fn peek_request_id(&self, trace_id: &str) -> String {
+        let sequence = self.next_sequence.load(Ordering::SeqCst) + 1;
+        format!("agent-{trace_id}-{sequence}")
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn refresh_deadline(context: &KernelCallContext, runtime: &AgentRuntime) {
+    if let Some(snapshot) = runtime.budget_snapshot() {
+        let remaining = snapshot
+            .limits
+            .max_wall_ms
+            .saturating_sub(snapshot.elapsed_ms);
+        context.set_deadline_unix_ms(now_unix_ms().saturating_add(remaining));
+    }
+}
 
 /// 把 Agent 的 ToolCall 翻译成 Kernel 的 InvocationRequest。
 ///
@@ -175,24 +248,28 @@ pub struct KernelToolInvoker {
     kernel: Arc<Kernel>,
     principal: Principal,
     trace_id: String,
-    request_seq: u64,
+    context: Arc<KernelCallContext>,
 }
 
 impl KernelToolInvoker {
-    pub fn new(kernel: Arc<Kernel>, principal: Principal, trace_id: impl Into<String>) -> Self {
+    pub fn new(
+        kernel: Arc<Kernel>,
+        principal: Principal,
+        trace_id: impl Into<String>,
+        context: Arc<KernelCallContext>,
+    ) -> Self {
         Self {
             kernel,
             principal,
             trace_id: trace_id.into(),
-            request_seq: 0,
+            context,
         }
     }
 }
 
 impl ToolInvoker for KernelToolInvoker {
     fn invoke(&mut self, call: &ToolCall) -> AgentResult<ToolOutcome> {
-        self.request_seq = self.request_seq.saturating_add(1);
-        let request_id = format!("agent-{}-{}", self.trace_id, self.request_seq);
+        let request_id = self.context.next_request_id(&self.trace_id);
         let mut request = kitx_kernel::InvocationRequest::new(
             request_id,
             call.capability.id.clone(),
@@ -202,14 +279,68 @@ impl ToolInvoker for KernelToolInvoker {
         )
         .with_trace_id(self.trace_id.clone())
         .with_budget(call.budget);
-        if let Some(timeout_ms) = call.timeout_ms {
+        // 第四波：Kernel 的 timeout_ms 与 deadline_unix_ms 互斥（同时给会 invalid）。
+        // 有运行级 deadline 时优先用它（AgentRuntime 的墙钟期限已换算）；否则用调用自带 timeout。
+        let deadline = self.context.deadline_unix_ms();
+        if let Some(deadline) = deadline {
+            request = request.with_deadline_unix_ms(deadline);
+        } else if let Some(timeout_ms) = call.timeout_ms {
             request = request.with_timeout_ms(timeout_ms);
         }
         if let Some(key) = &call.idempotency_key {
             request = request.with_idempotency_key(key.clone());
         }
         let control = kitx_kernel::CallControl::new();
-        let result = self.kernel.invoke(request, &control);
+        let cancel = self.context.cancel_token();
+        let already_cancelled = cancel
+            .as_ref()
+            .map(|token| token.is_cancelled())
+            .unwrap_or(false);
+        let deadline_pre_expired = deadline
+            .map(|value| value <= now_unix_ms())
+            .unwrap_or(false);
+        if already_cancelled {
+            control.request_cancel();
+        }
+        if deadline_pre_expired {
+            control.expire();
+        }
+        let result = if !already_cancelled
+            && !deadline_pre_expired
+            && (cancel.is_some() || deadline.is_some())
+        {
+            // AgentRuntime.cancel_token() 是 AtomicBool、期限是绝对 Unix 毫秒（不是 Kernel
+            // CallControl）。用一条 scoped watcher 在阻塞调用期间把它们桥到
+            // control.request_cancel() / control.expire()；Kernel 返回后立即停止并 join。
+            let stop = Arc::new(AtomicBool::new(false));
+            std::thread::scope(|scope| {
+                let watcher_control = control.clone();
+                let watcher_stop = Arc::clone(&stop);
+                let watcher = scope.spawn(move || {
+                    while !watcher_stop.load(Ordering::SeqCst) {
+                        if let Some(token) = &cancel {
+                            if token.is_cancelled() {
+                                watcher_control.request_cancel();
+                                break;
+                            }
+                        }
+                        if let Some(deadline) = deadline {
+                            if now_unix_ms() >= deadline {
+                                watcher_control.expire();
+                                break;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                });
+                let result = self.kernel.invoke(request, &control);
+                stop.store(true, Ordering::SeqCst);
+                let _ = watcher.join();
+                result
+            })
+        } else {
+            self.kernel.invoke(request, &control)
+        };
         let duration_ms = result.timing.duration_ms;
         let binding = ToolBinding::from_kernel(&result.binding);
         let evidence = binding.location_evidence();
@@ -548,7 +679,16 @@ impl std::fmt::Display for AgentRunError {
     }
 }
 
-/// `kitx agent run` 的输入。所有决定都显式给出：脚本化模型、策略、审批动作类别。
+/// 逐卡审批结果：由 CLI 的审批卡回调返回。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentApprovalChoice {
+    /// 只批准这一张 approval_id 的审批卡（一旦生效为一次）。
+    ApproveOnce,
+    /// 拒绝这张审批卡（默认）。
+    Deny,
+}
+
+/// \`kitx agent run\` 的输入。模型、策略、逐卡审批回调由 CLI 显式给出。
 pub struct AgentRunOptions {
     pub goal: String,
     pub goal_id: String,
@@ -558,11 +698,13 @@ pub struct AgentRunOptions {
     pub script: Vec<JsonValue>,
     /// 是否把 testOnly 场景 Provider 的能力也交给索引（应只随 --with-scenario-providers 设 true）。
     pub include_test_only: bool,
-    /// 允许 CLI 在 AgentRuntime 明确 Ask 时回答 Approved{Once} 的 ActionClass 名。
-    /// 不在列表里的审批卡默认回答 Denied。绝不绕过 AgentRuntime 的 gate。
-    pub approve_actions: Vec<String>,
     pub policy: AutonomyPolicy,
     pub limits: RunLimits,
+    /// 第四波：记录逐卡实际批准并与 Kernel 治理 challenge 的上下文全匹配。
+    /// None 时不记录（governance challenge 将按 fail-closed 被拒）。
+    pub approval_recorder: Option<Arc<crate::approval::RuntimeApprovalRecorder>>,
+    /// 可选：把脱敏的 kitx.trace/v1 信封逐行写入该 JSONL 文件。
+    pub trace_out: Option<PathBuf>,
 }
 
 pub struct AgentRunReport {
@@ -571,7 +713,7 @@ pub struct AgentRunReport {
 }
 
 const DEFAULT_DENIED_REASON: &str =
-    "kitx agent run 默认拒绝：未用 --approve-action <class> 显式批准这个动作类别";
+    "kitx agent run 默认拒绝：该审批卡未获逐卡批准（--approve-approval / --approval-interactive）";
 
 fn agent_exit_code(outcome: &RunOutcome) -> i32 {
     match outcome.status {
@@ -607,22 +749,38 @@ fn simulated_model_json() -> JsonValue {
     ])
 }
 
+/// 给 CLI 的审批卡 JSON：agent ApprovalRequest.to_json() + 契约 resources 摘要。
+/// input 仍是 ActionRequest 的 input 与 inputDigest；CLI 展示时不得复制原文，只展示摘要。
+fn approval_card_json(request: &kitx_agent_runtime::ApprovalRequest, kernel: &Kernel) -> JsonValue {
+    let mut card = request.to_json();
+    let resources = request
+        .action
+        .capability
+        .as_ref()
+        .and_then(|capability| kernel.contract(&capability.id, capability.major))
+        .and_then(|entry| entry.document.lookup("resources").cloned())
+        .unwrap_or(JsonValue::Array(Vec::new()));
+    if let JsonValue::Object(pairs) = &mut card {
+        pairs.push(("resources".to_string(), resources));
+    }
+    card
+}
+
 /// 装配真实 Node 适配器并驱动一次 Agent 运行。
 ///
-/// - 只由 AgentRuntime 的 AutonomyPolicy / gate 决定是否 Ask；本函数只在 AwaitingApproval 时作答。
-/// - 所列 ActionClass -> Approved{Once}；否则 Denied。
+/// - AutonomyPolicy / gate 决定是否 Ask；本函数只在 AwaitingApproval 时交给 decide 回调逐卡裁决。
+/// - decide 返回 ApproveOnce -> approved_once()（只批当前 approval_id），否则 Denied。
+/// - 只有 ApproveOnce 时才为当前 approval_id 记录 run/trace/principal/capability/requestId 上下文；
+///   随后真实 GovernanceAuthorizer 的 challenge 必须逐项匹配这个记录，才可能放行。
 /// - Kernel 授权仍由调用方的真实 GovernanceAuthorizer 判定（本函数不构造 Grant）。
-pub fn run_agent(
+pub fn run_agent<F>(
     kernel: &Arc<Kernel>,
     options: AgentRunOptions,
-) -> Result<AgentRunReport, AgentRunError> {
-    for class in &options.approve_actions {
-        if ActionClass::parse(class).is_none() {
-            return Err(AgentRunError::invalid_argument(format!(
-                "未知的 approve action class：{class}"
-            )));
-        }
-    }
+    mut decide: F,
+) -> Result<AgentRunReport, AgentRunError>
+where
+    F: FnMut(&JsonValue) -> AgentApprovalChoice,
+{
     let script = if options.script.is_empty() {
         default_script()
     } else {
@@ -631,17 +789,26 @@ pub fn run_agent(
     for entry in &script {
         parse_scripted_decision(entry).map_err(AgentRunError::invalid_argument)?;
     }
-    let index = NodeCapabilityIndex::new(kernel, options.include_test_only)
+    let trace_id = options.trace_id.clone();
+    let principal_kind = options.principal.kind.as_str().to_string();
+    let principal_id = options.principal.id.clone();
+    let limits = options.limits;
+    let approval_recorder = options.approval_recorder.clone();
+    let trace_out = options.trace_out.clone();
+
+    let index = NodeCapabilityIndex::new(kernel.as_ref(), options.include_test_only)
         .map_err(AgentRunError::internal)?;
-    let model = ScriptedGatewayModel::new(kernel.node_id(), &options.trace_id, &script)
+    let model = ScriptedGatewayModel::new(kernel.node_id(), &trace_id, &script)
         .map_err(AgentRunError::internal)?;
+    let call_context = KernelCallContext::new();
     let tools = KernelToolInvoker::new(
         Arc::clone(kernel),
         options.principal.clone(),
-        options.trace_id.clone(),
+        trace_id.clone(),
+        Arc::clone(&call_context),
     );
     let config = AgentRuntimeConfig::new(
-        options.trace_id.clone(),
+        trace_id.clone(),
         Box::new(model),
         Box::new(index),
         Box::new(tools),
@@ -649,8 +816,11 @@ pub fn run_agent(
         Box::new(NodeHostBridge),
     )
     .with_policy(options.policy)
-    .with_limits(options.limits);
+    .with_limits(limits);
     let mut runtime = AgentRuntime::new(config);
+    // AgentRuntime 的取消令牌与墙钟期限接入 Kernel 调用（第四波）。
+    call_context.set_cancel_token(runtime.cancel_token());
+    call_context.set_deadline_unix_ms(now_unix_ms().saturating_add(limits.max_wall_ms));
     let goal = Goal::new(
         options.goal_id.clone(),
         options.goal.clone(),
@@ -668,46 +838,127 @@ pub fn run_agent(
         }
         Err(error) => return Err(AgentRunError::internal(error.to_string())),
     };
+    refresh_deadline(&call_context, &runtime);
     loop {
         match outcome.status {
             RunStatus::AwaitingApproval => {
                 let card = outcome.approval.clone().ok_or_else(|| {
                     AgentRunError::internal("AwaitingApproval 结果缺少 approval 卡")
                 })?;
-                let approved = options
-                    .approve_actions
-                    .iter()
-                    .any(|class| class == card.action.class.as_str());
+                let card_json = approval_card_json(&card, kernel.as_ref());
+                let approved = decide(&card_json) == AgentApprovalChoice::ApproveOnce;
+                if approved {
+                    if let (Some(recorder), Some(capability)) =
+                        (&approval_recorder, card.action.capability.as_ref())
+                    {
+                        let effects = card
+                            .action
+                            .effects
+                            .map(|effect| vec![effect.as_str().to_string()])
+                            .unwrap_or_default();
+                        recorder.record_approved(crate::approval::ApprovedCapability {
+                            origin: "agent".to_string(),
+                            approval_id: card.approval_id.clone(),
+                            run_id: trace_id.clone(),
+                            trace_id: trace_id.clone(),
+                            principal_kind: principal_kind.clone(),
+                            principal_id: principal_id.clone(),
+                            capability: format!("{}@{}", capability.id, capability.major),
+                            effects,
+                            gate_node: None,
+                            request_id: call_context.peek_request_id(&trace_id),
+                        });
+                    }
+                }
                 let resolution = if approved {
                     ApprovalResolution::approved_once()
                 } else {
                     ApprovalResolution::denied(DEFAULT_DENIED_REASON)
                 };
+                refresh_deadline(&call_context, &runtime);
                 outcome = runtime
                     .resolve_approval(&card.approval_id, resolution)
                     .map_err(|error| AgentRunError::internal(error.to_string()))?;
+                refresh_deadline(&call_context, &runtime);
             }
             RunStatus::AwaitingUserInput => break,
             _ => break,
         }
     }
-    let trace = runtime
-        .trace()
-        .to_sanitized_json()
+    let trace_doc = kitx_agent_runtime::agent_trace_envelopes_document(runtime.trace())
         .map_err(|error| AgentRunError::internal(format!("agent trace 脱敏失败：{error:?}")))?;
-    let exit_code = agent_exit_code(&outcome);
+    let trace_written = match &trace_out {
+        Some(path) => Some(
+            kitx_agent_runtime::write_trace_log_jsonl(path, runtime.trace())
+                .map_err(|error| AgentRunError::internal(format!("trace-out 写入失败：{error}")))?,
+        ),
+        None => None,
+    };
+
+    // 第四波失败语义：AgentRuntime 可能把工具失败当 observation 后继续完成（status=completed）。
+    // CLI 不得把治理拒绝/工具失败静默当成功：收集 tool_call_finished 的非成功项，completed
+    // 但有失败时 exit 非零并写入 completedWithFailures / toolFailures（明确失败状态）。
+    let mut tool_failures: Vec<JsonValue> = Vec::new();
+    let mut failure_exit: Option<i32> = None;
+    for event in runtime.trace().events() {
+        if let TraceEventKind::ToolCallFinished {
+            capability,
+            status,
+            failure,
+            ..
+        } = &event.kind
+        {
+            if status.is_success() {
+                continue;
+            }
+            let failure_json = failure
+                .as_ref()
+                .map(ToolFailure::to_json)
+                .unwrap_or(JsonValue::Null);
+            if let Some(exit) = failure
+                .as_ref()
+                .and_then(|failure| kitx_standard::error::exit_code_for(failure.code.as_str()))
+            {
+                if failure_exit.is_none() {
+                    failure_exit = Some(i32::from(exit));
+                }
+            }
+            tool_failures.push(wire::object(vec![
+                ("capability", wire::string(capability)),
+                ("status", wire::string((*status).as_str())),
+                ("failure", failure_json),
+            ]));
+        }
+    }
+    let completed_with_failures =
+        outcome.status == RunStatus::Completed && !tool_failures.is_empty();
+    let mut exit_code = agent_exit_code(&outcome);
+    if completed_with_failures {
+        exit_code = failure_exit.unwrap_or(5);
+    }
     let mut entries = match outcome.to_json() {
         JsonValue::Object(entries) => entries,
         _ => Vec::new(),
     };
     entries.push(("simulatedModel".to_string(), JsonValue::Bool(true)));
     entries.push(("model".to_string(), simulated_model_json()));
-    entries.push(("trace".to_string(), trace));
+    entries.push(("trace".to_string(), trace_doc));
     entries.push(("exitCode".to_string(), wire::number(exit_code as i64)));
     entries.push((
         "agentRuntimeVersion".to_string(),
         JsonValue::String(kitx_agent_runtime::AGENT_RUNTIME_VERSION.to_string()),
     ));
+    entries.push((
+        "completedWithFailures".to_string(),
+        JsonValue::Bool(completed_with_failures),
+    ));
+    entries.push(("toolFailures".to_string(), JsonValue::Array(tool_failures)));
+    if let Some(written) = trace_written {
+        entries.push((
+            "traceOutEnvelopes".to_string(),
+            wire::number(written as i64),
+        ));
+    }
     Ok(AgentRunReport {
         exit_code,
         payload: JsonValue::Object(entries),
@@ -766,5 +1017,134 @@ mod tests {
         let report = NodeBaselineGuard.check(&action);
         assert!(report.is_clear());
         assert!(!report.notes.is_empty());
+    }
+
+    use kitx_kernel::{
+        AllowAllAuthorizer, CapabilityClaim, KernelError, Provider, ProviderCall,
+        ProviderDescriptor,
+    };
+    use kitx_standard::contract::Standard;
+    use std::time::Duration;
+
+    fn test_standard() -> Standard {
+        Standard::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../standard"))
+    }
+
+    struct BlockingGreetProvider {
+        digest: String,
+        entered: Arc<AtomicBool>,
+    }
+
+    impl Provider for BlockingGreetProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            ProviderDescriptor::new(
+                "kitx.test.agent.blocking-greet",
+                "0.1.0-test",
+                vec![CapabilityClaim::new(
+                    "kitx.example.greet",
+                    1,
+                    self.digest.clone(),
+                )],
+            )
+        }
+
+        fn invoke(&self, call: ProviderCall<'_>) -> Result<JsonValue, KernelError> {
+            self.entered.store(true, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            while !call.control.is_cancel_requested() && !call.control.deadline_exceeded() {
+                if started.elapsed() > Duration::from_secs(5) {
+                    return Err(KernelError::internal(
+                        "test provider did not observe cancellation or deadline",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if call.control.deadline_exceeded() {
+                Err(KernelError::timed_out("test provider observed deadline"))
+            } else {
+                Err(KernelError::cancelled(
+                    "test provider observed cancellation",
+                ))
+            }
+        }
+    }
+
+    fn blocking_kernel(entered: Arc<AtomicBool>) -> Arc<Kernel> {
+        let kernel = Arc::new(Kernel::new("node-agent-control-test"));
+        let standard = test_standard();
+        kernel
+            .load_standard_contracts(&standard)
+            .expect("standard contracts load");
+        kernel.set_authorizer(Arc::new(AllowAllAuthorizer));
+        let digest = kernel
+            .contract("kitx.example.greet", 1)
+            .expect("greet contract")
+            .digest
+            .clone();
+        let provider: Arc<dyn Provider> = Arc::new(BlockingGreetProvider { digest, entered });
+        kernel
+            .register_provider(provider)
+            .expect("blocking greet provider registers");
+        kernel
+    }
+
+    fn greet_call() -> ToolCall {
+        ToolCall::new(
+            AgentCapabilityRef::new("kitx.example.greet", 1),
+            parse_json(r#"{"name":"Alice"}"#).expect("greet input json"),
+        )
+    }
+
+    #[test]
+    fn kernel_tool_invoker_propagates_agent_runtime_cancellation() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let kernel = blocking_kernel(Arc::clone(&entered));
+        let context = KernelCallContext::new();
+        let cancel = CancelToken::new();
+        context.set_cancel_token(cancel.clone());
+        context.set_deadline_unix_ms(now_unix_ms().saturating_add(30_000));
+        let mut invoker = KernelToolInvoker::new(
+            Arc::clone(&kernel),
+            kitx_kernel::Principal::agent_session("as-control-test"),
+            "trace-cancel-test",
+            Arc::clone(&context),
+        );
+        let call = greet_call();
+        let outcome = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| invoker.invoke(&call));
+            let start = std::time::Instant::now();
+            while !entered.load(Ordering::SeqCst) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "blocking provider did not start"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(cancel.cancel(), "cancel token should flip once");
+            handle.join().expect("invoker thread").expect("invoke")
+        });
+        assert_eq!(outcome.status, ToolStatus::Cancelled);
+        assert_eq!(outcome.failure.as_ref().expect("failure").code, "cancelled");
+    }
+
+    #[test]
+    fn kernel_tool_invoker_propagates_runtime_deadline_as_expire() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let kernel = blocking_kernel(Arc::clone(&entered));
+        let context = KernelCallContext::new();
+        context.set_deadline_unix_ms(now_unix_ms().saturating_add(500));
+        let mut invoker = KernelToolInvoker::new(
+            Arc::clone(&kernel),
+            kitx_kernel::Principal::agent_session("as-control-test"),
+            "trace-deadline-test",
+            Arc::clone(&context),
+        );
+        let outcome = invoker.invoke(&greet_call()).expect("invoke");
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "provider should start before a 500ms deadline"
+        );
+        assert_eq!(outcome.status, ToolStatus::TimedOut);
+        assert_eq!(outcome.failure.as_ref().expect("failure").code, "timed_out");
     }
 }

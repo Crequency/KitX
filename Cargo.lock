@@ -306,6 +306,7 @@ name = "kitx-cli"
 version = "0.1.0-m0"
 dependencies = [
  "kitx-account",
+ "kitx-agent-session",
  "kitx-governance",
  "kitx-identity",
  "kitx-kernel",

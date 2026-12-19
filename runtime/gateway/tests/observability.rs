@@ -222,3 +222,38 @@ fn jsonl_sink_appends_one_sanitized_envelope_per_line() {
         Some("model_call")
     );
 }
+
+#[test]
+fn jsonl_sink_write_all_and_shared_append_helper_batch_lines() {
+    let record = sample_record();
+    let envelope = model_call_envelope(&record).expect("default redaction");
+    let path = std::env::temp_dir().join(format!(
+        "kitx-gateway-trace-jsonl-batch-{}-{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let sink = JsonlTraceEnvelopeSink::new(path.clone());
+    assert_eq!(sink.write_all(&[]).expect("empty batch"), 0);
+    assert!(!path.exists(), "空切片不应创建文件");
+    let written = sink
+        .write_all(&[envelope.clone(), envelope.clone()])
+        .expect("batch write");
+    assert_eq!(written, 2);
+    let appended = append_trace_envelopes_jsonl(path.clone(), std::slice::from_ref(&envelope))
+        .expect("shared append");
+    assert_eq!(appended, 1);
+    let text = std::fs::read_to_string(&path).expect("read back");
+    let _ = std::fs::remove_file(&path);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    for line in lines {
+        let parsed = parse_json(line).expect("JSONL line is JSON");
+        assert_eq!(
+            parsed.lookup("schema").and_then(|value| value.as_str()),
+            Some(TRACE_SCHEMA_ID)
+        );
+    }
+}

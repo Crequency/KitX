@@ -189,16 +189,55 @@ impl ApprovalBroker for InteractiveApprovalBroker {
         let mut err = io::stderr();
         let _ = writeln!(
             err,
-            "[kitx-workflow] approval required: node={} capability={}",
+            "[kitx-workflow] approval required: approvalId={} node={} capability={}",
+            request.approval_id,
             request.node_id,
             request.capability.as_deref().unwrap_or("-")
         );
         let _ = writeln!(err, "  prompt: {}", request.prompt);
+        if !request.gates.is_empty() {
+            let _ = writeln!(err, "  gates: {}", request.gates.join(", "));
+        }
         if !request.effects.is_empty() {
             let _ = writeln!(err, "  effects: {}", request.effects.join(", "));
         }
         if !request.permissions.is_empty() {
             let _ = writeln!(err, "  permissions: {}", request.permissions.join(", "));
+        }
+        for input in &request.inputs {
+            let digest = input.digest.as_deref().unwrap_or("-");
+            let resolved = if input.resolved {
+                "resolved"
+            } else {
+                "unresolved"
+            };
+            let _ = writeln!(
+                err,
+                "  input {}.{}: {} ({}) from {} digest={} - {}",
+                input.node,
+                input.port,
+                input.type_name,
+                resolved,
+                input.source,
+                digest,
+                input.description
+            );
+        }
+        for resource in &request.resources {
+            let _ = writeln!(
+                err,
+                "  resource {}.{}: fileId={} mediaType={} size={} revision={} digest={}",
+                resource.node,
+                resource.port,
+                resource.file_id.as_deref().unwrap_or("-"),
+                resource.media_type.as_deref().unwrap_or("-"),
+                resource.size.as_deref().unwrap_or("-"),
+                resource.revision.as_deref().unwrap_or("-"),
+                resource.digest.as_deref().unwrap_or("-"),
+            );
+        }
+        if let Some(material) = &request.material_digest {
+            let _ = writeln!(err, "  materialDigest: {material}");
         }
         let _ = write!(err, "approve? [y/N]: ");
         let _ = err.flush();
@@ -230,18 +269,32 @@ impl ApprovalBroker for InteractiveApprovalBroker {
 }
 
 // ---------------------------------------------------------------------------
-// R5-A：运行时实际批准驱动（审批桥的唯一 allow-list 来源）
+// R5-A / 第四波：逐卡实际批准 → 治理 challenge 上下文绑定
 // ---------------------------------------------------------------------------
 
-/// 一次「broker 真正 Approved」的事实：本次运行 + Approval 节点 + 该节点声明的 capability@major。
+/// 一次「broker 真正 Approved」的事实（第四波：带完整审批上下文）。
 ///
-/// node_id / run_id 只用于审计与测试；Governance 的 ApprovalChallenge 目前没有 run/node 字段，
-/// 所以治理 handler 只能按 capability@major 匹配（见 m4-node-link.md §10 的剩余）。
+/// 旧 R5-A 只按 capability 查询；第四波在 governance ApprovalChallenge.context 落地后，
+/// 这里保存 run/trace/principal/capability/request_id/effects 以便 handler 逐项比对。
+/// request_id 是本次被批准门禁节点将要使用的 Kernel request id（workflow: run.gate；
+/// agent: agent-<trace>-<seq>），因此批准不会跨节点、跨 run 或跨主体复用。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovedCapability {
+    /// 来源审批类型：workflow 的 Approval 节点，或 agent 的逐卡审批。
+    pub origin: String,
+    /// 来源宿主审批卡的 approval id（workflow approvalId 或 agent apr-NNNN）。
+    pub approval_id: String,
     pub run_id: String,
-    pub node_id: String,
+    pub trace_id: String,
+    pub principal_kind: String,
+    pub principal_id: String,
+    /// 能力目标 capability@major。
     pub capability: String,
+    pub effects: Vec<String>,
+    /// workflow 被这张审批卡门禁的节点 id；agent 直接调用时为 None。
+    pub gate_node: Option<String>,
+    /// 该批准所预期的一次 Kernel 调用 request id（精确匹配 challenge.context.request_id）。
+    pub request_id: String,
 }
 
 #[derive(Debug, Default)]
@@ -249,11 +302,23 @@ struct RecorderState {
     approved: Vec<ApprovedCapability>,
 }
 
-/// 本次运行（每次 CLI workflow run 新建一个）的 actual-approval 记录。
+/// 审批上下文视图：由 CLI 的 GovernanceApproval 从 ApprovalChallenge 取出（node 不直接依赖
+/// governance crate）。所有字段都来自 governance 挑战上下文，缺一不可。
+pub struct ApprovalChallengeView<'a> {
+    pub run_id: Option<&'a str>,
+    pub trace_id: Option<&'a str>,
+    pub principal_kind: &'a str,
+    pub principal_id: &'a str,
+    pub capability: &'a str,
+    pub request_id: Option<&'a str>,
+    pub effects: &'a str,
+}
+
+/// 本次运行（每次 CLI workflow/agent run 新建一个）的逐卡实际批准记录。
 ///
-/// 只有 RecordingApprovalBroker 的 decide 返回 Approved 才会写；未执行（不可达 / when=false）、
-/// 被拒绝的 Approval 节点不会留下记录。GovernanceApproval handler 只调 approve_capability(key)；
-/// 因此 allow-list 不再来自图里 Approval 节点声明的静态集合，也不能被不可达的假节点扩权。
+/// 只有 RecordingApprovalBroker 的 decide 返回 Approved，或 run_agent 在逐卡审批回调返回
+/// ApproveOnce 时才会写。未执行（when=false）/被拒绝/未单独批准的卡不会留下记录。
+/// GovernanceApproval handler 用 approve_challenge 做上下文全匹配，绝不按 capability 单独放行。
 #[derive(Debug, Default)]
 pub struct RuntimeApprovalRecorder {
     state: Mutex<RecorderState>,
@@ -264,32 +329,38 @@ impl RuntimeApprovalRecorder {
         Self::default()
     }
 
-    /// 记录一次实际批准；同一 (run, node, capability) 去重。
-    pub fn record_approved(&self, run_id: &str, node_id: &str, capability: &str) {
+    /// 记录一次实际批准；同一完整上下文去重。
+    pub fn record_approved(&self, approved: ApprovedCapability) {
         if let Ok(mut state) = self.state.lock() {
-            if state.approved.iter().any(|entry| {
-                entry.run_id == run_id && entry.node_id == node_id && entry.capability == capability
-            }) {
-                return;
+            if !state.approved.iter().any(|entry| entry == &approved) {
+                state.approved.push(approved);
             }
-            state.approved.push(ApprovedCapability {
-                run_id: run_id.to_string(),
-                node_id: node_id.to_string(),
-                capability: capability.to_string(),
-            });
         }
     }
 
-    /// 治理审批桥的查询：该 capability@major 是否来自本次运行 broker 的实际批准。
-    /// 锁中毒等异常按 false（fail-closed）。
-    pub fn approve_capability(&self, capability_key: &str) -> bool {
+    /// 治理审批桥的查询：必须同时匹配本次 run/trace/principal/capability/request/effects。
+    /// 任一 challenge 上下文字段缺失或错配都返回 false（fail-closed）；锁中毒也 false。
+    pub fn approve_challenge(&self, view: &ApprovalChallengeView<'_>) -> bool {
+        let (Some(run_id), Some(trace_id), Some(request_id)) =
+            (view.run_id, view.trace_id, view.request_id)
+        else {
+            return false;
+        };
+        if run_id.is_empty() || trace_id.is_empty() || request_id.is_empty() {
+            return false;
+        }
         self.state
             .lock()
             .map(|state| {
-                state
-                    .approved
-                    .iter()
-                    .any(|entry| entry.capability == capability_key)
+                state.approved.iter().any(|entry| {
+                    entry.run_id == run_id
+                        && entry.trace_id == trace_id
+                        && entry.principal_kind == view.principal_kind
+                        && entry.principal_id == view.principal_id
+                        && entry.capability == view.capability
+                        && entry.request_id == request_id
+                        && entry.effects.iter().any(|effect| effect == view.effects)
+                })
             })
             .unwrap_or(false)
     }
@@ -307,9 +378,11 @@ impl RuntimeApprovalRecorder {
     }
 }
 
-/// 包一层 ApprovalBroker：把真正 Approved 的 (run, approval node, capability@major) 写入 recorder。
+/// 包一层 ApprovalBroker：把真正 Approved 的审批上下文写入 recorder。
 ///
-/// 仅当内层决定为 Approved 才记录；Denied 不记录。report 原样转发内层的审计信息。
+/// ApprovalRequest.approval_id 已由 workflow 引擎绑定到 runId/nodeId；gates 是被这张卡门禁的
+/// 能力节点（用于关联后续 Kernel request_id = run.gate）。没有 gates 或没有 capability 的
+/// 通用审批不会写记录（因此不会授权任何治理 challenge，fail-closed）。
 pub struct RecordingApprovalBroker {
     inner: Box<dyn ApprovalBroker>,
     recorder: Arc<RuntimeApprovalRecorder>,
@@ -330,8 +403,20 @@ impl ApprovalBroker for RecordingApprovalBroker {
         let decision = self.inner.decide(request, ctx);
         if decision == ApprovalDecision::Approved {
             if let Some(capability) = request.capability.as_deref() {
-                self.recorder
-                    .record_approved(ctx.run_id, &request.node_id, capability);
+                for gate in &request.gates {
+                    self.recorder.record_approved(ApprovedCapability {
+                        origin: "workflow".to_string(),
+                        approval_id: request.approval_id.clone(),
+                        run_id: ctx.run_id.to_string(),
+                        trace_id: ctx.trace_id.to_string(),
+                        principal_kind: ctx.actor.kind.clone(),
+                        principal_id: ctx.actor.id.clone(),
+                        capability: capability.to_string(),
+                        effects: request.effects.clone(),
+                        gate_node: Some(gate.clone()),
+                        request_id: format!("{}.{}", ctx.run_id, gate),
+                    });
+                }
             }
         }
         decision
@@ -350,23 +435,79 @@ impl ApprovalBroker for RecordingApprovalBroker {
 #[cfg(test)]
 mod recorder_tests {
     use super::*;
-    use kitx_workflow::{ActorRef, CancelToken};
+    use kitx_workflow::{ActorRef, ApprovalInputSummary, CancelToken};
 
-    #[test]
-    fn recorder_only_exposes_actually_recorded_capabilities() {
-        let recorder = RuntimeApprovalRecorder::new();
-        assert!(!recorder.approve_capability("kitx.desktop.set-wallpaper@1"));
-        recorder.record_approved("run-1", "approve", "kitx.desktop.set-wallpaper@1");
-        assert!(recorder.approve_capability("kitx.desktop.set-wallpaper@1"));
-        assert!(!recorder.approve_capability("kitx.gallery.latest-image@1"));
-        // 去重
-        recorder.record_approved("run-1", "approve", "kitx.desktop.set-wallpaper@1");
-        assert_eq!(recorder.approved().len(), 1);
-        assert_eq!(recorder.approved()[0].node_id, "approve");
+    fn sample_context(run_id: &str) -> ApprovalChallengeView<'_> {
+        // Build via Box::leak only in tests is unnecessary: we want &'static literals.
+        ApprovalChallengeView {
+            run_id: Some(run_id),
+            trace_id: Some("trace-1"),
+            principal_kind: "local_user",
+            principal_id: "tester",
+            capability: "kitx.desktop.set-wallpaper@1",
+            request_id: Some("run-1.wallpaper"),
+            effects: "writes",
+        }
     }
 
     #[test]
-    fn recording_broker_records_only_approved_decisions() {
+    fn recorder_requires_full_governance_context() {
+        let recorder = RuntimeApprovalRecorder::new();
+        assert!(!recorder.approve_challenge(&sample_context("run-1")));
+        recorder.record_approved(ApprovedCapability {
+            origin: "workflow".to_string(),
+            approval_id: "run-1/approve".to_string(),
+            run_id: "run-1".to_string(),
+            trace_id: "trace-1".to_string(),
+            principal_kind: "local_user".to_string(),
+            principal_id: "tester".to_string(),
+            capability: "kitx.desktop.set-wallpaper@1".to_string(),
+            effects: vec!["writes".to_string()],
+            gate_node: Some("wallpaper".to_string()),
+            request_id: "run-1.wallpaper".to_string(),
+        });
+        assert!(recorder.approve_challenge(&sample_context("run-1")));
+        assert_eq!(recorder.approved().len(), 1);
+        assert_eq!(
+            recorder.approved()[0].gate_node.as_deref(),
+            Some("wallpaper")
+        );
+
+        // 任一维度不匹配都不能放行，尤其不能因 capability 相同而放行。
+        let wrong_run = ApprovalChallengeView {
+            run_id: Some("run-2"),
+            ..sample_context("run-1")
+        };
+        assert!(!recorder.approve_challenge(&wrong_run));
+        let wrong_trace = ApprovalChallengeView {
+            trace_id: Some("trace-2"),
+            ..sample_context("run-1")
+        };
+        assert!(!recorder.approve_challenge(&wrong_trace));
+        let wrong_principal = ApprovalChallengeView {
+            principal_id: "other",
+            ..sample_context("run-1")
+        };
+        assert!(!recorder.approve_challenge(&wrong_principal));
+        let wrong_capability = ApprovalChallengeView {
+            capability: "kitx.gallery.latest-image@1",
+            ..sample_context("run-1")
+        };
+        assert!(!recorder.approve_challenge(&wrong_capability));
+        let wrong_request = ApprovalChallengeView {
+            request_id: Some("run-1.other"),
+            ..sample_context("run-1")
+        };
+        assert!(!recorder.approve_challenge(&wrong_request));
+        let wrong_effect = ApprovalChallengeView {
+            effects: "reads",
+            ..sample_context("run-1")
+        };
+        assert!(!recorder.approve_challenge(&wrong_effect));
+    }
+
+    #[test]
+    fn recording_broker_records_only_approved_gates_with_context() {
         let recorder = Arc::new(RuntimeApprovalRecorder::new());
         let broker = RecordingApprovalBroker::new(
             Box::new(NodeAllowlistBroker::new(vec!["approve".to_string()])),
@@ -375,17 +516,22 @@ mod recorder_tests {
         let actor = ActorRef::local_user("tester");
         let cancel = CancelToken::new();
         let approve_request = ApprovalRequest {
+            approval_id: "run-1/approve".to_string(),
             run_id: "run-1".to_string(),
             trace_id: "trace-1".to_string(),
             node_id: "approve".to_string(),
             prompt: "allow".to_string(),
             capability: Some("kitx.desktop.set-wallpaper@1".to_string()),
-            permissions: Vec::new(),
-            effects: Vec::new(),
+            effects: vec!["writes".to_string()],
+            gates: vec!["wallpaper".to_string()],
+            inputs: vec![ApprovalInputSummary::default()],
+            ..Default::default()
         };
         let deny_request = ApprovalRequest {
             node_id: "fake".to_string(),
+            approval_id: "run-1/fake".to_string(),
             capability: Some("kitx.gallery.latest-image@1".to_string()),
+            gates: vec!["gallery".to_string()],
             ..approve_request.clone()
         };
         let context = InvokeContext {
@@ -407,9 +553,14 @@ mod recorder_tests {
             broker.decide(&deny_request, &context),
             ApprovalDecision::Denied
         );
-        assert!(recorder.approve_capability("kitx.desktop.set-wallpaper@1"));
-        assert!(!recorder.approve_capability("kitx.gallery.latest-image@1"));
         assert_eq!(recorder.approved().len(), 1);
-        assert_eq!(recorder.approved()[0].node_id, "approve");
+        let approved = &recorder.approved()[0];
+        assert_eq!(approved.origin, "workflow");
+        assert_eq!(approved.approval_id, "run-1/approve");
+        assert_eq!(approved.gate_node.as_deref(), Some("wallpaper"));
+        assert_eq!(approved.request_id, "run-1.wallpaper");
+        assert_eq!(approved.principal_id, "tester");
+        assert!(recorder.approve_challenge(&sample_context("run-1")));
+        assert!(!recorder.approve_challenge(&sample_context("run-2")));
     }
 }

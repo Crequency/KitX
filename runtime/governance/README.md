@@ -76,6 +76,40 @@ M2 的 Kernel `Authorizer` 以 `AuthorizationLease` 返回授权：执行路径 
 `permission.scope_exceeded`。**已知缺口**：`permission.resource = None`（scope-only）在 M2 仍不产生资源要求
 （缺 scope→ResourceKind 规范表，M3 补）；`bytes` 为调用预算请求量而非实测传输量。
 
+## 审批上下文与逐 approval_id 决议（M4 R7-P2-1）
+
+`AuthorizeRequest` 新增可选上下文 `trace_id` / `run_id` / `node_id` / `request_id` / `invocation_id`
+（`with_trace_id` / `with_run_id` / `with_node_id` / `with_request_id` / `with_invocation_id`；旧构造保持全 `None`）。
+审批挑战 `ApprovalChallenge.context: ApprovalContext` 暴露同一上下文与 `principal` / `effects` /
+`input_digest` / `binding`，并提供 `challenge.run_id()` / `trace_id()` / `node_id()` / `request_id()` /
+`invocation_id()` / `principal_id()` / `principal()` / `effects()` / `input_digest()` / `binding()` 便捷读取。
+`AuditRecord` 同时记录 `trace_id` / `run_id` / `node_id`。
+
+```rust
+// 按 approval_id 读取尚未决议的挑战（不消费）；列出所有未过期挑战（按 expires_at/approval_id 排序）
+let card = authorizer.approval_challenge(&challenge.approval_id);
+let pending = authorizer.pending_approval_challenges(now_ms);
+let ids = authorizer.pending_approval_ids();
+
+// 逐卡 / 逐 run 决议：过滤器显式设置的字段必须逐项相等，否则 permission.denied 且不消费挑战
+let expected = ApprovalContextFilter::new()
+    .with_run_id("run-1")
+    .with_node_id("node-local")
+    .with_principal_id("as-1");
+if challenge.belongs_to(&expected) {
+    authorizer.resolve_approval_for(&challenge.approval_id, true, now_ms, &expected)?;
+}
+// 旧 API resolve_approval(id, approved, now_ms) 语义不变（不做上下文过滤）。
+```
+
+`kernel_adapter::GovernanceAuthorizer` 可链式设置 `.with_run_id(..)` / `.with_node_id(..)` /
+`.with_approval_context(run_id, node_id)`；适配器将 `InvocationRequest.trace_id` / `request_id` /
+`invocation_id` 与上述 run/node 写入 `AuthorizeRequest`，因此宿主注入的 `GovernanceApproval::approve(&challenge)`
+可读取 `challenge.run_id()` / `node_id()` / `principal_id()` / `approval_id` / `effects()` / `input_digest()`
+来逐卡判断，而不是只按 `capability@major` 自动批准。需要按上下文安全决议时用
+`Authorizer::resolve_approval_for(approval_id, approved, now_ms, &filter)`。适配器在配置了 run/node 时只让上下文一致的挑战进入 handler，
+并用 `resolve_approval_for`（run/node + 挑战的 principal/trace/request）消费批准，防止跨 run 批准。
+
 ## 测试（本轮未运行）
 
 ```powershell

@@ -323,7 +323,7 @@ M4 验收句是「把手机最新照片用电脑本地模型处理成水彩画�
 ### 15.2 统一 Trace 契约（`src/observability.rs`）
 
 - `TraceEnvelope { schema_version, trace_id, kind, at_ms, payload, redaction }`；`to_json()/to_json_string()` 为 `{schema:"kitx.trace/v1", schemaVersion:1, traceId?, kind, atMs, payload, redaction:{policy, fields[]}}`。`payload` 是**已脱敏**的具体记录；`redaction.fields` 是 JSON pointer 路径（不含原值）。
-- 唯一出口 `TraceEnvelopeSink: Send + Sync { write(&TraceEnvelope) -> Result<(), TraceSinkError> }`；内置 `InMemoryTraceEnvelopeSink`（测试）、`JsonlTraceEnvelopeSink`（每行一个已脱敏信封，追加写）。
+- 唯一出口 `TraceEnvelopeSink: Send + Sync { write(&TraceEnvelope) -> Result<(), TraceSinkError> }`；内置 `InMemoryTraceEnvelopeSink`（测试）、`JsonlTraceEnvelopeSink`（每行一个已脱敏信封，追加写；`write_all(&[TraceEnvelope])` 批量，见 §16）。
 - `TraceRedactor`（`policy_id` + `redact(&mut JsonValue) -> Result<RedactionReport, RedactionFailure>`）可注入；默认 `TraceRedactionPolicy`（`DEFAULT_REDACTION_POLICY_ID = "kitx.trace.redact.default-v1"`）：
   - 字段名归一化后匹配：凭据类（password/passcode/passphrase/secret/token/authorization/cookie/credential/apiKey/accessKey/secretKey/privateKey/bearer/sessionKey/otp）、个人信息类（email/phone/mobile/address/idCard/identityCard/idNumber/passport/ssn/birthday/realName/fullName/legalName/displayName/username/nickname）、路径类（path/filePath/fileName/directory/folder）；`token` 只在开头/结尾命中（`refreshToken`、`access_token` 脱敏；`promptTokens` 这类计数不脱敏）。
   - 值模式（嵌套任意深度字符串）：Windows 盘符路径、UNC、`~/`、`/home/` `/Users/` 等绝对路径、任意 `scheme://`（`file://` / `http(s)://` / `kitx-fs://` / `blob://` …）、邮箱、11 位手机号、18 位身份证号、`Bearer ` / `sk-…` / `token=` 等密钥标记；命中整值替换为 `[REDACTED:<rule>]`（避免只遮前缀漏出后半段）。
@@ -366,3 +366,43 @@ M4 验收句是「把手机最新照片用电脑本地模型处理成水彩画�
 - 脱敏是模式级的保守启发式（不是 DLP）：低熵个人姓名 / 语义型 PII 只能靠字段名命中；`reason` / `goal` 中的自由文本若无上述模式不会被识别。
 - `ModelLocation.local` 字段保留为兼容声明；**任何验收 / UI 必须读 `effective_locality()` / JSON 的 `locality` + `evidence`**。
 - 依赖变更需集成 owner 刷新 `Cargo.lock`（见 §15.1）；`cargo check` 尚未跑，新增 `kitx_standard` 导入的编译问题仅经静态复核。
+
+## 16. 第四波：agent `TraceLog` → `kitx.trace/v1` + 共享 JSONL sink
+
+> 2026-12-19 · `m4-observability` · 轻量写码（未运行 cargo）。CLI 接线由 `m4-node-link` 负责（本波不改 `clients/cli`）。
+
+### 16.1 共享 JSONL sink（`runtime/gateway/src/observability.rs`）
+
+- `JsonlTraceEnvelopeSink::write_all(&self, envelopes: &[TraceEnvelope]) -> Result<usize, TraceSinkError>`：批量追加；先把全部信封序列化为行，再一次性打开文件、写入并 flush；空切片返回 `Ok(0)` 且**不创建文件**。
+- `append_trace_envelopes_jsonl(path: impl Into<PathBuf>, envelopes: &[TraceEnvelope]) -> Result<usize, TraceSinkError>`：共享 JSONL 出口的 free function（等价于 `JsonlTraceEnvelopeSink::new(path).write_all(envelopes)`）。
+- `impl TraceEnvelopeSink for JsonlTraceEnvelopeSink::write` 现在委托 `write_all(std::slice::from_ref(envelope))`（行为不变：每行一个 JSON）。
+- 错误码不变：`trace_sink_open_failed` / `trace_sink_write_failed`（消息只含 `io::ErrorKind`，不含路径）。
+
+### 16.2 agent `TraceLog` 信封（`runtime/agent/src/observability.rs`）
+
+- `trace_log_envelopes(&TraceLog) -> Result<Vec<TraceEnvelope>, RedactionFailure>` / `trace_log_envelopes_with(log, redactor)`：每条 `TraceEvent` → 一个 `TraceEnvelope`（与 `trace_event_envelope_with` 同规则：先补 `inputDigest`/`outputDigest` 再默认脱敏）。顺序 = `events()`；任一条失败 → 整体 Err（不返回部分结果）。
+- `trace_log_envelope(&TraceLog)` / `trace_log_envelope_with(log, redactor)`：整条 TraceLog → **单个聚合信封**，kind=`agent.trace`（`AGENT_TRACE_ENVELOPE_KIND`）；`trace_id = log.trace_id()`；`at_ms` = 各事件 `at_ms` 的最大值；payload=`{traceId, events:[<与 sanitized_trace_json 同形的脱敏事件>]}`；`redaction.fields` 是逐事件字段聚合（前缀 `/events/<i>`，如 `/events/0/input/token`）。
+- `agent_trace_envelopes_document(&TraceLog) -> Result<JsonValue, RedactionFailure>`：`{schema:"kitx.trace/v1", schemaVersion:1, traceId, kind:"agent.trace", envelopes:[<TraceEnvelope JSON>...]}`；CLI 可直接放进 `agent run` payload 的 `trace` 字段。
+- `emit_trace_log_envelopes(&TraceLog, &dyn TraceEnvelopeSink) -> Result<usize, TraceSinkError>`：先全部构造信封，再逐条 `sink.write`；脱敏失败 → 一条都不写（fail-closed）。
+- `write_trace_log_jsonl(path: impl Into<PathBuf>, &TraceLog) -> Result<usize, TraceSinkError>`：共享 `JsonlTraceEnvelopeSink::write_all` 的 agent 侧入口（每条事件一行）。
+- agent crate 根 re-export 以上函数 + `JsonlTraceEnvelopeSink`（gateway 类型）。
+- **既有 `sanitized_trace_json` / `TraceLog::to_sanitized_json` / `SanitizedTraceSink` / `trace_event_envelope*` 行为不变**（兼容视图保留）。
+
+### 16.3 测试（已写，未运行）
+
+- `agent/src/observability.rs` 追加 6 个单测：`trace_log_envelopes_cover_every_event_with_redaction`、`trace_log_envelope_aggregates_events_and_redaction_fields`、`agent_trace_envelopes_document_is_kitx_trace_v1`、`write_trace_log_jsonl_appends_one_envelope_per_line`、`emit_trace_log_envelopes_writes_through_shared_sink`、`trace_log_envelopes_with_failing_redactor_is_err`。
+- `gateway/tests/observability.rs` 追加 1 个：`jsonl_sink_write_all_and_shared_append_helper_batch_lines`（空批不建文件、批量 2 行、free function 追加 1 行、每行 `schema=kitx.trace/v1`）。
+- 未运行 cargo；`rustfmt --edition 2021 --check` exit 0。
+
+### 16.4 CLI 接线（交给 `m4-node-link`）
+
+- 统一 trace：`agent run` payload 的 `trace` 可改成 `agent_trace_envelopes_document(&runtime.trace())?`（envelopes 数组 + schema 头）；若想保留单个聚合对象用 `trace_log_envelope(&runtime.trace())?.to_json()`。
+- 既有 `payload.trace.events` 的调用方（agent_cli 测试）需随之改成读 `envelopes[i].payload`（或 `trace_log_envelope` 的 `payload.events`）。`sanitized_trace_json` 仍可用作旧兼容视图。
+- 落盘：`write_trace_log_jsonl(path, &runtime.trace())`（每事件一行），或 `emit_trace_log_envelopes(&log, &JsonlTraceEnvelopeSink::new(path))`，或把多类 trace 的 envelope 收集后 `append_trace_envelopes_jsonl(path, &envelopes)` 写同一 JSONL 文件。
+
+### 16.5 风险
+
+- 聚合信封的 `at_ms` 取 max（空 log → 0）；`redaction.fields` 聚合路径以 `/events/<i>` 前缀。
+- `write_trace_log_jsonl` / `write_all` 对已脱敏信封写盘；`JsonlTraceEnvelopeSink` 用进程内 `Mutex` 串行，不提供跨进程文件锁（O_APPEND 行级追加）。
+- `write_all` 若中途 `write_all(io)` 失败可能留下部分行（与单条 `write` 相同边界）；脱敏失败则完全不会走到 IO。
+- `agent_trace_envelopes_document` 只接受默认 redactor（如需自定义用 `trace_log_envelopes_with` 自行组文档）。

@@ -2,7 +2,7 @@
 
 2026-12-17 · 责任人 `m0-ci-engineering`（M0 D + M0 §6）· 入口：[engineering/README.md](../README.md)
 
-> **状态（2026-12-18）：M0 / M1 / M2 / M3 / M4 CI 已跑通。** M0 最新 50138391346 success（首跑 50092983738、clean_rebuild 50093793865）；M1 上一轮 50138391279 success（当时三语言 40/40；上一轮 50116666868）；当前 standard 51 例，Compare 动态比较；M2 run 50138391687 success（36/36 smoke、108 passed / 1 ignored；commit 86ef0658）。**M3 run 50176479202 success（commit 02592352）；R9 最终门禁：333 passed / 0 failed / 2 ignored（58 批）、FFI 24、node+cli 36、gate 8/8 pass；真实自签 HTTPS CLI account e2e 已跑 PASS（review round8）、真实 CAP 撤销经 CLI NodeListener live e2e 已跑 PASS（review round9）。****M4 Intelligence CI 已接入（2026-12-19）：最终门禁 workspace 659/0/2（95 批）、kitx-workflow test-support 109、kernel-adapter 109、CLI workflow 31、agent_cli 5、workflow/harness observability 5+5、FFI 24、gate 12/12 pass。** 证据见仓库外 relaunch 记录（不随仓库分发）。
+> **状态（2026-12-18）：M0 / M1 / M2 / M3 / M4 CI 已跑通。** M0 最新 50138391346 success（首跑 50092983738、clean_rebuild 50093793865）；M1 上一轮 50138391279 success（当时三语言 40/40；上一轮 50116666868）；当前 standard 51 例，Compare 动态比较；M2 run 50138391687 success（36/36 smoke、108 passed / 1 ignored；commit 86ef0658）。**M3 run 50176479202 success（commit 02592352）；R9 最终门禁：333 passed / 0 failed / 2 ignored（58 批）、FFI 24、node+cli 36、gate 8/8 pass；真实自签 HTTPS CLI account e2e 已跑 PASS（review round8）、真实 CAP 撤销经 CLI NodeListener live e2e 已跑 PASS（review round9）。****M4 Intelligence CI 已接入（2026-12-19）：最终门禁 workspace 684/0/2（97 批）、kitx-workflow test-support 113、kernel-adapter 113、governance kernel-adapter 29、CLI targets 31、workflow/harness observability 5+5、FFI 24、gate 13/13 pass。** 证据见仓库外 relaunch 记录（不随仓库分发）。
 
 ## 文件
 
@@ -22,8 +22,8 @@
 | `engineering/ci/Invoke-M2Acceptance.ps1` | M2 smoke：7 条 CLI 的 JSON/exit-code 断言 + logs/summary；临时 store |
 | `.github/workflows/m3-network.yml` | M3 Network CI：workspace gate（--all-targets）+ FFI test-support + fmt + loopback e2e（windows-latest） |
 | `engineering/ci/Test-M3GateResults.ps1` | 读 M3 gate 日志并断言 333+/0、FFI 24+、node+cli 36+、两个 loopback e2e 名与 Finished；写 gate-summary |
-| `.github/workflows/m4-intelligence.yml` | M4 Intelligence CI：workspace gate（--all-targets）+ FFI test-support + kitx-workflow test-support + kernel-adapter + CLI workflow suites + agent_cli + observability + fmt（windows-latest） |
-| `engineering/ci/Test-M4GateResults.ps1` | 读 M4 gate 日志并断言 659+/0、FFI 24+、workflow test-support/kernel-adapter 各 109+、kitx-cli workflow 31+、agent_cli 5+、workflow/harness observability 各 5+、AllowAllBroker gate test 名、Finished；写 gate-summary |
+| `.github/workflows/m4-intelligence.yml` | M4 Intelligence CI：workspace gate（--all-targets）+ FFI test-support + kitx-workflow test-support + kernel-adapter + governance kernel-adapter + CLI targets + observability + fmt（windows-latest） |
+| `engineering/ci/Test-M4GateResults.ps1` | 读 M4 gate 日志并断言 684+/0、FFI 24+、workflow test-support/kernel-adapter 各 113+、governance kernel-adapter 29+、kitx-cli targets 31+（agent_cli 10+ / draft_cli 3+ / trace_privacy_cli 1+ / workflow_cli 7+ / workflow_scenario_cli 10+）、workflow/harness observability 各 5+、AllowAllBroker gate test 名、Finished；写 gate-summary |
 
 日志默认写 `artifacts/ci/`；仓库 `.gitignore` 已忽略 `artifacts/`，不会污染工作树。
 
@@ -91,26 +91,26 @@
 
 ## M4 Intelligence CI（`.github/workflows/m4-intelligence.yml`）
 
-- **状态（2026-12-19）：已接入。** 最终门禁（BelowNormal、-j4、串行）：workspace **659 passed / 0 failed / 2 ignored**（95 批）、`kitx-workflow --features test-support` **109 passed**（41 单元 + 68 集成）、`--features kernel-adapter` **109 passed**、kitx-cli workflow **31 passed**、`agent_cli` **5 passed**、workflow observability **5 passed**、harness observability **5 passed**、FFI test-support **24 passed**、check/build all-targets/fmt exit 0；`Test-M4GateResults.ps1` 自测 **12/12 PASS**。m4-review round7 P0=0/P1=0（M4 工程门禁已签收；**roadmap M4 验收仍未签收**：真实模型/Provider、BaselineGuard 实装、逐卡审批、草稿确认 CLI、Trace 接 CLI 等仍缺）。
+- **状态（2026-12-19）：已接入。** 最终门禁（BelowNormal、-j4、串行）：workspace **684 passed / 0 failed / 2 ignored**（97 批）、`kitx-workflow --features test-support` **113 passed**（42 单元 + 71 集成）、`--features kernel-adapter` **113 passed**、`kitx-governance --features kernel-adapter` **29 passed**（governance 23 + kernel_adapter 6）、kitx-cli targets **31 passed**（agent_cli 10 + draft_cli 3 + trace_privacy_cli 1 + workflow_cli 7 + workflow_scenario_cli 10）、workflow observability **5**、harness observability **5**、FFI test-support **24**、check/build all-targets/fmt exit 0；`Test-M4GateResults.ps1` 自测 **13/13 PASS**。m4-review round8 P0=0/P1=0（M4 工程门禁已签收；**roadmap M4 验收仍未签收**：真实 LLM/Provider、BaselineGuard 实装、安装/Grant、从执行提取草稿、换图重跑、Console 等仍缺）。
 - **触发**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m4-intelligence-<ref>` 不取消。`M4_OUT_DIR=artifacts/m4-intelligence`、`KITX_STANDARD`/`KITX_STANDARD_DIR` 指向 repo `standard`。M0/M1/M2/M3 workflow 未改逻辑。
 - **Rust**：`rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy`；断言 rustc 版本 `^rustc 1\.99\.0 `；`context.txt` 记录 commit/event/ref/runner_os/rustc/cargo。
 - **门禁步骤（cwd=repo root；每步 `$ErrorActionPreference='Continue'` + `2>&1 | Tee-Object` + 显式 `$LASTEXITCODE` → exit）**：
   1. `cargo check --workspace --all-targets --locked -j 4` → `01-check.log`
-  2. `cargo test --workspace --locked -j 4 -- --test-threads=4` → `02-test.log`（本地 **659 passed / 0 failed / 2 ignored，95 批**）
+  2. `cargo test --workspace --locked -j 4 -- --test-threads=4` → `02-test.log`（本地 **684 passed / 0 failed / 2 ignored，97 批**）
   3. `cargo build --workspace --all-targets --locked -j 4` → `03-build-all.log`
   4. `cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4` → `04-ffi-test.log`（24 passed）
   5. `cargo fmt --all -- --check` → `05-fmt.log`（先建文件，成功空日志）
-  6. `cargo test -p kitx-workflow --features test-support --locked -j 4 -- --test-threads=4` → `06-workflow-test-support.log`（**109 passed**：41 单元 + 68 集成；含 AllowAllBroker gate test）
-  7. `cargo test -p kitx-cli --locked -j 4 --lib --test workflow_cli --test workflow_scenario_cli -- --test-threads=4` → `07-cli.log`（**31 passed**：lib 14 + workflow_cli 7 + workflow_scenario_cli 10）
-  8. `cargo test -p kitx-cli --test agent_cli --locked -j 4 -- --test-threads=4` → `08-agent-cli.log`（**5 passed**）
-  9. `cargo test -p kitx-workflow --test observability --locked -j 4 -- --test-threads=4` → `09-workflow-observability.log`（**5 passed**）
-  10. `cargo test -p kitx-harness --test observability --locked -j 4 -- --test-threads=4` → `10-harness-observability.log`（**5 passed**）
-  11. `cargo test -p kitx-workflow --features kernel-adapter --locked -j 4 -- --test-threads=4` → `11-workflow-kernel-adapter.log`（**109 passed**）
-- **日志断言（`engineering/ci/Test-M4GateResults.ps1`）**：读 11 个 log，断言 workspace ≥659/0（ignored 记录 2）、FFI ≥24/0、kitx-workflow test-support ≥109/0、kitx-workflow kernel-adapter ≥109/0、kitx-cli workflow ≥31/0、agent_cli ≥5/0、workflow observability ≥5/0、harness observability ≥5/0、AllowAllBroker gate test 行出现、01/03 log 含 cargo `Finished`、05-fmt.log 存在；写 `gate-summary.json` / `gate-summary.md`、append `$GITHUB_STEP_SUMMARY`，任一失败 exit 1（**12 checks**）。
+  6. `cargo test -p kitx-workflow --features test-support --locked -j 4 -- --test-threads=4` → `06-workflow-test-support.log`（**113 passed**：42 单元 + 71 集成；含 AllowAllBroker gate test）
+  7. `cargo test -p kitx-cli --locked -j 4 --test agent_cli --test draft_cli --test trace_privacy_cli --test workflow_cli --test workflow_scenario_cli -- --test-threads=4` → `07-cli.log`（**31 passed**：agent_cli 10 + draft_cli 3 + trace_privacy_cli 1 + workflow_cli 7 + workflow_scenario_cli 10）
+  8. `cargo test -p kitx-workflow --test observability --locked -j 4 -- --test-threads=4` → `09-workflow-observability.log`（**5 passed**）
+  9. `cargo test -p kitx-harness --test observability --locked -j 4 -- --test-threads=4` → `10-harness-observability.log`（**5 passed**）
+  10. `cargo test -p kitx-workflow --features kernel-adapter --locked -j 4 -- --test-threads=4` → `11-workflow-kernel-adapter.log`（**113 passed**）
+  11. `cargo test -p kitx-governance --features kernel-adapter --locked -j 4 --test governance --test kernel_adapter -- --test-threads=4` → `12-governance-kernel-adapter.log`（**29 passed**：governance 23 + kernel_adapter 6）
+- **日志断言（`engineering/ci/Test-M4GateResults.ps1`）**：读 11 个 log（08 已停用；agent_cli 并入 07），断言 workspace ≥684/0（ignored 记录 2）、FFI ≥24/0、workflow test-support ≥113/0、workflow kernel-adapter ≥113/0、governance kernel-adapter ≥29/0、kitx-cli targets ≥31/0 且分目标 agent_cli ≥10 / draft_cli ≥3 / trace_privacy_cli ≥1 / workflow_cli ≥7 / workflow_scenario_cli ≥10、workflow observability ≥5/0、harness observability ≥5/0、AllowAllBroker gate test 行出现、01/03 log 含 cargo `Finished`、05-fmt.log 存在；写 `gate-summary.json` / `gate-summary.md`、append `$GITHUB_STEP_SUMMARY`，任一失败 exit 1（**13 checks**）。
 - **最终工作树断言**：成功后 `git status --porcelain` 必须为空（target/artifacts 已忽略）。
-- **Artifact**：`m4-intelligence-evidence-<run_id>-<run_attempt>`（`artifacts/m4-intelligence`，`if: always()`，14 天）：context.txt、01-check.log、02-test.log、03-build-all.log、04-ffi-test.log、05-fmt.log、06-workflow-test-support.log、07-cli.log、08-agent-cli.log、09-workflow-observability.log、10-harness-observability.log、11-workflow-kernel-adapter.log、gate-summary.{json,md}。
-- **最终本地门禁（2026-12-19 17:20:20–17:20:42，BelowNormal、-j4、串行）**：check exit0（274ms）；workspace **659/0/2**（95 块，6.47s）；workflow test-support **109/0/0**（7 块，3.50s）；FFI test-support **24/0/0**（3 块，3.24s）；CLI workflow **31/0/0**（3 块，3.10s）；agent_cli **5/0/0**（0.34s）；workflow obs **5/0/0**（0.14s）；harness obs **5/0/0**（0.75s）；kernel-adapter **109/0/0**（0.36s）；build --all-targets exit0（2.70s）；fmt --check exit0（1.14s）。日志与 gate 摘要见仓库外 relaunch 记录（不随仓库分发）。
-- **未在 CI gate 跑 / 仍开放**：真实模型/Provider（当前为 scripted mock/testOnly 模拟）、BaselineGuard 实装、逐卡审批上下文、CLI/Console 草稿确认入口、workflow/harness Trace 接 CLI/落盘；m4-review round7 指出 roadmap M4 验收仍不通过。CI 绿 ≠ roadmap M4 签收。
+- **Artifact**：`m4-intelligence-evidence-<run_id>-<run_attempt>`（`artifacts/m4-intelligence`，`if: always()`，14 天）：context.txt、01-check.log、02-test.log、03-build-all.log、04-ffi-test.log、05-fmt.log、06-workflow-test-support.log、07-cli.log、09-workflow-observability.log、10-harness-observability.log、11-workflow-kernel-adapter.log、12-governance-kernel-adapter.log、gate-summary.{json,md}。
+- **最终本地门禁（2026-12-19 18:46:24–18:46:57，BelowNormal、-j4、串行）**：check exit0（301ms）；workspace **684/0/2**（97 块，8.54s）；workflow test-support **113/0/0**（7 块，4.84s）；FFI test-support **24/0/0**（3 块，3.77s）；CLI targets **31/0/0**（5 块，4.19s；agent_cli 10 / draft_cli 3 / trace_privacy_cli 1 / workflow_cli 7 / workflow_scenario_cli 10）；workflow obs **5/0/0**（1.48s）；harness obs **5/0/0**（3.70s）；workflow kernel-adapter **113/0/0**（0.58s）；governance kernel-adapter **29/0/0**（0.21s）；build --all-targets exit0（3.35s）；fmt --check exit0（1.27s）。日志与 gate 摘要见仓库外 relaunch 记录（不随仓库分发）。
+- **未在 CI gate 跑 / 仍开放**：真实 LLM/Provider（当前为 scripted mock/testOnly 模拟）、BaselineGuard 实装、Provider 安装/Grant 签发、从执行提取草稿接 CLI/Console、换图重跑、Console UI；m4-review round8 指出 roadmap M4 验收仍不通过。CI 绿 ≠ roadmap M4 签收。
 ## 工作流步骤（`.github/workflows/m0-ci.yml`）
 
 1. `actions/checkout@v4`：`fetch-depth: 1`、`clean: true`、`persist-credentials: false`。push 只会在 `dev=main` 触发（分支名含 `=`，YAML 中已加引号）；PR 目标分支为 `dev=main`；也支持手动 `workflow_dispatch`（所选 ref 即被检出提交，验证请选 `dev=main`）。

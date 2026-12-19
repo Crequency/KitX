@@ -146,6 +146,17 @@ pub struct AuthorizeRequest {
     pub input_digest: Option<String>,
     /// 实际执行方/绑定标识（审计用，可选）。
     pub binding: Option<String>,
+    // ---- 审批/审计上下文（M4 R7-P2-1）：可选，旧构造不设置时全部为 None ----
+    /// 跨段追踪 id（来自 InvocationRequest.trace_id）。
+    pub trace_id: Option<String>,
+    /// 一次工作流/Agent 运行的 id（由宿主/组合根提供，Kernel 请求本身没有该字段）。
+    pub run_id: Option<String>,
+    /// 执行节点 id（由宿主/组合根提供）。
+    pub node_id: Option<String>,
+    /// Kernel 请求关联 id（InvocationRequest.request_id）。
+    pub request_id: Option<String>,
+    /// 宿主预分配的 invocationId（InvocationRequest.invocation_id，可为 None）。
+    pub invocation_id: Option<String>,
 }
 
 impl AuthorizeRequest {
@@ -163,6 +174,11 @@ impl AuthorizeRequest {
             local_time: None,
             input_digest: None,
             binding: None,
+            trace_id: None,
+            run_id: None,
+            node_id: None,
+            request_id: None,
+            invocation_id: None,
         }
     }
 
@@ -208,6 +224,31 @@ impl AuthorizeRequest {
 
     pub fn with_binding(mut self, binding: impl Into<String>) -> Self {
         self.binding = Some(binding.into());
+        self
+    }
+
+    pub fn with_trace_id(mut self, trace_id: impl Into<String>) -> Self {
+        self.trace_id = Some(trace_id.into());
+        self
+    }
+
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = Some(run_id.into());
+        self
+    }
+
+    pub fn with_node_id(mut self, node_id: impl Into<String>) -> Self {
+        self.node_id = Some(node_id.into());
+        self
+    }
+
+    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
+        self.request_id = Some(request_id.into());
+        self
+    }
+
+    pub fn with_invocation_id(mut self, invocation_id: impl Into<String>) -> Self {
+        self.invocation_id = Some(invocation_id.into());
         self
     }
 }
@@ -284,6 +325,124 @@ impl Authorization {
     }
 }
 
+/// 审批挑战的最小上下文（M4 R7-P2-1）：让 CLI/宿主能把卡片绑定到具体运行、节点与主体，
+/// 而不是只按 capability 类自动批准。字段全部来自 AuthorizeRequest，缺省为 None / 缺省值。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalContext {
+    pub trace_id: Option<String>,
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+    pub request_id: Option<String>,
+    pub invocation_id: Option<String>,
+    /// 本次授权请求的主体（含 onBehalfOf 链；卡片展示/过滤用）。
+    pub principal: Principal,
+    pub effects: Effects,
+    pub input_digest: Option<String>,
+    pub binding: Option<String>,
+}
+
+impl ApprovalContext {
+    fn from_request(request: &AuthorizeRequest) -> Self {
+        Self {
+            trace_id: request.trace_id.clone(),
+            run_id: request.run_id.clone(),
+            node_id: request.node_id.clone(),
+            request_id: request.request_id.clone(),
+            invocation_id: request.invocation_id.clone(),
+            principal: request.principal.clone(),
+            effects: request.effects,
+            input_digest: request.input_digest.clone(),
+            binding: request.binding.clone(),
+        }
+    }
+
+    pub fn trace_id(&self) -> Option<&str> {
+        self.trace_id.as_deref()
+    }
+
+    pub fn run_id(&self) -> Option<&str> {
+        self.run_id.as_deref()
+    }
+
+    pub fn node_id(&self) -> Option<&str> {
+        self.node_id.as_deref()
+    }
+
+    pub fn principal_id(&self) -> &str {
+        &self.principal.id
+    }
+
+    pub fn belongs_to(&self, filter: &ApprovalContextFilter) -> bool {
+        filter.matches(self)
+    }
+}
+
+/// 审批上下文过滤器：只比较显式设置的字段（None = 不限制该字段）。
+/// 供宿主的 governance approval handler / 决议 API 校验“这张卡是否属于本次运行/节点/主体”。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApprovalContextFilter {
+    pub run_id: Option<String>,
+    pub trace_id: Option<String>,
+    pub node_id: Option<String>,
+    pub principal_id: Option<String>,
+    pub request_id: Option<String>,
+}
+
+impl ApprovalContextFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = Some(run_id.into());
+        self
+    }
+
+    pub fn with_trace_id(mut self, trace_id: impl Into<String>) -> Self {
+        self.trace_id = Some(trace_id.into());
+        self
+    }
+
+    pub fn with_node_id(mut self, node_id: impl Into<String>) -> Self {
+        self.node_id = Some(node_id.into());
+        self
+    }
+
+    pub fn with_principal_id(mut self, principal_id: impl Into<String>) -> Self {
+        self.principal_id = Some(principal_id.into());
+        self
+    }
+
+    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
+        self.request_id = Some(request_id.into());
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.run_id.is_none()
+            && self.trace_id.is_none()
+            && self.node_id.is_none()
+            && self.principal_id.is_none()
+            && self.request_id.is_none()
+    }
+
+    fn optional_matches(expected: &Option<String>, actual: &Option<String>) -> bool {
+        match expected {
+            None => true,
+            Some(expected) => actual.as_deref() == Some(expected.as_str()),
+        }
+    }
+
+    /// 显式设置的字段必须逐项相等；未设置的字段不限制。
+    pub fn matches(&self, context: &ApprovalContext) -> bool {
+        Self::optional_matches(&self.run_id, &context.run_id)
+            && Self::optional_matches(&self.trace_id, &context.trace_id)
+            && Self::optional_matches(&self.node_id, &context.node_id)
+            && Self::optional_matches(&self.principal_id, &Some(context.principal.id.clone()))
+            && Self::optional_matches(&self.request_id, &context.request_id)
+    }
+}
+
 /// requireApproval=true 或契约 approval=required 时返回（不是错误，spec/09 §5 第 6 步）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalChallenge {
@@ -294,6 +453,56 @@ pub struct ApprovalChallenge {
     /// 需要批准的权限/资源范围（capability@major 与 kind:pattern）。
     pub scopes: Vec<String>,
     pub expires_at: i64,
+    /// M4 审批上下文：traceId / runId / nodeId / requestId / invocationId / principal / effects /
+    /// inputDigest / binding。旧消费方只读原有字段，完全向后兼容。
+    pub context: ApprovalContext,
+}
+
+impl ApprovalChallenge {
+    pub fn trace_id(&self) -> Option<&str> {
+        self.context.trace_id()
+    }
+
+    pub fn run_id(&self) -> Option<&str> {
+        self.context.run_id()
+    }
+
+    pub fn node_id(&self) -> Option<&str> {
+        self.context.node_id()
+    }
+
+    pub fn request_id(&self) -> Option<&str> {
+        self.context.request_id.as_deref()
+    }
+
+    pub fn invocation_id(&self) -> Option<&str> {
+        self.context.invocation_id.as_deref()
+    }
+
+    pub fn principal(&self) -> &Principal {
+        &self.context.principal
+    }
+
+    pub fn principal_id(&self) -> &str {
+        self.context.principal_id()
+    }
+
+    pub fn effects(&self) -> Effects {
+        self.context.effects
+    }
+
+    pub fn input_digest(&self) -> Option<&str> {
+        self.context.input_digest.as_deref()
+    }
+
+    pub fn binding(&self) -> Option<&str> {
+        self.context.binding.as_deref()
+    }
+
+    /// 这张审批卡是否属于过滤器指定的运行/节点/主体范围。
+    pub fn belongs_to(&self, filter: &ApprovalContextFilter) -> bool {
+        filter.matches(&self.context)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -319,6 +528,26 @@ struct PendingApproval {
     request: AuthorizeRequest,
     grant_id: String,
     expires_at: i64,
+}
+
+/// 由 pending / 请求重建审批挑战（不改状态）。用于发起时与按 approval_id 查询时保持一致。
+fn challenge_for(
+    approval_id: &str,
+    request: &AuthorizeRequest,
+    grant_id: &str,
+    expires_at: i64,
+) -> ApprovalChallenge {
+    let mut scopes = vec![format!("{}@{}", request.capability, request.major)];
+    scopes.extend(request.resources.iter().map(|resource| resource.as_spec()));
+    ApprovalChallenge {
+        approval_id: approval_id.to_string(),
+        capability: request.capability.clone(),
+        major: request.major,
+        grant_id: grant_id.to_string(),
+        scopes,
+        expires_at,
+        context: ApprovalContext::from_request(request),
+    }
 }
 
 struct Selection {
@@ -519,8 +748,8 @@ impl Authorizer {
                     self.next_approval.fetch_add(1, Ordering::Relaxed) + 1
                 );
                 let expires_at = now_ms.saturating_add(APPROVAL_TTL_MS);
-                let mut scopes = vec![format!("{}@{}", request.capability, request.major)];
-                scopes.extend(request.resources.iter().map(|resource| resource.as_spec()));
+                let challenge =
+                    challenge_for(&approval_id, request, &selection.grant_id, expires_at);
                 self.pending
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -542,19 +771,53 @@ impl Authorizer {
                     None,
                     Some(&approval_id),
                 );
-                Ok(AuthorizationDecision::ApprovalRequired(ApprovalChallenge {
-                    approval_id,
-                    capability: request.capability.clone(),
-                    major: request.major,
-                    grant_id: selection.grant_id,
-                    scopes,
-                    expires_at,
-                }))
+                Ok(AuthorizationDecision::ApprovalRequired(challenge))
             }
         }
     }
 
-    /// 审批闭环（M2 最小）：approved=true 时重新判定并占用额度；false → permission.approval_denied；
+    /// 按 approval_id 查询尚未决议的审批挑战（不消费；已过期但未决议的也返回，调用方看 expires_at）。
+    pub fn approval_challenge(&self, approval_id: &str) -> Option<ApprovalChallenge> {
+        let pending = self
+            .pending
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending
+            .get(approval_id)
+            .map(|item| challenge_for(approval_id, &item.request, &item.grant_id, item.expires_at))
+    }
+
+    /// 所有尚未过期的 pending 挑战（按 expires_at、approval_id 排序），供 CLI/Console 逐卡展示。
+    pub fn pending_approval_challenges(&self, now_ms: i64) -> Vec<ApprovalChallenge> {
+        let pending = self
+            .pending
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut challenges: Vec<ApprovalChallenge> = pending
+            .iter()
+            .filter(|(_, item)| item.expires_at > now_ms)
+            .map(|(approval_id, item)| {
+                challenge_for(approval_id, &item.request, &item.grant_id, item.expires_at)
+            })
+            .collect();
+        challenges.sort_by(|left, right| {
+            left.expires_at
+                .cmp(&right.expires_at)
+                .then_with(|| left.approval_id.cmp(&right.approval_id))
+        });
+        challenges
+    }
+
+    /// Pending 的 approval_id（按 id 排序），不消费。
+    pub fn pending_approval_ids(&self) -> Vec<String> {
+        let pending = self
+            .pending
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.keys().cloned().collect()
+    }
+
+    /// 审批闭环（向后兼容）：approved=true 时重新判定并占用额度；false → permission.approval_denied；
     /// 超时 → timed_out；未知/已用 challenge → invalid_argument。
     pub fn resolve_approval(
         &self,
@@ -562,11 +825,55 @@ impl Authorizer {
         approved: bool,
         now_ms: i64,
     ) -> Result<AuthorizationDecision, GovernanceError> {
-        let pending = self
-            .pending
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(approval_id);
+        self.resolve_approval_with_filter(approval_id, approved, now_ms, None)
+    }
+
+    /// 按 approval_id + 上下文过滤器决议（逐卡审批）：过滤器显式设置的 run_id/trace_id/node_id/
+    /// principal_id/request_id 必须逐项相等，否则返回 permission.denied，且**不消费**该挑战。
+    /// 决议成功/拒绝/超时的语义与 resolve_approval 完全相同。
+    pub fn resolve_approval_for(
+        &self,
+        approval_id: &str,
+        approved: bool,
+        now_ms: i64,
+        expected: &ApprovalContextFilter,
+    ) -> Result<AuthorizationDecision, GovernanceError> {
+        self.resolve_approval_with_filter(approval_id, approved, now_ms, Some(expected))
+    }
+
+    fn resolve_approval_with_filter(
+        &self,
+        approval_id: &str,
+        approved: bool,
+        now_ms: i64,
+        expected: Option<&ApprovalContextFilter>,
+    ) -> Result<AuthorizationDecision, GovernanceError> {
+        let pending = {
+            let mut pending_map = self
+                .pending
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(filter) = expected {
+                match pending_map.get(approval_id) {
+                    Some(item) => {
+                        let context = ApprovalContext::from_request(&item.request);
+                        if !filter.matches(&context) {
+                            return Err(GovernanceError::permission_denied(
+                                "approval challenge does not belong to the expected context",
+                            )
+                            .with_parameter("approvalId"));
+                        }
+                    }
+                    None => {
+                        return Err(GovernanceError::invalid_argument(
+                            "unknown or already resolved approval challenge",
+                        )
+                        .with_parameter("approvalId"));
+                    }
+                }
+            }
+            pending_map.remove(approval_id)
+        };
         let Some(pending) = pending else {
             return Err(GovernanceError::invalid_argument(
                 "unknown or already resolved approval challenge",
@@ -704,6 +1011,9 @@ impl Authorizer {
             approval_id: approval_id.map(|value| value.to_string()),
             input_digest: request.input_digest.clone(),
             binding: request.binding.clone(),
+            trace_id: request.trace_id.clone(),
+            run_id: request.run_id.clone(),
+            node_id: request.node_id.clone(),
         };
         let mut audit = self
             .audit

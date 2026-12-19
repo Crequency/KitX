@@ -34,6 +34,8 @@ kitx-account = { path = "../../runtime/account" }
 kitx-workflow = { path = "../../runtime/workflow", features = ["kernel-adapter"] }
 # M4：--with-scenario-providers 显式注册 testOnly 模拟 Provider（不默认加载）。
 kitx-scenario-providers = { path = "../../runtime/scenario-providers" }
+# M4 第四波：kitx draft ... 的 session MemoryStore / ConfirmationCredential 入口。
+kitx-agent-session = { path = "../../runtime/session" }
 
 [lints]
 workspace = true

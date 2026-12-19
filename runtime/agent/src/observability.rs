@@ -5,13 +5,15 @@
 //! - [`SanitizedTraceSink`]：实现 agent `TraceSink` 的适配器，**先脱敏再写** 统一
 //!   `TraceEnvelopeSink`；脱敏失败即丢弃并计数（fail-closed），绝不写原事件。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use kitx_model_gateway::observability::{
-    RedactionFailure, TraceEnvelope, TraceEnvelopeSink, TraceRedactionPolicy, TraceRedactor,
-    TraceSinkError, DEFAULT_REDACTION_POLICY_ID,
+    JsonlTraceEnvelopeSink, RedactionFailure, RedactionReport, TraceEnvelope, TraceEnvelopeSink,
+    TraceRedactionPolicy, TraceRedactor, TraceSinkError, DEFAULT_REDACTION_POLICY_ID,
+    TRACE_SCHEMA_ID, TRACE_SCHEMA_VERSION,
 };
-use kitx_standard::json::JsonValue;
+use kitx_standard::json::{JsonValue, Number};
 
 use crate::json::digest;
 use crate::trace::{TraceEvent, TraceEventKind, TraceLog, TraceSink};
@@ -143,12 +145,7 @@ impl<O: TraceEnvelopeSink> SanitizedTraceSink<O> {
     /// 可失败出口：脱敏失败 / sink 写入失败都返回 Err（fail-closed，不写原事件）。
     pub fn try_record(&mut self, event: &TraceEvent) -> Result<(), TraceSinkError> {
         let envelope = trace_event_envelope_with(&self.trace_id, event, self.redactor.as_ref())
-            .map_err(|failure| {
-                TraceSinkError::new(
-                    "trace_redaction_failed",
-                    format!("{}: {}", failure.code, failure.message),
-                )
-            })?;
+            .map_err(redaction_sink_error)?;
         self.outlet.write(&envelope)
     }
 }
@@ -164,6 +161,119 @@ impl<O: TraceEnvelopeSink> TraceSink for SanitizedTraceSink<O> {
     fn try_record(&mut self, event: &TraceEvent) -> Result<(), TraceSinkError> {
         SanitizedTraceSink::try_record(self, event)
     }
+}
+
+/// 聚合信封的 kind（整条 `TraceLog` 一个信封时）。
+pub const AGENT_TRACE_ENVELOPE_KIND: &str = "agent.trace";
+
+fn redaction_sink_error(failure: RedactionFailure) -> TraceSinkError {
+    TraceSinkError::new(
+        "trace_redaction_failed",
+        format!("{}: {}", failure.code, failure.message),
+    )
+}
+
+/// 整条 `TraceLog` → 统一信封列表（每条 `TraceEvent` 一个，顺序与 `events()` 一致）。
+/// 任一条脱敏失败 → 整体 Err（不返回部分结果）。
+pub fn trace_log_envelopes(log: &TraceLog) -> Result<Vec<TraceEnvelope>, RedactionFailure> {
+    trace_log_envelopes_with(log, &TraceRedactionPolicy::default())
+}
+
+pub fn trace_log_envelopes_with(
+    log: &TraceLog,
+    redactor: &dyn TraceRedactor,
+) -> Result<Vec<TraceEnvelope>, RedactionFailure> {
+    log.events()
+        .iter()
+        .map(|event| trace_event_envelope_with(log.trace_id(), event, redactor))
+        .collect()
+}
+
+/// 整条 `TraceLog` → 单个聚合信封（kind=`agent.trace`）：
+/// payload = `{traceId, events:[<与 sanitized_trace_json 同形的脱敏事件>]}`；
+/// `redaction.fields` 是逐事件字段的聚合（前缀 `/events/<i>`）。
+pub fn trace_log_envelope(log: &TraceLog) -> Result<TraceEnvelope, RedactionFailure> {
+    trace_log_envelope_with(log, &TraceRedactionPolicy::default())
+}
+
+pub fn trace_log_envelope_with(
+    log: &TraceLog,
+    redactor: &dyn TraceRedactor,
+) -> Result<TraceEnvelope, RedactionFailure> {
+    let envelopes = trace_log_envelopes_with(log, redactor)?;
+    let mut fields: Vec<String> = Vec::new();
+    let mut events: Vec<JsonValue> = Vec::new();
+    let mut at_ms: u64 = 0;
+    for (index, envelope) in envelopes.into_iter().enumerate() {
+        at_ms = at_ms.max(envelope.at_ms);
+        for field in &envelope.redaction.fields {
+            fields.push(format!("/events/{}{}", index, field));
+        }
+        events.push(envelope.payload);
+    }
+    Ok(TraceEnvelope {
+        schema_version: TRACE_SCHEMA_VERSION,
+        trace_id: Some(log.trace_id().to_string()),
+        kind: AGENT_TRACE_ENVELOPE_KIND.to_string(),
+        at_ms,
+        payload: JsonValue::Object(vec![
+            (
+                "traceId".to_string(),
+                JsonValue::String(log.trace_id().to_string()),
+            ),
+            ("events".to_string(), JsonValue::Array(events)),
+        ]),
+        redaction: RedactionReport::new(redactor.policy_id(), fields),
+    })
+}
+
+/// CLI 可直接放进 `agent run` payload 的 `kitx.trace/v1` 文档：
+/// `{schema, schemaVersion, traceId, kind:"agent.trace", envelopes:[<TraceEnvelope JSON>...]}`。
+pub fn agent_trace_envelopes_document(log: &TraceLog) -> Result<JsonValue, RedactionFailure> {
+    let envelopes = trace_log_envelopes(log)?;
+    Ok(JsonValue::Object(vec![
+        (
+            "schema".to_string(),
+            JsonValue::String(TRACE_SCHEMA_ID.to_string()),
+        ),
+        (
+            "schemaVersion".to_string(),
+            JsonValue::Number(Number::new(TRACE_SCHEMA_VERSION.to_string())),
+        ),
+        (
+            "traceId".to_string(),
+            JsonValue::String(log.trace_id().to_string()),
+        ),
+        (
+            "kind".to_string(),
+            JsonValue::String(AGENT_TRACE_ENVELOPE_KIND.to_string()),
+        ),
+        (
+            "envelopes".to_string(),
+            JsonValue::Array(envelopes.iter().map(TraceEnvelope::to_json).collect()),
+        ),
+    ]))
+}
+
+/// 把整条 `TraceLog` 的信封写进统一 sink；先全部构造（任一条脱敏失败 → 一条都不写）。
+pub fn emit_trace_log_envelopes(
+    log: &TraceLog,
+    sink: &dyn TraceEnvelopeSink,
+) -> Result<usize, TraceSinkError> {
+    let envelopes = trace_log_envelopes(log).map_err(redaction_sink_error)?;
+    for envelope in &envelopes {
+        sink.write(envelope)?;
+    }
+    Ok(envelopes.len())
+}
+
+/// 共享 JSONL sink 的 agent 侧入口：把 `TraceLog` 的每条事件信封追加到 `path`（每行一个）。
+pub fn write_trace_log_jsonl(
+    path: impl Into<PathBuf>,
+    log: &TraceLog,
+) -> Result<usize, TraceSinkError> {
+    let envelopes = trace_log_envelopes(log).map_err(redaction_sink_error)?;
+    JsonlTraceEnvelopeSink::new(path).write_all(&envelopes)
 }
 
 #[cfg(test)]
@@ -354,5 +464,186 @@ mod tests {
             call_id: None,
         });
         assert_eq!(verified.effective_locality(), "local");
+    }
+
+    #[test]
+    fn trace_log_envelopes_cover_every_event_with_redaction() {
+        let mut log = TraceLog::new("tr-1");
+        log.record(tool_started(sensitive_input()));
+        let mut second = tool_started(sensitive_input());
+        second.at_ms = 20;
+        second.step = 3;
+        log.record(second);
+        let envelopes = trace_log_envelopes(&log).expect("envelopes");
+        assert_eq!(envelopes.len(), 2);
+        assert_eq!(envelopes[0].kind, "tool_call_started");
+        assert_eq!(envelopes[1].at_ms, 20);
+        assert_eq!(envelopes[1].trace_id.as_deref(), Some("tr-1"));
+        assert_eq!(envelopes[0].schema_version, TRACE_SCHEMA_VERSION);
+        let text = envelopes[1].to_json_string();
+        assert!(!text.contains("hunter2"));
+        assert!(!text.contains("tok-abc-123"));
+        assert!(text.contains("inputDigest"));
+        assert!(envelopes[1]
+            .redaction
+            .fields
+            .contains(&"/input/token".to_string()));
+    }
+
+    #[test]
+    fn trace_log_envelope_aggregates_events_and_redaction_fields() {
+        let mut log = TraceLog::new("tr-agg");
+        log.record(tool_started(sensitive_input()));
+        let mut second = tool_started(sensitive_input());
+        second.at_ms = 25;
+        log.record(second);
+        let envelope = trace_log_envelope(&log).expect("aggregate");
+        assert_eq!(envelope.kind, AGENT_TRACE_ENVELOPE_KIND);
+        assert_eq!(envelope.kind, "agent.trace");
+        assert_eq!(envelope.trace_id.as_deref(), Some("tr-agg"));
+        assert_eq!(envelope.at_ms, 25);
+        assert_eq!(envelope.schema_version, TRACE_SCHEMA_VERSION);
+        assert_eq!(
+            envelope
+                .payload
+                .lookup("traceId")
+                .and_then(|value| value.as_str()),
+            Some("tr-agg")
+        );
+        let events = envelope
+            .payload
+            .lookup("events")
+            .and_then(|value| value.as_array())
+            .expect("events");
+        assert_eq!(events.len(), 2);
+        assert!(envelope
+            .redaction
+            .fields
+            .contains(&"/events/0/input/token".to_string()));
+        assert!(envelope
+            .redaction
+            .fields
+            .contains(&"/events/1/input/password".to_string()));
+        assert_eq!(envelope.redaction.policy, DEFAULT_REDACTION_POLICY_ID);
+        let text = envelope.to_json_string();
+        assert!(!text.contains("hunter2"));
+        assert!(!text.contains("tok-abc-123"));
+        assert!(text.contains("inputDigest"));
+    }
+
+    #[test]
+    fn agent_trace_envelopes_document_is_kitx_trace_v1() {
+        let mut log = TraceLog::new("tr-doc");
+        log.record(tool_started(sensitive_input()));
+        let doc = agent_trace_envelopes_document(&log).expect("doc");
+        assert_eq!(
+            doc.lookup("schema").and_then(|value| value.as_str()),
+            Some(TRACE_SCHEMA_ID)
+        );
+        assert_eq!(
+            doc.lookup("schemaVersion")
+                .and_then(|value| value.as_integer()),
+            Some(1)
+        );
+        assert_eq!(
+            doc.lookup("traceId").and_then(|value| value.as_str()),
+            Some("tr-doc")
+        );
+        let envelopes = doc
+            .lookup("envelopes")
+            .and_then(|value| value.as_array())
+            .expect("envelopes");
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(
+            envelopes[0]
+                .lookup("schema")
+                .and_then(|value| value.as_str()),
+            Some(TRACE_SCHEMA_ID)
+        );
+        assert_eq!(
+            envelopes[0].lookup("kind").and_then(|value| value.as_str()),
+            Some("tool_call_started")
+        );
+        let text = to_json_string(&doc);
+        assert!(!text.contains("hunter2"));
+        assert!(!text.contains("tok-abc-123"));
+        // 既有兼容视图保持不变。
+        let compat = sanitized_trace_json(&log).expect("compat");
+        assert!(compat.lookup("events").is_some());
+        assert!(compat.lookup("redaction").is_some());
+    }
+
+    #[test]
+    fn write_trace_log_jsonl_appends_one_envelope_per_line() {
+        let mut log = TraceLog::new("tr-jsonl");
+        log.record(tool_started(sensitive_input()));
+        let mut second = tool_started(sensitive_input());
+        second.at_ms = 20;
+        log.record(second);
+        let path = std::env::temp_dir().join(format!(
+            "kitx-agent-trace-jsonl-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let written = write_trace_log_jsonl(path.clone(), &log).expect("write jsonl");
+        assert_eq!(written, 2);
+        let text = std::fs::read_to_string(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let parsed = parse_json(lines[0]).expect("JSONL line is JSON");
+        assert_eq!(
+            parsed.lookup("schema").and_then(|value| value.as_str()),
+            Some(TRACE_SCHEMA_ID)
+        );
+        assert_eq!(
+            parsed.lookup("kind").and_then(|value| value.as_str()),
+            Some("tool_call_started")
+        );
+        assert_eq!(
+            parsed.lookup("traceId").and_then(|value| value.as_str()),
+            Some("tr-jsonl")
+        );
+        assert!(!lines[0].contains("tok-abc-123"));
+    }
+
+    #[test]
+    fn emit_trace_log_envelopes_writes_through_shared_sink() {
+        let mut log = TraceLog::new("tr-emit");
+        log.record(tool_started(sensitive_input()));
+        let sink = InMemoryTraceEnvelopeSink::new();
+        let written = emit_trace_log_envelopes(&log, &sink).expect("emit");
+        assert_eq!(written, 1);
+        assert_eq!(sink.len(), 1);
+        assert_eq!(sink.last().expect("envelope").kind, "tool_call_started");
+        assert!(!sink.last().unwrap().to_json_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn trace_log_envelopes_with_failing_redactor_is_err() {
+        struct FailingRedactor;
+        impl TraceRedactor for FailingRedactor {
+            fn policy_id(&self) -> &'static str {
+                "test.failing"
+            }
+            fn redact(
+                &self,
+                _payload: &mut JsonValue,
+            ) -> Result<RedactionReport, RedactionFailure> {
+                Err(RedactionFailure::new(
+                    "test_failure",
+                    "redactor unavailable",
+                ))
+            }
+        }
+        let mut log = TraceLog::new("tr-fail");
+        log.record(tool_started(sensitive_input()));
+        let failure = trace_log_envelopes_with(&log, &FailingRedactor).expect_err("must fail");
+        assert_eq!(failure.code, "test_failure");
+        let failure = trace_log_envelope_with(&log, &FailingRedactor).expect_err("must fail");
+        assert_eq!(failure.code, "test_failure");
     }
 }

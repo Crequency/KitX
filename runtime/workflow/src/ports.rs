@@ -607,8 +607,83 @@ pub trait CapabilityInvoker {
 // 人工确认
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 审批实例 id：`<run_id>/<node_id>`。
+///
+/// 一次运行里一个 Approval 节点只执行一次，所以它就是"这一张审批卡"的稳定关联 id：
+/// `approval.requested` 与 `approval.decided`（以及 `ApprovalRequest::approval_id`）用同一个值。
+/// 逐卡批准 / 审计对账都按它关联。
+pub fn approval_id_for(run_id: &str, node_id: &str) -> String {
+    format!("{run_id}/{node_id}")
+}
+
+/// 审批卡可展示的一条输入摘要（**不含原文**）。
+///
+/// 只说「哪个被门禁节点、哪个输入端口、什么类型、从哪来、值摘要」：真实值只以
+/// `digest`（KCJ 规范化后的 sha256）与**结构描述**出现（如 `resourceRef · image/png · 20480 bytes`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ApprovalInputSummary {
+    /// 被门禁节点 id。
+    pub node: String,
+    /// 该节点的输入端口名。
+    pub port: String,
+    /// 值的类型名（`string` / `resourceRef` / `record` …）；未求出时是声明的端口类型。
+    pub type_name: String,
+    /// 值来自哪里：`literal` / `input.<name>` / `<node>.<port>` / `var.<name>` / `template`。
+    pub source: String,
+    /// 审批时该值是否已经求出（false = 来源节点还没成功，卡片只能显示引用）。
+    pub resolved: bool,
+    /// 规范化 JSON 的 sha256（`sha256:…`）；未求出为 None。
+    pub digest: Option<String>,
+    /// 人读的结构描述（**绝不复制原文**）：类型 + 长度 / 字段名 / 资源元数据。
+    pub description: String,
+}
+
+impl ApprovalInputSummary {
+    pub fn to_json(&self) -> JsonValue {
+        Obj::new()
+            .str("node", self.node.clone())
+            .str("port", self.port.clone())
+            .str("type", self.type_name.clone())
+            .str("source", self.source.clone())
+            .bool("resolved", self.resolved)
+            .opt_str("digest", self.digest.clone())
+            .str("description", self.description.clone())
+            .build()
+    }
+}
+
+/// 输入里出现的资源引用摘要（ResourceRef 的定位与版本字段，不含内容）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ApprovalResourceSummary {
+    pub node: String,
+    pub port: String,
+    pub file_id: Option<String>,
+    pub media_type: Option<String>,
+    pub size: Option<String>,
+    pub revision: Option<String>,
+    /// 资源自身的摘要（ResourceRef.digest），不是值的 JSON 摘要。
+    pub digest: Option<String>,
+}
+
+impl ApprovalResourceSummary {
+    pub fn to_json(&self) -> JsonValue {
+        Obj::new()
+            .str("node", self.node.clone())
+            .str("port", self.port.clone())
+            .opt_str("fileId", self.file_id.clone())
+            .opt_str("mediaType", self.media_type.clone())
+            .opt_str("size", self.size.clone())
+            .opt_str("revision", self.revision.clone())
+            .opt_str("digest", self.digest.clone())
+            .build()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ApprovalRequest {
+    /// 本次审批实例的稳定 id（`approval_id_for(run_id, node_id)`）；
+    /// `approval.requested` 与 `approval.decided` 都带它，便于逐卡批准。
+    pub approval_id: String,
     pub run_id: String,
     pub trace_id: String,
     pub node_id: String,
@@ -616,11 +691,20 @@ pub struct ApprovalRequest {
     pub capability: Option<String>,
     pub permissions: Vec<String>,
     pub effects: Vec<String>,
+    /// 被这张审批卡门禁的节点（沿图可达的 effectful / 契约要求审批节点，按图序）。
+    pub gates: Vec<String>,
+    /// 被门禁节点的输入摘要（只含类型、来源、摘要与结构描述，不含原文）。
+    pub inputs: Vec<ApprovalInputSummary>,
+    /// 输入里提取出的资源引用摘要。
+    pub resources: Vec<ApprovalResourceSummary>,
+    /// 这包材料的整体摘要（`sha256:…`）；没有门禁目标时为 None。
+    pub material_digest: Option<String>,
 }
 
 impl ApprovalRequest {
     pub fn to_json(&self) -> JsonValue {
         Obj::new()
+            .str("approvalId", self.approval_id.clone())
             .str("runId", self.run_id.clone())
             .str("traceId", self.trace_id.clone())
             .str("nodeId", self.node_id.clone())
@@ -628,6 +712,21 @@ impl ApprovalRequest {
             .opt_str("capability", self.capability.clone())
             .value("permissions", string_array(&self.permissions))
             .value("effects", string_array(&self.effects))
+            .value("gates", string_array(&self.gates))
+            .value(
+                "inputs",
+                JsonValue::Array(self.inputs.iter().map(|input| input.to_json()).collect()),
+            )
+            .value(
+                "resources",
+                JsonValue::Array(
+                    self.resources
+                        .iter()
+                        .map(|resource| resource.to_json())
+                        .collect(),
+                ),
+            )
+            .opt_str("materialDigest", self.material_digest.clone())
             .build()
     }
 }
@@ -644,6 +743,11 @@ pub enum ApprovalDecision {
 /// once / session / always 的落地（以及"绝不由图引擎偷偷升级"）归 Agent Runtime。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalReport {
+    /// 这次结论属于哪一张审批卡（= `ApprovalRequest::approval_id`）。
+    ///
+    /// broker 自己不必填：引擎在收到 report 后写入同一个 id，所以 `approval.decided`
+    /// 的 detail 里一定有 `approvalId`，可与 `approval.requested` / 卡片逐一对上。
+    pub approval_id: Option<String>,
     pub decision: ApprovalDecision,
     /// once / session / always；None 表示由宿主决定或未声明。
     pub scope: Option<String>,
@@ -655,11 +759,17 @@ pub struct ApprovalReport {
 impl ApprovalReport {
     pub fn new(decision: ApprovalDecision) -> Self {
         ApprovalReport {
+            approval_id: None,
             decision,
             scope: None,
             automatic: false,
             reason: None,
         }
+    }
+
+    pub fn with_approval_id(mut self, approval_id: impl Into<String>) -> Self {
+        self.approval_id = Some(approval_id.into());
+        self
     }
 
     pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
@@ -695,6 +805,7 @@ impl ApprovalReport {
             .opt_str("scope", self.scope.clone())
             .bool("automatic", self.automatic)
             .opt_str("reason", self.reason.clone())
+            .opt_str("approvalId", self.approval_id.clone())
             .build()
     }
 }
@@ -788,6 +899,7 @@ mod tests {
             capability: None,
             permissions: Vec::new(),
             effects: Vec::new(),
+            ..Default::default()
         };
         let context = InvokeContext {
             run_id: "run",
@@ -807,6 +919,76 @@ mod tests {
         assert_eq!(
             broker.report(&request, &context, ApprovalDecision::Approved),
             ApprovalReport::new(ApprovalDecision::Approved)
+        );
+    }
+
+    #[test]
+    fn approval_request_json_carries_id_and_material() {
+        let request = ApprovalRequest {
+            approval_id: approval_id_for("run-7", "approve"),
+            run_id: "run-7".to_string(),
+            trace_id: "trace-7".to_string(),
+            node_id: "approve".to_string(),
+            prompt: "允许设为壁纸？".to_string(),
+            capability: Some("kitx.desktop.set-wallpaper@1".to_string()),
+            permissions: vec!["desktop.wallpaper".to_string()],
+            effects: vec!["writes".to_string()],
+            gates: vec!["wallpaper".to_string()],
+            inputs: vec![ApprovalInputSummary {
+                node: "wallpaper".to_string(),
+                port: "image".to_string(),
+                type_name: "resourceRef".to_string(),
+                source: "style.image".to_string(),
+                resolved: true,
+                digest: Some("sha256:abc".to_string()),
+                description: "resourceRef · image/png · 20480 bytes".to_string(),
+            }],
+            resources: vec![ApprovalResourceSummary {
+                node: "wallpaper".to_string(),
+                port: "image".to_string(),
+                file_id: Some("file-1".to_string()),
+                media_type: Some("image/png".to_string()),
+                size: Some("20480".to_string()),
+                revision: Some("1".to_string()),
+                digest: Some("sha256:def".to_string()),
+            }],
+            material_digest: Some("sha256:material".to_string()),
+        };
+        let json = request.to_json();
+        assert_eq!(
+            json.lookup("approvalId").and_then(|value| value.as_str()),
+            Some("run-7/approve")
+        );
+        assert_eq!(
+            json.lookup("gates")
+                .and_then(|value| value.as_array())
+                .map(|items| items.len()),
+            Some(1)
+        );
+        let first_input = json
+            .lookup("inputs")
+            .and_then(|value| value.as_array())
+            .and_then(|items| items.first())
+            .expect("inputs[0]");
+        assert_eq!(
+            first_input
+                .lookup("digest")
+                .and_then(|value| value.as_str()),
+            Some("sha256:abc")
+        );
+        assert_eq!(
+            json.lookup("materialDigest")
+                .and_then(|value| value.as_str()),
+            Some("sha256:material")
+        );
+        // 默认值也是这个形状（空材料不报错）。
+        let empty = ApprovalRequest::default();
+        assert_eq!(
+            empty
+                .to_json()
+                .lookup("approvalId")
+                .and_then(|value| value.as_str()),
+            Some("")
         );
     }
 

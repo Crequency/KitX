@@ -38,11 +38,11 @@ pub use model::{
     ModelDescriptor, ModelLocality, ModelRef, ModelRequirement, ModelTarget, PrivacyClass,
 };
 pub use observability::{
-    model_call_envelope, model_call_envelope_with, InMemoryTraceEnvelopeSink,
-    JsonlTraceEnvelopeSink, RedactionFailure, RedactionReport, SanitizedModelTraceSink,
-    TraceEnvelope, TraceEnvelopeSink, TraceRedactionPolicy, TraceRedactor, TraceSinkError,
-    DEFAULT_REDACTION_POLICY_ID, DEFAULT_SENSITIVE_FRAGMENTS, REDACTED, TRACE_SCHEMA_ID,
-    TRACE_SCHEMA_VERSION,
+    append_trace_envelopes_jsonl, model_call_envelope, model_call_envelope_with,
+    InMemoryTraceEnvelopeSink, JsonlTraceEnvelopeSink, RedactionFailure, RedactionReport,
+    SanitizedModelTraceSink, TraceEnvelope, TraceEnvelopeSink, TraceRedactionPolicy, TraceRedactor,
+    TraceSinkError, DEFAULT_REDACTION_POLICY_ID, DEFAULT_SENSITIVE_FRAGMENTS, REDACTED,
+    TRACE_SCHEMA_ID, TRACE_SCHEMA_VERSION,
 };
 pub use provider::{DeterministicMockBackend, ModelBackend, ScriptedBackend};
 pub use response::{

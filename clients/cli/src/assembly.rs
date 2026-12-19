@@ -22,8 +22,8 @@ use kitx_node::wire::{self, WireError};
 use kitx_node::{Node, NodeConfig, PackageHost};
 use kitx_standard::json::JsonValue;
 
-/// 把本次运行的 actual-approval recorder 适配成 governance 审批 handler（R5-A）。
-/// 只按 capability@major 查询 recorder：未被 broker 实际批准的节点不在记录里。
+/// 把本次运行的 actual-approval recorder 适配成 governance 审批 handler（R5-A / 第四波）。
+/// 逐项匹配 challenge 的 run/trace/principal/capability/requestId/effects；不再 capability-only。
 struct RecorderGovernanceApproval {
     recorder: Arc<kitx_node::approval::RuntimeApprovalRecorder>,
 }
@@ -31,7 +31,16 @@ struct RecorderGovernanceApproval {
 impl GovernanceApproval for RecorderGovernanceApproval {
     fn approve(&self, challenge: &ApprovalChallenge) -> bool {
         let capability_key = format!("{}@{}", challenge.capability, challenge.major);
-        self.recorder.approve_capability(&capability_key)
+        let view = kitx_node::approval::ApprovalChallengeView {
+            run_id: challenge.run_id(),
+            trace_id: challenge.trace_id(),
+            principal_kind: challenge.principal().kind.as_str(),
+            principal_id: challenge.principal_id(),
+            capability: &capability_key,
+            request_id: challenge.request_id(),
+            effects: challenge.effects().as_str(),
+        };
+        self.recorder.approve_challenge(&view)
     }
 }
 
@@ -78,6 +87,9 @@ pub struct HeadlessOptions {
     /// 仅 testOnly scenario + CLI 显式审批 opt-in：本次运行的 actual-approval recorder。
     /// None → 不安装 governance approval handler（默认 fail-closed）；没有静态 allow-list。
     pub approval_recorder: Option<Arc<kitx_node::approval::RuntimeApprovalRecorder>>,
+    /// 第四波：写入 GovernanceAuthorizer 的 run_id，使 approval challenge.context 可绑定本次 run。
+    /// workflow 用本次 runId（CLI 先选定）；agent 用 trace_id 作为本次 run 标识。
+    pub approval_run_id: Option<String>,
     /// 仅 kitx agent run：为这个 AgentSession 主体（onBehalfOf 测试身份）追加同等范围的测试 Grant。
     /// 它是 CLI 宿主显式预置的测试身份权限，不是 Agent 自己签发。
     pub agent_session: Option<String>,
@@ -303,6 +315,9 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
     let grant_count = store.list().len();
     let governance = Arc::new(Authorizer::new(Arc::clone(&store)));
     let mut kernel_authorizer = GovernanceAuthorizer::new(Arc::clone(&governance));
+    if let Some(run_id) = &options.approval_run_id {
+        kernel_authorizer = kernel_authorizer.with_run_id(run_id.clone());
+    }
     if let Some(recorder) = &options.approval_recorder {
         kernel_authorizer = kernel_authorizer.with_approval(Arc::new(RecorderGovernanceApproval {
             recorder: Arc::clone(recorder),

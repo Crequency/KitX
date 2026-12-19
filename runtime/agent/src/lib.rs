@@ -54,13 +54,18 @@ pub use capability::{
 pub use error::{AgentError, AgentErrorCode, AgentResult};
 pub use goal::Goal;
 pub use host::{BaselineGuard, BaselineReport, HostBridge};
+/// 共享 JSONL sink（gateway 定义）的便捷再导出，供 Node/CLI 直接调用。
+pub use kitx_model_gateway::observability::JsonlTraceEnvelopeSink;
 pub use model::{
     AutonomyRequest, LocationEvidence, LocationEvidenceSource, ModelClient, ModelDecision,
     ModelLocality, ModelLocation, ModelPurpose, ModelRequest, ModelRequirement, ModelTurn,
     ModelUsage, TranscriptEntry,
 };
 pub use observability::{
-    sanitized_trace_json, trace_event_envelope, trace_event_envelope_with, SanitizedTraceSink,
+    agent_trace_envelopes_document, emit_trace_log_envelopes, sanitized_trace_json,
+    trace_event_envelope, trace_event_envelope_with, trace_log_envelope, trace_log_envelope_with,
+    trace_log_envelopes, trace_log_envelopes_with, write_trace_log_jsonl, SanitizedTraceSink,
+    AGENT_TRACE_ENVELOPE_KIND,
 };
 pub use runtime::{
     is_valid_trace_id, AgentRunResult, AgentRuntime, AgentRuntimeConfig, BlockedOutcome,

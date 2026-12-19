@@ -21,9 +21,9 @@ use kitx_kernel::{
 };
 
 use crate::{
-    ApprovalChallenge, Authorization, AuthorizationDecision, AuthorizeRequest,
-    Authorizer as GovernanceAuthorizerApi, Effects as GovEffects, ParentScope, PreviewDecision,
-    PrincipalKind as GovPrincipalKind, ResourcePattern, TimeContext,
+    ApprovalChallenge, ApprovalContextFilter, Authorization, AuthorizationDecision,
+    AuthorizeRequest, Authorizer as GovernanceAuthorizerApi, Effects as GovEffects, ParentScope,
+    PreviewDecision, PrincipalKind as GovPrincipalKind, ResourcePattern, TimeContext,
 };
 
 /// 可直接安装到 Kernel 的授权器。
@@ -31,6 +31,9 @@ pub struct GovernanceAuthorizer {
     authorizer: Arc<GovernanceAuthorizerApi>,
     local_time: Option<TimeContext>,
     approval: Option<Arc<dyn GovernanceApproval>>,
+    /// M4 审批上下文：由宿主组合根设置，写入 ApprovalChallenge.context。
+    run_id: Option<String>,
+    node_id: Option<String>,
 }
 
 /// 宿主显式注入的 Kernel 审批 handler（P1-R4-C / R5-A）。
@@ -67,6 +70,8 @@ impl GovernanceAuthorizer {
             authorizer,
             local_time: None,
             approval: None,
+            run_id: None,
+            node_id: None,
         }
     }
 
@@ -101,6 +106,63 @@ impl GovernanceAuthorizer {
     pub fn with_local_time(mut self, local_time: TimeContext) -> Self {
         self.local_time = Some(local_time);
         self
+    }
+
+    /// 设置一次运行/节点的审批上下文；写入后续 ApprovalChallenge.context.run_id / node_id。
+    pub fn with_run_id(mut self, run_id: impl Into<String>) -> Self {
+        self.run_id = Some(run_id.into());
+        self
+    }
+
+    pub fn with_node_id(mut self, node_id: impl Into<String>) -> Self {
+        self.node_id = Some(node_id.into());
+        self
+    }
+
+    /// 同时设置 run_id 与 node_id 的便捷方法。
+    pub fn with_approval_context(
+        mut self,
+        run_id: impl Into<String>,
+        node_id: impl Into<String>,
+    ) -> Self {
+        self.run_id = Some(run_id.into());
+        self.node_id = Some(node_id.into());
+        self
+    }
+
+    pub fn run_id(&self) -> Option<&str> {
+        self.run_id.as_deref()
+    }
+
+    pub fn node_id(&self) -> Option<&str> {
+        self.node_id.as_deref()
+    }
+
+    /// 宿主配置了 run/node 时，只允许上下文一致的挑战进入 handler / 决议。
+    fn challenge_matches_configured_context(&self, challenge: &ApprovalChallenge) -> bool {
+        let run_ok = self
+            .run_id
+            .as_deref()
+            .map(|expected| challenge.run_id() == Some(expected))
+            .unwrap_or(true);
+        let node_ok = self
+            .node_id
+            .as_deref()
+            .map(|expected| challenge.node_id() == Some(expected))
+            .unwrap_or(true);
+        run_ok && node_ok
+    }
+
+    /// 以挑战自身上下文 + 宿主配置的 run/node 组成决议过滤器：即使 Handler 返回 true，
+    /// 也只会在 approval_id 仍属于同一 run/node/principal/request/trace 时被消费。
+    fn filter_for_challenge(&self, challenge: &ApprovalChallenge) -> ApprovalContextFilter {
+        let mut filter = ApprovalContextFilter::new();
+        filter.run_id = self.run_id.clone();
+        filter.node_id = self.node_id.clone();
+        filter.principal_id = Some(challenge.principal_id().to_string());
+        filter.trace_id = challenge.trace_id().map(str::to_string);
+        filter.request_id = challenge.request_id().map(str::to_string);
+        filter
     }
 
     pub fn authorizer(&self) -> &Arc<GovernanceAuthorizerApi> {
@@ -204,6 +266,25 @@ pub fn authorize_request_from_kernel(
     bytes: u64,
     cost_units: u64,
 ) -> Result<AuthorizeRequest, KernelError> {
+    authorize_request_from_kernel_with_context(
+        request, contract, local_time, parent, bytes, cost_units, None, None,
+    )
+}
+
+/// 同 authorize_request_from_kernel，但把宿主提供的 run_id/node_id 以及请求自带的
+/// trace_id / request_id / invocation_id 写入 AuthorizeRequest 的审批上下文
+/// （ApprovalChallenge.context；旧的两参数调用保持不变，未设置的字段为 None）。
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_request_from_kernel_with_context(
+    request: &InvocationRequest,
+    contract: &ContractEntry,
+    local_time: Option<TimeContext>,
+    parent: Option<&ParentAuthorization>,
+    bytes: u64,
+    cost_units: u64,
+    run_id: Option<&str>,
+    node_id: Option<&str>,
+) -> Result<AuthorizeRequest, KernelError> {
     let resources = permission_resources(contract)?;
     let mut out = AuthorizeRequest::new(
         principal_from_kernel(&request.principal),
@@ -220,6 +301,19 @@ pub fn authorize_request_from_kernel(
     }
     if let Some(parent) = parent {
         out = out.with_parent(parent_scope_from_kernel(parent)?);
+    }
+    if let Some(trace_id) = &request.trace_id {
+        out = out.with_trace_id(trace_id.clone());
+    }
+    if let Some(run_id) = run_id {
+        out = out.with_run_id(run_id.to_string());
+    }
+    if let Some(node_id) = node_id {
+        out = out.with_node_id(node_id.to_string());
+    }
+    out = out.with_request_id(request.request_id.clone());
+    if let Some(invocation_id) = &request.invocation_id {
+        out = out.with_invocation_id(invocation_id.clone());
     }
     Ok(out)
 }
@@ -246,13 +340,15 @@ impl kitx_kernel::Authorizer for GovernanceAuthorizer {
         // 只读：bytes/cost 置 0，避免重放再次占用/计费；preview_replay 忽略已用量配额
         // （maxCalls/maxConcurrency/maxBytes/costUnits）与审批要求，但仍校验撤销、过期、
         // 主体禁用、能力/资源、时间窗与父范围。
-        let authorize_request = authorize_request_from_kernel(
+        let authorize_request = authorize_request_from_kernel_with_context(
             request,
             contract,
             self.local_time.clone(),
             parent,
             0,
             0,
+            self.run_id.as_deref(),
+            self.node_id.as_deref(),
         )?;
         match self
             .authorizer
@@ -275,13 +371,15 @@ impl kitx_kernel::Authorizer for GovernanceAuthorizer {
         bytes: u64,
         cost_units: u64,
     ) -> Result<AuthorizationLease, KernelError> {
-        let authorize_request = authorize_request_from_kernel(
+        let authorize_request = authorize_request_from_kernel_with_context(
             request,
             contract,
             self.local_time.clone(),
             parent,
             bytes,
             cost_units,
+            self.run_id.as_deref(),
+            self.node_id.as_deref(),
         )?;
         match self
             .authorizer
@@ -294,11 +392,15 @@ impl kitx_kernel::Authorizer for GovernanceAuthorizer {
                 // 只有宿主显式注入 handler 且 handler 明确批准，才 resolve(true) 并走 Allowed 路径。
                 // 否则仍消费挑战并拒绝（fail-closed），不留下悬挂 pending。
                 if let Some(handler) = &self.approval {
-                    if handler.approve(&challenge) {
-                        match self.authorizer.resolve_approval(
+                    if self.challenge_matches_configured_context(&challenge)
+                        && handler.approve(&challenge)
+                    {
+                        let filter = self.filter_for_challenge(&challenge);
+                        match self.authorizer.resolve_approval_for(
                             &challenge.approval_id,
                             true,
                             crate::now_unix_ms(),
+                            &filter,
                         ) {
                             Ok(AuthorizationDecision::Allowed(authorization)) => {
                                 return Ok(self.lease_for(authorization, request.major));

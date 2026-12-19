@@ -301,3 +301,76 @@ fn kernel_replays_when_grant_max_calls_is_exhausted() {
     assert_eq!(usage.calls_used, 1, "replay must not charge another call");
     assert_eq!(usage.active_calls, 0);
 }
+
+// ---------------------------------------------------------------- M4 R7-P2-1：审批上下文透传
+
+#[test]
+fn approval_challenge_carries_run_node_trace_and_principal_context() {
+    use kitx_governance::kernel_adapter::GovernanceApproval;
+    use std::sync::Mutex;
+
+    struct CaptureApproval {
+        seen: Mutex<Option<ApprovalChallenge>>,
+    }
+
+    impl GovernanceApproval for CaptureApproval {
+        fn approve(&self, challenge: &ApprovalChallenge) -> bool {
+            *self.seen.lock().expect("capture lock") = Some(challenge.clone());
+            true
+        }
+    }
+
+    let (store, _inner, adapter) = adapter_with(
+        "grant-adapter-approval-context",
+        vec!["kitx.example.greet@1"],
+        Constraints {
+            require_approval: true,
+            ..Constraints::default()
+        },
+    );
+    let capture = Arc::new(CaptureApproval {
+        seen: Mutex::new(None),
+    });
+    let adapter = adapter
+        .with_run_id("run-ctx-1")
+        .with_node_id("node-ctx-1")
+        .with_approval(capture.clone());
+    let greet = contract("kitx.example.greet", 1);
+    let req = request("kitx.example.greet", r#"{"name":"Alice"}"#, "u-alice")
+        .with_trace_id("tr-ctx-1")
+        .with_invocation_id("inv-01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    let lease = adapter
+        .authorize(&req, &greet, None, 0, 0)
+        .expect("capturing handler approves the challenge");
+    adapter.complete(lease);
+
+    let challenge = capture
+        .seen
+        .lock()
+        .expect("capture lock")
+        .clone()
+        .expect("handler saw an approval challenge");
+    assert_eq!(challenge.run_id(), Some("run-ctx-1"));
+    assert_eq!(challenge.node_id(), Some("node-ctx-1"));
+    assert_eq!(challenge.trace_id(), Some("tr-ctx-1"));
+    assert_eq!(challenge.request_id(), Some("r-adapter"));
+    assert_eq!(
+        challenge.invocation_id(),
+        Some("inv-01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    );
+    assert_eq!(challenge.principal_id(), "u-alice");
+    assert!(challenge.belongs_to(
+        &ApprovalContextFilter::new()
+            .with_run_id("run-ctx-1")
+            .with_node_id("node-ctx-1")
+            .with_principal_id("u-alice")
+    ));
+    assert!(!challenge.belongs_to(&ApprovalContextFilter::new().with_run_id("run-other")));
+    assert_eq!(
+        store
+            .usage("grant-adapter-approval-context")
+            .expect("usage snapshot")
+            .calls_used,
+        1
+    );
+}

@@ -131,20 +131,12 @@ jobs:
           Write-Host "kitx-workflow test-support exit=$code"
           exit $code
 
-      - name: M4 CLI workflow suites (kitx-cli)
+      - name: M4 CLI target suites (kitx-cli)
         run: |
           $ErrorActionPreference = 'Continue'
-          cargo test -p kitx-cli --locked -j 4 --lib --test workflow_cli --test workflow_scenario_cli -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/07-cli.log
+          cargo test -p kitx-cli --locked -j 4 --test agent_cli --test draft_cli --test trace_privacy_cli --test workflow_cli --test workflow_scenario_cli -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/07-cli.log
           $code = $LASTEXITCODE
-          Write-Host "kitx-cli workflow suites exit=$code"
-          exit $code
-
-      - name: M4 agent CLI suite (kitx-cli)
-        run: |
-          $ErrorActionPreference = 'Continue'
-          cargo test -p kitx-cli --test agent_cli --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/08-agent-cli.log
-          $code = $LASTEXITCODE
-          Write-Host "kitx-cli agent suite exit=$code"
+          Write-Host "kitx-cli target suites exit=$code"
           exit $code
 
       - name: M4 workflow observability suite (kitx-workflow)
@@ -169,6 +161,14 @@ jobs:
           cargo test -p kitx-workflow --features kernel-adapter --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/11-workflow-kernel-adapter.log
           $code = $LASTEXITCODE
           Write-Host "kitx-workflow kernel-adapter exit=$code"
+          exit $code
+
+      - name: M4 governance kernel-adapter suite (kitx-governance)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-governance --features kernel-adapter --locked -j 4 --test governance --test kernel_adapter -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/12-governance-kernel-adapter.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-governance kernel-adapter exit=$code"
           exit $code
 
       - name: Summarize and assert M4 gate logs

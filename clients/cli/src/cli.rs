@@ -33,6 +33,7 @@ pub const USAGE: &str = r#"kitx · KitX M2 命令行（无头 Node / 本地 IPC�
   kitx workflow validate <file> [选项]           校验 workflow IR（真实 Kernel 契约 + capability-index）
   kitx workflow run <file> [选项]                在真实 Kernel 上执行（每节点走 governance 授权）
   kitx agent run --goal <text> [选项]            AgentRuntime 最小真实循环（scripted 模型→审批→Kernel 工具）
+  kitx draft list|show|create|challenge|confirm [选项]  session MemoryStore 草稿查看与一次性凭证确认
 
 node --listen 选项:
   --listen <addr>              监听 KSH-1 会话（如 127.0.0.1:56895；127.0.0.1:0 由 OS 分配端口）
@@ -97,6 +98,7 @@ workflow 选项:
   --run-id <id>               显式 runId
   --trace-id <id>             显式 traceId
   --timeout-ms <ms>           运行级相对期限
+  --trace-out <file>          追加脱敏 kitx.trace/v1 TraceEnvelope 到 JSONL（逐事件 + workflow.run）
   --approve-node <nodeId>     只批准列出的 Approval 节点（可重复；其余拒绝）
   --approval-script <file>    从 JSON 文件读审批决定：{"default":"deny","nodes":{"approve":"approve"}}
   --approval-env <VAR>        从环境变量读同形状 JSON（只有显式给出变量名才生效）
@@ -110,13 +112,31 @@ workflow 选项:
    --trace-id <id>              traceId（缺省 agent-trace-1）
    --agent-session <id>         AgentSession 主体 id（缺省 as-kitx-test-<identity>）
    --script <file>              scripted ModelDecision JSON 数组（缺省内置 system.info 演示脚本）
-   --approve-action <class>     对列出的 ActionClass 审批请求回答 Approved{Once}（可重复；
-                                read_only_tool / side_effect_tool / provider_install / grant_request /
-                                workflow_save）；未列出的审批卡一律 Denied（默认拒绝）。
+   --approve-action <class>     opt-in：声明允许被询问的 ActionClass（可重复；read_only_tool /
+                                side_effect_tool / provider_install / grant_request / workflow_save）。
+                                未声明的 class 直接拒绝，绝不自动 approve。
+   --approve-approval <id>      逐卡批准指定 approvalId（可重复；还须匹配 --approve-action 的 class）。
+                                未列出的审批卡默认拒绝；--approve-action 单独不再批准任何卡。
+   --approval-interactive       对已允许 class 的审批卡在 stderr 展示摘要并读 stdin 一行（y/yes 才批准）。
+   --trace-out <file>           追加脱敏 kitx.trace/v1 信封（agent.trace 文档的 envelopes）到 JSONL。
    --autonomy <class>=<level>   覆盖 AgentRuntime 的 AutonomyPolicy（可重复；level=forbidden|ask|
                                 model_decides；缺省全 ask）。审批仍由 AgentRuntime::gate 决定。
    scripted 模型经 kitx-model-gateway 的 DeterministicMockBackend 运行，simulated，不是真实 LLM。
    agent run 仅支持进程内 Node，且需要 --identity（宿主预置测试身份 Grant；--grant/--grant-resource 同 invoke）。
+   governance 拒绝/工具失败使最终状态虽为 completed 时，CLI 仍非零退出并写 completedWithFailures/toolFailures。
+
+draft 选项（session MemoryStore 根：--memory-dir，或 --state-dir <dir> 下的 memory/，或 KITX_MEMORY_DIR）:
+  --memory-dir <dir>          直接指定 MemoryStore 根目录
+  --status pending|confirmed|rejected   list 过滤
+  list / show <draftId> / create <workflow.json> [--draft-id <id>] [--title <text>]
+  challenge <draftId> --principal <id> [--acknowledge-review] [--json]
+                               宿主签发 ConfirmationChallenge（输出含一次性 token，只应交给宿主）
+  confirm <draftId> --principal <id> [--note <text>] [--acknowledge-review] [--out <file>] [--json]
+                               展示 pending draft → stdin 输入 y/yes → verify → consume（凭证化确认）
+  confirm <draftId> --credential-file <json> [--note <text>] [--out <file>] [--json]
+                               校验并消费 challenge 输出的 credential JSON；伪造 token/重放会 session.confirmation_rejected
+  --out <file>                 确认成功后把该草稿的 workflow JSON 写到文件，可再喂给 kitx workflow run
+  --json                       单行 JSON 输出
 
 packages 选项:
   --require-signature          M2 未验签：任何包都会被拒装（lifecycle.package_signature_required）
@@ -216,6 +236,7 @@ pub fn run(args: Vec<String>) -> CliOutcome {
         "node" => run_node(&args[1..]),
         "workflow" => run_workflow(&args[1..]),
         "agent" => run_agent_command(&args[1..]),
+        "draft" => run_draft_command(&args[1..]),
         other => CliOutcome::error(
             2,
             format!("error [invalid_argument]: 未知子命令：{other}\n"),
@@ -341,6 +362,8 @@ struct CommonOptions {
     grant_resources: Vec<String>,
     with_scenario_providers: bool,
     approval_recorder: Option<Arc<kitx_node::approval::RuntimeApprovalRecorder>>,
+    /// 第四波：写入 GovernanceAuthorizer 的 run_id（challenge.context 的 run 上下文）。
+    approval_run_id: Option<String>,
     /// 仅 `kitx agent run` 用：本次 CLI 进程预置的 AgentSession 主体 id（--identity 宿主给它的测试 Grant）。
     agent_session: Option<String>,
     state_dir: Option<PathBuf>,
@@ -355,6 +378,7 @@ fn headless_options(common: &CommonOptions) -> HeadlessOptions {
         grant_resources: common.grant_resources.clone(),
         with_scenario_providers: common.with_scenario_providers,
         approval_recorder: common.approval_recorder.clone(),
+        approval_run_id: common.approval_run_id.clone(),
         agent_session: common.agent_session.clone(),
         without_providers: common.without_providers,
         state_dir: common.state_dir.clone(),
@@ -886,6 +910,11 @@ fn workflow_exit_code(code: &str) -> i32 {
     }
 }
 
+/// CLI 独立生成 workflow runId：先于 Session::open，保证 approval challenge.context.runId 可用。
+fn fresh_workflow_run_id() -> String {
+    format!("run-{}-cli", now_unix_ms())
+}
+
 fn load_workflow_file(path: &Path) -> Result<kitx_workflow::Workflow, Failure> {
     let text = if path == Path::new("-") {
         let mut buffer = String::new();
@@ -1115,6 +1144,7 @@ fn run_workflow_run(args: &[String]) -> CliOutcome {
     let mut run_id: Option<String> = None;
     let mut trace_id: Option<String> = None;
     let mut timeout_ms: Option<u64> = None;
+    let mut trace_out: Option<String> = None;
     let mut approve_nodes: Vec<String> = Vec::new();
     let mut approval_interactive = false;
     let mut approval_script: Option<String> = None;
@@ -1151,6 +1181,10 @@ fn run_workflow_run(args: &[String]) -> CliOutcome {
                         )
                     }
                 },
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--trace-out" => match next_value(args, &mut index, flag) {
+                Ok(value) => trace_out = Some(value),
                 Err(failure) => return render_failure(failure, as_json),
             },
             "--approve-node" => match next_value(args, &mut index, flag) {
@@ -1231,9 +1265,15 @@ fn run_workflow_run(args: &[String]) -> CliOutcome {
             ));
         }
         let workflow = load_workflow_file(Path::new(&file))?;
+        // 第四波：先定下本次 runId，才能把 run 上下文写进 GovernanceAuthorizer 的 challenge.
+        // 不再让 engine 在 Session::open 之后才自生成 run id（否则治理 challenge.runId 永远 None）。
+        let run_id = run_id.unwrap_or_else(fresh_workflow_run_id);
+        if approval_opt_in {
+            common.approval_run_id = Some(run_id.clone());
+        }
         // P1-R4-C / R5-A 边界：只有「显式 CLI approval opt-in + 本次 scenario providers 启用」
-        // 才向 Kernel governance 注入 handler；且 handler 的 allow-list 只能来自本次运行 broker
-        // 实际 Approved 的记录。不再扫描 workflow 的 Approval 节点做静态 capability 集合。
+        // 才向 Kernel governance 注入 handler；且 handler 的记录只能来自本次运行 broker
+        // 实际 Approved 并有 run/trace/principal/requestId 上下文的批准。
         let approval_recorder = if approval_opt_in && common.with_scenario_providers {
             let recorder = Arc::new(kitx_node::approval::RuntimeApprovalRecorder::new());
             common.approval_recorder = Some(Arc::clone(&recorder));
@@ -1257,9 +1297,7 @@ fn run_workflow_run(args: &[String]) -> CliOutcome {
         for (name, value) in inputs {
             options = options.with_input(name, value);
         }
-        if let Some(id) = run_id {
-            options = options.with_run_id(id);
-        }
+        options = options.with_run_id(run_id);
         if let Some(id) = trace_id {
             options = options.with_trace_id(id);
         }
@@ -1305,8 +1343,27 @@ fn run_workflow_run(args: &[String]) -> CliOutcome {
             broker.as_ref(),
         )
         .map_err(|message| Failure::internal(format!("capability-index 构建失败：{message}")))?;
+        // 第四波：--json / 文本输出改用 workflow 自带脱敏兼容视图（同一形 + redaction）。
+        // 绝不回退到 raw RunResult::to_json()，否则 inputs/outputs 原文会泄露。
+        let mut payload = kitx_workflow::sanitized_run_result_json(&result).map_err(|failure| {
+            Failure::internal(format!(
+                "workflow 结果脱敏失败（fail-closed）：{}（{}）",
+                failure.message, failure.code
+            ))
+        })?;
+        if let Some(path) = &trace_out {
+            // 只写 kitx.trace/v1 TraceEnvelope（逐事件 + 聚合 workflow.run）；写失败按失败处理。
+            let written = kitx_node::workflow::write_workflow_trace_jsonl(&result, Path::new(path))
+                .map_err(|message| Failure::internal(format!("trace-out 写入失败：{message}")))?;
+            if let JsonValue::Object(pairs) = &mut payload {
+                pairs.push((
+                    "traceOutEnvelopes".to_string(),
+                    wire::number(written as i64),
+                ));
+            }
+        }
         session.close();
-        Ok(result.to_json())
+        Ok(payload)
     })();
     match result {
         Ok(payload) => {
@@ -2634,6 +2691,11 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
     let mut agent_session: Option<String> = None;
     let mut script_path: Option<String> = None;
     let mut approve_actions: Vec<String> = Vec::new();
+    // 第四波逐卡审批：--approve-action 仅声明允许被询问的 ActionClass（opt-in gate）；
+    // 真正批准必须另给 exact approvalId（--approve-approval）或交互逐卡同意。
+    let mut approve_approvals: Vec<String> = Vec::new();
+    let mut approval_interactive = false;
+    let mut trace_out: Option<String> = None;
     let mut policy = kitx_node::agent::AutonomyPolicy::default();
     let mut index = 0usize;
     let mut as_json = args.iter().any(|flag| flag == "--json");
@@ -2673,6 +2735,18 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
                         )
                     }
                 },
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--approve-approval" => match next_value(args, &mut index, flag) {
+                Ok(value) => approve_approvals.push(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--approval-interactive" => {
+                approval_interactive = true;
+                index += 1;
+            }
+            "--trace-out" => match next_value(args, &mut index, flag) {
+                Ok(value) => trace_out = Some(value),
                 Err(failure) => return render_failure(failure, as_json),
             },
             "--autonomy" => match next_value(args, &mut index, flag) {
@@ -2726,7 +2800,7 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
         }
         let Some(goal) = goal else {
             return Err(Failure::invalid_argument(
-                "缺少 --goal；用法为 kitx agent run --goal <text> --identity <label> [--json]",
+                "缺少 --goal；用法为 kitx agent run --goal <text> --identity <label> [--approve-action <class> --approve-approval <id>] [--json]",
             ));
         };
         let Some(identity) = common.identity.clone() else {
@@ -2754,9 +2828,15 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
             }
             None => Vec::new(),
         };
+        let trace_id = trace_id.unwrap_or_else(|| "agent-trace-1".to_string());
+        let goal_id = goal_id.unwrap_or_else(|| "agent-goal-1".to_string());
         // 只有这一条 CLI 命令会设置它：assembly 为 agent_session 预置与 --identity 同范围的
         // 宿主测试 Grant（subject = agent_session + on_behalf_of 用户；issuer 是测试身份）。
         common.agent_session = Some(session_id.clone());
+        // 第四波：context.runId 用 agent trace id；同时安装上下文匹配的 GovernanceApproval handler。
+        common.approval_run_id = Some(trace_id.clone());
+        let approval_recorder = Arc::new(kitx_node::approval::RuntimeApprovalRecorder::new());
+        common.approval_recorder = Some(Arc::clone(&approval_recorder));
         let session = Session::open(&common)?;
         let (kernel, principal_json) = match &session {
             Session::Embedded(node) => (node.kernel().clone(), node.principal_json().clone()),
@@ -2775,24 +2855,76 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
             })?;
         let agent_principal =
             kitx_kernel::Principal::agent_session(session_id).with_on_behalf_of(user_principal);
+        let allowed_actions = approve_actions.clone();
+        let allowed_approval_ids = approve_approvals.clone();
+        let interactive = approval_interactive;
+        let mut decide = move |card: &JsonValue| -> kitx_node::agent::AgentApprovalChoice {
+            // 审批卡始终展示到 stderr；不复制 input 原文（只给 inputDigest + 结构摘要）。
+            let card_text = format_agent_approval_card(card);
+            {
+                let mut err = io::stderr();
+                let _ = err.write_all(card_text.as_bytes());
+                let _ = err.flush();
+            }
+            let approval_id = card
+                .lookup("approvalId")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let class = card
+                .lookup("action")
+                .and_then(|action| action.lookup("class"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            // --approve-action 是 opt-in gate：未声明的 ActionClass 不询问、直接拒绝。
+            if !allowed_actions.iter().any(|allowed| allowed == class) {
+                return kitx_node::agent::AgentApprovalChoice::Deny;
+            }
+            // 真正的逐卡批准必须匹配 exact approvalId（不是 class/capability 级批准）。
+            if allowed_approval_ids
+                .iter()
+                .any(|allowed| allowed == approval_id)
+            {
+                return kitx_node::agent::AgentApprovalChoice::ApproveOnce;
+            }
+            if interactive {
+                let mut err = io::stderr();
+                let _ = write!(err, "approve approvalId={approval_id}? [y/N]: ");
+                let _ = err.flush();
+                let mut line = String::new();
+                return match io::stdin().read_line(&mut line) {
+                    Ok(0) | Err(_) => kitx_node::agent::AgentApprovalChoice::Deny,
+                    Ok(_) => {
+                        let answer = line.trim().to_ascii_lowercase();
+                        if answer == "y" || answer == "yes" {
+                            kitx_node::agent::AgentApprovalChoice::ApproveOnce
+                        } else {
+                            kitx_node::agent::AgentApprovalChoice::Deny
+                        }
+                    }
+                };
+            }
+            kitx_node::agent::AgentApprovalChoice::Deny
+        };
         let options = kitx_node::agent::AgentRunOptions {
             goal,
-            goal_id: goal_id.unwrap_or_else(|| "agent-goal-1".to_string()),
-            trace_id: trace_id.unwrap_or_else(|| "agent-trace-1".to_string()),
+            goal_id,
+            trace_id,
             principal: agent_principal,
             script,
             include_test_only: common.with_scenario_providers,
-            approve_actions,
             policy,
             limits: kitx_node::agent::RunLimits::default(),
+            approval_recorder: Some(Arc::clone(&approval_recorder)),
+            trace_out: trace_out.map(PathBuf::from),
         };
-        let report = kitx_node::agent::run_agent(&kernel, options).map_err(|error| {
-            if error.code == "invalid_argument" {
-                Failure::invalid_argument(error.message)
-            } else {
-                Failure::internal(error.message)
-            }
-        })?;
+        let report =
+            kitx_node::agent::run_agent(&kernel, options, &mut decide).map_err(|error| {
+                if error.code == "invalid_argument" {
+                    Failure::invalid_argument(error.message)
+                } else {
+                    Failure::internal(error.message)
+                }
+            })?;
         session.close();
         Ok(report)
     })();
@@ -2814,6 +2946,112 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
             }
         }
         Err(failure) => render_failure(failure, as_json),
+    }
+}
+
+/// 把 agent 审批卡 JSON 渲染为人读文本（stderr）：只显示 inputDigest 与结构摘要，不复制原文。
+fn format_agent_approval_card(card: &JsonValue) -> String {
+    let text = |field: &str| -> String {
+        card.lookup(field)
+            .and_then(JsonValue::as_str)
+            .unwrap_or("-")
+            .to_string()
+    };
+    let action = card.lookup("action").cloned().unwrap_or(JsonValue::Null);
+    let mut output = format!(
+        "[kitx-agent] approval required: approvalId={} class={} summary={}\n",
+        text("approvalId"),
+        action
+            .lookup("class")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("-"),
+        action
+            .lookup("summary")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("-")
+    );
+    output.push_str(&format!("  reason: {}\n", text("reason")));
+    if let Some(capability) = action.lookup("capability") {
+        let id = capability
+            .lookup("id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("-");
+        let major = capability
+            .lookup("major")
+            .and_then(JsonValue::as_integer)
+            .unwrap_or(0);
+        output.push_str(&format!("  capability: {id}@{major}\n"));
+    }
+    for field in ["node", "provider"] {
+        if let Some(value) = action.lookup(field).and_then(JsonValue::as_str) {
+            output.push_str(&format!("  {field}: {value}\n"));
+        }
+    }
+    let list = |value: Option<&JsonValue>| -> String {
+        value
+            .and_then(JsonValue::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(JsonValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+    };
+    output.push_str(&format!(
+        "  permissions: [{}]\n",
+        list(action.lookup("permissions"))
+    ));
+    output.push_str(&format!(
+        "  effects: {}\n",
+        action
+            .lookup("effects")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("-")
+    ));
+    output.push_str(&format!(
+        "  resources: {}\n",
+        card.lookup("resources")
+            .map(wire::to_line)
+            .unwrap_or_else(|| "[]".to_string())
+    ));
+    output.push_str(&format!(
+        "  inputDigest: {}\n",
+        action
+            .lookup("inputDigest")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("-")
+    ));
+    output.push_str(&format!(
+        "  inputSummary: {}\n",
+        summarize_agent_input(action.lookup("input"))
+    ));
+    output.push_str(&format!(
+        "  input: <omitted; use inputDigest above>; requestedAtMs={}\n",
+        card.lookup("requestedAtMs")
+            .and_then(JsonValue::as_integer)
+            .unwrap_or(0)
+    ));
+    output
+}
+
+/// input 的结构摘要（不复制任何原文值）。
+fn summarize_agent_input(value: Option<&JsonValue>) -> String {
+    match value {
+        None | Some(JsonValue::Null) => "null".to_string(),
+        Some(JsonValue::Bool(_)) => "boolean".to_string(),
+        Some(JsonValue::Number(_)) => "number".to_string(),
+        Some(JsonValue::String(text)) => format!("string(len={})", text.chars().count()),
+        Some(JsonValue::Array(items)) => format!("array(len={})", items.len()),
+        Some(JsonValue::Object(entries)) => format!(
+            "object(keys={})",
+            entries
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -2856,6 +3094,692 @@ fn render_agent_run(payload: &JsonValue) -> String {
     output
         .push_str("model: simulated scripted decisions via kitx-model-gateway (not a real LLM)\n");
     output
+}
+
+// ---------------------------------------------------------------------------
+// kitx draft：session MemoryStore 草稿 + 一次性 ConfirmationCredential 确认入口
+// ---------------------------------------------------------------------------
+
+fn run_draft_command(args: &[String]) -> CliOutcome {
+    let Some(subcommand) = args.first() else {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: 缺少 draft 子命令（list | show | create | challenge | confirm）\n",
+        );
+    };
+    match subcommand.as_str() {
+        "list" => draft_cli_list(&args[1..]),
+        "show" => draft_cli_show(&args[1..]),
+        "create" | "import" => draft_cli_create(&args[1..]),
+        "challenge" => draft_cli_challenge(&args[1..]),
+        "confirm" => draft_cli_confirm(&args[1..]),
+        "--help" | "-h" => CliOutcome::help(),
+        other => CliOutcome::error(
+            2,
+            format!("error [invalid_argument]: 未知 draft 子命令：{other}（list | show | create | challenge | confirm）\n"),
+        ),
+    }
+}
+
+fn draft_memory_root(common: &CommonOptions, memory_dir: Option<&str>) -> Result<PathBuf, Failure> {
+    if let Some(dir) = memory_dir {
+        if !dir.trim().is_empty() {
+            return Ok(PathBuf::from(dir));
+        }
+    }
+    if let Ok(dir) = std::env::var("KITX_MEMORY_DIR") {
+        if !dir.trim().is_empty() {
+            return Ok(PathBuf::from(dir));
+        }
+    }
+    if let Some(state_dir) = &common.state_dir {
+        return Ok(state_dir.join("memory"));
+    }
+    Err(Failure::invalid_argument(
+        "draft 命令需要 --memory-dir <dir>（或 --state-dir <node-data>，memory/ 在其下；或 KITX_MEMORY_DIR）",
+    ))
+}
+
+fn draft_session_failure(error: kitx_agent_session::SessionError) -> Failure {
+    let code = error.code();
+    let reason = error.confirmation_reason().map(str::to_string);
+    let mut wire_error = WireError::new(code, "session", false, error.to_string());
+    if let Some(reason) = reason {
+        wire_error.details = Some(wire::object(vec![("reason", wire::string(&reason))]));
+    }
+    let exit_code = match code {
+        "session.confirmation_rejected" => 8,
+        "session.invalid_argument"
+        | "session.invalid_id"
+        | "session.already_exists"
+        | "session.not_found"
+        | "memory.invalid_transition" => 2,
+        _ => kitx_standard::error::exit_code_for(code)
+            .map(i32::from)
+            .unwrap_or(70),
+    };
+    Failure {
+        exit_code,
+        error: wire_error.to_json(),
+    }
+}
+
+fn draft_not_found_failure(draft_id: &str) -> Failure {
+    Failure {
+        exit_code: 2,
+        error: WireError::new(
+            "session.not_found",
+            "session",
+            false,
+            format!("workflow_draft {draft_id:?} does not exist"),
+        )
+        .to_json(),
+    }
+}
+
+fn parse_draft_status(text: &str) -> Result<kitx_agent_session::DraftStatus, String> {
+    match text {
+        "pending" => Ok(kitx_agent_session::DraftStatus::Pending),
+        "confirmed" => Ok(kitx_agent_session::DraftStatus::Confirmed),
+        "rejected" => Ok(kitx_agent_session::DraftStatus::Rejected),
+        other => Err(format!(
+            "未知 draft status：{other}（pending | confirmed | rejected）"
+        )),
+    }
+}
+
+fn draft_display_digest(workflow: &JsonValue) -> String {
+    let text = kitx_standard::json::to_json_string(workflow);
+    format!(
+        "sha256:{}",
+        kitx_standard::sha256::sha256_hex(text.as_bytes())
+    )
+}
+
+fn draft_render_list(payload: &JsonValue) -> String {
+    let mut output = String::new();
+    if let Some(drafts) = payload.lookup("drafts").and_then(JsonValue::as_array) {
+        for draft in drafts {
+            output.push_str(&format!(
+                "{}  [{}]  {}\n",
+                draft
+                    .lookup("draftId")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("?"),
+                draft
+                    .lookup("confirmation")
+                    .and_then(|confirmation| confirmation.lookup("state"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("?"),
+                draft
+                    .lookup("title")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+            ));
+        }
+    }
+    if output.is_empty() {
+        output.push_str("(no drafts)\n");
+    }
+    output
+}
+
+fn draft_cli_list(args: &[String]) -> CliOutcome {
+    let mut common = CommonOptions::default();
+    let mut memory_dir: Option<String> = None;
+    let mut status_text: Option<String> = None;
+    let mut index = 0usize;
+    let mut as_json = args.iter().any(|flag| flag == "--json");
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--help" | "-h" => return CliOutcome::help(),
+            "--memory-dir" => match next_value(args, &mut index, flag) {
+                Ok(value) => memory_dir = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--status" => match next_value(args, &mut index, flag) {
+                Ok(value) => status_text = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            _ if !flag.starts_with('-') || flag == "-" => {
+                return render_failure(
+                    Failure::invalid_argument("draft list 不接受位置参数"),
+                    as_json,
+                )
+            }
+            _ => match consume_common_flag(&mut common, args, &mut index) {
+                Ok(true) => as_json = common.json,
+                Ok(false) => {
+                    return render_failure(
+                        Failure::invalid_argument(format!("未知选项：{flag}")),
+                        as_json,
+                    )
+                }
+                Err(failure) => return render_failure(failure, as_json),
+            },
+        }
+    }
+    let result = (|| -> Result<JsonValue, Failure> {
+        let root = draft_memory_root(&common, memory_dir.as_deref())?;
+        let store = kitx_agent_session::MemoryStore::open(root).map_err(draft_session_failure)?;
+        let status = match status_text.as_deref() {
+            None | Some("all") => None,
+            Some(text) => Some(parse_draft_status(text).map_err(Failure::invalid_argument)?),
+        };
+        let drafts = store.list_drafts(status).map_err(draft_session_failure)?;
+        let count = drafts.len();
+        Ok(wire::object(vec![
+            (
+                "drafts",
+                JsonValue::Array(drafts.iter().map(|draft| draft.to_json()).collect()),
+            ),
+            ("count", wire::number(count as i64)),
+        ]))
+    })();
+    match result {
+        Ok(payload) => {
+            if as_json {
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: format!("{}\n", wire::to_line(&payload)),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome {
+                    exit_code: 0,
+                    stdout: draft_render_list(&payload),
+                    stderr: String::new(),
+                }
+            }
+        }
+        Err(failure) => render_failure(failure, as_json),
+    }
+}
+
+fn draft_cli_show(args: &[String]) -> CliOutcome {
+    let mut common = CommonOptions::default();
+    let mut memory_dir: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    let mut as_json = args.iter().any(|flag| flag == "--json");
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--help" | "-h" => return CliOutcome::help(),
+            "--memory-dir" => match next_value(args, &mut index, flag) {
+                Ok(value) => memory_dir = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            _ if !flag.starts_with('-') || flag == "-" => {
+                positionals.push(flag.to_string());
+                index += 1;
+            }
+            _ => match consume_common_flag(&mut common, args, &mut index) {
+                Ok(true) => as_json = common.json,
+                Ok(false) => {
+                    return render_failure(
+                        Failure::invalid_argument(format!("未知选项：{flag}")),
+                        as_json,
+                    )
+                }
+                Err(failure) => return render_failure(failure, as_json),
+            },
+        }
+    }
+    let result = (|| -> Result<JsonValue, Failure> {
+        let draft_id = positionals.first().cloned().ok_or_else(|| {
+            Failure::invalid_argument("缺少 draftId；用法为 kitx draft show <draftId>")
+        })?;
+        let root = draft_memory_root(&common, memory_dir.as_deref())?;
+        let store = kitx_agent_session::MemoryStore::open(root).map_err(draft_session_failure)?;
+        let draft = store
+            .get_draft(&draft_id)
+            .map_err(draft_session_failure)?
+            .ok_or_else(|| draft_not_found_failure(&draft_id))?;
+        Ok(draft.to_json())
+    })();
+    match result {
+        Ok(payload) => CliOutcome {
+            exit_code: 0,
+            stdout: format!("{}\n", wire::to_line(&payload)),
+            stderr: String::new(),
+        },
+        Err(failure) => render_failure(failure, as_json),
+    }
+}
+
+fn draft_cli_create(args: &[String]) -> CliOutcome {
+    let mut common = CommonOptions::default();
+    let mut memory_dir: Option<String> = None;
+    let mut draft_id: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    let mut as_json = args.iter().any(|flag| flag == "--json");
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--help" | "-h" => return CliOutcome::help(),
+            "--memory-dir" => match next_value(args, &mut index, flag) {
+                Ok(value) => memory_dir = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--draft-id" => match next_value(args, &mut index, flag) {
+                Ok(value) => draft_id = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--title" => match next_value(args, &mut index, flag) {
+                Ok(value) => title = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            _ if !flag.starts_with('-') || flag == "-" => {
+                positionals.push(flag.to_string());
+                index += 1;
+            }
+            _ => match consume_common_flag(&mut common, args, &mut index) {
+                Ok(true) => as_json = common.json,
+                Ok(false) => {
+                    return render_failure(
+                        Failure::invalid_argument(format!("未知选项：{flag}")),
+                        as_json,
+                    )
+                }
+                Err(failure) => return render_failure(failure, as_json),
+            },
+        }
+    }
+    let result = (|| -> Result<JsonValue, Failure> {
+        let workflow_path = positionals.first().cloned().ok_or_else(|| {
+            Failure::invalid_argument(
+                "缺少 workflow 文件；用法为 kitx draft create <workflow.json>",
+            )
+        })?;
+        let text = std::fs::read_to_string(&workflow_path).map_err(|error| {
+            Failure::invalid_argument(format!("无法读取 workflow 文件 {workflow_path:?}：{error}"))
+        })?;
+        // 只接受能解析成 kitx.workflow/1 IR 的输入；草稿本身不在这里执行或授权。
+        kitx_workflow::Workflow::from_json_text(&text)
+            .map_err(|error| Failure::invalid_argument(format!("workflow JSON 无效：{error}")))?;
+        let value = kitx_standard::json::parse_json(&text)
+            .map_err(|error| Failure::invalid_argument(format!("workflow JSON 无效：{error}")))?;
+        let title = title.unwrap_or_else(|| {
+            value
+                .lookup("title")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("Workflow 草稿")
+                .to_string()
+        });
+        let root = draft_memory_root(&common, memory_dir.as_deref())?;
+        let store = kitx_agent_session::MemoryStore::open(root).map_err(draft_session_failure)?;
+        let source = kitx_agent_session::MemorySource::new("cli.draft")
+            .with_detail("kitx draft create from workflow file");
+        let new_draft = kitx_agent_session::NewDraft {
+            draft_id,
+            title,
+            workflow: value,
+            source,
+        };
+        let write = store
+            .create_draft(new_draft)
+            .map_err(draft_session_failure)?;
+        Ok(wire::object(vec![
+            ("created", JsonValue::Bool(true)),
+            ("draft", write.draft.to_json()),
+        ]))
+    })();
+    match result {
+        Ok(payload) => CliOutcome {
+            exit_code: 0,
+            stdout: format!("{}\n", wire::to_line(&payload)),
+            stderr: String::new(),
+        },
+        Err(failure) => render_failure(failure, as_json),
+    }
+}
+
+fn draft_cli_challenge(args: &[String]) -> CliOutcome {
+    let mut common = CommonOptions::default();
+    let mut memory_dir: Option<String> = None;
+    let mut principal: Option<String> = None;
+    let mut acknowledge_review = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    let mut as_json = args.iter().any(|flag| flag == "--json");
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--help" | "-h" => return CliOutcome::help(),
+            "--memory-dir" => match next_value(args, &mut index, flag) {
+                Ok(value) => memory_dir = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--principal" => match next_value(args, &mut index, flag) {
+                Ok(value) => principal = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--acknowledge-review" => {
+                acknowledge_review = true;
+                index += 1;
+            }
+            _ if !flag.starts_with('-') || flag == "-" => {
+                positionals.push(flag.to_string());
+                index += 1;
+            }
+            _ => match consume_common_flag(&mut common, args, &mut index) {
+                Ok(true) => as_json = common.json,
+                Ok(false) => {
+                    return render_failure(
+                        Failure::invalid_argument(format!("未知选项：{flag}")),
+                        as_json,
+                    )
+                }
+                Err(failure) => return render_failure(failure, as_json),
+            },
+        }
+    }
+    let result = (|| -> Result<JsonValue, Failure> {
+        let draft_id = positionals.first().cloned().ok_or_else(|| {
+            Failure::invalid_argument(
+                "缺少 draftId；用法为 kitx draft challenge <draftId> --principal <id>",
+            )
+        })?;
+        let principal = principal
+            .ok_or_else(|| Failure::invalid_argument("draft challenge 需要 --principal <id>"))?;
+        let root = draft_memory_root(&common, memory_dir.as_deref())?;
+        let store = kitx_agent_session::MemoryStore::open(root).map_err(draft_session_failure)?;
+        let draft = store
+            .get_draft(&draft_id)
+            .map_err(draft_session_failure)?
+            .ok_or_else(|| draft_not_found_failure(&draft_id))?;
+        let digest = draft_display_digest(&draft.workflow);
+        let new_confirmation = kitx_agent_session::NewConfirmation::new(&draft_id, &principal)
+            .with_acknowledge_review(acknowledge_review)
+            .with_display_digest(digest.clone());
+        let challenge = store
+            .begin_confirmation(new_confirmation)
+            .map_err(draft_session_failure)?;
+        Ok(wire::object(vec![
+            ("confirmationId", wire::string(&challenge.confirmation_id)),
+            ("token", wire::string(&challenge.token)),
+            ("draftId", wire::string(&challenge.draft_id)),
+            ("principal", wire::string(&challenge.principal)),
+            ("scope", wire::string(&challenge.scope)),
+            ("issuedAtMs", wire::number(challenge.issued_at_unix_ms)),
+            ("expiresAtMs", wire::number(challenge.expires_at_unix_ms)),
+            (
+                "acknowledgeReview",
+                wire::boolean(challenge.acknowledge_review),
+            ),
+            ("displayDigest", wire::string(&digest)),
+            ("draft", draft.to_json()),
+        ]))
+    })();
+    match result {
+        Ok(payload) => CliOutcome {
+            exit_code: 0,
+            stdout: format!("{}\n", wire::to_line(&payload)),
+            stderr: String::new(),
+        },
+        Err(failure) => render_failure(failure, as_json),
+    }
+}
+
+fn lookup_json_str<'a>(value: &'a JsonValue, names: &[&str]) -> Option<&'a str> {
+    for name in names {
+        if let Some(text) = value.lookup(name).and_then(JsonValue::as_str) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn confirmation_credential_from_json(
+    value: &JsonValue,
+) -> Result<kitx_agent_session::ConfirmationCredential, String> {
+    let confirmation_id = lookup_json_str(value, &["confirmationId", "confirmation_id"])
+        .ok_or_else(|| "credential JSON 缺少 confirmationId".to_string())?;
+    let token = lookup_json_str(value, &["token"])
+        .ok_or_else(|| "credential JSON 缺少 token".to_string())?;
+    let principal = lookup_json_str(value, &["principal"]).unwrap_or("");
+    let draft_id = lookup_json_str(value, &["draftId", "draft_id"])
+        .ok_or_else(|| "credential JSON 缺少 draftId".to_string())?;
+    let scope = lookup_json_str(value, &["scope"]).unwrap_or("");
+    Ok(kitx_agent_session::ConfirmationCredential::new(
+        confirmation_id,
+        token,
+        principal,
+        draft_id,
+        scope,
+    ))
+}
+
+fn format_draft_confirmation_card(
+    draft: &kitx_agent_session::WorkflowDraft,
+    challenge: &kitx_agent_session::ConfirmationChallenge,
+    digest: &str,
+) -> String {
+    let nodes = draft
+        .workflow
+        .lookup("nodes")
+        .and_then(JsonValue::as_array)
+        .map(|nodes| nodes.len())
+        .unwrap_or(0);
+    format!(
+        "[kitx-draft] pending draft confirmation\n  draftId: {}\n  title: {}\n  status: {}\n  nodes: {}\n  confirmationId: {}\n  principal: {}\n  scope: {}\n  expiresAtMs: {}\n  displayDigest: {}\n  workflow: {}\n  interactively confirm? only y/yes accepts; nothing is approved silently\n",
+        draft.draft_id,
+        draft.title,
+        draft.status().as_str(),
+        nodes,
+        challenge.confirmation_id,
+        challenge.principal,
+        challenge.scope,
+        challenge.expires_at_unix_ms,
+        digest,
+        wire::to_line(&draft.workflow)
+    )
+}
+
+fn draft_write_confirmed_workflow(
+    draft: &kitx_agent_session::WorkflowDraft,
+    out_path: &str,
+) -> Result<(), Failure> {
+    let text = kitx_standard::json::to_json_string(&draft.workflow);
+    std::fs::write(out_path, format!("{text}\n"))
+        .map_err(|error| Failure::invalid_argument(format!("无法写入 --out {out_path:?}：{error}")))
+}
+
+fn draft_confirm_payload(
+    write: &kitx_agent_session::DraftWrite,
+    confirmation_id: &str,
+    principal: &str,
+    scope: &str,
+    note: Option<&str>,
+    wrote_out: bool,
+) -> JsonValue {
+    let mut pairs = vec![
+        ("status", wire::string("confirmed")),
+        ("draftId", wire::string(&write.draft.draft_id)),
+        ("confirmationId", wire::string(confirmation_id)),
+        ("principal", wire::string(principal)),
+        ("scope", wire::string(scope)),
+        ("changed", JsonValue::Bool(write.changed)),
+        ("workflowWritten", JsonValue::Bool(wrote_out)),
+        ("draft", write.draft.to_json()),
+    ];
+    if let Some(note) = note {
+        pairs.push(("note", wire::string(note)));
+    }
+    wire::object(pairs)
+}
+
+fn draft_cli_confirm(args: &[String]) -> CliOutcome {
+    let mut common = CommonOptions::default();
+    let mut memory_dir: Option<String> = None;
+    let mut principal: Option<String> = None;
+    let mut acknowledge_review = false;
+    let mut note: Option<String> = None;
+    let mut credential_file: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    let mut as_json = args.iter().any(|flag| flag == "--json");
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--help" | "-h" => return CliOutcome::help(),
+            "--memory-dir" => match next_value(args, &mut index, flag) {
+                Ok(value) => memory_dir = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--principal" => match next_value(args, &mut index, flag) {
+                Ok(value) => principal = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--acknowledge-review" => {
+                acknowledge_review = true;
+                index += 1;
+            }
+            "--note" => match next_value(args, &mut index, flag) {
+                Ok(value) => note = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--credential-file" => match next_value(args, &mut index, flag) {
+                Ok(value) => credential_file = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--out" => match next_value(args, &mut index, flag) {
+                Ok(value) => out_path = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            _ if !flag.starts_with('-') || flag == "-" => {
+                positionals.push(flag.to_string());
+                index += 1;
+            }
+            _ => match consume_common_flag(&mut common, args, &mut index) {
+                Ok(true) => as_json = common.json,
+                Ok(false) => {
+                    return render_failure(
+                        Failure::invalid_argument(format!("未知选项：{flag}")),
+                        as_json,
+                    )
+                }
+                Err(failure) => return render_failure(failure, as_json),
+            },
+        }
+    }
+    let result = (|| -> Result<JsonValue, Failure> {
+        let draft_id = positionals.first().cloned().ok_or_else(|| {
+            Failure::invalid_argument(
+                "缺少 draftId；用法为 kitx draft confirm <draftId> --principal <id>",
+            )
+        })?;
+        let root = draft_memory_root(&common, memory_dir.as_deref())?;
+        let store = kitx_agent_session::MemoryStore::open(root).map_err(draft_session_failure)?;
+        if let Some(path) = credential_file.as_deref() {
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                Failure::invalid_argument(format!("无法读取 credential JSON {path:?}：{error}"))
+            })?;
+            let value = kitx_standard::json::parse_json(&text).map_err(|error| {
+                Failure::invalid_argument(format!("credential 不是合法 JSON：{error}"))
+            })?;
+            let credential =
+                confirmation_credential_from_json(&value).map_err(Failure::invalid_argument)?;
+            // verify 是只读门禁；只有 verify 通过后才 consume（confirm_draft 内部原子消费）。
+            let _record = store
+                .verify_confirmation(&draft_id, &credential)
+                .map_err(draft_session_failure)?;
+            let write = store
+                .confirm_draft(&credential, note.as_deref())
+                .map_err(draft_session_failure)?;
+            let wrote_out = if let Some(path) = out_path.as_deref() {
+                draft_write_confirmed_workflow(&write.draft, path)?;
+                true
+            } else {
+                false
+            };
+            return Ok(draft_confirm_payload(
+                &write,
+                &credential.confirmation_id,
+                &credential.principal,
+                &credential.scope,
+                note.as_deref(),
+                wrote_out,
+            ));
+        }
+        let principal = principal.ok_or_else(|| {
+            Failure::invalid_argument(
+                "draft confirm 需要 --principal <id>（或 --credential-file <json>）",
+            )
+        })?;
+        let draft = store
+            .get_draft(&draft_id)
+            .map_err(draft_session_failure)?
+            .ok_or_else(|| draft_not_found_failure(&draft_id))?;
+        let digest = draft_display_digest(&draft.workflow);
+        let new_confirmation = kitx_agent_session::NewConfirmation::new(&draft_id, &principal)
+            .with_acknowledge_review(acknowledge_review)
+            .with_display_digest(digest.clone());
+        let challenge = store
+            .begin_confirmation(new_confirmation)
+            .map_err(draft_session_failure)?;
+        // begin -> 用户确认 -> verify -> consume。先展示 pending draft 与挑战（不输出 token），再读 stdin。
+        {
+            let mut err = io::stderr();
+            let _ = err
+                .write_all(format_draft_confirmation_card(&draft, &challenge, &digest).as_bytes());
+            let _ = write!(
+                err,
+                "type y/yes to confirm this draft (anything else declines): "
+            );
+            let _ = err.flush();
+        }
+        let mut line = String::new();
+        let accepted = match io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => false,
+            Ok(_) => {
+                let answer = line.trim().to_ascii_lowercase();
+                answer == "y" || answer == "yes"
+            }
+        };
+        if !accepted {
+            // 明确拒绝：回收 challenge，不进入 verify/consume。
+            let _ = store.revoke_confirmation(&challenge.confirmation_id);
+            return Err(Failure::invalid_argument(format!(
+                "用户未确认草稿 {}；确认凭证 {} 已吊销",
+                draft_id, challenge.confirmation_id
+            )));
+        }
+        let credential = challenge.credential();
+        let _record = store
+            .verify_confirmation(&draft_id, &credential)
+            .map_err(draft_session_failure)?;
+        let write = store
+            .confirm_draft(&credential, note.as_deref())
+            .map_err(draft_session_failure)?;
+        let wrote_out = if let Some(path) = out_path.as_deref() {
+            draft_write_confirmed_workflow(&write.draft, path)?;
+            true
+        } else {
+            false
+        };
+        Ok(draft_confirm_payload(
+            &write,
+            &credential.confirmation_id,
+            &credential.principal,
+            &credential.scope,
+            note.as_deref(),
+            wrote_out,
+        ))
+    })();
+    match result {
+        Ok(payload) => CliOutcome {
+            exit_code: 0,
+            stdout: format!("{}\n", wire::to_line(&payload)),
+            stderr: String::new(),
+        },
+        Err(failure) => render_failure(failure, as_json),
+    }
 }
 
 fn now_unix_ms() -> i64 {

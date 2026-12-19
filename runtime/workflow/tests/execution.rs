@@ -2,7 +2,7 @@ mod common;
 
 use std::sync::Mutex;
 
-use common::{boolean, catalog, text, Behaviour, FakeInvoker, ScriptedBroker};
+use common::{boolean, catalog, strict_catalog, text, Behaviour, FakeInvoker, ScriptedBroker};
 use kitx_workflow::{
     ActorRef, ApprovalBroker, ApprovalDecision, ApprovalReport, ApprovalRequest, CapabilityRef,
     CompareOp, Engine, InputDecl, InvokeContext, JsonValue, Node, NodeStatus, OnError, OutputDecl,
@@ -807,4 +807,283 @@ fn select_does_not_prune_the_unselected_branch_without_a_guard() {
     // 校验侧给出告警，提醒作者加 when 守卫
     let report = kitx_workflow::validate(&workflow, &registry);
     assert!(report.has_code("select.unselected_branch_runs"));
+}
+
+// ---------------------------------------------------------------------------
+// 审批卡材料（R3-P2-2 / R7-P2 审批上下文）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn approval_request_carries_input_material_digest_and_resource_summary() {
+    let invoker = FakeInvoker::new(Behaviour::Default);
+    let registry = catalog();
+    let broker = ScriptedBroker::approved();
+    let engine = Engine::new(&invoker, &registry, &broker, &CLOCK);
+
+    // 用 M4 样例图：order = gallery → target_check → style → gate → approve → wallpaper，
+    // 所以审批时 style.image 已经求出（material 有 digest 与资源摘要）。
+    let workflow =
+        Workflow::load(include_str!("fixtures/photo-to-wallpaper.json")).expect("fixture 解析");
+    let run = engine.run(
+        &workflow,
+        &RunOptions::new(actor()).with_input("target", text("desktop")),
+    );
+    assert!(run.succeeded(), "error: {:?}", run.error);
+
+    let requested = run
+        .trace()
+        .iter()
+        .find(|event| event.kind == TraceEventKind::ApprovalRequested)
+        .expect("approval.requested");
+    let detail = &requested.detail;
+
+    // approval id：approval.requested 与 approval.decided 同一个 id，可逐卡关联。
+    let expected_id = kitx_workflow::approval_id_for(&run.run_id, "approve");
+    assert_eq!(
+        detail.lookup("approvalId").and_then(|value| value.as_str()),
+        Some(expected_id.as_str())
+    );
+    let decided = run
+        .trace()
+        .iter()
+        .find(|event| event.kind == TraceEventKind::ApprovalDecided)
+        .expect("approval.decided");
+    assert_eq!(
+        decided
+            .detail
+            .lookup("approvalId")
+            .and_then(|value| value.as_str()),
+        Some(expected_id.as_str())
+    );
+
+    // 被门禁的节点
+    let gates = detail
+        .lookup("gates")
+        .and_then(|value| value.as_array())
+        .expect("gates");
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0].as_str(), Some("wallpaper"));
+
+    // 输入摘要：wallpaper.image ← style.image，审批时已求出（style 已成功）
+    let inputs = detail
+        .lookup("inputs")
+        .and_then(|value| value.as_array())
+        .expect("inputs");
+    let image = inputs
+        .iter()
+        .find(|item| item.lookup("port").and_then(|value| value.as_str()) == Some("image"))
+        .expect("wallpaper.image 摘要");
+    assert_eq!(
+        image.lookup("node").and_then(|value| value.as_str()),
+        Some("wallpaper")
+    );
+    assert_eq!(
+        image.lookup("type").and_then(|value| value.as_str()),
+        Some("resourceRef")
+    );
+    assert_eq!(
+        image.lookup("source").and_then(|value| value.as_str()),
+        Some("style.image")
+    );
+    assert_eq!(
+        image.lookup("resolved").and_then(|value| value.as_bool()),
+        Some(true)
+    );
+    let digest = image
+        .lookup("digest")
+        .and_then(|value| value.as_str())
+        .expect("digest");
+    assert!(digest.starts_with("sha256:"), "digest = {digest}");
+    let description = image
+        .lookup("description")
+        .and_then(|value| value.as_str())
+        .expect("description");
+    assert!(description.contains("resourceRef"), "{description}");
+    assert!(description.contains("image/png"), "{description}");
+    assert!(description.contains("20480"), "{description}");
+
+    // 资源摘要：fileId / mediaType / size / revision / digest（内容摘要）
+    let resources = detail
+        .lookup("resources")
+        .and_then(|value| value.as_array())
+        .expect("resources");
+    assert_eq!(resources.len(), 1);
+    assert_eq!(
+        resources[0]
+            .lookup("mediaType")
+            .and_then(|value| value.as_str()),
+        Some("image/png")
+    );
+    assert_eq!(
+        resources[0].lookup("size").and_then(|value| value.as_str()),
+        Some("20480")
+    );
+    assert_eq!(
+        resources[0]
+            .lookup("revision")
+            .and_then(|value| value.as_str()),
+        Some("1")
+    );
+    assert!(resources[0]
+        .lookup("fileId")
+        .and_then(|value| value.as_str())
+        .is_some());
+    assert!(resources[0]
+        .lookup("digest")
+        .and_then(|value| value.as_str())
+        .map(|digest| digest.starts_with("sha256:"))
+        .unwrap_or(false));
+
+    // 材料整体摘要 + approval.decided 上的同一摘要
+    let material_digest = detail
+        .lookup("materialDigest")
+        .and_then(|value| value.as_str())
+        .expect("materialDigest");
+    assert!(material_digest.starts_with("sha256:"), "{material_digest}");
+    assert_eq!(
+        decided
+            .detail
+            .lookup("materialDigest")
+            .and_then(|value| value.as_str()),
+        Some(material_digest)
+    );
+}
+
+#[test]
+fn approval_material_does_not_copy_raw_input_values() {
+    let invoker = FakeInvoker::new(Behaviour::Default);
+    let registry = strict_catalog();
+    let broker = ScriptedBroker::approved();
+    let engine = Engine::new(&invoker, &registry, &broker, &CLOCK);
+
+    let secret = "TOP-SECRET-PAYLOAD-7f3c";
+    let workflow = Workflow::new("wf-material-secret", "审批材料不抄原文")
+        .with_node(Node::approval("approve", "允许写这个文件？"))
+        .with_node(
+            Node::capability("write", CapabilityRef::new("kitx.fs.write", 1))
+                .with_binding(
+                    "path",
+                    Source::literal(text("kitx-fs://tmp/secret-name-9a1b.txt")),
+                )
+                .with_binding("text", Source::literal(text(secret)))
+                .with_when(Source::reference("approve", "approved")),
+        );
+
+    let run = engine.run(&workflow, &RunOptions::new(actor()));
+    assert!(run.succeeded(), "error: {:?}", run.error);
+
+    let requested = run
+        .trace()
+        .iter()
+        .find(|event| event.kind == TraceEventKind::ApprovalRequested)
+        .expect("approval.requested");
+    let rendered = kitx_workflow::kitx_standard::json::to_json_string(&requested.detail);
+    assert!(
+        !rendered.contains(secret),
+        "审批材料不应包含输入原文: {rendered}"
+    );
+    assert!(
+        !rendered.contains("secret-name-9a1b"),
+        "审批材料不应包含路径原文: {rendered}"
+    );
+
+    let inputs = requested
+        .detail
+        .lookup("inputs")
+        .and_then(|value| value.as_array())
+        .expect("inputs");
+    assert_eq!(inputs.len(), 2, "fs.write 的两个输入端口各一条摘要");
+    let text_entry = inputs
+        .iter()
+        .find(|item| item.lookup("port").and_then(|value| value.as_str()) == Some("text"))
+        .expect("text 摘要");
+    assert_eq!(
+        text_entry
+            .lookup("resolved")
+            .and_then(|value| value.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        text_entry.lookup("type").and_then(|value| value.as_str()),
+        Some("string")
+    );
+    assert_eq!(
+        text_entry.lookup("source").and_then(|value| value.as_str()),
+        Some("literal")
+    );
+    let description = text_entry
+        .lookup("description")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    assert_eq!(
+        description,
+        format!("string · {} 字符", secret.chars().count()),
+        "描述只给类型与长度"
+    );
+    assert!(text_entry
+        .lookup("digest")
+        .and_then(|value| value.as_str())
+        .map(|digest| digest.starts_with("sha256:"))
+        .unwrap_or(false));
+    // fs.write 的两个字符串输入不是 ResourceRef → 没有资源摘要
+    let resources = requested
+        .detail
+        .lookup("resources")
+        .and_then(|value| value.as_array())
+        .map(|items| items.len())
+        .unwrap_or(0);
+    assert_eq!(resources, 0);
+
+    // 门禁目标是 write（契约 approval=required 的写入能力）
+    let gates = requested
+        .detail
+        .lookup("gates")
+        .and_then(|value| value.as_array())
+        .expect("gates");
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0].as_str(), Some("write"));
+}
+
+#[test]
+fn approval_request_without_gates_has_empty_material() {
+    // 没有门禁目标（孤立审批节点）：材料为空，但 approvalId 仍然在。
+    let invoker = FakeInvoker::new(Behaviour::Default);
+    let registry = catalog();
+    let broker = ScriptedBroker::approved();
+    let engine = Engine::new(&invoker, &registry, &broker, &CLOCK);
+
+    // 只有审批节点的图（catalog() 下 validate 允许：没有 effectful 节点）
+    let workflow =
+        Workflow::new("wf-approve-only", "孤立审批").with_node(Node::approval("a1", "允许？"));
+    let run = engine.run(&workflow, &RunOptions::new(actor()));
+    assert!(run.succeeded(), "error: {:?}", run.error);
+    let requested = run
+        .trace()
+        .iter()
+        .find(|event| event.kind == TraceEventKind::ApprovalRequested)
+        .expect("approval.requested");
+    assert_eq!(
+        requested
+            .detail
+            .lookup("gates")
+            .and_then(|value| value.as_array())
+            .map(|items| items.len()),
+        Some(0)
+    );
+    assert_eq!(
+        requested
+            .detail
+            .lookup("inputs")
+            .and_then(|value| value.as_array())
+            .map(|items| items.len()),
+        Some(0)
+    );
+    assert!(requested.detail.lookup("materialDigest").is_none());
+    assert_eq!(
+        requested
+            .detail
+            .lookup("approvalId")
+            .and_then(|value| value.as_str()),
+        Some(kitx_workflow::approval_id_for(&run.run_id, "a1").as_str())
+    );
 }

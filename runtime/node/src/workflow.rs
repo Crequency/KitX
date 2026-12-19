@@ -13,6 +13,8 @@
 //! 本 crate 的 M4 代码不改变 M2/M3 Node 的生命周期与协议；只有 CLI 的 `kitx workflow` /
 //! `kitx capabilities search` 会走到这里。
 
+use std::path::Path;
+
 use kitx_capability_index::{
     CapabilityGap, CapabilityIndex, CapabilityKey, CapabilityMatch, FieldBrief, PermissionSpec,
 };
@@ -147,6 +149,20 @@ pub fn run_workflow_with_broker(
     let invoker = KernelInvoker::new(kernel);
     let engine = Engine::new(&invoker, &catalog, broker, &SystemClock);
     Ok(engine.run(workflow, options))
+}
+
+/// 把 workflow 运行 Trace 写成 JSONL TraceEnvelope（第四波 CLI --trace-out）。
+///
+/// 每行一个已脱敏的 kitx.trace/v1 信封：先逐事件（workflow 的 trace 数组），最后整次
+/// 运行聚合的 workflow.run 信封。全部经 workflow observability 的默认脱敏器；
+/// 任一条脱敏/写入失败即 Err（调用方不得回退 raw）。返回写入的信封条数。
+pub fn write_workflow_trace_jsonl(result: &RunResult, path: &Path) -> Result<usize, String> {
+    let sink = kitx_model_gateway::observability::JsonlTraceEnvelopeSink::new(path);
+    let events = kitx_workflow::emit_run_result_envelopes(result, &sink)
+        .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    kitx_workflow::emit_run_result_envelope(result, &sink)
+        .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    Ok(events.saturating_add(1))
 }
 
 /// 从 Node 的默认 principal JSON（`Node::principal_json()`）取 `ActorRef`。

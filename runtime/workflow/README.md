@@ -86,6 +86,18 @@
    `kitx.desktop.set-wallpaper@1`）时，它门禁的 effectful 节点必须是同一 `capability@major`
    （不一致报 `approval.capability_mismatch`）；省略 `approvalCapability` 即**通用审批**，
    对任意需要审批的节点有效。这样"挂一个审批声明别的能力"不能用来冒充门禁。
+4.1.2 **审批卡材料与 approvalId**（R3-P2-2 / R7 审批上下文）：`ApprovalRequest` 除了 prompt /
+   capability / permissions / effects，还带
+   - `approvalId`（`approval_id_for(run_id, node_id)` = `<run_id>/<node_id>`；`approval.requested`
+     与 `approval.decided` 两个事件、以及 `ApprovalReport.approval_id` 都用同一个 id，可逐卡批准/对账）；
+   - `gates`：被这张卡门禁的节点 id（从 Approval 节点沿边可达、需要审批的节点，按图序）；
+   - `inputs`：每条 `ApprovalInputSummary` = node / port / type / source / resolved / digest / description；
+   - `resources`：每条 `ApprovalResourceSummary` = fileId / mediaType / size / revision / digest（资源自身摘要）；
+   - `materialDigest`：整包材料的 sha256（没有 gates 时为 None）。
+   **只给摘要与结构描述，不给原文**：字符串只说「string · N 字符」，对象只说字段名，资源只说元数据；
+   `digest` 是 KCJ 规范化 JSON 的 sha256 —— 审批卡能核对"是不是这张图"，但拿不到图片/文本原文。
+   审批时来源节点尚未成功的输入 `resolved=false`（只记引用，不伪造 digest）。
+   `approval.decided` 的 detail 里同样带 `approvalId` 与 `materialDigest`。
 4.2 **汇合节点只做值汇合**：`Select` 不裁决执行——未选分支的源节点仍会按图执行（可能取照片、
    触发权限）。想让它不执行，就给该节点加 `when` 守卫（`compare(IsProvided) → branch → when`），
    `Select` 会只等被选中分支；校验对"分支源是能力节点且无守卫"给

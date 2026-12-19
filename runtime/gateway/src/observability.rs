@@ -459,11 +459,18 @@ impl JsonlTraceEnvelopeSink {
     pub fn path(&self) -> &std::path::Path {
         self.path.as_path()
     }
-}
 
-impl TraceEnvelopeSink for JsonlTraceEnvelopeSink {
-    fn write(&self, envelope: &TraceEnvelope) -> Result<(), TraceSinkError> {
-        let line = envelope.to_json_string();
+    /// 批量追加：先全部序列化为行（已脱敏信封），再一次性打开文件、写入并 flush；返回写入条数。
+    /// 空切片不发起任何 IO（不会创建文件）。
+    pub fn write_all(&self, envelopes: &[TraceEnvelope]) -> Result<usize, TraceSinkError> {
+        if envelopes.is_empty() {
+            return Ok(0);
+        }
+        let mut block = String::new();
+        for envelope in envelopes {
+            block.push_str(&envelope.to_json_string());
+            block.push('\n');
+        }
         let _guard = self
             .lock
             .lock()
@@ -472,23 +479,41 @@ impl TraceEnvelopeSink for JsonlTraceEnvelopeSink {
             .create(true)
             .append(true)
             .open(&self.path)
-            .map_err(|error| {
-                TraceSinkError::new(
-                    "trace_sink_open_failed",
-                    format!("cannot open trace file: {:?}", error.kind()),
-                )
-            })?;
-        file.write_all(line.as_bytes())
-            .and_then(|_| file.write_all(b"\n"))
+            .map_err(trace_sink_open_error)?;
+        file.write_all(block.as_bytes())
             .and_then(|_| file.flush())
-            .map_err(|error| {
-                TraceSinkError::new(
-                    "trace_sink_write_failed",
-                    format!("cannot write trace envelope: {:?}", error.kind()),
-                )
-            })?;
-        Ok(())
+            .map_err(trace_sink_write_error)?;
+        Ok(envelopes.len())
     }
+}
+
+fn trace_sink_open_error(error: std::io::Error) -> TraceSinkError {
+    TraceSinkError::new(
+        "trace_sink_open_failed",
+        format!("cannot open trace file: {:?}", error.kind()),
+    )
+}
+
+fn trace_sink_write_error(error: std::io::Error) -> TraceSinkError {
+    TraceSinkError::new(
+        "trace_sink_write_failed",
+        format!("cannot write trace envelope: {:?}", error.kind()),
+    )
+}
+
+impl TraceEnvelopeSink for JsonlTraceEnvelopeSink {
+    fn write(&self, envelope: &TraceEnvelope) -> Result<(), TraceSinkError> {
+        self.write_all(std::slice::from_ref(envelope)).map(|_| ())
+    }
+}
+
+/// 共享 JSONL 出口的便捷入口：把一批**已脱敏**信封追加到 `path`（每条一行）。
+/// 等价于 `JsonlTraceEnvelopeSink::new(path).write_all(envelopes)`；空切片不创建文件。
+pub fn append_trace_envelopes_jsonl(
+    path: impl Into<PathBuf>,
+    envelopes: &[TraceEnvelope],
+) -> Result<usize, TraceSinkError> {
+    JsonlTraceEnvelopeSink::new(path).write_all(envelopes)
 }
 
 /// 把 gateway 的 [`ModelCallRecord`] 投影成统一信封（默认策略脱敏）。

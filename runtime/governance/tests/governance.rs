@@ -1073,3 +1073,230 @@ fn grant_validation_rejects_malformed_fixtures() {
     );
     assert!(bad_revoked.is_err());
 }
+
+// ---------------------------------------------------------------- M4 R7-P2-1：审批上下文 / 逐 approval_id 决议
+
+fn approval_context_grant(subject: &Principal) -> Grant {
+    grant(
+        "grant-test-approval-context",
+        subject,
+        &["kitx.system.info@1"],
+        vec![],
+    )
+    .with_constraints(Constraints {
+        require_approval: true,
+        ..Constraints::default()
+    })
+}
+
+fn approval_context_request(subject: &Principal) -> AuthorizeRequest {
+    AuthorizeRequest::new(subject.clone(), "kitx.system.info", 1)
+        .with_trace_id("tr-ctx-1")
+        .with_run_id("run-ctx-1")
+        .with_node_id("node-ctx-1")
+        .with_request_id("req-1")
+        .with_invocation_id("inv-01ARZ3NDEKTSV4RRFFQ69G5FAV")
+        .with_effects(Effects::Reads)
+        .with_input_digest("sha256:abc")
+        .with_binding("kitx.provider.system")
+}
+
+#[test]
+fn approval_challenge_exposes_context_and_is_queryable_by_id() {
+    let subject = alice();
+    let store = store_with(approval_context_grant(&subject));
+    let auth = authorizer(store.clone());
+    let request = approval_context_request(&subject);
+
+    let challenge = match auth.authorize(&request, T0).unwrap() {
+        AuthorizationDecision::ApprovalRequired(challenge) => challenge,
+        AuthorizationDecision::Allowed(_) => panic!("approval should be required"),
+    };
+    assert_eq!(challenge.trace_id(), Some("tr-ctx-1"));
+    assert_eq!(challenge.run_id(), Some("run-ctx-1"));
+    assert_eq!(challenge.node_id(), Some("node-ctx-1"));
+    assert_eq!(challenge.request_id(), Some("req-1"));
+    assert_eq!(
+        challenge.invocation_id(),
+        Some("inv-01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    );
+    assert_eq!(challenge.principal_id(), "u-alice");
+    assert_eq!(challenge.principal(), &subject);
+    assert_eq!(challenge.context.principal.kind, PrincipalKind::LocalUser);
+    assert_eq!(challenge.effects(), Effects::Reads);
+    assert_eq!(challenge.input_digest(), Some("sha256:abc"));
+    assert_eq!(challenge.binding(), Some("kitx.provider.system"));
+    assert_eq!(challenge.context.run_id.as_deref(), Some("run-ctx-1"));
+
+    // 按 approval_id 查询/列出不消费挑战，并保持上下文一致。
+    assert_eq!(
+        auth.approval_challenge(&challenge.approval_id),
+        Some(challenge.clone())
+    );
+    assert_eq!(
+        auth.pending_approval_ids(),
+        vec![challenge.approval_id.clone()]
+    );
+    assert_eq!(
+        auth.pending_approval_challenges(T0),
+        vec![challenge.clone()]
+    );
+    assert!(auth
+        .pending_approval_challenges(challenge.expires_at)
+        .is_empty());
+    assert!(auth.approval_challenge("ap-unknown").is_none());
+    assert_eq!(auth.pending_approvals(), 1);
+    assert_eq!(
+        store
+            .usage("grant-test-approval-context")
+            .unwrap()
+            .calls_used,
+        0
+    );
+
+    let expected = ApprovalContextFilter::new()
+        .with_run_id("run-ctx-1")
+        .with_principal_id("u-alice");
+    let authorization = match auth
+        .resolve_approval_for(&challenge.approval_id, true, T0 + 1, &expected)
+        .unwrap()
+    {
+        AuthorizationDecision::Allowed(authorization) => authorization,
+        AuthorizationDecision::ApprovalRequired(_) => panic!("approved challenge must be allowed"),
+    };
+    assert_eq!(authorization.grant_id(), "grant-test-approval-context");
+    auth.complete(&authorization);
+    assert_eq!(
+        store
+            .usage("grant-test-approval-context")
+            .unwrap()
+            .calls_used,
+        1
+    );
+    assert!(auth.approval_challenge(&challenge.approval_id).is_none());
+    assert!(auth.pending_approval_ids().is_empty());
+
+    // Waiting 与 Allow 的审计记录都带同一上下文。
+    let audit = auth.audit_records();
+    let waiting = audit
+        .iter()
+        .find(|record| record.decision == AuditDecision::WaitingForApproval)
+        .expect("waiting audit record");
+    assert_eq!(waiting.trace_id.as_deref(), Some("tr-ctx-1"));
+    assert_eq!(waiting.run_id.as_deref(), Some("run-ctx-1"));
+    assert_eq!(waiting.node_id.as_deref(), Some("node-ctx-1"));
+    let allow = audit.last().expect("allow audit record");
+    assert_eq!(allow.decision, AuditDecision::Allow);
+    assert_eq!(allow.trace_id.as_deref(), Some("tr-ctx-1"));
+    assert_eq!(allow.run_id.as_deref(), Some("run-ctx-1"));
+    assert_eq!(allow.node_id.as_deref(), Some("node-ctx-1"));
+}
+
+#[test]
+fn approval_context_filter_guards_resolution_without_consuming_on_mismatch() {
+    let subject = alice();
+    let store = store_with(approval_context_grant(&subject));
+    let auth = authorizer(store);
+    let request = approval_context_request(&subject);
+
+    let challenge = match auth.authorize(&request, T0).unwrap() {
+        AuthorizationDecision::ApprovalRequired(challenge) => challenge,
+        AuthorizationDecision::Allowed(_) => panic!("approval should be required"),
+    };
+    assert_eq!(auth.pending_approvals(), 1);
+
+    // 错误的 run / trace / node / principal / request：permission.denied，挑战不被消费。
+    for filter in [
+        ApprovalContextFilter::new().with_run_id("run-other"),
+        ApprovalContextFilter::new().with_trace_id("tr-other"),
+        ApprovalContextFilter::new().with_node_id("node-other"),
+        ApprovalContextFilter::new().with_principal_id("u-mallory"),
+        ApprovalContextFilter::new().with_request_id("req-other"),
+    ] {
+        let error = auth
+            .resolve_approval_for(&challenge.approval_id, true, T0 + 1, &filter)
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PermissionDenied);
+        assert_eq!(error.exit_code(), 8);
+        assert_eq!(error.details().parameter.as_deref(), Some("approvalId"));
+        assert_eq!(
+            auth.pending_approvals(),
+            1,
+            "mismatch must not consume challenge"
+        );
+        assert_eq!(
+            auth.approval_challenge(&challenge.approval_id),
+            Some(challenge.clone())
+        );
+    }
+
+    let filter = ApprovalContextFilter::new()
+        .with_run_id("run-ctx-1")
+        .with_trace_id("tr-ctx-1")
+        .with_node_id("node-ctx-1")
+        .with_principal_id("u-alice")
+        .with_request_id("req-1");
+    let authorization = match auth
+        .resolve_approval_for(&challenge.approval_id, true, T0 + 2, &filter)
+        .unwrap()
+    {
+        AuthorizationDecision::Allowed(authorization) => authorization,
+        AuthorizationDecision::ApprovalRequired(_) => panic!("approved challenge must be allowed"),
+    };
+    auth.complete(&authorization);
+    assert_eq!(auth.pending_approvals(), 0);
+
+    // 同一 approval_id 不能复用。
+    let error = auth
+        .resolve_approval_for(&challenge.approval_id, true, T0 + 3, &filter)
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidArgument);
+
+    // 旧 API 与旧构造完全兼容：无上下文 → getter 为 None；按 id 直接决议仍可用。
+    let legacy_request = AuthorizeRequest::new(subject.clone(), "kitx.system.info", 1);
+    let legacy_challenge = match auth.authorize(&legacy_request, T0 + 4).unwrap() {
+        AuthorizationDecision::ApprovalRequired(challenge) => challenge,
+        AuthorizationDecision::Allowed(_) => panic!("approval should be required"),
+    };
+    assert_eq!(legacy_challenge.trace_id(), None);
+    assert_eq!(legacy_challenge.run_id(), None);
+    assert_eq!(legacy_challenge.node_id(), None);
+    assert_eq!(legacy_challenge.request_id(), None);
+    assert_eq!(legacy_challenge.invocation_id(), None);
+    assert_eq!(legacy_challenge.principal_id(), "u-alice");
+    assert_eq!(legacy_challenge.effects(), Effects::Pure);
+    assert_eq!(legacy_challenge.input_digest(), None);
+    assert_eq!(legacy_challenge.binding(), None);
+    let legacy_authorization = match auth
+        .resolve_approval(&legacy_challenge.approval_id, true, T0 + 5)
+        .unwrap()
+    {
+        AuthorizationDecision::Allowed(authorization) => authorization,
+        AuthorizationDecision::ApprovalRequired(_) => {
+            panic!("legacy approval path must still work")
+        }
+    };
+    auth.complete(&legacy_authorization);
+
+    // 空过滤器 = 不限制上下文，等价于按 id 决议。
+    let empty_request = AuthorizeRequest::new(subject.clone(), "kitx.system.info", 1);
+    let empty_challenge = match auth.authorize(&empty_request, T0 + 6).unwrap() {
+        AuthorizationDecision::ApprovalRequired(challenge) => challenge,
+        AuthorizationDecision::Allowed(_) => panic!("approval should be required"),
+    };
+    assert!(ApprovalContextFilter::new().is_empty());
+    assert!(empty_challenge.belongs_to(&ApprovalContextFilter::new()));
+    let empty_authorization = match auth
+        .resolve_approval_for(
+            &empty_challenge.approval_id,
+            true,
+            T0 + 7,
+            &ApprovalContextFilter::new(),
+        )
+        .unwrap()
+    {
+        AuthorizationDecision::Allowed(authorization) => authorization,
+        AuthorizationDecision::ApprovalRequired(_) => panic!("empty filter must not restrict"),
+    };
+    auth.complete(&empty_authorization);
+}
