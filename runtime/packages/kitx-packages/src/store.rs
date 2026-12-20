@@ -252,6 +252,29 @@ impl ReverifiedInstalledPackage {
             ("receiptIssues", string_array(&self.receipt_issues)),
         ])
     }
+
+    /// Wave14：读取重验后的第 `index` 个 provider manifest 原始字节，并以重验时的
+    /// `manifest_sha256` 再核对一次；启动重放应遍历 `self.providers`（不是 receipt 的）。
+    pub fn read_provider_manifest(&self, index: usize) -> Result<Vec<u8>, PackageError> {
+        let provider = self.providers.get(index).ok_or_else(|| {
+            PackageError::invalid(
+                "reverify_provider_index",
+                "provider index is out of range for the reverified package",
+            )
+        })?;
+        let mut target = self.install_dir.clone();
+        for segment in provider.manifest_path.split('/') {
+            target.push(segment);
+        }
+        let bytes = fs::read(&target)?;
+        if sha256_prefixed(&bytes) != provider.manifest_sha256 {
+            return Err(PackageError::digest_mismatch(
+                "file_digest",
+                "provider manifest changed after reverification",
+            ));
+        }
+        Ok(bytes)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -596,6 +619,15 @@ impl PackageStore {
                 if installed.signature != verified.signature {
                     receipt_issues.push(
                         "install receipt signature report does not match the reverified signature"
+                            .to_string(),
+                    );
+                }
+                // Wave14：providers 全部字段（id/version/manifestPath/manifestSha256/capabilities）
+                // 与顺序（Vec 相等；顺序 = manifest.providers 顺序）一并严格比较。
+                // 启动重放必须用 reverified.providers，不能用 receipt 的 providers。
+                if installed.providers != verified.providers {
+                    receipt_issues.push(
+                        "install receipt providers do not match the reverified manifest"
                             .to_string(),
                     );
                 }

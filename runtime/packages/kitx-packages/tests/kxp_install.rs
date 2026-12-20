@@ -994,6 +994,14 @@ fn reverify_installed_after_real_signed_install_is_verified() {
     assert!(reverified.receipt_consistent);
     assert!(reverified.receipt_issues.is_empty());
     assert_eq!(reverified.revocation.status, "not-checked");
+    assert_eq!(reverified.providers, listed[0].providers);
+    let manifest_bytes = reverified
+        .read_provider_manifest(0)
+        .expect("read reverified provider manifest");
+    assert_eq!(
+        kitx_packages::digest::sha256_prefixed(&manifest_bytes),
+        reverified.providers[0].manifest_sha256
+    );
 
     let by_dir = store
         .reverify_install_dir(&listed[0].install_dir)
@@ -1045,4 +1053,105 @@ fn reverify_installed_flags_missing_receipt_as_inconsistent() {
         .receipt_issues
         .iter()
         .any(|issue| issue.contains("install receipt cannot be read")));
+}
+
+#[test]
+fn reverify_installed_rejects_tampered_receipt_providers() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    for case in ["manifestPath", "manifestSha256", "capabilities"] {
+        let temp = TempDir::new(&format!("reverify-provider-{}", case));
+        let store = PackageStore::open(temp.path(), standard_dir())
+            .expect("open store")
+            .with_trusted_keys(trusted_for(&fixture));
+        store
+            .install_bytes(&fixture.archive)
+            .expect("install signed");
+        let listed = store.list().expect("list signed");
+        assert_eq!(listed[0].signature.status, "verified");
+
+        let original_providers = listed[0].providers.clone();
+        assert_eq!(original_providers.len(), 1);
+        let before = store
+            .reverify_installed(&listed[0])
+            .expect("reverify before tamper");
+        assert!(before.receipt_consistent);
+        assert_eq!(before.providers, original_providers);
+
+        // 只改 receipt 的 providers（磁盘上的 manifest/files 未动）→ 重验通过但回执不一致。
+        let receipt_path = installed_receipt_path(&listed[0].install_dir);
+        let text = fs::read_to_string(&receipt_path).expect("read receipt");
+        let mut receipt = kitx_standard::json::parse_json(&text).expect("receipt json");
+        let mut providers_value = receipt
+            .lookup("providers")
+            .cloned()
+            .expect("providers field");
+        if let JsonValue::Array(ref mut items) = providers_value {
+            let first = items.get_mut(0).expect("first provider");
+            match case {
+                "manifestPath" => {
+                    let original = first
+                        .lookup("manifestPath")
+                        .and_then(|value| value.as_str())
+                        .expect("manifestPath")
+                        .to_string();
+                    let changed = original.replace("provider-manifest.json", "README.md");
+                    assert_ne!(changed, original);
+                    set_field(first, "manifestPath", string(changed));
+                }
+                "manifestSha256" => {
+                    let original = first
+                        .lookup("manifestSha256")
+                        .and_then(|value| value.as_str())
+                        .expect("manifestSha256")
+                        .to_string();
+                    let zeros = format!("sha256:{}", "0".repeat(64));
+                    let changed = if original == zeros {
+                        format!("sha256:{}", "1".repeat(64))
+                    } else {
+                        zeros
+                    };
+                    set_field(first, "manifestSha256", string(changed));
+                }
+                "capabilities" => {
+                    let mut capabilities = first
+                        .lookup("capabilities")
+                        .cloned()
+                        .expect("capabilities field");
+                    if let JsonValue::Array(ref mut capability_items) = capabilities {
+                        let capability = capability_items.get_mut(0).expect("first capability");
+                        set_field(
+                            capability,
+                            "capability",
+                            string("kitx.test.forged-capability"),
+                        );
+                    }
+                    set_field(first, "capabilities", capabilities);
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            panic!("providers field is not an array");
+        }
+        set_field(&mut receipt, "providers", providers_value);
+        fs::write(&receipt_path, kitx_standard::json::to_json_string(&receipt))
+            .expect("write tampered receipt");
+
+        let forged_list = store.list().expect("list after provider receipt tamper");
+        let reverified = store
+            .reverify_installed(&forged_list[0])
+            .expect("reverify after provider receipt tamper");
+        // 重验结果来自磁盘（未变）；但 receipt providers 不一致 → 消费方不可信 receipt。
+        assert_eq!(reverified.signature.status, "verified");
+        assert_eq!(reverified.signature, before.signature);
+        assert_eq!(reverified.providers, original_providers);
+        assert!(!reverified.receipt_consistent, "{}", case);
+        assert!(
+            reverified
+                .receipt_issues
+                .iter()
+                .any(|issue| issue.contains("providers")),
+            "{}",
+            case
+        );
+    }
 }

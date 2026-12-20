@@ -361,6 +361,8 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
     let revocation_list = options.revocation_list.clone();
 
     // 启动重放：把包存储里已安装的 Provider 逐个绑定并注册进 Kernel（持久化 store 重启可用）。
+    // Wave14：重放只信安装目录 reverify 后的 providers + receipt_consistent，不信 list 回执的
+    // package.providers（可被伪造指向另一个 manifest）。失败的候选只警告、不注册。
     if let (Some(runtime), Some(root)) = (&provider_runtime, &store_root) {
         let opened = kitx_packages::PackageStore::open(root.clone(), standard_root.clone())
             .map(|store| store.with_trusted_keys(trusted_keys.clone()))
@@ -369,34 +371,12 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
                 None => store,
             });
         match opened {
-            Ok(store) => match store.list() {
-                Ok(packages) => {
-                    for package in packages {
-                        for provider in &package.providers {
-                            let manifest_path = package.install_dir.join(&provider.manifest_path);
-                            match read_manifest(&manifest_path) {
-                                Ok(manifest) => {
-                                    if let Err(error) = crate::providers::register_installed_manifest(&kernel, runtime, &manifest) {
-                                        eprintln!(
-                                            "[kitx-cli] installed provider {} skipped: {}",
-                                            provider.id,
-                                            error.message()
-                                        );
-                                    }
-                                }
-                                Err(message) => eprintln!(
-                                    "[kitx-cli] installed provider {} manifest unreadable: {message}",
-                                    provider.id
-                                ),
-                            }
-                        }
-                    }
+            Ok(store) => {
+                let report = replay_installed_providers(&store, kernel.as_ref(), runtime);
+                for skipped in &report.skipped {
+                    eprintln!("[kitx-cli] {skipped}");
                 }
-                Err(error) => eprintln!(
-                    "[kitx-cli] installed package list failed: {}",
-                    error.message
-                ),
-            },
+            }
             Err(error) => eprintln!("[kitx-cli] package store unavailable: {}", error.message),
         }
     }
@@ -420,9 +400,123 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
     })
 }
 
-fn read_manifest(path: &Path) -> Result<JsonValue, String> {
-    let text = std::fs::read_to_string(path).map_err(|error| format!("read failed: {error}"))?;
-    kitx_standard::json::parse_json(&text).map_err(|error| format!("invalid JSON: {error}"))
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartupReplayReport {
+    /// 本次启动重放成功注册的 provider id（仅来自 reverify 后的 providers）。
+    pub registered_provider_ids: Vec<String>,
+    /// 被跳过的包/provider 的原因（供 CLI eprintln 与测试）。
+    pub skipped: Vec<String>,
+}
+
+/// Wave14 启动重放：只使用 store.reverify_installed 的 fresh 结果；绝不用 list 回执的
+/// package.providers 找 manifest。要求 rv.receipt_consistent（m2 已把 providers 全字段+顺序
+/// 纳入其中）且 receipt providers == rv.providers 才注册；Err/不一致 → 跳过并回报原因。
+pub fn replay_installed_providers(
+    store: &kitx_packages::PackageStore,
+    kernel: &Kernel,
+    runtime: &Arc<kitx_provider_runtime::ProviderRuntime>,
+) -> StartupReplayReport {
+    let mut report = StartupReplayReport::default();
+    let packages = match store.list() {
+        Ok(packages) => packages,
+        Err(error) => {
+            report
+                .skipped
+                .push(format!("installed package list failed: {}", error.message));
+            return report;
+        }
+    };
+    for package in packages {
+        let reverified = match store.reverify_installed(&package) {
+            Ok(reverified) => reverified,
+            Err(error) => {
+                report.skipped.push(format!(
+                    "installed package {} skipped: reverify failed: {}",
+                    package.package_id, error.message
+                ));
+                continue;
+            }
+        };
+        if !reverified.receipt_consistent {
+            report.skipped.push(format!(
+                "installed package {} skipped: receipt_consistent=false: {}",
+                reverified.package_id,
+                reverified.receipt_issues.join("; ")
+            ));
+            continue;
+        }
+        // Defense in depth：m2 已把 providers 比较放进 receipt_consistent；这里再显式比较一次，
+        // 防止 receipt 的 providers 被伪造而一致性布尔来自旧/错误实现。
+        if package.providers != reverified.providers {
+            report.skipped.push(format!(
+                "installed package {} skipped: receipt providers differ from reverified providers",
+                reverified.package_id
+            ));
+            continue;
+        }
+        for (index, provider) in reverified.providers.iter().enumerate() {
+            // read_provider_manifest 按 rv.providers[index].manifest_path 从 rv.install_dir 读，
+            // 且以该 provider 的 manifest_sha256 再核对；不符 Err file_digest（不注册）。
+            let bytes = match reverified.read_provider_manifest(index) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    report.skipped.push(format!(
+                        "installed provider {} skipped: manifest unreadable: {}",
+                        provider.id, error.message
+                    ));
+                    continue;
+                }
+            };
+            let text = match std::str::from_utf8(&bytes) {
+                Ok(text) => text,
+                Err(_) => {
+                    report.skipped.push(format!(
+                        "installed provider {} skipped: manifest not UTF-8",
+                        provider.id
+                    ));
+                    continue;
+                }
+            };
+            let manifest: JsonValue = match kitx_standard::json::parse_json(text) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    report.skipped.push(format!(
+                        "installed provider {} skipped: manifest JSON invalid: {error}",
+                        provider.id
+                    ));
+                    continue;
+                }
+            };
+            match crate::providers::register_installed_manifest(kernel, runtime, &manifest) {
+                Ok(_) => report.registered_provider_ids.push(provider.id.clone()),
+                Err(error) => report.skipped.push(format!(
+                    "installed provider {} skipped: {}",
+                    provider.id,
+                    error.message()
+                )),
+            }
+        }
+    }
+    report
+}
+
+/// 可信重验后的已注册 Provider id 集合（供 package.remove 的注销前后比较用）：
+/// 只统计 reverify Ok、receipt_consistent=true 且 receipt providers 与 rv.providers 完全一致的包。
+fn trusted_replayable_provider_ids(store: &kitx_packages::PackageStore) -> Vec<String> {
+    let Ok(packages) = store.list() else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for package in packages {
+        let Ok(reverified) = store.reverify_installed(&package) else {
+            continue;
+        };
+        if !reverified.receipt_consistent || package.providers != reverified.providers {
+            continue;
+        }
+        ids.extend(reverified.providers.into_iter().map(|provider| provider.id));
+    }
+    ids
 }
 
 fn kernel_principal_from_governance(principal: &GovernancePrincipal) -> KernelPrincipal {
@@ -469,32 +563,16 @@ impl StorePackageHost {
         })
     }
 
-    /// install / alreadyInstalled 之后：读每个 provider 的 manifest → 绑定 → 注册进 Kernel。
-    fn register_install_result(&self, installed: &kitx_packages::InstallResult) {
+    /// Wave14：install / alreadyInstalled 之后不再遍历 InstallResult.providers（alreadyInstalled
+    /// 时它来自 receipt），而是用同一份可信重放函数：reverify 安装目录 + receipt_consistent +
+    /// rv.providers + read_provider_manifest。只警告并跳过不可信包，绝不注册 receipt 伪造的 provider。
+    fn register_install_result(&self, store: &kitx_packages::PackageStore) {
         let Some(runtime) = &self.provider_runtime else {
             return;
         };
-        for provider in &installed.providers {
-            let manifest_path = installed.install_dir.join(&provider.manifest_path);
-            match read_manifest(&manifest_path) {
-                Ok(manifest) => {
-                    if let Err(error) = crate::providers::register_installed_manifest(
-                        &self.kernel,
-                        runtime,
-                        &manifest,
-                    ) {
-                        eprintln!(
-                            "[kitx-cli] provider {} registration failed: {}",
-                            provider.id,
-                            error.message()
-                        );
-                    }
-                }
-                Err(message) => eprintln!(
-                    "[kitx-cli] provider {} manifest unreadable: {message}",
-                    provider.id
-                ),
-            }
+        let report = replay_installed_providers(store, &self.kernel, runtime);
+        for skipped in &report.skipped {
+            eprintln!("[kitx-cli] {skipped}");
         }
     }
 }
@@ -593,7 +671,7 @@ impl PackageHost for StorePackageHost {
                     }
                 };
                 // 安装成功（含 alreadyInstalled）后立刻绑定并注册：安装示例 Provider 后即可调用。
-                self.register_install_result(&installed);
+                self.register_install_result(&store);
                 Ok(installed.to_json_value())
             }
             "package.remove" => {
@@ -617,39 +695,14 @@ impl PackageHost for StorePackageHost {
                 let manifest_digest = lookup("manifestDigest").and_then(JsonValue::as_str);
                 let store = self.open_store(false).map_err(package_error_to_wire)?;
                 // P2：remove 成功后在内存 Kernel 里注销该包已不再提供的 Provider（否则同一进程内仍可调用）。
-                let before_providers: Vec<String> = store
-                    .list()
-                    .map(|packages| {
-                        packages
-                            .into_iter()
-                            .filter(|package| {
-                                package.package_id == package_id && package.version == version
-                            })
-                            .filter(|package| match manifest_digest {
-                                Some(digest) => package.manifest_digest == digest,
-                                None => true,
-                            })
-                            .flat_map(|package| {
-                                package.providers.into_iter().map(|provider| provider.id)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                // Wave14：before/remaining 的 provider id 也必须来自重验一致的 rv.providers，
+                // 不再由 receipt.providers 决定（否则伪造回执可诱导注销别的合法 Provider）。
+                let before_providers = trusted_replayable_provider_ids(&store);
                 let removed = store
                     .remove(package_id, version, manifest_digest)
                     .map_err(package_error_to_wire)?;
                 if self.provider_runtime.is_some() && !before_providers.is_empty() {
-                    let remaining: Vec<String> = store
-                        .list()
-                        .map(|packages| {
-                            packages
-                                .into_iter()
-                                .flat_map(|package| {
-                                    package.providers.into_iter().map(|provider| provider.id)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let remaining = trusted_replayable_provider_ids(&store);
                     for provider_id in &before_providers {
                         if !remaining.contains(provider_id) {
                             self.kernel.unregister_provider(provider_id);

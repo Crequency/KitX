@@ -1339,38 +1339,187 @@ fn forged_verified_receipt_for_unsigned_package_is_rejected_by_reverification() 
         "apr-0001",
         "--json",
     ]);
+    // Wave14：启动重放会在注册前跳过 receipt_consistent=false 的包，因此这里不会进入
+    // baseline 拦截，而是能力索引标记 unavailable → capability_gap。关键安全断言是
+    // 伪造的 Provider 从未被注册、也从未被调用（无 tool_call_started/finished）。
     assert_eq!(
         replay.status.code(),
-        Some(8),
-        "forged receipt must be rejected by baseline: {}",
+        Some(0),
+        "forged package should be skipped before use: stderr={}",
+        stderr_text(&replay)
+    );
+    assert!(
+        stderr_text(&replay).contains("receipt_consistent=false"),
+        "forged receipt must be skipped with an auditable warning: {}",
         stderr_text(&replay)
     );
     let payload = stdout_json(&replay);
     assert_eq!(
         payload.lookup("status").and_then(JsonValue::as_str),
-        Some("blocked_by_policy")
+        Some("completed")
     );
     assert_eq!(
         payload
-            .lookup("blocked")
-            .and_then(|blocked| blocked.lookup("source"))
-            .and_then(JsonValue::as_str),
-        Some("baseline")
-    );
-    let reason = payload
-        .lookup("blocked")
-        .and_then(|blocked| blocked.lookup("reason"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
-    assert!(
-        reason.contains("签名=unknown") && reason.contains("重验安装目录"),
-        "forged receipt must map to Unknown (not Verified): {reason}"
+            .lookup("state")
+            .and_then(|state| state.lookup("toolCalls"))
+            .and_then(JsonValue::as_integer),
+        Some(0)
     );
     let events = trace_events(&payload);
-    assert!(!events.iter().any(|event| {
-        event.lookup("kind").and_then(JsonValue::as_str) == Some("tool_call_finished")
-    }));
-    assert!(!events.iter().any(|event| {
-        event.lookup("kind").and_then(JsonValue::as_str) == Some("approval_requested")
-    }));
+    assert!(
+        events.iter().any(|event| {
+            event.lookup("kind").and_then(JsonValue::as_str) == Some("capability_gap")
+        }),
+        "forged provider's capability must be unavailable"
+    );
+    for forbidden in [
+        "tool_call_started",
+        "tool_call_finished",
+        "approval_requested",
+        "host_action_requested",
+        "host_action_result",
+    ] {
+        assert!(
+            !events.iter().any(|event| {
+                event.lookup("kind").and_then(JsonValue::as_str) == Some(forbidden)
+            }),
+            "forged provider must never reach {forbidden}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave14：启动重放只使用 reverify 后的 providers，不信任 receipt 的 providers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn startup_replay_ignores_forged_receipt_providers_after_reverify() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("forged-replay-providers");
+    let store_path = temp.path().join("store");
+    let trusted = TrustedKeySet::new()
+        .with_key(fixture.key_id.clone(), fixture.public_key)
+        .expect("trusted key");
+    let revocation = kitx_packages::RevocationList::from_json_str(
+        r#"{"schema":"kitx.revocation-list/1","listId":"wave14-test","entries":[]}"#,
+    )
+    .expect("revocation list");
+    let store = PackageStore::open(store_path.clone(), standard_dir())
+        .expect("open replay store")
+        .with_trusted_keys(trusted)
+        .with_revocation_list(revocation);
+    let installed = store
+        .install_bytes(&fixture.archive)
+        .expect("install signed fixture for replay test");
+    let original_provider_manifest_path = installed.providers[0].manifest_path.clone();
+
+    let replay_with_fresh_runtime = || {
+        let standard = kitx_standard::contract::Standard::new(standard_dir());
+        let kernel = kitx_kernel::Kernel::new("node-wave14-replay");
+        kernel
+            .load_standard_contracts(&standard)
+            .expect("load standard contracts for replay test");
+        let runtime = std::sync::Arc::new(
+            kitx_provider_runtime::ProviderRuntime::new(&standard)
+                .expect("provider runtime for replay test"),
+        );
+        (std::sync::Arc::new(kernel), runtime)
+    };
+
+    // 正常已安装（receipt providers 一致）时 helper 会真实注册 hello-kitx。
+    let (kernel, runtime) = replay_with_fresh_runtime();
+    let good = kitx_cli::assembly::replay_installed_providers(&store, kernel.as_ref(), &runtime);
+    assert_eq!(
+        good.registered_provider_ids,
+        vec!["kitx.example.hello-kitx".to_string()]
+    );
+    assert_eq!(runtime.providers().len(), 1);
+    assert!(
+        good.skipped.is_empty(),
+        "unexpected skips: {:?}",
+        good.skipped
+    );
+
+    // 伪造 receipt.providers：把 manifestPath 指向另一个合法的 provider manifest
+    // （examples 里的 hello-kitx provider-manifest.json，同一 packageDigest 系列但要替代
+    // 真实已安装 manifest）。不改安装目录实际文件/签名。reverify 应报告 providers 不一致。
+    // 若启动重放仍信任 receipt 的 providers，就会去读这个合法 manifest 并注册了。
+    let other_valid_provider_manifest = repo_root().join(
+        "runtime/packages/examples/hello-kitx-0.2.0-m2/providers/kitx.example.hello-kitx/0.2.0-m2/provider-manifest.json",
+    );
+    assert!(other_valid_provider_manifest.is_file());
+    let receipt_path = installed
+        .install_dir
+        .join(".kitx")
+        .join("install-receipt.json");
+    let mut receipt =
+        parse_json(&fs::read_to_string(&receipt_path).expect("read installed receipt"))
+            .expect("parse installed receipt");
+    let mut changed = false;
+    if let JsonValue::Object(pairs) = &mut receipt {
+        for (key, value) in pairs.iter_mut() {
+            if key != "providers" {
+                continue;
+            }
+            if let JsonValue::Array(items) = value {
+                for item in items {
+                    set_field(
+                        item,
+                        "manifestPath",
+                        JsonValue::String(
+                            other_valid_provider_manifest.to_string_lossy().into_owned(),
+                        ),
+                    );
+                    changed = true;
+                }
+            }
+        }
+    }
+    assert!(
+        changed,
+        "receipt.providers[*].manifestPath was not modified"
+    );
+    fs::write(&receipt_path, to_json_string(&receipt)).expect("write forged providers receipt");
+
+    let packages = store.list().expect("list after receipt tamper");
+    assert_eq!(packages.len(), 1);
+    let reverified = store
+        .reverify_installed(&packages[0])
+        .expect("reverify installed directory after receipt tamper");
+    assert!(
+        !reverified.receipt_consistent,
+        "tampered receipt.providers must make receipt inconsistent"
+    );
+    assert!(
+        reverified
+            .receipt_issues
+            .iter()
+            .any(|issue| issue.contains("providers")),
+        "receipt issues should mention providers: {:?}",
+        reverified.receipt_issues
+    );
+    assert_eq!(
+        reverified.providers[0].manifest_path, original_provider_manifest_path,
+        "reverified providers must come from the installed manifest, not the receipt"
+    );
+
+    let (kernel, runtime) = replay_with_fresh_runtime();
+    let report = kitx_cli::assembly::replay_installed_providers(&store, kernel.as_ref(), &runtime);
+    assert!(
+        report.registered_provider_ids.is_empty(),
+        "forged receipt providers must never be registered: {:?}",
+        report.registered_provider_ids
+    );
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|reason| reason.contains("receipt_consistent=false")),
+        "forged receipt providers must be reported skipped: {:?}",
+        report.skipped
+    );
+    assert!(
+        runtime.providers().is_empty(),
+        "no provider may be registered from receipt providers"
+    );
 }

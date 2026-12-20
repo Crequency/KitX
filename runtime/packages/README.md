@@ -1,6 +1,6 @@
 # runtime/packages · KXP v2 安装（M2）
 
-> 状态：**M2 轻量实现阶段已写码，尚未编译/测试**（本轮禁编译；命令列在 §13）。Wave9（2026-12-20）已实现真实 Ed25519 包签名验证（见 §6），Wave10 已加显式 operator 吊销快照（见 §6.5），Wave13 已加读盘重验 `reverify_installed`（见 §6.6，R14-P2-1），仍未编译/测试。
+> 状态：**M2 轻量实现阶段已写码，尚未编译/测试**（本轮禁编译；命令列在 §13）。Wave9（2026-12-20）已实现真实 Ed25519 包签名验证（见 §6），Wave10 已加显式 operator 吊销快照（见 §6.5），Wave13 已加读盘重验 `reverify_installed`（见 §6.6，R14-P2-1），Wave14 让 receipt_consistent 同时比较 providers（R17-P2-1），仍未编译/测试。
 > 责任人：`m2-kxp-install`。记录：仓库外 relaunch 记录 `m2-kxp-install.md`（不随仓库分发）。
 > standard 未改；本文的全部 KXP v2 容器 / 包 manifest / 错误码是 M2 的**最小实现草案**，需后续纳入 standard。
 
@@ -256,13 +256,14 @@ Wave9 改为 **detached signature**：
   - `pub fn reverify_install_dir(&self, install_dir: &Path) -> Result<ReverifiedInstalledPackage, PackageError>`
 - 读盘内容：`<install_dir>/manifest.json` + `files[]` 文件 + `signatures[].path`（跳过 `.kitx/` 回执目录）；严格重算 manifestDigest / packageDigest、逐文件 size+sha256，重跑 standard/provider manifest 校验与 Ed25519 `verify_package_signatures`（**当前** store.trusted_keys）。`revocation` 用**当前** store.revocation_list evaluate（未配置 → not-checked）。
 - 返回 `ReverifiedInstalledPackage { package_id, version, manifest_digest, package_digest, install_dir, providers, signature, revocation, warnings, receipt_consistent, receipt_issues }`；JSON 另有 `receiptConsistent` / `receiptIssues`。
-- `receipt_consistent` 仅在 receipt 可读且 packageId / version / manifestDigest / packageDigest 与完整 `SignatureReport` 都和重验结果相等时为 true。false 包括：receipt 缺/坏、伪造 verified、同 keyId 换公钥、当前 trusted keys 不同导致 signature 报告不同等。
+- `receipt_consistent` 仅在 receipt 可读且 packageId / version / manifestDigest / packageDigest、完整 `SignatureReport` **以及 `providers: Vec<InstalledProvider>`** 都和重验结果相等时为 true。`providers` 逐字段（id/version/manifest_path/manifest_sha256/capabilities 的 capability/major/contract_digest）+ **顺序**比较（Vec `==`；顺序即 `manifest.providers` 的顺序，不排序）。false 包括：receipt 缺/坏、伪造 verified、同 keyId 换公钥、当前 trusted keys 不同导致 signature 报告不同、receipt providers 的 manifestPath/manifestSha256/capabilities 被改等。
 - 消费契约（baseline / CLI）：
   - `Err`（缺文件 / 篡改 / 摘要不符 / 缺 manifest 等）→ 该 package 的 SignatureFacts 与 RevocationFacts 均用 **Unknown**（不得回退 receipt，也不得猜 Verified）。
   - `Ok(rv)`：以 `rv.package_digest` 为 map key（不要用 list 的 `package.package_digest`）；先看 `rv.receipt_consistent`；`false` → Unknown（不得 Verified）；`true` 时才把 `rv.signature` / `rv.revocation` 走 `signature_facts_from_report` / `revocation_facts_from_report`。
   - 伪造 receipt verified 的无签名包：重验 `signature.status=="absent"` 且 `receipt_consistent=false` → 消费方 map Unknown（忽略 consistent 会是 Absent→Fail）；同 keyId 换公钥：重验 `invalid` 且 false → Unknown；真签名安装同 trust 重验 → verified + true → Verified。
   - 若 store 设了 `SignaturePolicy::RequireSignature`，reverify 会 `Err`（沿用 verify_entries policy）；baseline store 用默认 AllowUnsigned 取报告。
-  - `list()` 仍按 receipt 显示（既有语义）；其 `signature/revocation` 不得作为 baseline 事实。
+  - `list()` 仍按 receipt 显示（既有语义）；其 `signature/revocation` **和 `providers`** 不得作为 baseline/启动重放事实。**启动重放必须遍历 `rv.providers`**（来自读盘重验），不可信 receipt 的 `InstalledPackage.providers`。
+  - `rv.read_provider_manifest(index) -> Result<Vec<u8>, PackageError>`：按 `rv.providers[index].manifest_sha256` 二次核对从 `rv.install_dir` 读到的 provider manifest 字节（重验之后文件又被改 → `file_digest` Err）。
 
 ## 7. 安装存储布局与原子性
 
@@ -355,7 +356,7 @@ let dir: PathBuf = store.package_dir("kitx.example.hello-kitx", "sha256:<64hex>"
 - `InstalledProvider { id, version, manifest_path, manifest_sha256, capabilities: Vec<CapabilityRef> }`；`CapabilityRef { capability, major, contract_digest }` + `id() -> "cap@major"`
 - `InstalledPackage { package_id, version, manifest_digest, package_digest, install_dir, installed_at, providers, signature, revocation }`
 - `VerifiedPackage { package_id, version, manifest_digest, package_digest, providers, signature, revocation, warnings }`
-- `ReverifiedInstalledPackage { package_id, version, manifest_digest, package_digest, install_dir, providers, signature, revocation, warnings, receipt_consistent, receipt_issues }`；JSON 另含 `receiptConsistent` / `receiptIssues`（§6.6）
+- `ReverifiedInstalledPackage { package_id, version, manifest_digest, package_digest, install_dir, providers, signature, revocation, warnings, receipt_consistent, receipt_issues }` + 方法 `read_provider_manifest(index)`；JSON 另含 `receiptConsistent` / `receiptIssues`（§6.6）
 - `RemoveResult { removed, package_id, version, manifest_digest }`
 - `SignatureReport { status: "absent" | "verified" | "invalid" | "present-unverified", verified: bool, artifacts: Vec<String>, key_id: Option<String>, evidence: Vec<SignatureEvidence>, reason: Option<String> }`
 - `SignatureEvidence { key_id, artifact, outcome: SignatureOutcome, reason: Option<String> }`；`SignatureOutcome::{Verified, Invalid, UnknownKey}` → JSON `"verified" | "invalid" | "unknown-key"`
@@ -461,6 +462,9 @@ $exe = 'target/debug/kitx-pack.exe'
 # Wave13 reverify 测试（5 条，总 23 条）：伪造 receipt status=verified 的未签名包 → 重验 absent + receipt_consistent=false；
 # 同 keyId 换公钥 → 重验 invalid + false；无 trusted keys → present-unverified；篡改安装目录 provider 文件 → Err file_digest；
 # 真签名安装后重验 → verified + receipt_consistent=true（+ revoked list 当前评估）；缺 receipt → false。
+
+# Wave14（R17-P2-1）1 条新测试（总 24）：只改 receipt providers 的 manifestPath / manifestSha256 / capabilities → 重验签名仍 verified、
+# providers 仍来自磁盘原值，但 receipt_consistent=false 且 receipt_issues 含 providers；真认证 providers 完全一致 → true。
 ```
 
 ## 14. 已知缺口 / 交 Lead
@@ -472,7 +476,7 @@ $exe = 'target/debug/kitx-pack.exe'
 4. **不做 Provider 动态加载/注册/授权**：安装只落地与校验；Provider Runtime 负责把 manifest 变成可调用实现。示例的 rust-native 需宿主编译期绑定（hello-kitx 目前是 M0/M1 示例实现）。
 5. **不执行任何安装脚本**：归档里没有脚本执行入口；未来也不得自动执行未声明的安装脚本。
 6. `compatibility.nodeVersion` 只做形状校验不求值；`standardVersion` 是“最低版本 + 同 major”口径。`cross-platform` 平台/arch 是否匹配当前 Node 不在安装阶段拒绝（由 Provider Runtime 加载时判断），仅校验摘要一致。
-7. 无跨进程 store 锁、无回执认证、无垃圾回收（孤儿 staging 目录需手工清理）；`list` 遇到损坏回执会报错。**Wave13**：新增 `reverify_installed`/`reverify_install_dir`（§6.6）供 baseline 读盘重验，修复 R14-P2-1 的 kitx-packages API 侧；`list()` 仍以 receipt 为显示语义、不可作 baseline 事实。m4-node-link 已按其 `clients/cli` 工作树接线（`store.reverify_installed` → Ok+receipt_consistent=true 才用 rv；false/Err → Unknown）。
+7. 无跨进程 store 锁、无回执认证、无垃圾回收（孤儿 staging 目录需手工清理）；`list` 遇到损坏回执会报错。**Wave13**：新增 `reverify_installed`/`reverify_install_dir`（§6.6）供 baseline 读盘重验，修复 R14-P2-1 的 kitx-packages API 侧；`list()` 仍以 receipt 为显示语义、不可作 baseline 事实。m4-node-link 已按其 `clients/cli` 工作树接线（`store.reverify_installed` → Ok+receipt_consistent=true 才用 rv；false/Err → Unknown）。**Wave14**：`receipt_consistent` 同时比较 `providers`（全字段+顺序，§6.6）；m4-node-link 已按 API 将启动重放改走 `reverify_installed` → `rv.providers`（仅 `receipt_consistent` 且 `package.providers == rv.providers` 才注册；用 `rv.read_provider_manifest(index)` 读并校验），remove 注销集合同用重验 id（其 `clients/cli` 工作树，未编译）。
 8. `providers[].provides[].minor`（provider manifest 可选的契约次版本）未进入摘要比对；比对的是 capability/major/contractDigest。
 9. M2 新拟宿主层错误码 `lifecycle.package_*` 与 `details.reason` 词汇未进 standard；交 Lead 决定是否纳入（否则只作本地约定）。
 10. 未在真实 Windows/Linux 上跑过（Wave9/Wave10/Wave13 仍禁编译/测试）；新增 Ed25519 + revocation + reverify 测试与 CLI 命令已列 §13 待排期。
