@@ -139,12 +139,17 @@ public sealed record AppCli
                                     permanent DEV/TEST banner. Not a production identity.
           --probe                   Run the same startup flow headless (no window), print the
                                     ready / capabilities / system.info result, then exit.
+          --help                    Show this help.
+
+        TEST / SMOKE-ONLY flags (automation convenience, not needed for normal use):
           --auto-close-ms <ms>      Short UI smoke: close the window after <ms> milliseconds.
           --auto-invoke             Short UI smoke: after connect, invoke kitx.system.info@1 once.
           --auto-pages              Short UI smoke: after connect, visit the grants / audit /
                                     invocations pages (same handlers as the nav buttons) and
                                     print their totals. Combine with --auto-close-ms.
-          --help                    Show this help.
+          --probe                   Headless flow; with --dev-test-identity it also revokes the
+                                    isolated test grant of the throwaway Node it spawned.
+        These flags stay available (no gate); they are documented as test/smoke only.
 
         Default identity is the plain u-local principal (grants:0): every invoke is expected to
         be refused with permission.denied. That is the Node's secure default, not a UI error.

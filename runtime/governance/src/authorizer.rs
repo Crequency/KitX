@@ -16,7 +16,9 @@ use std::sync::{Arc, RwLock};
 
 use crate::audit::{AuditDecision, AuditRecord};
 use crate::error::{ErrorCode, GovernanceError};
-use crate::grant::{expired_denial, Constraints, Grant, GrantStore, StoreInner, TimeWindow};
+use crate::grant::{
+    expired_denial, Constraints, Grant, GrantStore, RevokeOutcome, StoreInner, TimeWindow,
+};
 use crate::pattern::{
     capability_pattern_matches, validate_capability_name, validate_resource_pattern,
     ResourcePattern,
@@ -639,6 +641,11 @@ impl Authorizer {
 
     pub fn revoke(&self, grant_id: &str, now_ms: i64) -> bool {
         self.store.revoke(grant_id, now_ms)
+    }
+
+    /// 原子撤销结果（见 GrantStore::revoke_with_outcome）；Node 用 NewlyRevoked 唯一写审计。
+    pub fn revoke_with_outcome(&self, grant_id: &str, now_ms: i64) -> RevokeOutcome {
+        self.store.revoke_with_outcome(grant_id, now_ms)
     }
 
     // ---- 授权（§5） ----

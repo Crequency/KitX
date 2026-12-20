@@ -1,9 +1,11 @@
 //! governance 层：Operator revocation audit（不是 authorize 判定）的最小契约测试。
 
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 use kitx_governance::{
     AuditDecision, Authorizer, Grant, GrantStore, Principal, ResourceKind, ResourcePattern,
+    RevokeOutcome,
 };
 
 fn sample_grant() -> Grant {
@@ -73,4 +75,53 @@ fn record_revocation_uses_the_same_bounded_audit_ring() {
     assert!(records
         .iter()
         .all(|record| record.decision == AuditDecision::Revoked));
+}
+
+#[test]
+fn concurrent_revoke_with_outcome_has_exactly_one_winner() {
+    let store = Arc::new(GrantStore::new());
+    store.insert(sample_grant()).expect("insert grant");
+    let workers = 8usize;
+    let barrier = Arc::new(Barrier::new(workers));
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            store.revoke_with_outcome("grant-revoke-audit-test", 1_700_000_000_000)
+        }));
+    }
+    let outcomes: Vec<RevokeOutcome> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("join revoke worker"))
+        .collect();
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| **outcome == RevokeOutcome::NewlyRevoked)
+            .count(),
+        1,
+        "only the call that flips revoked_at from None to Some may win"
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| **outcome == RevokeOutcome::AlreadyRevoked)
+            .count(),
+        workers - 1
+    );
+    assert!(outcomes.iter().all(|outcome| outcome.revoked()));
+    assert_eq!(
+        store.revoke_with_outcome("grant-does-not-exist", 42),
+        RevokeOutcome::NotFound
+    );
+    assert!(!store.revoke("grant-does-not-exist", 42));
+    // Old revoke signature/semantics preserved: true whenever the grant exists (fresh or already revoked).
+    assert!(store.revoke("grant-revoke-audit-test", 999));
+    assert!(store.revoke("grant-revoke-audit-test", 1000));
+    let stored = store
+        .get("grant-revoke-audit-test")
+        .expect("grant still exists");
+    assert_eq!(stored.revoked_at, Some(1_700_000_000_000));
 }

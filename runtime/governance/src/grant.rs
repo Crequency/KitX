@@ -232,6 +232,27 @@ pub(crate) struct StoreInner {
     pub(crate) records: BTreeMap<String, GrantRecord>,
 }
 
+/// GrantStore::revoke_with_outcome 的原子结果：区分「不存在 / 原本已撤销 / 本次首次撤销」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevokeOutcome {
+    NotFound,
+    AlreadyRevoked,
+    /// 本次调用把 revoked_at 从 None 改成 Some(now_ms)（唯一赢家）。
+    NewlyRevoked,
+}
+
+impl RevokeOutcome {
+    /// 与 GrantStore::revoke 旧 bool 语义一致：grant 是否存在（已撤销也算存在）。
+    pub fn revoked(self) -> bool {
+        !matches!(self, RevokeOutcome::NotFound)
+    }
+
+    /// 本次调用是否真的完成了 None → Some 的状态转换；并发下至多一个调用为 true。
+    pub fn newly_revoked(self) -> bool {
+        matches!(self, RevokeOutcome::NewlyRevoked)
+    }
+}
+
 /// 进程内 Grant 存储：唯一 grantId、撤销墓碑、每 Grant 用量计数。
 /// 线程安全；clone 得到共享同一状态的 Arc 包装请用 Arc<GrantStore>。
 #[derive(Default)]
@@ -315,8 +336,14 @@ impl GrantStore {
         self.len() == 0
     }
 
-    /// 撤销是立即语义且不复活；旧记录与墓碑永久保留。返回 grant 是否存在。
+    /// 撤销是立即语义且不复活；旧记录与墓碑永久保留。返回 grant 是否存在（保留原签名/语义）。
     pub fn revoke(&self, grant_id: &str, now_ms: i64) -> bool {
+        self.revoke_with_outcome(grant_id, now_ms).revoked()
+    }
+
+    /// 原子撤销并返回 outcome：在同一把写锁内判断 revoked_at 是否 None，只有把
+    /// None → Some(now_ms) 的那一个调用得到 NewlyRevoked。用于唯一写审计，避免并发双写。
+    pub fn revoke_with_outcome(&self, grant_id: &str, now_ms: i64) -> RevokeOutcome {
         let mut inner = self
             .inner
             .write()
@@ -325,10 +352,12 @@ impl GrantStore {
             Some(record) => {
                 if record.grant.revoked_at.is_none() {
                     record.grant.revoked_at = Some(now_ms);
+                    RevokeOutcome::NewlyRevoked
+                } else {
+                    RevokeOutcome::AlreadyRevoked
                 }
-                true
             }
-            None => false,
+            None => RevokeOutcome::NotFound,
         }
     }
 

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using KitX.Console.Node;
 
 namespace KitX.Console.App;
@@ -153,6 +154,14 @@ internal static class ProbeRunner
         }
 
         // --- grants.revoke: only ever against a throwaway Node's own isolated test grant -------------
+        async Task<int> FailRevokeAsync(string message)
+        {
+            System.Console.WriteLine("[probe][FAIL] " + message);
+            await session.DisconnectAsync(timeout.Token);
+            return 1;
+        }
+
+        var revokeAssertionState = "n/a (no grant to revoke)";
         var revocable = session.Grants?.Grants.FirstOrDefault(grant => grant.RevokedAtUnixMs is null);
         if (revocable is not null)
         {
@@ -161,17 +170,66 @@ internal static class ProbeRunner
                 var revoked = await session.RevokeGrantAsync(revocable.GrantId, timeout.Token);
                 System.Console.WriteLine("[probe] grants.revoke grantId=" + revoked.GrantId + " revoked=" + revoked.Revoked
                     + " alreadyRevoked=" + revoked.AlreadyRevoked + " revokedAt=" + revoked.RevokedAtUnixMs);
+                if (!revoked.Revoked || revoked.AlreadyRevoked)
+                    return await FailRevokeAsync("first grants.revoke must return revoked=true, alreadyRevoked=false");
 
                 await session.RefreshGrantsAsync(timeout.Token);
                 var after = session.Grants?.Grants.FirstOrDefault(grant => grant.GrantId == revoked.GrantId);
                 System.Console.WriteLine("[probe] grants.list after revoke: revokedAt="
                     + (after?.RevokedAtUnixMs?.ToString() ?? "null") + " total=" + (session.Grants?.Total.ToString() ?? "?"));
+                if (after?.RevokedAtUnixMs != revoked.RevokedAtUnixMs)
+                    return await FailRevokeAsync("grants.list did not retain the revoke timestamp");
 
-                // The grant was revoked, so a second invoke must now be refused.
+                // da8de74a: the first successful revoke also writes an operator audit row with decision=revoked.
+                await session.RefreshAuditAsync(200, 0, timeout.Token);
+                var revokedRecord = session.Audit?.Records.FirstOrDefault(record => record.Decision == "revoked");
+                if (revokedRecord is null)
+                    return await FailRevokeAsync("no audit record with decision=revoked after grants.revoke");
+
+                var revokedRow = AuditRow.From(revokedRecord);
+                var labelHasChinese = revokedRow.DecisionText.Contains("Grant 已撤销", StringComparison.Ordinal);
+                var labelHasEnglish = revokedRow.DecisionText.Contains("revoked", StringComparison.Ordinal);
+                System.Console.WriteLine("[probe] audit revoked decision present: decision=" + revokedRecord.Decision
+                    + " labelJson=" + JsonSerializer.Serialize(revokedRow.DecisionText)
+                    + " labelHasChinese=" + (labelHasChinese ? "true" : "false")
+                    + " labelHasEnglish=" + (labelHasEnglish ? "true" : "false")
+                    + " grantId=" + (revokedRecord.GrantId ?? "-")
+                    + " reason=" + (revokedRecord.Reason ?? "-"));
+                if (!labelHasChinese || !labelHasEnglish)
+                    return await FailRevokeAsync("AuditRow.DecisionText must contain both Grant 已撤销 and revoked");
+                if (revokedRecord.GrantId != revoked.GrantId)
+                    return await FailRevokeAsync("revoked audit record grantId mismatch");
+
+                var revokedCountBeforeRepeat = session.Audit?.Records.Count(record => record.Decision == "revoked") ?? 0;
+                System.Console.WriteLine("[probe] audit revoked rows after first revoke=" + revokedCountBeforeRepeat);
+                if (revokedCountBeforeRepeat != 1)
+                    return await FailRevokeAsync("expected exactly one revoked audit record after the first revoke");
+
+                // da8de74a: repeating grants.revoke is idempotent and must not append another revoked audit row.
+                var repeat = await session.RevokeGrantAsync(revocable.GrantId, timeout.Token);
+                System.Console.WriteLine("[probe] grants.revoke repeat grantId=" + repeat.GrantId + " revoked=" + repeat.Revoked
+                    + " alreadyRevoked=" + repeat.AlreadyRevoked + " revokedAt=" + repeat.RevokedAtUnixMs);
+                if (!repeat.Revoked || !repeat.AlreadyRevoked)
+                    return await FailRevokeAsync("second grants.revoke must return alreadyRevoked=true (and revoked=true)");
+                if (repeat.RevokedAtUnixMs != revoked.RevokedAtUnixMs)
+                    return await FailRevokeAsync("second grants.revoke changed revokedAt");
+
+                await session.RefreshAuditAsync(200, 0, timeout.Token);
+                var revokedCountAfterRepeat = session.Audit?.Records.Count(record => record.Decision == "revoked") ?? 0;
+                System.Console.WriteLine("[probe] audit revoked rows after repeat revoke=" + revokedCountAfterRepeat);
+                if (revokedCountAfterRepeat != 1)
+                    return await FailRevokeAsync("idempotent repeat revoke must not add another revoked audit record");
+
+                // The grant was revoked, so the next invoke must be refused with permission.revoked.
                 var deniedAfterRevoke = await session.InvokeSystemInfoAsync(timeout.Token);
-                if (deniedAfterRevoke is not null)
-                    System.Console.WriteLine("[probe] invoke after revoke status=" + deniedAfterRevoke.Status
-                        + " error.code=" + (deniedAfterRevoke.Error?.Code ?? "-"));
+                System.Console.WriteLine("[probe] invoke after revoke status=" + (deniedAfterRevoke?.Status ?? "null")
+                    + " error.code=" + (deniedAfterRevoke?.Error?.Code ?? "-"));
+                if (deniedAfterRevoke is null || deniedAfterRevoke.IsSuccess
+                    || deniedAfterRevoke.Error?.Code != "permission.revoked")
+                    return await FailRevokeAsync("invoke after revoke must fail with error.code=permission.revoked");
+
+                revokeAssertionState = "PASS (revoked audit label + idempotent revoke + permission.revoked)";
+                System.Console.WriteLine("[probe] revoke assertions: PASS");
             }
             catch (Exception exception)
             {
@@ -186,17 +244,26 @@ internal static class ProbeRunner
             try
             {
                 await session.RevokeGrantAsync("probe-missing-grant", timeout.Token);
-                System.Console.WriteLine("[probe] grants.revoke missing grant unexpectedly succeeded");
+                System.Console.WriteLine("[probe][FAIL] grants.revoke missing grant unexpectedly succeeded");
+                await session.DisconnectAsync(timeout.Token);
+                return 1;
             }
             catch (NodeIpcException exception)
             {
                 System.Console.WriteLine("[probe] grants.revoke missing grant error: code=" + exception.Code
                     + " details=" + (exception.Error?.Details?.GetRawText() ?? "null"));
+                if (exception.Code != "invalid_argument")
+                {
+                    System.Console.WriteLine("[probe][FAIL] missing grant revoke must use invalid_argument");
+                    await session.DisconnectAsync(timeout.Token);
+                    return 1;
+                }
             }
         }
 
         var allListsLoaded = session.Grants is not null && session.Audit is not null && session.Invocations is not null;
         System.Console.WriteLine("[probe] console-api lists loaded=" + (allListsLoaded ? "true" : "false"));
+        System.Console.WriteLine("[probe] revoke assertions: " + revokeAssertionState);
 
         await session.DisconnectAsync(timeout.Token);
         return allListsLoaded ? 0 : 1;

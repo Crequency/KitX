@@ -43,7 +43,7 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
 | `GetInvocationsAsync(query, ct)` | `NodeInvocationListQuery(Limit=50, Offset=0, Status?, Capability?, Major?, TraceId?)`；`NodeInvocationsListResult`（available, source, retention, maxRetained, invocations[], total, limit, offset, hasMore）。摘要字段：invocationId, requestId, capability, major, status, traceId, principal(JsonElement), startedAtUnixMs, timing(JsonElement?), replayed, parentInvocationId?, errorCode?。 |
 
 - Node 侧限制：limit 1..=200、offset >= 0；status/capability/traceId 需非空字符串；非法参数/越界由 Node 回 `protocol.error`（客户端抛 `NodeIpcException`）。
-- 语义 / 边界：grants 与 audit 来自 governance Authorizer；未注入 governance 时 Node 回 `lifecycle.unsupported_operation`（**不伪造空列表**）。audit 是摘要，不含 input/output 原文（inputDigest 仅摘要）。invocations 是 Node **内存**最近 200 条、新→旧、重启清空，不持久化。stdio 控制面没有调用方认证（同用户本机可信边界）；grants.revoke 不写 audit；invocations.principal 取自 invoke.principal，仅显示用、不是独立强认证。**UI 不能签发 Grant。**
+- 语义 / 边界：grants 与 audit 来自 governance Authorizer；未注入 governance 时 Node 回 `lifecycle.unsupported_operation`（**不伪造空列表**）。audit 是摘要，不含 input/output 原文（inputDigest 仅摘要）。invocations 是 Node **内存**最近 200 条、新→旧、重启清空，不持久化。stdio 控制面没有调用方认证（同用户本机可信边界）。**grants.revoke 会写审计**：da8de74a 起，首次成功（NewlyRevoked）写一条 operator audit —— decision=revoked、capability=grants.revoke（major=0）、grantId=被撤销 Grant、reason=operator_revoked、actor=local_user/local-stdio（仅标签，不是强认证）；这是审计事件、不是 authorize 判定；重复撤销（alreadyRevoked=true）不再写，audit.list 里 revoked 仍只有一条。invocations.principal 取自 invoke.principal，仅显示用、不是独立强认证。**UI 不能签发 Grant。**
 
 ## Avalonia 启动页：KitX.Console.App
 
@@ -54,7 +54,7 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
 - **新页面**（侧栏按钮切换；未连接时显示「尚未连接 Node」）：
   - **授权 · 审批**：`grants.list` 列表（grantId + 生效中/已撤销徽标 + subject/issuer/capabilities/resources/constraints/usage/remaining/delegable/revokedAt）。选中一条生效中的 Grant → 点「撤销所选的 Grant…」→ 展开橙色二次确认面板 → **只有再点「确认撤销（不可恢复）」才调用 `grants.revoke`**（取消/改选会清掉 pending）；成功后刷新列表并显示 revokedAt/alreadyRevoked，失败显示 error code/message/details。不能签发 Grant。
   - **运行历史**：`invocations.list` 列表：status 徽标 + capability@major + principal + startedAt + traceId + invocationId + requestId + duration + replayed + errorCode；有 status / capability / traceId 三个可选过滤框与「应用筛选 / 清空筛选」；上一页/下一页（limit 50 / offset）；显示 total、hasMore、source、retention、maxRetained。
-  - **审计**：`audit.list`（limit 200, offset 0, newestFirst）列表：decision 徽标（allow/deny/…）+ at + principal/onBehalfOf + capability@major + grantId + capabilityPattern + errorCode/reason + matched/requested resources + missing + approvalId + inputDigest + binding + traceId/runId/nodeId；明确标注「只有摘要，无 input/output 原文」。
+  - **审计**：`audit.list`（limit 200, offset 0, newestFirst）列表：decision 徽标（**allow 绿 / deny 红 / revoked 紫 + 「Grant 已撤销 · revoked」**，revoked 不与 allow 混淆）+ at + principal/onBehalfOf + capability@major + grantId + capabilityPattern + errorCode/reason + matched/requested resources + missing + approvalId + inputDigest + binding + traceId/runId/nodeId；明确标注「只有摘要，无 input/output 原文」。
   - 默认 u-local 无 grant 时：grants 列表正常显示 total=0 的空列表；若已触发过一次被拒绝的 invoke，audit/invocations 各自出现 deny / failed(permission.denied) 的记录——不需要 dev-test 身份。
 - **默认身份**：子进程用 `NodeIpcOptions.ForKitxNode`（无 `--identity`）→ `local_user/u-local`、grants=0；invoke 会得到 `permission.denied`，页面以中文说明这是 Node 的安全默认，不当作 UI 崩溃。**只有显式 `--dev-test-identity <label>` 才会给子进程加 `--identity <label>`**（隔离测试身份 + wildcard 测试 Grant，isolatedTestIdentity=true），此时页面顶部有常驻橙色的 **DEV/TEST** 横幅，明确「仅用于开发验证，不是生产身份」。若 ready.isolatedTestIdentity=true 也会显示横幅。
 - **Node 路径**：`--node <path>`（相对路径按当前目录解析）优先；否则读 `KITX_NODE_PATH`；都没有时启动后状态「未连接」，可在输入框填路径再点连接。没有硬编码机器绝对路径。
@@ -65,11 +65,13 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
   |---|---|
   | `--node <path>` | 指定 kitx-node(.exe) 路径（相对当前目录） |
   | `--dev-test-identity <label>` | **仅 dev/test**：给子进程加 `--identity <label>`；UI 显示 DEV/TEST 横幅 |
-  | `--probe` | 不弹窗；用同一个 `ConsoleStartupSession` 连接 → ping/capabilities → invoke system.info，并验证 grants.list/audit.list/invocations.list；带 `--dev-test-identity` 时还会撤销该临时 Node 的隔离 test grant（其内存态随进程丢弃）并验证 permission.revoked |
+  | `--probe` | 不弹窗；用同一个 `ConsoleStartupSession` 连接 → ping/capabilities → invoke system.info，并验证 grants.list/audit.list/invocations.list；带 `--dev-test-identity` 时还会撤销该临时 Node 的隔离 test grant（其内存态随进程丢弃）并验证/断言 permission.revoked；probe 同时真正断言 revoke 返回值（首次 revoked=true/alreadyRevoked=false、重复 alreadyRevoked=true）、AuditRow.DecisionText 含「Grant 已撤销」+ revoked、重复 revoke 后 revoked 审计仍只有 1 条；任何断言失败 exit 1 |
   | `--auto-close-ms <ms>` | 短 UI smoke：窗口到点自动关闭（会走 session Dispose / graceful shutdown） |
   | `--auto-invoke` | 短 UI smoke：连接成功后自动调用一次 `kitx.system.info@1` |
 | `--auto-pages` | 短 UI smoke：连接后按导航 handler 依次打开 grants → audit → invocations → 返回启动页并打印各列表 total |
   | `--help` | 用法 |
+
+  注：`--probe`、`--auto-close-ms`、`--auto-invoke`、`--auto-pages` 是 **测试 / 冒烟用 flags**（仅自动化或开发验证；保留可用、未加 gate）。
 
   示例（仓库根；先构建）：
 

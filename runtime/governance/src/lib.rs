@@ -33,7 +33,7 @@ pub use authorizer::{
     TimeContext, APPROVAL_TTL_MS,
 };
 pub use error::{ErrorCode, ErrorDetails, GovernanceError, Limit, LimitValue};
-pub use grant::{Constraints, Grant, GrantStore, TimeWindow, UsageSnapshot};
+pub use grant::{Constraints, Grant, GrantStore, RevokeOutcome, TimeWindow, UsageSnapshot};
 pub use identity::{IsolatedIdentity, TEST_IDENTITY_ENV, TEST_IDENTITY_PREFIX};
 pub use pattern::{
     capability_pattern_matches, normalize_path, path_glob_matches, path_pattern_covers,

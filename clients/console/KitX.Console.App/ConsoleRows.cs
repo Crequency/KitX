@@ -225,6 +225,9 @@ public sealed class AuditRow
     private static readonly IBrush DenyForeground = new SolidColorBrush(Color.Parse("#FF9AA2"));
     private static readonly IBrush OtherBackground = new SolidColorBrush(Color.Parse("#3A3016"));
     private static readonly IBrush OtherForeground = new SolidColorBrush(Color.Parse("#F1C56A"));
+    // Operator audit rows for grant revocation: deliberately purple, never the green "allow" look.
+    private static readonly IBrush RevokedBackground = new SolidColorBrush(Color.Parse("#2D2148"));
+    private static readonly IBrush RevokedForeground = new SolidColorBrush(Color.Parse("#C9A6FF"));
 
     public required string DecisionText { get; init; }
 
@@ -238,11 +241,12 @@ public sealed class AuditRow
 
     public static AuditRow From(NodeAuditRecord record)
     {
-        var (background, foreground) = record.Decision switch
+        var (background, foreground, decisionLabel) = record.Decision switch
         {
-            "allow" => (AllowBackground, AllowForeground),
-            "deny" => (DenyBackground, DenyForeground),
-            _ => (OtherBackground, OtherForeground),
+            "allow" => (AllowBackground, AllowForeground, "allow"),
+            "deny" => (DenyBackground, DenyForeground, "deny"),
+            "revoked" => (RevokedBackground, RevokedForeground, "Grant 已撤销 · revoked"),
+            _ => (OtherBackground, OtherForeground, record.Decision),
         };
 
         var builder = new StringBuilder();
@@ -267,7 +271,7 @@ public sealed class AuditRow
 
         return new AuditRow
         {
-            DecisionText = record.Decision,
+            DecisionText = decisionLabel,
             DecisionBackground = background,
             DecisionForeground = foreground,
             TitleText = record.Capability + "@" + record.Major.ToString(CultureInfo.InvariantCulture),

@@ -240,7 +240,7 @@ ControlResult.result:
 
 - 来源是 Authorizer::audit_records() 的审计环形缓冲（最多 1024 条）；newestFirst=true 即新→旧。
 - 只返回 AuditRecord 摘要字段：不含 input/output 原文（inputDigest 仅为摘要），无密钥/资源字节。
-- decision 除 authorize 的 allow/deny/waiting_for_approval 外，还可能有 operator 撤销审计记录 revoked：此时 capability="grants.revoke"、major=0、principal=local_user/local-stdio、grantId=被撤销 grant、capability_pattern=原 grant capabilities 逗号拼接、matched_resources=原 grant resources、reason="operator_revoked"、binding="local-stdio"。它不是 authorize 判定结果；仅真实首次撤销成功时写一条（重复幂等调用不重复写）。
+- decision 除 authorize 的 allow/deny/waiting_for_approval 外，还可能有 operator 撤销审计记录 revoked：此时 capability="grants.revoke"、major=0、principal=local_user/local-stdio、grantId=被撤销 grant、capability_pattern=原 grant capabilities 逗号拼接、matched_resources=原 grant resources、reason="operator_revoked"、binding="local-stdio"。它不是 authorize 判定结果；仅真实首次撤销成功时写一条（重复幂等调用不重复写）。并发 grants_revoke 由 GrantStore::revoke_with_outcome 在同一写锁内原子判定：只有把 revoked_at 从 None 改成 Some 的 NewlyRevoked 调用写审计，其他 AlreadyRevoked 调用不写（同一时刻至多一条）。
 
 #### invocations.list
 

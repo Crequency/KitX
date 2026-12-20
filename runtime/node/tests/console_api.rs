@@ -1,7 +1,8 @@
 //! Console 本地 API 的 Node 级测试（无网络/无 UI）：真实 GrantStore/Authorizer 的
 //! grants.list/grants.revoke/audit.list 与 Node 内存 invocations.list。
 
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 use kitx_governance::{
     AuthorizeRequest, Authorizer, Constraints, Grant, GrantStore, Principal, ResourceKind,
@@ -588,5 +589,120 @@ fn invocations_list_retains_at_most_200_newest_first() {
         all.lookup("hasMore").and_then(JsonValue::as_bool),
         Some(false),
         "limit=200 returns the entire retained window"
+    );
+}
+
+#[test]
+fn concurrent_grants_revoke_writes_exactly_one_revoked_audit() {
+    let store = Arc::new(GrantStore::new());
+    store
+        .insert(Grant::new(
+            "grant-console-concurrent",
+            Principal::local_user("operator"),
+            Principal::device("node-console-concurrent"),
+            vec!["kitx.system.info@1".to_string()],
+            Vec::new(),
+        ))
+        .expect("insert concurrent grant");
+    let authorizer = Arc::new(Authorizer::new(store));
+    let node = Arc::new(Node::new(
+        Arc::new(Kernel::new("node-console-concurrent")),
+        NodeConfig::default(),
+    ));
+    node.start().expect("start node");
+    node.set_governance_authorizer(authorizer);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let node = Arc::clone(&node);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            node.grants_revoke("grant-console-concurrent")
+        }));
+    }
+    let values: Vec<JsonValue> = handles
+        .into_iter()
+        .map(|handle| {
+            handle
+                .join()
+                .expect("join revoke worker")
+                .expect("grants.revoke should succeed")
+        })
+        .collect();
+    let fresh = values
+        .iter()
+        .filter(|value| value.lookup("alreadyRevoked").and_then(JsonValue::as_bool) == Some(false))
+        .count();
+    let already = values
+        .iter()
+        .filter(|value| value.lookup("alreadyRevoked").and_then(JsonValue::as_bool) == Some(true))
+        .count();
+    assert_eq!(
+        fresh, 1,
+        "exactly one concurrent caller must win the None -> Some transition"
+    );
+    assert_eq!(already, 1);
+    let revoked_at = values[0]
+        .lookup("revokedAt")
+        .and_then(JsonValue::as_integer)
+        .expect("revokedAt");
+    assert_eq!(
+        values[1]
+            .lookup("revokedAt")
+            .and_then(JsonValue::as_integer),
+        Some(revoked_at),
+        "loser must observe the winner's revokedAt"
+    );
+
+    let audit = node
+        .audit_list(&AuditListWire {
+            limit: 100,
+            offset: 0,
+        })
+        .expect("audit.list after concurrent revoke");
+    let records = audit
+        .lookup("records")
+        .and_then(JsonValue::as_array)
+        .expect("audit records");
+    let revoked_records: Vec<&JsonValue> = records
+        .iter()
+        .filter(|record| record.lookup("decision").and_then(JsonValue::as_str) == Some("revoked"))
+        .collect();
+    assert_eq!(
+        revoked_records.len(),
+        1,
+        "concurrent grants.revoke must write exactly one revoked audit record"
+    );
+    assert_eq!(
+        revoked_records[0]
+            .lookup("grantId")
+            .and_then(JsonValue::as_str),
+        Some("grant-console-concurrent")
+    );
+    assert_eq!(
+        audit.lookup("total").and_then(JsonValue::as_integer),
+        Some(1)
+    );
+
+    // 幂等重试不得再写 revoked 审计。
+    let retry = node
+        .grants_revoke("grant-console-concurrent")
+        .expect("idempotent retry");
+    assert_eq!(
+        retry.lookup("alreadyRevoked").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let audit_after = node
+        .audit_list(&AuditListWire {
+            limit: 100,
+            offset: 0,
+        })
+        .expect("audit.list after retry");
+    assert_eq!(
+        audit_after.lookup("total").and_then(JsonValue::as_integer),
+        Some(1),
+        "idempotent retry must not append another revoked audit record"
     );
 }

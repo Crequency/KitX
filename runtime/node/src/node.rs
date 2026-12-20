@@ -852,7 +852,11 @@ impl Node {
     pub fn grants_revoke(&self, grant_id: &str) -> Result<JsonValue, WireError> {
         let authorizer = self.governance_authorizer()?;
         let store = authorizer.store();
-        let Some(before) = store.get(grant_id) else {
+        let now_ms = ulid::now_unix_ms() as i64;
+        // 必须先用原子的 revoke_with_outcome 决定唯一赢家：并发下只有把 revoked_at 从
+        // None 改成 Some 的那个调用是 NewlyRevoked；其他 AlreadyRevoked 不得再写审计。
+        let outcome = authorizer.revoke_with_outcome(grant_id, now_ms);
+        if !outcome.revoked() {
             return Err(WireError::from_code(
                 "invalid_argument",
                 format!("grant not found: {grant_id}"),
@@ -861,18 +865,19 @@ impl Node {
                 ("reason", wire::string("grant_not_found")),
                 ("grantId", wire::string(grant_id)),
             ])));
-        };
-        let already_revoked = before.revoked_at.is_some();
-        let now_ms = ulid::now_unix_ms() as i64;
-        let _ = authorizer.revoke(grant_id, now_ms);
-        let revoked_at = store
-            .get(grant_id)
+        }
+        let already_revoked = !outcome.newly_revoked();
+        let grant_after = store.get(grant_id);
+        let revoked_at = grant_after
+            .as_ref()
             .and_then(|grant| grant.revoked_at)
             .unwrap_or(now_ms);
-        if !already_revoked {
-            // 审计事件（不是 authorize 判定）：actor 是本地 stdio 操作者（无强认证，明确标注）。
-            let actor = kitx_governance::Principal::local_user("local-stdio");
-            let _ = authorizer.record_revocation(&actor, &before, now_ms);
+        if outcome.newly_revoked() {
+            if let Some(grant) = grant_after.as_ref() {
+                // 审计事件（不是 authorize 判定）：actor 是本地 stdio 操作者（无强认证，明确标注）。
+                let actor = kitx_governance::Principal::local_user("local-stdio");
+                let _ = authorizer.record_revocation(&actor, grant, now_ms);
+            }
         }
         Ok(wire::object(vec![
             ("grantId", wire::string(grant_id)),
