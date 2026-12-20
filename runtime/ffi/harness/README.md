@@ -1,6 +1,6 @@
 # WP2 FFI LAN harness（Linux x86_64）
 
-这是 FFI Node 的**真实 `dlopen`** 启动器：C 进程 dlopen `libkitx_node.so`，经 C ABI `create/start`
+这是 FFI Node 的**真实 `dlopen`** 启动器：C 进程 dlopen `libkitx_node_ffi.so`，经 C ABI `create/start`
 后在 FFI 内嵌 Node 上启动 KSH-1 listener。它本身不实现客户端；客户端用 `examples/lan_probe.rs`
 或任意带 `RemoteClient` 的进程从 LAN/另一 VM 调用。
 
@@ -60,6 +60,9 @@ harness 会打印 `networkStatus: {...}`，其中 `localAddr`/`nodeId` 用于客
 `0.0.0.0`，`localAddr` 也会显示 `0.0.0.0:<port>`；客户端应改用服务端 LAN IP + 该 port。
 服务端 stderr 会打印 `[kitx-ffi-net] listener ...`、`session=... peer=...`、
 `invocation=... capability=... session=...`（nodeId/session/invocation 日志）。
+结合 `kitx_node_network_status`，harness 还会打印 `networkStatusAfterStart`（start 后）、
+`networkStatusAfterCalls`（sleep 结束后、stop 前，可核对 acceptedSessions/authorizedCalls/deniedCalls）
+与 `networkStopped`（`kitx_node_network_stop` 返回）。
 
 ## 客户端（PC/WSL）
 
@@ -77,11 +80,17 @@ cargo run -p kitx-node-ffi --example lan_probe -- \
 `create.json` 加 `{"testSupport":true}`，`network.json` 使用 `"ephemeralLabel":"..."` 可避免
 手工 identity bundle；但该模式需要 `KITX_FEATURES=test-support` 且**不可用于 release/发布**。
 客户端需用相同 label 的确定性 issuer seed 生成自己的证书（`tests/network_listener.rs` 是示例）。
+此时也会注册 test-only 的 `kitx.camera.capture@1`（`kitx.sim.camera`，`testOnly=true`）：
+它通过共享的 `ResourceBytes` 产出可下载的 `ResourceRef`（`download_resource` + `verify_resource_bytes`），
+仍只是模拟相机/合成字节，不是真实相机。`crate` 在 `--release --features test-support` 下直接 `compile_error!`，
+所以需要 camera 时只能 `KITX_PROFILE=debug KITX_FEATURES=test-support` 构建 debug 库。
 
 ## 限制
 
 - FFI identityFile 启动时会立即拉取 CAP `/v1/revocations` 并要求成功；后台按 interval 刷新，
   刷新失败/过期时 `IdentityAdapter` fail-closed。test-only ephemeral 未配 URL 才是 local-fresh
   （status 标 `revocations: local-fresh-test`）。
-- 没有接 `ResourceBytes` 存储/传输；system.info 可用，camera 的 ResourceRef 下载留 WP3。
+- `ResourceBytes` 已接（WP3）：test-only camera 的 `ResourceRef` 可经同一 KSH-1 会话分块下载并校验 digest/size；
+  `system.info` 亦可。真实相机/真机仍未验证；脚本支持 `CARGO_TARGET_DIR` 重定向 target（默认 `$ROOT/target`）。
 - 真机 Android/iOS 仍未构建；本 harness 只验证 Linux x86_64 的 FFI→network 平台路径。
+- LAN 实测仅覆盖未撤销客户端成功（system.info 与 test-only simulated camera）；**LAN 上 revoked 拒绝尚未测**（revoked/stale/bad-sig 目前仅由 FFI loopback `cap_revocation_e2e` 覆盖）。

@@ -30,6 +30,7 @@ typedef int32_t (*shutdown_fn)(kitx_node_handle *, uint32_t, kitx_slice *);
 typedef void (*destroy_fn)(kitx_node_handle *);
 typedef int32_t (*network_start_fn)(kitx_node_handle *, const uint8_t *, size_t, kitx_slice *, kitx_slice *);
 typedef int32_t (*network_stop_fn)(kitx_node_handle *, uint32_t, kitx_slice *, kitx_slice *);
+typedef int32_t (*network_status_fn)(kitx_node_handle *, kitx_slice *, kitx_slice *);
 
 static void print_slice(const char *label, const kitx_slice *slice) {
     if (slice->ptr == NULL || slice->len == 0) {
@@ -79,7 +80,7 @@ static void *load_symbol(void *library, const char *name) {
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s <libkitx_node.so> <create.json|-> <network.json> [seconds]\n", argv[0]);
+        fprintf(stderr, "usage: %s <libkitx_node_ffi.so> <create.json|-> <network.json> [seconds]\n", argv[0]);
         return 2;
     }
     const char *library_path = argv[1];
@@ -100,6 +101,7 @@ int main(int argc, char **argv) {
     LOAD(destroy_fn, kitx_node_destroy);
     LOAD(network_start_fn, kitx_node_network_start);
     LOAD(network_stop_fn, kitx_node_network_stop);
+    LOAD(network_status_fn, kitx_node_network_status);
 
     uint32_t version = kitx_node_abi_version();
     printf("abiVersion=%u\n", (unsigned)version);
@@ -117,23 +119,33 @@ int main(int argc, char **argv) {
     kitx_node_handle *handle = NULL;
     kitx_slice error = {0};
     int32_t code = kitx_node_create(create_json, create_len, &handle, &error);
-    if (code != 0) { print_slice("create.error", &error); destroy_fn(handle); return 3; }
+    if (code != 0) { print_slice("create.error", &error); kitx_node_destroy(handle); return 3; }
     code = kitx_node_start(handle, &error);
-    if (code != 0) { print_slice("start.error", &error); destroy_fn(handle); return 3; }
+    if (code != 0) { print_slice("start.error", &error); kitx_node_destroy(handle); return 3; }
 
     kitx_slice status = {0};
     code = kitx_node_network_start(handle, network_json, network_len, &status, &error);
-    if (code != 0) { print_slice("networkStart.error", &error); destroy_fn(handle); return 3; }
+    if (code != 0) { print_slice("networkStart.error", &error); kitx_node_destroy(handle); return 3; }
     print_slice("networkStatus", &status);
+
+    /* 显式验证 kitx_node_network_status（M3 WP2）在 start 后可读取状态。 */
+    code = kitx_node_network_status(handle, &status, &error);
+    if (code != 0) print_slice("networkStatus.error", &error);
+    else print_slice("networkStatusAfterStart", &status);
 
     struct timespec pause = { .tv_sec = seconds, .tv_nsec = 0 };
     while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+
+    /* 客户端调用结束后再读一次 status，便于核对 acceptedSessions/authorizedCalls/deniedCalls。 */
+    code = kitx_node_network_status(handle, &status, &error);
+    if (code != 0) print_slice("networkStatusAfterCalls.error", &error);
+    else print_slice("networkStatusAfterCalls", &status);
 
     code = kitx_node_network_stop(handle, 2000, &status, &error);
     if (code != 0) print_slice("networkStop.error", &error);
     else print_slice("networkStopped", &status);
     (void)kitx_node_shutdown(handle, 2000, &error);
-    destroy_fn(handle);
+    kitx_node_destroy(handle);
     free(create_json);
     free(network_json);
     dlclose(library);

@@ -2,7 +2,7 @@
 
 2026-12-17 · 责任人 `m0-ci-engineering`（M0 D + M0 §6）· 入口：[engineering/README.md](../README.md)
 
-> **状态（2026-12-20）：M0 / M1 / M2 / M3 / M4 CI 已跑通。** M0 最新 50138391346 success（首跑 50092983738、clean_rebuild 50093793865）；M1 上一轮 50138391279 success（当时三语言 40/40；上一轮 50116666868）；当前 standard 51 例，Compare 动态比较；M2 run 50138391687 success（36/36 smoke、108 passed / 1 ignored；commit 86ef0658）。**M3 Network CI（重启 round20，2026-12-20）：820 passed / 0 failed / 2 ignored（110 批）、FFI test-support 39（lib 18 + abi 14 + cap 5 + network_listener 2）、node+cli 139（node lib 50）、kitx-remote 24、lap_persistence 3、lap_cli 1、account_offline_wp5_e2e 1（env-gated）、lap_wp4_real_cap_e2e 1（env-gated skip/pass）、kitx-network 104、discover 4、operator 4、cap 5、FFI release exit 0、gate 35/35 pass。** WP4 真 CAP 3-state 验收证据成立（PASS x2）；R18P1-02 部分关闭但仍 P1（非安全选举/无 fencing）；无新 P0；真 e2e 由脚本 env，默认 CI 是 skip/pass；**M3 roadmap 尚未签收**。**M4 Intelligence CI 已接入（2026-12-20）：最终门禁 workspace 784/0/2（102 批）、kitx-workflow test-support 116、kernel-adapter 116、governance kernel-adapter 29、CLI targets 35、harness import 8、agent-runtime lib 95、node lib 42、kitx-packages 29、trusted_keys_cli 13、kitx-cli lib 16、workflow/harness observability 5+5、FFI 24、gate 20/20 pass。** 证据见仓库外 relaunch 记录（不随仓库分发）。
+> **状态（2026-12-20）：M0 / M1 / M2 / M3 / M4 CI 已跑通。** M0 最新 50138391346 success（首跑 50092983738、clean_rebuild 50093793865）；M1 上一轮 50138391279 success（当时三语言 40/40；上一轮 50116666868）；当前 standard 51 例，Compare 动态比较；M2 run 50138391687 success（36/36 smoke、108 passed / 1 ignored；commit 86ef0658）。**M3 Network CI（重启 round21，2026-12-20）：门禁与 round20 相同 820 passed / 0 failed / 2 ignored（110 批）、FFI test-support 39、node+cli 139（node lib 50）、kitx-remote 24、lap_persistence 3、lap_cli 1、account_offline_wp5_e2e 1（env-gated）、lap_wp4_real_cap_e2e 1（env-gated）、kitx-network 104、discover 4、operator 4、cap 5、FFI release exit 0、gate 35/35 pass。** FFI 真 LAN 证据成立（WP2 可按平台/simulated LAN 范围签）；harness 修复正确；无新 P0/P1；R18P1-02 仍开；Linux x86_64 C harness + VM + testOnly SimulatedCamera，非真手机/真实相机；LAN revoked 未测；release 不能带 test-support；**M3 roadmap 尚未签收**。**M4 Intelligence CI 已接入（2026-12-20）：最终门禁 workspace 784/0/2（102 批）、kitx-workflow test-support 116、kernel-adapter 116、governance kernel-adapter 29、CLI targets 35、harness import 8、agent-runtime lib 95、node lib 42、kitx-packages 29、trusted_keys_cli 13、kitx-cli lib 16、workflow/harness observability 5+5、FFI 24、gate 20/20 pass。** 证据见仓库外 relaunch 记录（不随仓库分发）。
 
 ## 文件
 
@@ -72,11 +72,12 @@
 
 ## M3 Network CI（`.github/workflows/m3-network.yml`）
 
-- **状态（2026-12-20，M3 重启第 7 轮 / m3-review round20）：WP4 真 CAP 3-state 验收证据成立（PASS x2）；R18P1-02 部分关闭但仍 P1（非安全选举/无 fencing）；无新 P0，可增量提交，不是 WP3/M3 roadmap 完成。** 最终门禁（BelowNormal、-j4、串行）：workspace **820 passed / 0 failed / 2 ignored**（110 批）、FFI test-support **39**（lib 18 + abi_v1 14 + cap 5 + network_listener 2）、kitx-node+kitx-cli **139**（node lib **50**）、kitx-remote 24、lap_persistence 3、lap_cli 1、account_offline_wp5_e2e 1（env-gated）、**lap_wp4_real_cap_e2e 1（env-gated skip/pass）**、kitx-network 104、discover 4、operator 4、cap 5、三条 single-host live 各 1、FFI release exit 0、check/build/fmt exit 0；额外 agent-runtime lib **95**、workflow test-support **116**、workflow kernel-adapter **116**、kitx-packages **29**；gate **35/35 PASS**（19 suites）。
+- **状态（2026-12-20，M3 重启第 8 轮 / m3-review round21）：FFI 真 LAN 证据成立；WP2 可按平台/simulated LAN 范围签；harness 修复正确；新 P0/P1 无；R18P1-02 仍开；不是 M3 roadmap 完成。** 门禁与 round20 相同：最终门禁（BelowNormal、-j4、串行）：workspace **820 passed / 0 failed / 2 ignored**（110 批）、FFI test-support **39**（lib 18 + abi_v1 14 + cap 5 + network_listener 2）、kitx-node+kitx-cli **139**（node lib **50**）、kitx-remote 24、lap_persistence 3、lap_cli 1、account_offline_wp5_e2e 1（env-gated）、**lap_wp4_real_cap_e2e 1（env-gated skip/pass）**、kitx-network 104、discover 4、operator 4、cap 5、三条 single-host live 各 1、FFI release exit 0、check/build/fmt exit 0；额外 agent-runtime lib **95**、workflow test-support **116**、workflow kernel-adapter **116**、kitx-packages **29**；gate **35/35 PASS**（19 suites）。
+- **FFI LAN 证据（round21，非默认 CI）**：Linux x86_64 C harness（`cc -O2 -Wall -Wextra`、`bash -n` 通过）真实 dlopen `libkitx_node_ffi.so`；WSL dlopen release 库在 0.0.0.0:56895 起 FFI Node（identityFile + `revocationsUrl` + tlsCa），VM Alpine/musl lan_probe 经 LAN → KSH-1 → `kitx.system.info@1` 成功（acceptedSessions=1/authorizedCalls=1/deniedCalls=0）。第二个 FFI Node 在 56896 用 debug+test-support，VM camera probe 经 LAN → KSH-1 → `kitx.camera.capture@1` 两次，ResourceRef→download 165B→verify digest/size 均匹配（两次 digest 不同），第 3 次 permission.denied/quota_exceeded（maxCalls=2；acceptedSessions=1/authorizedCalls=2/deniedCalls=1）。**这是 testOnly SimulatedCamera（165B 合成 PNG）+ VM，不是真手机/真实相机**；release 不能带 test-support（crate `compile_error`）。**LAN revoked 未测**（只未撤销成功；FFI revoked/stale/bad-sig 仅 loopback cap_revocation_e2e 覆盖）。harness 仅 Linux x86_64。
 - **WP4 证据与边界**：本地 `m3-wp4-real-cap-e2e.log` 1 passed / 3.74s、run2 1 passed / 3.80s（非 skip，真实 CAP/Ed25519/TLS/自签 CA）；流程：A 离线 rename pending → lap init term1 elect A lease/heartbeat → `--now-ms` 推过期/observe → B recover term2 保留 pending → B elect term2 → sync 真 CAP accepted1 pendingBefore1→After0 rev6→7、idempotent repeat 0/0、C 见新名。**限制**：3 个 state dir 同机 + loopback CAP + `--now-ms` 合成时间；无签名选票/租约、无 fencing/共识/认证成员、无 3 VM/LAN、无真实常驻 LAP 进程 kill/重启（observe 软租约过期），LapStore 无跨进程锁/fsync、cooldownUntilMs 出现 i64::MIN 哨兵（P2）。**R18P1-02 部分关闭但仍 P1**；不能称安全 LAP/生产故障切换。
 - **WP5 边界**：默认 CI `account_offline_wp5_e2e` 在 `KITX_ACCOUNT_WP5_CAP_EXE` 未设置时打印 skip 并 return（1 passed，0.00s）；真实 CAP/TLS/Ed25519、离线 rename、CLI/CAP 重启、双向 sync/幂等由 `clients/cli/scripts/account-cli-wp5-e2e.ps1` 设 env 本地实测（`m3-wp5-e2e.log` 1 passed / 6.51s，run1 6.79s）；R18P1-01 已关闭。**默认 CI 不能声称真实 CAP e2e**。工件含测试私钥/issuer seed，只留 .meta、不入库/外传。
 - **新增默认 CI 项目（round20）**：`lap_wp4_real_cap_e2e` 在 `KITX_ACCOUNT_WP4_CAP_EXE` 未设置时同样 skip/pass（1 passed，0.00s）；gate 记录 `lapWp4EnvGatedSkip`。真实 WP4 e2e 仅由脚本设 env 运行，日志/工件在 .meta，不进默认 CI artifact。
-- **范围/边界（不可扩大）**：仅单机 loopback/本地增量。WP4 安全边界仍未闭环（R18P1-02 P1）、无 fencing/共识，3 state dir 同机；WP5 真 CAP e2e 是本地脚本环境；WP3 LAN camera/真手机未复跑；C harness/真 LAN FFI/Android-iOS 未跑。**M3 roadmap 尚未签收**。
+- **范围/边界（不可扩大）**：门禁是单机 loopback/本地增量；FFI 真 LAN 证据是 Linux x86_64 C harness + VM + testOnly SimulatedCamera（WP2 可按平台/simulated LAN 范围签，不是真手机/真实相机/Android-iOS）。WP4 安全边界仍未闭环（R18P1-02 P1）、无 fencing/共识，3 state dir 同机；WP5 真 CAP e2e 是本地脚本环境；WP3 LAN camera/真手机未复跑；FFI LAN revoked 未测；C harness 仅 Linux x86_64、Android/iOS 未跑。**M3 roadmap 尚未签收**。
 - **触发**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m3-network-<ref>` 不取消。`M3_OUT_DIR=artifacts/m3-network`、`KITX_STANDARD`/`KITX_STANDARD_DIR` 指向 repo `standard`。M0/M1/M2/M4 workflow 未改逻辑。
 - **Rust**：`rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy`；断言 rustc 版本 `^rustc 1\.99\.0 `；`context.txt` 记录 commit/event/ref/runner_os/rustc/cargo。
 - **门禁步骤（cwd=repo root；共 26 steps；各步 `$ErrorActionPreference='Continue'` + `2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/...` + 显式 `$LASTEXITCODE` → `exit $code`）**：
@@ -252,20 +253,3 @@ Lead 授权扩大写范围到 `.cheese/**` 后，正式配置落盘于仓库根�
 ## 验收步骤（runbook；已执行证据见“CI 首跑记录”与仓库外 relaunch 记录 §13–§15）
 
 以下命令仅在依赖就绪且获统一调度后由单一执行者串行运行；本机执行时须限流、降优先级，不要与其它重任务并行。
-
-1. **前置**：Cheese M0 改动已提交到 Crequency/Cheese 远端，`cheese.lock.json` 已回填 commit `e8c56b7` 且 `status: ready`（已满足）；`KitX/.cheese/workspace.json` 已落盘（已满足）；runtime 根 `Cargo.toml` / `Cargo.lock` / `rust-toolchain.toml` 已落地（22:01 已存在）；`cargo fmt --all -- --check` 已通过并已含在 check（已满足）。`dev=main` 包含上述 CI 文件、`.cheese` 配置与依赖改动（已据此提交并推送：b4fdc929 / 4531db4e / a8009b55 / 2d9b5891）。
-2. **空缓存首跑**：GitHub → Actions → `M0 · Clean-room CI` → Run workflow（branch `dev=main`，`clean_rebuild=false`）。期待：成功；`result.json.status=success`、`exitCode=0`、`steps` 依次为 bootstrap/restore/check/build/test；`context-after.json.ci.cheeseToolCacheHit` 与 `dependencyCacheHit` 首跑为空/未命中；下载 `m0-ci-evidence-<run_id>-<run_attempt>` 检查五份 step 日志与版本记录。
-3. **清理复建**：再触发一次 `clean_rebuild=true`（或`gh workflow run m0-ci.yml --ref dev=main -f clean_rebuild=true`；已执行：run 50093793865 success）。期待 8 个步骤均 exit 0：`… test → clean → build → test`；检查 `steps[5..7]` 与 `logs/06..08`。
-4. **缓存失效可复现**：删除该 workflow 的 actions/cache 条目（或临时改动 workflow 使 hash 变化）后重跑；尚未命中时仍须成功。再重跑一次确认 tool cache 命中后仍成功（`cheese --version` 命中后 install 脚本 exit 0）。
-5. **失败退出码**：由测试责任人临时加入一条失败用例（或在允许的 PR 分支上模拟 Cheese 非 0），触发 CI；期待 job 失败，`result.json.failure.step` 指向出错步骤、`failure.exitCode` 等于 Cheese 的退出码（如步骤子进程非 0 → 4）、`logs/NN-<step>.log` 存在且 artifact 已上传；撤销试验后重跑恢复绿色。
-6. **后续**：按 §6 逐步覆盖 `ubuntu-latest` / `macos-latest`（iOS 的 Xcode 宿主另定）、Android；每新增宿主记录版本与结果。
-7. **未在本机执行**：禁止擅自运行编译/构建/测试/安装；上述均为待调度项。
-
-## 本地手工使用（依赖就绪后）
-
-```powershell
-# 已安装 cheese 并加入 PATH 时；默认写 artifacts/ci
-pwsh -NoProfile -File engineering/ci/Invoke-CheesePipeline.ps1
-# 只测脚本/查看参数
-Get-Help engineering/ci/Invoke-CheesePipeline.ps1 -Detailed
-```

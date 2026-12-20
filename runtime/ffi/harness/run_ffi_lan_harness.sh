@@ -21,20 +21,21 @@ FEATURES="${KITX_FEATURES:-}"
 SECONDS_TO_RUN="${3:-30}"
 
 cd "$ROOT"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 if [[ "$PROFILE" == "release" ]]; then
   if [[ -n "$FEATURES" ]]; then
     cargo build -p kitx-node-ffi --release -j 4 --features "$FEATURES"
   else
     cargo build -p kitx-node-ffi --release -j 4
   fi
-  LIB="$ROOT/target/release/libkitx_node.so"
+  LIB="$TARGET_DIR/release/libkitx_node_ffi.so"
 else
   if [[ -n "$FEATURES" ]]; then
     cargo build -p kitx-node-ffi -j 4 --features "$FEATURES"
   else
     cargo build -p kitx-node-ffi -j 4
   fi
-  LIB="$ROOT/target/debug/libkitx_node.so"
+  LIB="$TARGET_DIR/debug/libkitx_node_ffi.so"
 fi
 
 HARNESS="$HERE/kitx-ffi-lan-node"
