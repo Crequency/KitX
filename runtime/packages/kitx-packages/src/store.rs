@@ -23,6 +23,7 @@ use crate::jsonutil::{bool_value, integer, object, string, string_array};
 use crate::manifest::{
     check_provider_summary, is_valid_package_id, validate_package_manifest, PackageManifest,
 };
+use crate::revocation::{signature_key_ids, RevocationList, RevocationReport};
 use crate::semver;
 use crate::signature::{
     self, verify_package_signatures, SignatureEvidence, SignaturePolicy, SignatureReport,
@@ -110,6 +111,8 @@ pub struct InstallResult {
     pub already_installed: bool,
     pub providers: Vec<InstalledProvider>,
     pub signature: SignatureReport,
+    /// Wave10：显式 operator 吊销快照的评估报告（未配置 = not-checked；不是 revoked 就等于已吊销）。
+    pub revocation: RevocationReport,
     pub warnings: Vec<String>,
 }
 
@@ -124,6 +127,7 @@ impl InstallResult {
             ("alreadyInstalled", bool_value(self.already_installed)),
             ("providers", providers_json(&self.providers)),
             ("signature", self.signature.to_json_value()),
+            ("revocation", self.revocation.to_json_value()),
             ("warnings", string_array(&self.warnings)),
         ])
     }
@@ -145,6 +149,8 @@ pub struct InstalledPackage {
     pub installed_at: i64,
     pub providers: Vec<InstalledProvider>,
     pub signature: SignatureReport,
+    /// Wave10：由当前 store 的 revocation list 即时评估（旧回执 / 未配置 = not-checked）。
+    pub revocation: RevocationReport,
 }
 
 impl InstalledPackage {
@@ -158,6 +164,7 @@ impl InstalledPackage {
             ("installedAt", integer(self.installed_at)),
             ("providers", providers_json(&self.providers)),
             ("signature", self.signature.to_json_value()),
+            ("revocation", self.revocation.to_json_value()),
         ])
     }
 }
@@ -190,6 +197,8 @@ pub struct VerifiedPackage {
     pub package_digest: String,
     pub providers: Vec<InstalledProvider>,
     pub signature: SignatureReport,
+    /// Wave10：显式 operator 吊销快照的评估报告。
+    pub revocation: RevocationReport,
     pub warnings: Vec<String>,
 }
 
@@ -202,6 +211,7 @@ impl VerifiedPackage {
             ("packageDigest", string(self.package_digest.clone())),
             ("providers", providers_json(&self.providers)),
             ("signature", self.signature.to_json_value()),
+            ("revocation", self.revocation.to_json_value()),
             ("warnings", string_array(&self.warnings)),
         ])
     }
@@ -216,6 +226,7 @@ pub struct PackageStore {
     limits: ArchiveLimits,
     signature_policy: SignaturePolicy,
     trusted_keys: TrustedKeySet,
+    revocation_list: Option<RevocationList>,
 }
 
 impl PackageStore {
@@ -229,6 +240,7 @@ impl PackageStore {
             limits: ArchiveLimits::default(),
             signature_policy: SignaturePolicy::default(),
             trusted_keys: TrustedKeySet::new(),
+            revocation_list: None,
         }
     }
 
@@ -300,6 +312,17 @@ impl PackageStore {
 
     pub fn trusted_keys(&self) -> &TrustedKeySet {
         &self.trusted_keys
+    }
+
+    /// 显式提供 operator 本地吊销快照（默认 None → 报告 not-checked → Baseline Unknown）。
+    /// 该快照不是全球权威吊销源；仅表示“未命中此快照”的 not-revoked。
+    pub fn with_revocation_list(mut self, revocation_list: RevocationList) -> Self {
+        self.revocation_list = Some(revocation_list);
+        self
+    }
+
+    pub fn revocation_list(&self) -> Option<&RevocationList> {
+        self.revocation_list.as_ref()
     }
 
     pub fn store_root(&self) -> &Path {
@@ -390,6 +413,7 @@ impl PackageStore {
             already_installed: false,
             providers: verified.providers,
             signature: verified.signature,
+            revocation: verified.revocation,
             warnings: verified.warnings,
         })
     }
@@ -423,6 +447,7 @@ impl PackageStore {
             already_installed,
             providers: installed.providers,
             signature: verified.signature,
+            revocation: verified.revocation,
             warnings: verified.warnings,
         }
     }
@@ -448,7 +473,9 @@ impl PackageStore {
                     continue;
                 }
                 let dir = digest_entry.path();
-                packages.push(read_installed(&dir)?);
+                let mut package = read_installed(&dir)?;
+                package.revocation = self.evaluate_revocation(&package);
+                packages.push(package);
             }
         }
         packages.sort_by(|a, b| {
@@ -458,6 +485,18 @@ impl PackageStore {
                 .then_with(|| a.manifest_digest.cmp(&b.manifest_digest))
         });
         Ok(packages)
+    }
+
+    /// 用当前 store 的 revocation list 即时评估一个已安装包（未配置 → not-checked；旧回执同样）。
+    fn evaluate_revocation(&self, package: &InstalledPackage) -> RevocationReport {
+        match &self.revocation_list {
+            Some(list) => list.evaluate(
+                &package.package_digest,
+                &signature_key_ids(&package.signature),
+                Some(&package.manifest_digest),
+            ),
+            None => RevocationReport::not_checked(),
+        }
     }
 
     /// 按 packageDigest（provider manifest 的 distribution.packageDigest / identity digest）筛选已安装包。
@@ -724,6 +763,16 @@ impl PackageStore {
             warnings.push("package signature is invalid; signature.verified=false".to_string());
         }
 
+        // Wave10：只有显式传入 RevocationList 才有 revoked/not-revoked；否则 not-checked（Unknown）。
+        let revocation = match &self.revocation_list {
+            Some(list) => list.evaluate(
+                &manifest.package_digest,
+                &signature_key_ids(&signature),
+                Some(&manifest.digest),
+            ),
+            None => RevocationReport::not_checked(),
+        };
+
         Ok((
             VerifiedPackage {
                 package_id: manifest.package_id.clone(),
@@ -732,6 +781,7 @@ impl PackageStore {
                 package_digest: manifest.package_digest.clone(),
                 providers,
                 signature,
+                revocation,
                 warnings,
             },
             entries,
@@ -1036,5 +1086,7 @@ fn installed_package_from_json(
         installed_at,
         providers,
         signature,
+        // 回执不持久化 revocation：list() 用当前 store 的 revocation list 即时评估；旧的 receipt JSON 缺省即 not-checked。
+        revocation: RevocationReport::not_checked(),
     })
 }

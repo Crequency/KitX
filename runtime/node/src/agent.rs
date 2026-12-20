@@ -26,10 +26,12 @@ use kitx_agent_runtime::{
     CapabilitySchema as AgentCapabilitySchema, EvaluatedBaselineGuard, Goal, GrantOutcome,
     GrantRequest, HostBridge, InstallOutcome, InstallRequest, ModelClient, ModelDecision,
     ModelLocation, ModelRequest as AgentModelRequest, ModelTurn, ModelUsage, PermissionFacts,
-    PlatformFacts, ProviderOrigin, RevocationFacts, RunOutcome, RunStatus, SignatureFacts,
-    ToolBinding, ToolCall, ToolFailure, ToolInvoker, ToolOutcome, ToolStatus, TraceEventKind,
+    PlatformFacts, ProviderOrigin, RunOutcome, RunStatus, ToolBinding, ToolCall, ToolFailure,
+    ToolInvoker, ToolOutcome, ToolStatus, TraceEventKind,
 };
-pub use kitx_agent_runtime::{ActionClass, AutonomyLevel, AutonomyPolicy, RunLimits};
+pub use kitx_agent_runtime::{
+    ActionClass, AutonomyLevel, AutonomyPolicy, RevocationFacts, RunLimits, SignatureFacts,
+};
 use kitx_capability_index::{CapabilityKey, ContractRecord, OfferOrigin};
 use kitx_kernel::{BindingRequest, Kernel, Principal};
 use kitx_model_gateway::{
@@ -728,6 +730,21 @@ impl HostBridge for NodeHostBridge {
     }
 }
 
+/// 宿主从真实 PackageStore list()/SignatureReport 映射来的 packageDigest → 签名事实。
+/// CLI 只在显式 --trusted-keys 非空时构造；未提供时整个列表为空，Node 不会猜 Verified。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageSignatureFact {
+    pub package_digest: String,
+    pub signature: SignatureFacts,
+}
+
+/// 宿主从显式 operator RevocationList 的当前评估 RevocationReport 映射来的吊销事实。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageRevocationFact {
+    pub package_digest: String,
+    pub revocation: RevocationFacts,
+}
+
 /// Node 侧的系统底线事实源：从真实 Kernel 契约、capability-index offers（含已汇入的
 /// Provider manifest）与安装请求提取事实，再由 `kitx_agent_runtime::evaluate_baseline` 统一判据。
 ///
@@ -739,6 +756,10 @@ pub struct NodeBaselineGuard {
     index: kitx_capability_index::CapabilityIndex,
     /// 与 KernelToolInvoker 共享：把 gate 时 action.provider 的 pin 传给真正 invoke。
     pin_context: Option<Arc<KernelCallContext>>,
+    /// CLI 显式信任根下、已安装 KXP 包回执的签名事实（按 packageDigest）。
+    package_signatures: HashMap<String, SignatureFacts>,
+    /// CLI 显式 --revocation-list 的当前吊销评估（按 packageDigest）。
+    package_revocations: HashMap<String, RevocationFacts>,
 }
 
 impl NodeBaselineGuard {
@@ -747,12 +768,88 @@ impl NodeBaselineGuard {
             kernel,
             index,
             pin_context: None,
+            package_signatures: HashMap::new(),
+            package_revocations: HashMap::new(),
         }
     }
 
     fn with_pin_context(mut self, context: Arc<KernelCallContext>) -> Self {
         self.pin_context = Some(context);
         self
+    }
+
+    /// 同 packageDigest 的多份回执结论若不一致，保守降为 Unknown，绝不择优 Verified。
+    fn with_package_signatures(mut self, signatures: Vec<PackageSignatureFact>) -> Self {
+        for fact in signatures {
+            match self.package_signatures.get(&fact.package_digest).cloned() {
+                None => {
+                    self.package_signatures
+                        .insert(fact.package_digest, fact.signature);
+                }
+                Some(existing) if existing == fact.signature => {}
+                Some(_) => {
+                    self.package_signatures.insert(
+                        fact.package_digest,
+                        SignatureFacts::Unknown {
+                            reason: "同一 packageDigest 的多个安装回执签名结论不一致".to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        self
+    }
+
+    /// 同一 packageDigest 的多个吊销结论若不一致，保守降为 Unknown，绝不择优 NotRevoked。
+    fn with_package_revocations(mut self, revocations: Vec<PackageRevocationFact>) -> Self {
+        for fact in revocations {
+            match self.package_revocations.get(&fact.package_digest).cloned() {
+                None => {
+                    self.package_revocations
+                        .insert(fact.package_digest, fact.revocation);
+                }
+                Some(existing) if existing == fact.revocation => {}
+                Some(_) => {
+                    self.package_revocations.insert(
+                        fact.package_digest,
+                        RevocationFacts::Unknown {
+                            reason: "同一 packageDigest 的多个吊销快照结论不一致".to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        self
+    }
+
+    fn revocation_for_package_digest(&self, package_digest: Option<&str>) -> RevocationFacts {
+        let Some(digest) = package_digest else {
+            return RevocationFacts::NoRevocationSource {
+                reason: "Package origin 没有 package_digest，无法定位吊销快照".to_string(),
+            };
+        };
+        self.package_revocations.get(digest).cloned().unwrap_or_else(|| {
+            RevocationFacts::NoRevocationSource {
+                reason: format!(
+                    "找不到 packageDigest {digest} 的当前吊销评估（未显式 --revocation-list 或未安装）"
+                ),
+            }
+        })
+    }
+
+    fn signature_for_package_digest(&self, package_digest: Option<&str>) -> SignatureFacts {
+        let Some(digest) = package_digest else {
+            return SignatureFacts::Unknown {
+                reason: "Package origin 没有 package_digest，无法定位签名回执".to_string(),
+            };
+        };
+        self.package_signatures.get(digest).cloned().unwrap_or_else(|| {
+            SignatureFacts::Unknown {
+                reason: format!(
+                    "找不到 packageDigest {digest} 的已安装包签名回执（需要显式 --trusted-keys 且已安装）"
+                ),
+            }
+        })
     }
 
     fn install_facts(&self, action: &ActionRequest) -> BaselineFacts {
@@ -774,13 +871,8 @@ impl NodeBaselineGuard {
             origin: ProviderOrigin::Package {
                 package_digest: Some(digest.to_string()),
             },
-            signature: SignatureFacts::Unknown {
-                reason: "安装前没有取得该包的验签回执（HostBridge 未接 PackageStore 验签）"
-                    .to_string(),
-            },
-            revocation: RevocationFacts::NoRevocationSource {
-                reason: "没有可查询的发布者吊销源".to_string(),
-            },
+            signature: self.signature_for_package_digest(Some(digest)),
+            revocation: self.revocation_for_package_digest(Some(digest)),
             platform: None,
             permissions: PermissionFacts::default(),
             notes: vec![
@@ -860,24 +952,21 @@ impl NodeBaselineGuard {
                 );
             }
         }
-        let (signature, revocation) = match &origin {
-            ProviderOrigin::Package { .. } => (
-                SignatureFacts::Unknown {
-                    reason: "Node 尚未取得该 KXP 包的验签回执（PackageStore 未接入 agent 基线）"
-                        .to_string(),
-                },
-                RevocationFacts::NoRevocationSource {
-                    reason: "没有可查询的发布者吊销源".to_string(),
-                },
-            ),
-            _ => (
-                // 内建/仓内来源在 evaluator 里 signature/source_revocation 固定 NotApplicable；
-                // 这里不声称已验签，也不声称从吊销源查过。
-                SignatureFacts::Absent,
-                RevocationFacts::NoRevocationSource {
-                    reason: "内建/仓内来源没有发布者吊销源".to_string(),
-                },
-            ),
+        let signature = match &origin {
+            ProviderOrigin::Package { package_digest } => {
+                self.signature_for_package_digest(package_digest.as_deref())
+            }
+            _ => SignatureFacts::Absent,
+        };
+        let revocation = match &origin {
+            ProviderOrigin::Package { package_digest } => {
+                self.revocation_for_package_digest(package_digest.as_deref())
+            }
+            // 内建/仓内来源在 evaluator 里 signature/source_revocation 固定 NotApplicable；
+            // 这里不声称已验签，也不声称从吊销源查过。
+            _ => RevocationFacts::NoRevocationSource {
+                reason: "内建/仓内来源没有发布者吊销源".to_string(),
+            },
         };
         let platform = if offer.platform_os.is_empty() || offer.platform_arch.is_empty() {
             // 内建/仓内实现编译进宿主：evaluator 对 platform=None 给 NotApplicable（构建保证）。
@@ -992,6 +1081,12 @@ pub struct AgentRunOptions {
     /// 汇入 capability-index，供 NodeBaselineGuard 取平台/来源/packageDigest 的真实事实。
     /// 空 -> 没有基线事实时 evaluator 返回 Unknown（阻断 Provider 动作）。
     pub provider_manifests: Vec<JsonValue>,
+    /// CLI 组合根在显式 --trusted-keys 非空时，从 PackageStore 安装回执的 SignatureReport
+    /// 映射出的 packageDigest→签名事实。空 -> Package origin 的 signature 事实为 Unknown。
+    pub package_signatures: Vec<PackageSignatureFact>,
+    /// CLI 组合根在显式 --revocation-list 时，从 PackageStore 当前 RevocationReport
+    /// 映射出的 packageDigest→吊销事实。空 -> Package origin 的 source_revocation 事实为 NoRevocationSource/Unknown。
+    pub package_revocations: Vec<PackageRevocationFact>,
 }
 
 pub struct AgentRunReport {
@@ -1084,6 +1179,8 @@ where
     let limits = options.limits;
     let approval_recorder = options.approval_recorder.clone();
     let trace_out = options.trace_out.clone();
+    let package_signatures = options.package_signatures.clone();
+    let package_revocations = options.package_revocations.clone();
 
     let mut index = NodeCapabilityIndex::new(kernel.as_ref(), options.include_test_only)
         .map_err(AgentRunError::internal)?;
@@ -1116,7 +1213,9 @@ where
         Box::new(tools),
         Box::new(EvaluatedBaselineGuard::new(
             NodeBaselineGuard::new(Arc::clone(kernel), baseline_index)
-                .with_pin_context(Arc::clone(&call_context)),
+                .with_pin_context(Arc::clone(&call_context))
+                .with_package_signatures(package_signatures)
+                .with_package_revocations(package_revocations),
         )),
         Box::new(NodeHostBridge),
     )
@@ -1799,6 +1898,124 @@ mod tests {
             .notes
             .iter()
             .any(|note| note.contains("in_repo_or_builtin")));
+    }
+
+    #[test]
+    fn baseline_guard_accepts_verified_package_signature_but_revocation_still_blocks() {
+        let manifest = package_origin_system_info_manifest();
+        let (kernel, index) = baseline_system_info_index(&manifest);
+        let source = NodeBaselineGuard::new(kernel, index);
+        let action = baseline_system_info_action();
+        let facts = source.facts_for(&action);
+        let package_digest = match &facts.origin {
+            ProviderOrigin::Package {
+                package_digest: Some(digest),
+            } => digest.clone(),
+            other => panic!("expected Package origin, got {other:?}"),
+        };
+        let source = source.with_package_signatures(vec![PackageSignatureFact {
+            package_digest,
+            signature: SignatureFacts::Verified {
+                key_id: Some("kitx.test.release.2026".to_string()),
+            },
+        }]);
+        let report = EvaluatedBaselineGuard::new(source).check(&action);
+        assert_eq!(report.signature, BaselineCheck::Pass);
+        assert_eq!(report.source_revocation, BaselineCheck::Unknown);
+        assert_eq!(report.platform, BaselineCheck::Pass);
+        assert_eq!(report.permissions, BaselineCheck::Pass);
+        assert!(!report.is_clear());
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("包签名已验证")));
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("没有可查询的发布者吊销源")));
+    }
+
+    #[test]
+    fn baseline_guard_maps_invalid_package_signature_fact_to_fail() {
+        let manifest = package_origin_system_info_manifest();
+        let (kernel, index) = baseline_system_info_index(&manifest);
+        let source = NodeBaselineGuard::new(kernel, index);
+        let action = baseline_system_info_action();
+        let facts = source.facts_for(&action);
+        let package_digest = match &facts.origin {
+            ProviderOrigin::Package {
+                package_digest: Some(digest),
+            } => digest.clone(),
+            other => panic!("expected Package origin, got {other:?}"),
+        };
+        let source = source.with_package_signatures(vec![PackageSignatureFact {
+            package_digest,
+            signature: SignatureFacts::Invalid {
+                reason: "signature_invalid".to_string(),
+            },
+        }]);
+        let report = EvaluatedBaselineGuard::new(source).check(&action);
+        assert_eq!(report.signature, BaselineCheck::Fail);
+        assert!(!report.is_clear());
+        assert!(report.notes.iter().any(|note| note.contains("包签名无效")));
+    }
+
+    fn package_origin_digest(source: &NodeBaselineGuard, action: &ActionRequest) -> String {
+        match source.facts_for(action).origin {
+            ProviderOrigin::Package {
+                package_digest: Some(digest),
+            } => digest,
+            other => panic!("expected Package origin, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn baseline_guard_verified_package_with_not_revoked_snapshot_is_clear() {
+        let manifest = package_origin_system_info_manifest();
+        let (kernel, index) = baseline_system_info_index(&manifest);
+        let source = NodeBaselineGuard::new(kernel, index);
+        let action = baseline_system_info_action();
+        let package_digest = package_origin_digest(&source, &action);
+        let source = source
+            .with_package_signatures(vec![PackageSignatureFact {
+                package_digest: package_digest.clone(),
+                signature: SignatureFacts::Verified {
+                    key_id: Some("kitx.test.release.2026".to_string()),
+                },
+            }])
+            .with_package_revocations(vec![PackageRevocationFact {
+                package_digest,
+                revocation: RevocationFacts::NotRevoked {
+                    source: "operator-revocation-list:v1 listId=test listDigest=sha256:test issuedAt=unspecified entries=0".to_string(),
+                },
+            }]);
+        let report = EvaluatedBaselineGuard::new(source).check(&action);
+        assert!(report.is_clear(), "notes: {:?}", report.notes);
+        assert_eq!(report.signature, BaselineCheck::Pass);
+        assert_eq!(report.source_revocation, BaselineCheck::Pass);
+        assert_eq!(report.platform, BaselineCheck::Pass);
+        assert_eq!(report.permissions, BaselineCheck::Pass);
+        assert!(report.notes.iter().any(|note| note.contains("来源未吊销")));
+    }
+
+    #[test]
+    fn baseline_guard_revoked_package_snapshot_fails() {
+        let manifest = package_origin_system_info_manifest();
+        let (kernel, index) = baseline_system_info_index(&manifest);
+        let source = NodeBaselineGuard::new(kernel, index);
+        let action = baseline_system_info_action();
+        let package_digest = package_origin_digest(&source, &action);
+        let source = source.with_package_revocations(vec![PackageRevocationFact {
+            package_digest,
+            revocation: RevocationFacts::Revoked {
+                source: "operator-revocation-list:v1 listId=test".to_string(),
+                detail: Some("key compromised".to_string()),
+            },
+        }]);
+        let report = EvaluatedBaselineGuard::new(source).check(&action);
+        assert!(!report.is_clear());
+        assert_eq!(report.source_revocation, BaselineCheck::Fail);
+        assert!(report.notes.iter().any(|note| note.contains("来源已吊销")));
     }
 
     #[test]

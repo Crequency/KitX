@@ -99,6 +99,10 @@ pub struct HeadlessOptions {
     pub state_dir: Option<PathBuf>,
     /// 显式包 store 根（可选；覆盖 state_dir 推导）。
     pub store_dir: Option<PathBuf>,
+    /// Wave10：显式信任根（--trusted-keys 文件已解析）。None/空=不信任任何 key。
+    pub trusted_keys: Option<kitx_packages::TrustedKeySet>,
+    /// Wave10：显式 operator 本地吊销快照（--revocation-list）；None=未检查。
+    pub revocation_list: Option<kitx_packages::RevocationList>,
     /// 仅测试 fixture：为远程 peer 添加的 --listen Grant（(accountScope, nodeId)）。
     pub listen_e2e_grants: Vec<(String, String)>,
     /// 仅测试 fixture：CLI --listen 时发布的一个 text/plain 资源。
@@ -340,10 +344,18 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
     let kernel = Arc::new(kernel);
     let node = Node::new(Arc::clone(&kernel), config);
     let store_root = options.resolved_store_root();
+    let trusted_keys = options.trusted_keys.clone().unwrap_or_default();
+    let revocation_list = options.revocation_list.clone();
 
     // 启动重放：把包存储里已安装的 Provider 逐个绑定并注册进 Kernel（持久化 store 重启可用）。
     if let (Some(runtime), Some(root)) = (&provider_runtime, &store_root) {
-        match kitx_packages::PackageStore::open(root.clone(), standard_root.clone()) {
+        let opened = kitx_packages::PackageStore::open(root.clone(), standard_root.clone())
+            .map(|store| store.with_trusted_keys(trusted_keys.clone()))
+            .map(|store| match &revocation_list {
+                Some(list) => store.with_revocation_list(list.clone()),
+                None => store,
+            });
+        match opened {
             Ok(store) => match store.list() {
                 Ok(packages) => {
                     for package in packages {
@@ -383,6 +395,8 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
             standard_root,
             kernel: Arc::clone(&kernel),
             provider_runtime,
+            trusted_keys: trusted_keys.clone(),
+            revocation_list: revocation_list.clone(),
         }));
     }
     Ok(AssembledNode {
@@ -418,6 +432,10 @@ pub struct StorePackageHost {
     /// 安装成功后把返回的 providers[] 绑定并注册进 Kernel 所需的句柄。
     pub kernel: Arc<Kernel>,
     pub provider_runtime: Option<Arc<kitx_provider_runtime::ProviderRuntime>>,
+    /// 显式信任根（--trusted-keys）；默认为空集，不会自动信任包里的 key。
+    pub trusted_keys: kitx_packages::TrustedKeySet,
+    /// 显式 operator 本地吊销快照（--revocation-list）；None=未检查（unknown）。
+    pub revocation_list: Option<kitx_packages::RevocationList>,
 }
 
 impl StorePackageHost {
@@ -425,8 +443,12 @@ impl StorePackageHost {
         &self,
         require_signature: bool,
     ) -> Result<kitx_packages::PackageStore, kitx_packages::PackageError> {
-        let store =
-            kitx_packages::PackageStore::open(self.store_root.clone(), self.standard_root.clone())?;
+        let mut store =
+            kitx_packages::PackageStore::open(self.store_root.clone(), self.standard_root.clone())?
+                .with_trusted_keys(self.trusted_keys.clone());
+        if let Some(list) = &self.revocation_list {
+            store = store.with_revocation_list(list.clone());
+        }
         Ok(if require_signature {
             store.with_signature_policy(kitx_packages::SignaturePolicy::RequireSignature)
         } else {

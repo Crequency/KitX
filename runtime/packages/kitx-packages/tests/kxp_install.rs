@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use kitx_identity::{DeviceSecretKeys, Ed25519PublicKey};
 use kitx_packages::jsonutil::{object, string};
 use kitx_packages::signature::{SignatureOutcome, KXP_SIGNATURE_DOMAIN, SIGNATURE_ARTIFACT_SCHEMA};
-use kitx_packages::{ArchiveLimits, PackageStore, SignaturePolicy, TrustedKeySet};
+use kitx_packages::{ArchiveLimits, PackageStore, RevocationList, SignaturePolicy, TrustedKeySet};
 use kitx_standard::json::JsonValue;
 
 fn repo_root() -> PathBuf {
@@ -587,4 +587,263 @@ fn trusted_key_set_json_roundtrip() {
     assert_eq!(trusted.len(), 1);
     assert!(trusted.get(&fixture.key_id).is_some());
     assert!(trusted.get("kitx.test.other").is_none());
+}
+
+fn revocation_list(list_id: &str, entries: Vec<JsonValue>) -> RevocationList {
+    let doc = object(vec![
+        ("schema", string("kitx.revocation-list/1")),
+        ("listId", string(list_id)),
+        ("issuedAt", string("2026-12-20T14:30:00Z")),
+        ("entries", JsonValue::Array(entries)),
+    ]);
+    RevocationList::from_json_value(&doc).expect("parse revocation list")
+}
+
+fn revocation_entry(kind: &str, field: &str, value: &str, reason: Option<&str>) -> JsonValue {
+    let mut fields: Vec<(&str, JsonValue)> = vec![("kind", string(kind)), (field, string(value))];
+    if let Some(reason) = reason {
+        fields.push(("reason", string(reason)));
+    }
+    object(fields)
+}
+
+#[test]
+fn revocation_list_parses_and_evaluates_all_entry_kinds() {
+    let a = format!("sha256:{}", "a".repeat(64));
+    let b = format!("sha256:{}", "b".repeat(64));
+    let c = format!("sha256:{}", "c".repeat(64));
+    let d = format!("sha256:{}", "d".repeat(64));
+    let list = revocation_list(
+        "kitx.test.list",
+        vec![
+            revocation_entry("keyId", "keyId", "kitx.test.key", Some("key compromised")),
+            revocation_entry(
+                "packageDigest",
+                "packageDigest",
+                &a,
+                Some("package revoked"),
+            ),
+            revocation_entry("manifestDigest", "manifestDigest", &b, None),
+        ],
+    );
+    assert_eq!(list.list_id, "kitx.test.list");
+    assert_eq!(list.issued_at.as_deref(), Some("2026-12-20T14:30:00Z"));
+    assert_eq!(list.entries.len(), 3);
+    assert!(list.digest.starts_with("sha256:"));
+
+    let miss = list.evaluate(&c, &["kitx.test.other".to_string()], Some(&d));
+    assert_eq!(miss.status, "not-revoked");
+    assert!(miss.is_not_revoked());
+    assert!(miss.matches.is_empty());
+    let source = miss.source.clone().expect("source");
+    assert!(source.contains("listId=kitx.test.list"));
+    assert!(source.contains(&format!("listDigest={}", list.digest)));
+    assert!(source.contains("issuedAt=2026-12-20T14:30:00Z"));
+
+    let hit_key = list.evaluate(&c, &["kitx.test.key".to_string()], Some(&d));
+    assert_eq!(hit_key.status, "revoked");
+    assert_eq!(hit_key.matches[0].kind, "keyId");
+    assert!(hit_key
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("key compromised"));
+    let hit_package = list.evaluate(&a, &[], Some(&d));
+    assert_eq!(hit_package.status, "revoked");
+    assert_eq!(hit_package.matches[0].kind, "packageDigest");
+    let hit_manifest = list.evaluate(&c, &[], Some(&b));
+    assert_eq!(hit_manifest.status, "revoked");
+    assert_eq!(hit_manifest.matches[0].kind, "manifestDigest");
+}
+
+#[test]
+fn revocation_list_digest_is_stable_across_formatting() {
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let compact = format!(
+        r#"{{"schema":"kitx.revocation-list/1","listId":"kitx.test.stable","issuedAt":"2026-12-20T14:30:00Z","entries":[{{"kind":"packageDigest","packageDigest":"{}"}}]}}"#,
+        digest
+    );
+    let pretty = format!("{{\n  \"entries\": [ {{ \"kind\": \"packageDigest\", \"packageDigest\": \"{}\" }} ],\n  \"issuedAt\": \"2026-12-20T14:30:00Z\",\n  \"listId\": \"kitx.test.stable\",\n  \"schema\": \"kitx.revocation-list/1\"\n}}", digest);
+    let a = RevocationList::from_json_str(&compact).expect("compact revocation list");
+    let b = RevocationList::from_json_str(&pretty).expect("pretty revocation list");
+    assert_eq!(a.digest, b.digest);
+    assert_eq!(a.list_id, b.list_id);
+    let changed = compact.replace("kitx.test.stable", "kitx.test.stable2");
+    let c = RevocationList::from_json_str(&changed).expect("changed revocation list");
+    assert_ne!(a.digest, c.digest);
+}
+
+#[test]
+fn revocation_list_parse_errors_are_reported() {
+    let bad = vec![
+        r#"{"listId":"x","entries":[]}"#.to_string(),
+        r#"{"schema":"kitx.revocation-list/2","listId":"x","entries":[]}"#.to_string(),
+        r#"{"schema":"kitx.revocation-list/1","entries":[]}"#.to_string(),
+        r#"{"schema":"kitx.revocation-list/1","listId":"x"}"#.to_string(),
+        r#"{"schema":"kitx.revocation-list/1","listId":"x","entries":[{"kind":"bogus","value":"x"}]}"#.to_string(),
+        r#"{"schema":"kitx.revocation-list/1","listId":"x","entries":[{"kind":"packageDigest","packageDigest":"sha256:zz"}]}"#.to_string(),
+        r#"{"schema":"kitx.revocation-list/1","listId":"x","entries":[{"kind":"keyId"}]}"#.to_string(),
+        "not json".to_string(),
+    ];
+    for text in bad {
+        let error = RevocationList::from_json_str(&text).expect_err("must reject invalid list");
+        assert_eq!(error.code, "lifecycle.package_invalid", "{}", text);
+        assert_eq!(error.reason, "revocation_list_invalid", "{}", text);
+    }
+}
+
+#[test]
+fn revocation_not_checked_without_list_or_in_old_receipt() {
+    let bytes = fs::read(sample_archive()).expect("read sample archive");
+    let temp = TempDir::new("revocation-not-checked");
+    let store = PackageStore::open(temp.path(), standard_dir()).expect("open store");
+    let verified = store.verify_bytes(&bytes).expect("verify sample");
+    assert_eq!(verified.revocation.status, "not-checked");
+    assert_eq!(
+        verified.revocation.reason.as_deref(),
+        Some("no_revocation_list")
+    );
+    assert!(verified.revocation.source.is_none());
+    let installed = store.install_bytes(&bytes).expect("install sample");
+    assert_eq!(installed.revocation.status, "not-checked");
+    let listed = store.list().expect("list sample");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].revocation.status, "not-checked");
+    assert_eq!(
+        listed[0].revocation.reason.as_deref(),
+        Some("no_revocation_list")
+    );
+    let receipt_path = listed[0]
+        .install_dir
+        .join(".kitx")
+        .join("install-receipt.json");
+    let receipt = fs::read_to_string(receipt_path).expect("read receipt");
+    assert!(!receipt.contains("\"revocation\""));
+}
+
+#[test]
+fn signed_package_with_revocation_list_reports_not_revoked() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let other_digest = format!("sha256:{}", "f".repeat(64));
+    let list = revocation_list(
+        "kitx.test.not-revoked",
+        vec![
+            revocation_entry("packageDigest", "packageDigest", &other_digest, None),
+            revocation_entry("keyId", "keyId", "kitx.test.other-key", None),
+            revocation_entry("manifestDigest", "manifestDigest", &other_digest, None),
+        ],
+    );
+    let temp = TempDir::new("revocation-not-revoked");
+    let store = PackageStore::open(temp.path(), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted_for(&fixture))
+        .with_revocation_list(list);
+    let verified = store.verify_bytes(&fixture.archive).expect("verify signed");
+    assert_eq!(verified.signature.status, "verified");
+    assert_eq!(verified.revocation.status, "not-revoked");
+    assert!(verified.revocation.is_not_revoked());
+    assert!(verified.revocation.matches.is_empty());
+    let source = verified.revocation.source.clone().expect("source");
+    assert!(source.contains("operator-revocation-list:v1"));
+    assert!(source.contains("listId=kitx.test.not-revoked"));
+    assert!(source.contains("listDigest="));
+    assert!(source.contains("issuedAt=2026-12-20T14:30:00Z"));
+    let installed = store
+        .install_bytes(&fixture.archive)
+        .expect("install signed");
+    assert_eq!(installed.revocation.status, "not-revoked");
+    let listed = store.list().expect("list signed");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].revocation.status, "not-revoked");
+    assert_eq!(
+        listed[0].revocation.source.as_deref(),
+        Some(source.as_str())
+    );
+}
+
+#[test]
+fn signed_package_revocation_list_matches_package_key_and_manifest() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("revocation-match");
+    let base = PackageStore::open(temp.path(), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted_for(&fixture));
+    let verified = base.verify_bytes(&fixture.archive).expect("verify signed");
+    let package_digest = verified.package_digest.clone();
+    let manifest_digest = verified.manifest_digest.clone();
+
+    let package_list = revocation_list(
+        "kitx.test.package-revoked",
+        vec![revocation_entry(
+            "packageDigest",
+            "packageDigest",
+            &package_digest,
+            Some("compromised build"),
+        )],
+    );
+    let package_store = PackageStore::open(temp.path(), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted_for(&fixture))
+        .with_revocation_list(package_list);
+    let package_verified = package_store
+        .verify_bytes(&fixture.archive)
+        .expect("verify signed");
+    assert_eq!(package_verified.revocation.status, "revoked");
+    assert!(package_verified.revocation.is_revoked());
+    assert_eq!(package_verified.revocation.matches.len(), 1);
+    assert_eq!(package_verified.revocation.matches[0].kind, "packageDigest");
+    assert!(package_verified
+        .revocation
+        .detail
+        .as_deref()
+        .unwrap()
+        .contains("compromised build"));
+    // 安装阶段不因 revoked 硬拒；报告仍为 revoked，由 Baseline 判 Fail。
+    let installed = package_store
+        .install_bytes(&fixture.archive)
+        .expect("install does not hard reject revoked");
+    assert_eq!(installed.revocation.status, "revoked");
+    let listed = package_store.list().expect("list installed");
+    assert_eq!(listed[0].revocation.status, "revoked");
+
+    let key_list = revocation_list(
+        "kitx.test.key-revoked",
+        vec![revocation_entry(
+            "keyId",
+            "keyId",
+            &fixture.key_id,
+            Some("key compromised"),
+        )],
+    );
+    let key_store = PackageStore::open(temp.path(), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted_for(&fixture))
+        .with_revocation_list(key_list);
+    let key_verified = key_store
+        .verify_bytes(&fixture.archive)
+        .expect("verify signed");
+    assert_eq!(key_verified.revocation.status, "revoked");
+    assert_eq!(key_verified.revocation.matches[0].kind, "keyId");
+
+    let manifest_list = revocation_list(
+        "kitx.test.manifest-revoked",
+        vec![revocation_entry(
+            "manifestDigest",
+            "manifestDigest",
+            &manifest_digest,
+            None,
+        )],
+    );
+    let manifest_store = PackageStore::open(temp.path(), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted_for(&fixture))
+        .with_revocation_list(manifest_list);
+    let manifest_verified = manifest_store
+        .verify_bytes(&fixture.archive)
+        .expect("verify signed");
+    assert_eq!(manifest_verified.revocation.status, "revoked");
+    assert_eq!(
+        manifest_verified.revocation.matches[0].kind,
+        "manifestDigest"
+    );
 }

@@ -27,6 +27,8 @@ $exe = "target/debug/kitx-pack.exe"
 & $exe install runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --store "$env:TEMP\kitx-kxp-store" --standard standard --json
 & $exe list    --store "$env:TEMP\kitx-kxp-store" --json
 & $exe remove  kitx.example.hello-kitx 0.2.0-m2 --store "$env:TEMP\kitx-kxp-store" --json
+# 显式 operator 吊销快照（kitx.revocation-list/1；缺省 not-checked，不是 not-revoked）
+& $exe verify signed.kxp --standard standard --trusted-keys trusted-keys.json --revocation-list revocation-list.json --json
 ```
 
 CLI 选项、JSON 形状、错误码与安全边界见 `runtime/packages/README.md`。
@@ -38,4 +40,5 @@ CLI 选项、JSON 形状、错误码与安全边界见 `runtime/packages/README.
 - 验签必须显式给信任根：`--trusted-keys <file>`（schema `kitx.trusted-keys/1`，publicKey 为无填充 base64url）；不给则带签包为 `present-unverified`，不会默认信任。
 - `--require-signature` 仅当 `signature.verified == true` 接受；否则 exit 8（invalid → reason `signature_invalid`；absent/present-unverified → `signature_unverified`）。
 - Wave9 签名模型（detached artifact 不进 `files[]`、signedDigest 只在 artifact、domain `kitx.package-manifest.v1`）见 `runtime/packages/README.md` §6。
+- Wave10 吊销：只有显式 `--revocation-list <file>`（`kitx.revocation-list/1`；entries kind = `keyId` / `packageDigest` / `manifestDigest`）才有 `revoked`/`not-revoked`；缺省 → `not-checked`。`not-revoked` 只是“未命中该 operator 快照”，不是全球权威；安装阶段不因 revoked 硬拒（baseline 判 Fail）。见 README §6.5。
 - 不要用通用 tar 工具重新打包（目录条目、PAX 头、非确定性元数据都会被安装器拒绝或改变摘要）。请用 `build_example_package.py` 或同 profile 的生成器。

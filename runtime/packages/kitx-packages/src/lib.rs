@@ -12,6 +12,7 @@ pub mod digest;
 pub mod error;
 pub mod jsonutil;
 pub mod manifest;
+pub mod revocation;
 pub mod semver;
 pub mod signature;
 pub mod store;
@@ -19,6 +20,11 @@ pub mod store;
 pub use archive::{read_tar, ArchiveEntry, ArchiveLimits};
 pub use error::PackageError;
 pub use manifest::{validate_package_manifest, PackageManifest};
+pub use revocation::{
+    signature_key_ids, RevocationEntry, RevocationList, RevocationMatch, RevocationReport,
+    KXP_REVOCATION_LIST_SCHEMA, REVOCATION_STATUS_NOT_CHECKED, REVOCATION_STATUS_NOT_REVOKED,
+    REVOCATION_STATUS_REVOKED,
+};
 pub use signature::{
     signing_payload, verify_package_signatures, SignatureEvidence, SignatureOutcome,
     SignaturePolicy, SignatureReport, TrustedKey, TrustedKeySet, KXP_SIGNATURE_DOMAIN,

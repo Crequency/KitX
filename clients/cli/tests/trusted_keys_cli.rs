@@ -1,0 +1,538 @@
+//! M4 Wave10：CLI --trusted-keys、SignatureReport→SignatureFacts 与签名包验证的接线测试。
+//! 未运行（本轮禁编译/测试）；命令门禁见记录 m4-node-link.md §18。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use kitx_cli::cli::{revocation_facts_from_report, signature_facts_from_report};
+use kitx_identity::{DeviceSecretKeys, Ed25519PublicKey};
+use kitx_node::agent::{RevocationFacts, SignatureFacts};
+use kitx_packages::jsonutil::{object, string};
+use kitx_packages::signature::{KXP_SIGNATURE_DOMAIN, SIGNATURE_ARTIFACT_SCHEMA};
+use kitx_packages::{ArchiveLimits, PackageStore, TrustedKeySet};
+use kitx_standard::json::{parse_json, to_json_string, JsonValue};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn standard_dir() -> PathBuf {
+    repo_root().join("standard")
+}
+
+fn sample_archive() -> PathBuf {
+    repo_root().join("runtime/packages/examples/hello-kitx-0.2.0-m2.kxp")
+}
+
+fn run_kitx(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_kitx"))
+        .args(args)
+        .current_dir(repo_root())
+        .env("KITX_STANDARD", standard_dir())
+        .output()
+        .expect("run kitx")
+}
+
+fn stdout_json(output: &Output) -> JsonValue {
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_json(text.trim()).unwrap_or_else(|error| panic!("stdout not JSON: {error}: {text}"))
+}
+
+fn stderr_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "kitx-cli-trusted-{label}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        TempDir { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn trusted_keys_json(key_id: &str, public_key: &Ed25519PublicKey) -> String {
+    format!(
+        "{{\"schema\":\"kitx.trusted-keys/1\",\"keys\":[{{\"keyId\":\"{key_id}\",\"algorithm\":\"ed25519\",\"publicKey\":\"{}\"}}]}}",
+        public_key.to_base64url()
+    )
+}
+
+fn set_field(value: &mut JsonValue, key: &str, new_value: JsonValue) {
+    if let JsonValue::Object(pairs) = value {
+        if let Some(slot) = pairs.iter_mut().find(|(name, _)| name == key) {
+            slot.1 = new_value;
+        } else {
+            pairs.push((key.to_string(), new_value));
+        }
+    }
+}
+
+fn tar_header(name: &str, size: usize, typeflag: u8) -> [u8; 512] {
+    let mut header = [0u8; 512];
+    let name_bytes = name.as_bytes();
+    header[..name_bytes.len()].copy_from_slice(name_bytes);
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_octal = format!("{:011o}\0", size);
+    header[124..136].copy_from_slice(size_octal.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    for byte in &mut header[148..156] {
+        *byte = b' ';
+    }
+    header[156] = typeflag;
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let sum: u32 = header.iter().map(|byte| *byte as u32).sum();
+    let checksum = format!("{:06o}\0 ", sum);
+    header[148..156].copy_from_slice(checksum.as_bytes());
+    header
+}
+
+fn write_tar(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for (name, data) in entries {
+        out.extend_from_slice(&tar_header(name, data.len(), b'0'));
+        let start = out.len();
+        out.extend_from_slice(data);
+        let padded = (data.len() + 511) / 512 * 512;
+        out.resize(start + padded, 0);
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    out
+}
+
+struct SignedFixture {
+    archive: Vec<u8>,
+    key_id: String,
+    public_key: Ed25519PublicKey,
+}
+
+/// 与 m2 kitx-packages signed fixture 一样：真实 Ed25519 签名、detached artifact、无 signedDigest。
+fn build_signed_fixture(key_id: &str) -> SignedFixture {
+    let keys = DeviceSecretKeys::generate().expect("generate ed25519 key");
+    let public_key = keys.public_keys().signing;
+    let sample = fs::read(sample_archive()).expect("read sample archive");
+    let entries =
+        kitx_packages::read_tar(&sample, &ArchiveLimits::default()).expect("read sample tar");
+    let mut pairs: Vec<(String, Vec<u8>)> = entries
+        .into_iter()
+        .map(|entry| (entry.path, entry.bytes))
+        .collect();
+    let manifest_index = pairs
+        .iter()
+        .position(|(path, _)| path == "manifest.json")
+        .expect("manifest entry");
+    let manifest_text = String::from_utf8(pairs[manifest_index].1.clone()).expect("utf8 manifest");
+    let mut manifest = parse_json(&manifest_text).expect("parse manifest");
+    let signature_path = "signatures/ed25519.json".to_string();
+    set_field(
+        &mut manifest,
+        "signatures",
+        JsonValue::Array(vec![object(vec![
+            ("algorithm", string("ed25519")),
+            ("keyId", string(key_id)),
+            ("path", string(signature_path.clone())),
+        ])]),
+    );
+    let manifest_digest =
+        kitx_packages::digest::document_digest(&manifest).expect("manifest digest");
+    set_field(&mut manifest, "digest", string(manifest_digest.clone()));
+    pairs[manifest_index].1 = to_json_string(&manifest).into_bytes();
+
+    let signature = keys
+        .sign(
+            KXP_SIGNATURE_DOMAIN,
+            kitx_packages::signature::signing_payload(&manifest_digest),
+        )
+        .expect("sign manifest digest");
+    let artifact = object(vec![
+        ("schema", string(SIGNATURE_ARTIFACT_SCHEMA)),
+        ("algorithm", string("ed25519")),
+        ("keyId", string(key_id)),
+        ("signedDigest", string(manifest_digest.clone())),
+        ("signature", string(signature.to_base64url())),
+    ]);
+    pairs.push((signature_path, to_json_string(&artifact).into_bytes()));
+    SignedFixture {
+        archive: write_tar(&pairs),
+        key_id: key_id.to_string(),
+        public_key,
+    }
+}
+
+#[test]
+fn trusted_keys_flag_accepts_generated_key_and_rejects_bad_inputs() {
+    let temp = TempDir::new("flag");
+    let store = temp.path().join("store");
+    fs::create_dir_all(&store).expect("create store dir");
+    let store_str = store.to_str().expect("store path");
+
+    let missing = temp.path().join("missing-keys.json");
+    let out = run_kitx(&[
+        "packages",
+        "list",
+        "--store",
+        store_str,
+        "--json",
+        "--trusted-keys",
+        missing.to_str().expect("missing path"),
+    ]);
+    assert_eq!(out.status.code(), Some(70));
+    let payload = stdout_json(&out);
+    assert_eq!(
+        payload.lookup("code").and_then(JsonValue::as_str),
+        Some("lifecycle.package_io_error")
+    );
+
+    let invalid = temp.path().join("invalid-keys.json");
+    fs::write(&invalid, "{ not json").expect("write invalid trusted keys");
+    let out = run_kitx(&[
+        "packages",
+        "list",
+        "--store",
+        store_str,
+        "--json",
+        "--trusted-keys",
+        invalid.to_str().expect("invalid path"),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let payload = stdout_json(&out);
+    assert_eq!(
+        payload.lookup("code").and_then(JsonValue::as_str),
+        Some("lifecycle.package_invalid")
+    );
+    assert!(payload
+        .lookup("message")
+        .and_then(JsonValue::as_str)
+        .map(|message| message.contains("trusted keys"))
+        .unwrap_or(false));
+
+    let invalid_revocation = temp.path().join("invalid-revocation.json");
+    fs::write(&invalid_revocation, "{ not json").expect("write invalid revocation list");
+    let out = run_kitx(&[
+        "packages",
+        "list",
+        "--store",
+        store_str,
+        "--json",
+        "--revocation-list",
+        invalid_revocation
+            .to_str()
+            .expect("invalid revocation path"),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let payload = stdout_json(&out);
+    assert_eq!(
+        payload.lookup("code").and_then(JsonValue::as_str),
+        Some("lifecycle.package_invalid")
+    );
+
+    let revocation_list = temp.path().join("revocation-list.json");
+    fs::write(
+        &revocation_list,
+        r#"{"schema":"kitx.revocation-list/1","listId":"wave10-test","entries":[]}"#,
+    )
+    .expect("write valid revocation list");
+    let out = run_kitx(&[
+        "packages",
+        "list",
+        "--store",
+        store_str,
+        "--json",
+        "--revocation-list",
+        revocation_list.to_str().expect("revocation list path"),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_text(&out));
+
+    let missing_value = run_kitx(&[
+        "packages",
+        "list",
+        "--store",
+        store_str,
+        "--json",
+        "--trusted-keys",
+    ]);
+    assert_eq!(missing_value.status.code(), Some(2));
+    let payload = stdout_json(&missing_value);
+    assert_eq!(
+        payload.lookup("code").and_then(JsonValue::as_str),
+        Some("invalid_argument")
+    );
+    assert!(payload
+        .lookup("message")
+        .and_then(JsonValue::as_str)
+        .map(|message| message.contains("--trusted-keys 缺少取值"))
+        .unwrap_or(false));
+
+    let keys = DeviceSecretKeys::generate().expect("generate ed25519 key");
+    let keys_path = temp.path().join("trusted-keys.json");
+    fs::write(
+        &keys_path,
+        trusted_keys_json("kitx.test.trusted", &keys.public_keys().signing),
+    )
+    .expect("write trusted keys");
+    let keys_str = keys_path.to_str().expect("trusted keys path");
+    let ok = run_kitx(&[
+        "packages",
+        "list",
+        "--store",
+        store_str,
+        "--trusted-keys",
+        keys_str,
+        "--json",
+    ]);
+    assert_eq!(ok.status.code(), Some(0), "stderr: {}", stderr_text(&ok));
+    let payload = stdout_json(&ok);
+    assert_eq!(
+        payload
+            .lookup("packages")
+            .and_then(JsonValue::as_array)
+            .map(|packages| packages.len()),
+        Some(0)
+    );
+
+    // 公共 --trusted-keys 解析（agent run 走 CommonOptions）；默认 system.info 仍正常完成。
+    let agent = run_kitx(&[
+        "agent",
+        "run",
+        "--goal",
+        "查看本机系统信息",
+        "--identity",
+        "tester",
+        "--approve-action",
+        "read_only_tool",
+        "--approve-approval",
+        "apr-0001",
+        "--store",
+        store_str,
+        "--trusted-keys",
+        keys_str,
+        "--json",
+    ]);
+    assert_eq!(
+        agent.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&agent)
+    );
+}
+
+#[test]
+fn signature_facts_follow_real_signed_package_reports() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("report");
+    let trusted = TrustedKeySet::new()
+        .with_key(fixture.key_id.clone(), fixture.public_key)
+        .expect("trusted key");
+    let store = PackageStore::open(temp.path().join("verified"), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted);
+    let verified = store
+        .verify_bytes(&fixture.archive)
+        .expect("verify signed archive");
+    assert_eq!(verified.signature.status, "verified");
+    assert_eq!(
+        signature_facts_from_report(&verified.signature),
+        SignatureFacts::Verified {
+            key_id: Some(fixture.key_id.clone())
+        }
+    );
+
+    let untrusted_store = PackageStore::open(temp.path().join("untrusted"), standard_dir())
+        .expect("open untrusted store");
+    let untrusted = untrusted_store
+        .verify_bytes(&fixture.archive)
+        .expect("verify without trusted keys");
+    assert_eq!(untrusted.signature.status, "present-unverified");
+    match signature_facts_from_report(&untrusted.signature) {
+        SignatureFacts::PresentUnverified { artifacts, reason } => {
+            assert_eq!(artifacts, untrusted.signature.artifacts);
+            assert!(reason.contains("no_trusted_keys"), "{reason}");
+        }
+        other => panic!("expected PresentUnverified, got {other:?}"),
+    }
+
+    let other = DeviceSecretKeys::generate().expect("generate other key");
+    let wrong_key = TrustedKeySet::new()
+        .with_key(fixture.key_id.clone(), other.public_keys().signing)
+        .expect("wrong trusted key");
+    let wrong_store = PackageStore::open(temp.path().join("wrong"), standard_dir())
+        .expect("open wrong-key store")
+        .with_trusted_keys(wrong_key);
+    let invalid = wrong_store
+        .verify_bytes(&fixture.archive)
+        .expect("verify with wrong trusted key");
+    assert_eq!(invalid.signature.status, "invalid");
+    match signature_facts_from_report(&invalid.signature) {
+        SignatureFacts::Invalid { reason } => assert_eq!(reason, "signature_invalid"),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+
+    let sample = fs::read(sample_archive()).expect("read unsigned sample");
+    let absent = store
+        .verify_bytes(&sample)
+        .expect("verify unsigned sample with trusted set");
+    assert_eq!(absent.signature.status, "absent");
+    assert_eq!(
+        signature_facts_from_report(&absent.signature),
+        SignatureFacts::Absent
+    );
+}
+
+#[test]
+fn revocation_facts_follow_real_revocation_reports() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("revocation");
+    let trusted = TrustedKeySet::new()
+        .with_key(fixture.key_id.clone(), fixture.public_key)
+        .expect("trusted key");
+
+    let no_list_store = PackageStore::open(temp.path().join("no-list"), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted.clone());
+    let no_list = no_list_store
+        .verify_bytes(&fixture.archive)
+        .expect("verify without revocation list");
+    assert_eq!(no_list.revocation.status, "not-checked");
+    match revocation_facts_from_report(&no_list.revocation) {
+        RevocationFacts::NoRevocationSource { reason } => {
+            assert!(reason.contains("no_revocation_list"), "{reason}")
+        }
+        other => panic!("expected NoRevocationSource, got {other:?}"),
+    }
+
+    let empty_list = kitx_packages::RevocationList::from_json_str(
+        r#"{"schema":"kitx.revocation-list/1","listId":"wave10-test","issuedAt":"2026-12-20T00:00:00Z","entries":[]}"#,
+    )
+    .expect("parse empty revocation list");
+    let not_revoked_store = PackageStore::open(temp.path().join("not-revoked"), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted.clone())
+        .with_revocation_list(empty_list);
+    let not_revoked = not_revoked_store
+        .verify_bytes(&fixture.archive)
+        .expect("verify with non-matching revocation list");
+    assert_eq!(not_revoked.revocation.status, "not-revoked");
+    match revocation_facts_from_report(&not_revoked.revocation) {
+        RevocationFacts::NotRevoked { source } => assert_eq!(
+            Some(&source),
+            not_revoked.revocation.source.as_ref(),
+            "NotRevoked source must be passed through unchanged"
+        ),
+        other => panic!("expected NotRevoked, got {other:?}"),
+    }
+
+    let revoked_list_text = format!(
+        "{{\"schema\":\"kitx.revocation-list/1\",\"listId\":\"wave10-test\",\"entries\":[{{\"kind\":\"packageDigest\",\"packageDigest\":\"{}\",\"reason\":\"bad build\"}}]}}",
+        no_list.package_digest
+    );
+    let revoked_list = kitx_packages::RevocationList::from_json_str(&revoked_list_text)
+        .expect("parse revoking list");
+    let revoked_store = PackageStore::open(temp.path().join("revoked"), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted)
+        .with_revocation_list(revoked_list);
+    let revoked = revoked_store
+        .verify_bytes(&fixture.archive)
+        .expect("verify with revoking list");
+    assert_eq!(revoked.revocation.status, "revoked");
+    match revocation_facts_from_report(&revoked.revocation) {
+        RevocationFacts::Revoked { source, detail } => {
+            assert_eq!(
+                source,
+                revoked
+                    .revocation
+                    .source
+                    .clone()
+                    .unwrap_or_else(|| "operator-revocation-list".to_string())
+            );
+            assert_eq!(detail, revoked.revocation.detail);
+        }
+        other => panic!("expected Revoked, got {other:?}"),
+    }
+}
+
+#[test]
+fn trusted_keys_flag_enables_require_signature_install_in_cli() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("install");
+    let archive_path = temp.path().join("signed.kxp");
+    fs::write(&archive_path, &fixture.archive).expect("write signed archive");
+    let keys_path = temp.path().join("trusted-keys.json");
+    fs::write(
+        &keys_path,
+        trusted_keys_json(&fixture.key_id, &fixture.public_key),
+    )
+    .expect("write trusted keys");
+    let archive_str = archive_path.to_str().expect("archive path");
+    let keys_str = keys_path.to_str().expect("keys path");
+    let store = temp.path().join("store");
+    let store_str = store.to_str().expect("store path");
+
+    let installed = run_kitx(&[
+        "packages",
+        "install",
+        archive_str,
+        "--store",
+        store_str,
+        "--trusted-keys",
+        keys_str,
+        "--require-signature",
+        "--json",
+    ]);
+    assert_eq!(
+        installed.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&installed)
+    );
+    let payload = stdout_json(&installed);
+    assert_eq!(
+        payload
+            .lookup("signature")
+            .and_then(|signature| signature.lookup("status"))
+            .and_then(JsonValue::as_str),
+        Some("verified")
+    );
+
+    let untrusted_store = temp.path().join("untrusted-store");
+    let rejected = run_kitx(&[
+        "packages",
+        "install",
+        archive_str,
+        "--store",
+        untrusted_store.to_str().expect("untrusted store path"),
+        "--require-signature",
+        "--json",
+    ]);
+    assert_eq!(rejected.status.code(), Some(8));
+    let payload = stdout_json(&rejected);
+    assert_eq!(
+        payload.lookup("code").and_then(JsonValue::as_str),
+        Some("lifecycle.package_signature_required")
+    );
+}

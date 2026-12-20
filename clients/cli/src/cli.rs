@@ -5,6 +5,7 @@
 //!
 //! 退出码按 `standard/spec/07-error-model.md` §8：0 成功；2–13 见码表；70 内部错误。
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,6 +78,8 @@ account 选项:
   --with-scenario-providers   显式启用 testOnly 场景模拟 Provider（gallery/style-transfer/set-wallpaper；默认关）
   --state-dir <dir>            隔离状态目录（包存储默认 <dir>/kxp-store）
   --store <dir>                包 store 根（覆盖 state-dir 推导；也读 KITX_STORE_DIR）
+  --trusted-keys <file>        显式包签名信任根 JSON（kitx.trusted-keys/1；默认不信任任何 key）
+  --revocation-list <file>     显式 operator 包吊销快照 JSON（kitx.revocation-list/1；默认不检查）
   --without-provider           M0 兼容：不注册任何 Provider（验证 capability_unavailable）
   --json                       单行 JSON 输出：invoke 为完整 M1 结果信封，其余为结果对象/错误对象
 
@@ -154,7 +157,9 @@ draft 选项（session MemoryStore 根：--memory-dir，或 --state-dir <dir> �
   --json                       单行 JSON 输出
 
 packages 选项:
-  --require-signature          M2 未验签：任何包都会被拒装（lifecycle.package_signature_required）
+  --require-signature          要求包签名已验证（verified）；未签名/未受信/无效均拒装
+  --trusted-keys <file>        显式信任根 JSON（kitx.trusted-keys/1；默认不信任任何 key）
+  --revocation-list <file>     显式 operator 包吊销快照（kitx.revocation-list/1；默认不检查）
   --manifest-digest <sha256:...>  remove 时用于消歧同版本多摘要
 
 退出码（spec/07 §8）:
@@ -384,6 +389,10 @@ struct CommonOptions {
     state_dir: Option<PathBuf>,
     store_dir: Option<PathBuf>,
     without_providers: bool,
+    /// Wave10：只来自显式 --trusted-keys <file>（kitx.trusted-keys/1）；None=不信任任何 key。
+    trusted_keys: Option<kitx_packages::TrustedKeySet>,
+    /// Wave10：只来自显式 --revocation-list <file>（kitx.revocation-list/1）；None=未检查。
+    revocation_list: Option<kitx_packages::RevocationList>,
 }
 
 fn headless_options(common: &CommonOptions) -> HeadlessOptions {
@@ -398,6 +407,8 @@ fn headless_options(common: &CommonOptions) -> HeadlessOptions {
         without_providers: common.without_providers,
         state_dir: common.state_dir.clone(),
         store_dir: common.store_dir.clone(),
+        trusted_keys: common.trusted_keys.clone(),
+        revocation_list: common.revocation_list.clone(),
         listen_e2e_grants: Vec::new(),
         listen_e2e_resource: None,
     }
@@ -442,6 +453,18 @@ fn consume_common_flag(
             common.state_dir = Some(PathBuf::from(next_value(args, index, "--state-dir")?))
         }
         "--store" => common.store_dir = Some(PathBuf::from(next_value(args, index, "--store")?)),
+        "--trusted-keys" => {
+            let path = next_value(args, index, "--trusted-keys")?;
+            let trusted = kitx_packages::TrustedKeySet::from_file(Path::new(&path))
+                .map_err(Failure::package)?;
+            common.trusted_keys = Some(trusted);
+        }
+        "--revocation-list" => {
+            let path = next_value(args, index, "--revocation-list")?;
+            let list = kitx_packages::RevocationList::from_file(Path::new(&path))
+                .map_err(Failure::package)?;
+            common.revocation_list = Some(list);
+        }
         "--without-provider" => {
             common.without_providers = true;
             *index += 1;
@@ -1984,6 +2007,8 @@ fn run_packages(args: &[String]) -> CliOutcome {
     let mut store_dir: Option<PathBuf> = None;
     let mut standard_dir: Option<PathBuf> = None;
     let mut require_signature = false;
+    let mut trusted_keys: Option<kitx_packages::TrustedKeySet> = None;
+    let mut revocation_list: Option<kitx_packages::RevocationList> = None;
     let mut manifest_digest: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut index = 1usize;
@@ -2006,6 +2031,20 @@ fn run_packages(args: &[String]) -> CliOutcome {
                 require_signature = true;
                 index += 1;
             }
+            "--trusted-keys" => match next_value(args, &mut index, flag) {
+                Ok(value) => match kitx_packages::TrustedKeySet::from_file(Path::new(&value)) {
+                    Ok(keys) => trusted_keys = Some(keys),
+                    Err(error) => return render_failure(Failure::package(error), as_json),
+                },
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--revocation-list" => match next_value(args, &mut index, flag) {
+                Ok(value) => match kitx_packages::RevocationList::from_file(Path::new(&value)) {
+                    Ok(list) => revocation_list = Some(list),
+                    Err(error) => return render_failure(Failure::package(error), as_json),
+                },
+                Err(failure) => return render_failure(failure, as_json),
+            },
             "--manifest-digest" => match next_value(args, &mut index, flag) {
                 Ok(value) => manifest_digest = Some(value),
                 Err(failure) => return render_failure(failure, as_json),
@@ -2039,6 +2078,16 @@ fn run_packages(args: &[String]) -> CliOutcome {
     let result = (|| -> Result<JsonValue, Failure> {
         let store = kitx_packages::PackageStore::open(store_root, standard_root)
             .map_err(Failure::package)?;
+        let store = if let Some(keys) = trusted_keys {
+            store.with_trusted_keys(keys)
+        } else {
+            store
+        };
+        let store = if let Some(list) = revocation_list {
+            store.with_revocation_list(list)
+        } else {
+            store
+        };
         let store = if require_signature {
             store.with_signature_policy(kitx_packages::SignaturePolicy::RequireSignature)
         } else {
@@ -2117,6 +2166,193 @@ fn store_override(explicit: Option<PathBuf>) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// m2 Wave9 SignatureReport → kitx_agent_runtime SignatureFacts 的映射（§13.5）。
+/// 只信 report.status/verified；不清空 reason/artifacts，未知 status 保守 Unknown。
+pub fn signature_facts_from_report(
+    report: &kitx_packages::SignatureReport,
+) -> kitx_node::agent::SignatureFacts {
+    use kitx_node::agent::SignatureFacts;
+    match report.status.as_str() {
+        "verified" if report.verified => SignatureFacts::Verified {
+            key_id: report.key_id.clone(),
+        },
+        "invalid" => SignatureFacts::Invalid {
+            reason: report
+                .reason
+                .clone()
+                .unwrap_or_else(|| "signature_invalid".to_string()),
+        },
+        "absent" => SignatureFacts::Absent,
+        "present-unverified" => SignatureFacts::PresentUnverified {
+            artifacts: report.artifacts.clone(),
+            reason: report
+                .reason
+                .clone()
+                .unwrap_or_else(|| "present-unverified".to_string()),
+        },
+        "verified" => SignatureFacts::Unknown {
+            reason: "SignatureReport.status=verified 但 verified=false，结论不一致".to_string(),
+        },
+        other => SignatureFacts::Unknown {
+            reason: format!("未知 SignatureReport.status：{other}"),
+        },
+    }
+}
+
+/// m2 Wave10 RevocationReport → kitx_agent_runtime RevocationFacts 的映射。
+/// 只有显式快照的 not-revoked 才可为 NotRevoked（source 原样保留）；not-checked/缺 source 保持 Unknown。
+pub fn revocation_facts_from_report(
+    report: &kitx_packages::RevocationReport,
+) -> kitx_node::agent::RevocationFacts {
+    use kitx_node::agent::RevocationFacts;
+    match report.status.as_str() {
+        "revoked" => RevocationFacts::Revoked {
+            source: report
+                .source
+                .clone()
+                .unwrap_or_else(|| "operator-revocation-list".to_string()),
+            detail: report.detail.clone(),
+        },
+        "not-revoked" => match report.source.clone() {
+            Some(source) => RevocationFacts::NotRevoked { source },
+            None => RevocationFacts::Unknown {
+                reason: "RevocationReport.status=not-revoked 但缺少 source，不能当作 NotRevoked"
+                    .to_string(),
+            },
+        },
+        "not-checked" => RevocationFacts::NoRevocationSource {
+            reason: report
+                .reason
+                .clone()
+                .unwrap_or_else(|| "no_revocation_list".to_string()),
+        },
+        other => RevocationFacts::Unknown {
+            reason: format!("未知 RevocationReport.status：{other}"),
+        },
+    }
+}
+
+/// Wave10：仅在显式 --trusted-keys 非空（signature）或显式 --revocation-list（revocation）时
+/// 才从 PackageStore.list() 的当前评估构造事实。没给 key 时绝不消费 receipt 里的 verified；
+/// 没给列表时 revocation 从 report 得到 no_revocation_list（或空 map -> Node fallback Unknown）。
+fn package_baseline_facts_for_agent(
+    common: &CommonOptions,
+) -> Result<
+    (
+        Vec<kitx_node::agent::PackageSignatureFact>,
+        Vec<kitx_node::agent::PackageRevocationFact>,
+    ),
+    Failure,
+> {
+    use kitx_node::agent::{PackageRevocationFact, PackageSignatureFact};
+    use kitx_node::agent::{RevocationFacts, SignatureFacts};
+
+    let signature_enabled = common
+        .trusted_keys
+        .as_ref()
+        .map(|keys| !keys.is_empty())
+        .unwrap_or(false);
+    let revocation_enabled = common.revocation_list.is_some();
+    if !signature_enabled && !revocation_enabled {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let Some(store_root) = headless_options(common).resolved_store_root() else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let Some(standard_root) = assembly::locate_standard_root() else {
+        return Err(Failure::internal(
+            "standard directory not found (set KITX_STANDARD or run from the repository root)"
+                .to_string(),
+        ));
+    };
+    let mut store =
+        kitx_packages::PackageStore::open(store_root, standard_root).map_err(Failure::package)?;
+    if let Some(keys) = common.trusted_keys.as_ref() {
+        store = store.with_trusted_keys(keys.clone());
+    }
+    if let Some(list) = common.revocation_list.as_ref() {
+        store = store.with_revocation_list(list.clone());
+    }
+    let packages = store.list().map_err(Failure::package)?;
+
+    let mut signatures: BTreeMap<String, SignatureFacts> = BTreeMap::new();
+    let mut revocations: BTreeMap<String, RevocationFacts> = BTreeMap::new();
+    for package in packages {
+        if signature_enabled {
+            let signature = match signature_facts_from_report(&package.signature) {
+                SignatureFacts::Verified { key_id } => {
+                    // list() 读取的是安装时持久化的回执，不会按当前 trust set 重算；
+                    // 只有声明 keyId 仍在本次显式 --trusted-keys 中时才敢继续称 Verified。
+                    let key_is_trusted = key_id
+                        .as_deref()
+                        .and_then(|id| {
+                            common
+                                .trusted_keys
+                                .as_ref()
+                                .and_then(|set| set.get(id))
+                                .map(|_| true)
+                        })
+                        .unwrap_or(false);
+                    if key_is_trusted {
+                        SignatureFacts::Verified { key_id }
+                    } else {
+                        SignatureFacts::Unknown {
+                            reason: "安装回执的 verified keyId 不在本次显式 --trusted-keys 中"
+                                .to_string(),
+                        }
+                    }
+                }
+                other => other,
+            };
+            match signatures.get(&package.package_digest).cloned() {
+                None => {
+                    signatures.insert(package.package_digest.clone(), signature);
+                }
+                Some(existing) if existing == signature => {}
+                Some(_) => {
+                    signatures.insert(
+                        package.package_digest.clone(),
+                        SignatureFacts::Unknown {
+                            reason: "同一 packageDigest 的多个安装回执签名结论不一致".to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        let revocation = revocation_facts_from_report(&package.revocation);
+        match revocations.get(&package.package_digest).cloned() {
+            None => {
+                revocations.insert(package.package_digest.clone(), revocation);
+            }
+            Some(existing) if existing == revocation => {}
+            Some(_) => {
+                revocations.insert(
+                    package.package_digest.clone(),
+                    RevocationFacts::Unknown {
+                        reason: "同一 packageDigest 的多个吊销快照结论不一致".to_string(),
+                    },
+                );
+            }
+        }
+    }
+    Ok((
+        signatures
+            .into_iter()
+            .map(|(package_digest, signature)| PackageSignatureFact {
+                package_digest,
+                signature,
+            })
+            .collect(),
+        revocations
+            .into_iter()
+            .map(|(package_digest, revocation)| PackageRevocationFact {
+                package_digest,
+                revocation,
+            })
+            .collect(),
+    ))
 }
 
 fn render_packages_human(subcommand: &str, payload: &JsonValue) -> String {
@@ -3056,6 +3292,8 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
                 "[kitx-agent] 警告：本次未取得任何已注册 Provider manifest；BaselineGuard 没有真实 facts，工具动作将按 Unknown 阻断"
             );
         }
+        // Wave10：只有显式 --trusted-keys 非空才从 PackageStore 的安装回执构造签名事实。
+        let (package_signatures, package_revocations) = package_baseline_facts_for_agent(&common)?;
         let user_principal =
             kitx_kernel::Principal::from_json(&principal_json).map_err(|error| {
                 Failure::internal(format!(
@@ -3127,6 +3365,8 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
             approval_recorder: Some(Arc::clone(&approval_recorder)),
             trace_out: trace_out.map(PathBuf::from),
             provider_manifests,
+            package_signatures,
+            package_revocations,
         };
         let report =
             kitx_node::agent::run_agent(&kernel, options, &mut decide).map_err(|error| {
