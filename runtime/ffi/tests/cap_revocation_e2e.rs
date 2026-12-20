@@ -12,12 +12,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kitx_identity::{
-    issue_device_certificate, AccountId, CertId, DeviceCertificate, DeviceSecretKeys, IssuerId,
-    IssuerSigningKey, MemoryRevocationOracle, RevocationKey, RevocationOracle, RevocationStatus,
+    issue_device_certificate, verify_device_certificate, AccountId, CertId, DeviceCertificate,
+    DeviceSecretKeys, IssuerId, IssuerSigningKey, MemoryRevocationOracle, RevocationKey,
+    RevocationOracle, RevocationStatus,
 };
 use kitx_network::{
     handshake_as_client, Clock, HandshakeConfig, IdentityAdapter, IdentityAdapterConfig,
-    SystemClock, TcpFrameParts, DEFAULT_FRAME_LIMIT,
+    IdentityProvider, SystemClock, TcpFrameParts, DEFAULT_FRAME_LIMIT,
 };
 use kitx_node_ffi::revocation::{
     revocation_list_payload, HttpRevocationSource, RefreshableRevocationOracle, RevocationEntry,
@@ -167,6 +168,76 @@ fn client_adapter(
     )
 }
 
+/// 客户端侧 CAP 吊销源 + Learning provider（lan_probe 修复的测试替身）。
+fn client_cap_adapter(
+    fixture: &DeviceFixture,
+    issuer: &IssuerSigningKey,
+    cap_url: &str,
+    now: i64,
+) -> (Arc<IdentityAdapter>, Arc<RefreshableRevocationOracle>) {
+    let source: Arc<dyn RevocationSource> = Arc::new(HttpRevocationSource::new(cap_url, None));
+    let oracle = RefreshableRevocationOracle::with_source_and_trust(
+        source,
+        300_000,
+        now,
+        issuer.trusted_issuer(),
+    );
+    oracle.refresh(now).expect("client CAP page");
+    let adapter = IdentityAdapter::new(
+        DeviceSecretKeys::from_key_material(&fixture.keys.to_key_material()),
+        fixture.certificate.clone(),
+        IdentityAdapterConfig {
+            trusted_issuer: issuer.trusted_issuer(),
+            clock_skew_ms: 5_000,
+            max_revocation_age_ms: 300_000,
+        },
+        Arc::clone(&oracle) as Arc<dyn RevocationOracle + Send + Sync>,
+        now,
+    )
+    .expect("client CAP adapter");
+    (Arc::new(adapter), oracle)
+}
+
+struct LearningTestProvider {
+    adapter: Arc<IdentityAdapter>,
+    oracle: Arc<RefreshableRevocationOracle>,
+}
+
+impl IdentityProvider for LearningTestProvider {
+    fn local_identity(&self) -> kitx_network::Result<kitx_network::LocalIdentity> {
+        self.adapter.local_identity()
+    }
+
+    fn sign(&self, domain: &str, payload: &[u8]) -> kitx_network::Result<Vec<u8>> {
+        self.adapter.sign(domain, payload)
+    }
+
+    fn verify_peer_certificate(
+        &self,
+        certificate: &[u8],
+        now_unix_ms: i64,
+    ) -> kitx_network::Result<kitx_network::PeerIdentity> {
+        if let Ok(parsed) = DeviceCertificate::from_json_slice(certificate) {
+            if verify_device_certificate(
+                &parsed,
+                self.adapter.trusted_issuer(),
+                now_unix_ms,
+                self.adapter.clock_skew_ms(),
+            )
+            .is_ok()
+            {
+                self.oracle.learn_certificate(
+                    parsed.issuer_id.as_str(),
+                    parsed.cert_id.as_str(),
+                    parsed.node_id.as_str(),
+                    parsed.account_id.as_str(),
+                );
+            }
+        }
+        self.adapter
+            .verify_peer_certificate(certificate, now_unix_ms)
+    }
+}
 fn cap_page(
     issuer: &IssuerSigningKey,
     seq: u64,
@@ -458,17 +529,26 @@ fn connect_and_call(
     status: &JsonValue,
     now: i64,
 ) -> Result<RemoteResult, String> {
+    let adapter = client_adapter(client, issuer, now);
+    connect_with_adapter(Arc::clone(&adapter), adapter.as_ref(), status, now)
+}
+
+fn connect_with_adapter(
+    adapter: Arc<IdentityAdapter>,
+    provider: &dyn IdentityProvider,
+    status: &JsonValue,
+    now: i64,
+) -> Result<RemoteResult, String> {
     let addr: SocketAddr = field_text(status, "localAddr")
         .parse()
         .map_err(|_| "bad localAddr".to_string())?;
     let server_node = field_text(status, "nodeId");
-    let adapter = client_adapter(client, issuer, now);
     let parts = TcpFrameParts::connect(addr, Duration::from_secs(5), DEFAULT_FRAME_LIMIT)
         .map_err(|error| format!("tcp: {error}"))?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let outcome = handshake_as_client(
         parts.into_connection(),
-        adapter.as_ref(),
+        provider,
         Arc::new(kitx_network::crypto::software::SoftwareCrypto::new()),
         Arc::clone(&clock),
         &HandshakeConfig::default(),
@@ -533,6 +613,37 @@ fn cap_revocation_rejects_revoked_device_peer() {
             .unwrap_or(0)
             >= 1,
         "server must record a handshake failure for the revoked peer: {status:?}"
+    );
+}
+#[test]
+fn cap_revocation_client_rejects_revoked_server_device() {
+    let now = now_ms();
+    let issuer = IssuerSigningKey::from_seed(IssuerId::parse("kitx.cap.e2e").unwrap(), &[12u8; 32]);
+    let server = device_fixture(&issuer, "cert-ffi-server", "acct-ffi-e2e", now);
+    let client = device_fixture(&issuer, "cert-ffi-client", "acct-ffi-e2e", now);
+    // 服务端只信空页；客户端 CAP 页把 server device 标记为 revoked。
+    let server_page = cap_page(&issuer, 1, now, &[], false);
+    let started = start_network(
+        &issuer,
+        &server,
+        &client,
+        vec![server_page],
+        "acct-ffi-e2e",
+        now,
+    );
+    let entry = revoked_device_entry(&server, &issuer, now);
+    let client_page = cap_page(&issuer, 1, now, &[entry], false);
+    let client_mock = spawn_cap(vec![client_page]);
+    let (adapter, oracle) = client_cap_adapter(&client, &issuer, &cap_url(&client_mock), now);
+    let provider = LearningTestProvider {
+        adapter: Arc::clone(&adapter),
+        oracle,
+    };
+    let error = connect_with_adapter(adapter, &provider, &started.status, now)
+        .expect_err("revoked server device must be rejected by client");
+    assert!(
+        error.contains("handshake") && error.contains("revoked"),
+        "unexpected error: {error}"
     );
 }
 

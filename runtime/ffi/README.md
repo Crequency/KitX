@@ -21,7 +21,7 @@
 | `tests/abi_v1.rs` | Rust ABI v1 用例（**已写、本轮未运行**）：见 `abi-v1.md` 第 9 节。 |
 | `tests/network_listener.rs` | WP2/WP3 真实 TCP/KSH-1 远程 system.info + camera capture→ResourceRef→download→digest→maxCalls 用例（`test-support`；test-only ephemeral 身份）。 |
 | `tests/cap_revocation_e2e.rs` | R14：mock CAP（真实 Ed25519 签名页 + loopback HTTP）+ production identityFile/revocationsUrl；未撤销成功、device 撤销拒绝、stale/坏签名/seq 回退 fail-closed。 |
-| `examples/lan_probe.rs` | PC/WSL 侧 identity bundle + 真实 KSH-1 探测 system.info。 |
+| `examples/lan_probe.rs` | PC/WSL 侧 identity bundle + 真实 KSH-1 探测 system.info；客户端 Learning provider（验签后学习 server certId→nodeId/account），CAP 撤销 server device 时握手拒绝。 |
 | `harness/` | Linux x86_64 真实 `dlopen` C harness + runbook（不实现客户端）。 |
 | `include/kitx_node.h` | C 头文件（契约；M3 追加 `kitx_node_release_completion`、network_* 声明）。 |
 

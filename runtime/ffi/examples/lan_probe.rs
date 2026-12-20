@@ -9,6 +9,9 @@
 //! 且监听端 `network.grants[]` 要包含本客户端 NodeId/account 的 system.info 授权。
 //! 本 probe 与 FFI listener 一样要求 CAP revocation：必须提供 `--revocations-url`，启动时
 //! 立即拉取 `/v1/revocations` 并由后台线程刷新；缺配置/拉取失败直接退出，不使用 local-fresh。
+//! 客户端也用 LearningIdentityProvider 包装 IdentityAdapter：握手时先验签对端证书，再学习
+//! (issuer,certId)→(nodeId,accountId)，使 CAP 的 device/account 吊销能命中服务端证书；
+//! 不这样做时只查 certId 吊销，服务端仅被 device/account 撤销会漏检。
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -16,8 +19,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kitx_identity::{
-    DeviceCertificate, DeviceKeyMaterial, DeviceSecretKeys, Ed25519PublicKey, IssuerId,
-    TrustedIssuer,
+    verify_device_certificate, DeviceCertificate, DeviceKeyMaterial, DeviceSecretKeys,
+    Ed25519PublicKey, IssuerId, TrustedIssuer,
 };
 use kitx_network::{
     handshake_as_client, Clock, HandshakeConfig, IdentityAdapter, IdentityAdapterConfig,
@@ -31,6 +34,50 @@ use kitx_remote::{
     RemoteClient, RemoteTransport,
 };
 use kitx_standard::json::{parse_json, JsonValue};
+
+/// 客户端侧 Learning provider：与 `runtime/ffi/src/network.rs` 的 server 实现同法。
+/// 只在证书验签/有效期/NodeId 绑定通过后学习映射；之后仍交给 IdentityAdapter
+/// 做真正的吊销/信任判定。
+struct LearningClientIdentity {
+    adapter: Arc<IdentityAdapter>,
+    oracle: Arc<RefreshableRevocationOracle>,
+}
+
+impl IdentityProvider for LearningClientIdentity {
+    fn local_identity(&self) -> kitx_network::Result<kitx_network::LocalIdentity> {
+        self.adapter.local_identity()
+    }
+
+    fn sign(&self, domain: &str, payload: &[u8]) -> kitx_network::Result<Vec<u8>> {
+        self.adapter.sign(domain, payload)
+    }
+
+    fn verify_peer_certificate(
+        &self,
+        certificate: &[u8],
+        now_unix_ms: i64,
+    ) -> kitx_network::Result<kitx_network::PeerIdentity> {
+        if let Ok(parsed) = DeviceCertificate::from_json_slice(certificate) {
+            if verify_device_certificate(
+                &parsed,
+                self.adapter.trusted_issuer(),
+                now_unix_ms,
+                self.adapter.clock_skew_ms(),
+            )
+            .is_ok()
+            {
+                self.oracle.learn_certificate(
+                    parsed.issuer_id.as_str(),
+                    parsed.cert_id.as_str(),
+                    parsed.node_id.as_str(),
+                    parsed.account_id.as_str(),
+                );
+            }
+        }
+        self.adapter
+            .verify_peer_certificate(certificate, now_unix_ms)
+    }
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -117,7 +164,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let (adapter, _revocation_refresher) = load_identity(
+    let (adapter, oracle, _revocation_refresher) = load_identity(
         &identity_file,
         &revocations_url,
         revocations_token,
@@ -130,6 +177,10 @@ fn main() {
         eprintln!("identity/revocation: {error}");
         std::process::exit(2);
     });
+    let provider = LearningClientIdentity {
+        adapter: Arc::clone(&adapter),
+        oracle,
+    };
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let parts = TcpFrameParts::connect(addr, Duration::from_secs(5), DEFAULT_FRAME_LIMIT)
         .unwrap_or_else(|error| {
@@ -138,7 +189,7 @@ fn main() {
         });
     let outcome = handshake_as_client(
         parts.into_connection(),
-        adapter.as_ref(),
+        &provider,
         Arc::new(kitx_network::crypto::software::SoftwareCrypto::new()),
         Arc::clone(&clock),
         &HandshakeConfig::default(),
@@ -179,7 +230,14 @@ fn load_identity(
     tls_webpki_roots: bool,
     revocations_interval_ms: u64,
     revocations_timeout_ms: u64,
-) -> Result<(Arc<IdentityAdapter>, RevocationRefresher), String> {
+) -> Result<
+    (
+        Arc<IdentityAdapter>,
+        Arc<RefreshableRevocationOracle>,
+        RevocationRefresher,
+    ),
+    String,
+> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("read {}: {error}", path.display()))?;
     let value = parse_json(&text).map_err(|error| format!("JSON: {error:?}"))?;
@@ -259,5 +317,5 @@ fn load_identity(
         now,
     )
     .map_err(|error| format!("adapter: {error}"))?;
-    Ok((Arc::new(adapter), refresher))
+    Ok((Arc::new(adapter), oracle, refresher))
 }

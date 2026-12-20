@@ -14,6 +14,7 @@
   同一 issuer。**不要提交私钥**；bundle 放 `.meta/` 或临时目录。
 - 可达的 CAP `/v1/revocations`（服务端 `network.revocationsUrl` + `tlsCa`/`tlsWebpkiRoots`；
   客户端 probe 对应 `--revocations-url`/`--tls-ca`）。**identityFile 不再接受 local-fresh**。
+  probe 已用 Learning provider；CAP 撤销 server device 后握手应失败。
 - 客户端 NodeId/account 已知，并写入服务端 `network.grants[]`。
 
 ## 构建 + 启动服务端
