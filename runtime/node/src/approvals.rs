@@ -49,6 +49,263 @@ fn opt_text(value: Option<&str>) -> JsonValue {
     }
 }
 
+fn sanitize_principal(value: &JsonValue, depth: usize) -> Option<JsonValue> {
+    let _ = value.as_object()?;
+    let mut pairs: Vec<(&str, JsonValue)> = Vec::new();
+    for key in ["kind", "id", "accountId", "deviceId"] {
+        if let Some(text) = value.lookup(key).and_then(JsonValue::as_str) {
+            if !text.trim().is_empty() {
+                pairs.push((key, JsonValue::String(text.to_string())));
+            }
+        }
+    }
+    if depth > 0 {
+        if let Some(parent) = value.lookup("onBehalfOf") {
+            if let Some(parent) = sanitize_principal(parent, depth - 1) {
+                pairs.push(("onBehalfOf", parent));
+            }
+        }
+    }
+    Some(JsonValue::Object(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    ))
+}
+
+fn sanitize_string_list(value: Option<&JsonValue>) -> Option<JsonValue> {
+    let items = value?.as_array()?;
+    Some(JsonValue::Array(
+        items
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .map(|text| JsonValue::String(text.to_string()))
+            .collect(),
+    ))
+}
+
+/// Agent `action` 的**白名单投影**：只保留审批 UI/Audit 需要的字段。
+/// input（含任意嵌套 input）与未来未知字段一律不复制。
+fn sanitize_agent_action(value: &JsonValue) -> Option<JsonValue> {
+    let _ = value.as_object()?;
+    let mut pairs: Vec<(&str, JsonValue)> = Vec::new();
+    for key in ["class", "summary", "node", "provider", "effects"] {
+        if let Some(text) = value.lookup(key).and_then(JsonValue::as_str) {
+            pairs.push((key, JsonValue::String(text.to_string())));
+        }
+    }
+    if let Some(capability) = value.lookup("capability").and_then(JsonValue::as_object) {
+        let mut fields: Vec<(&str, JsonValue)> = Vec::new();
+        if let Some(id) = capability
+            .iter()
+            .find(|(key, _)| key.as_str() == "id")
+            .and_then(|(_, value)| value.as_str())
+        {
+            fields.push(("id", JsonValue::String(id.to_string())));
+        }
+        if let Some(major) = capability
+            .iter()
+            .find(|(key, _)| key.as_str() == "major")
+            .and_then(|(_, value)| value.as_integer())
+        {
+            if major >= 0 {
+                fields.push(("major", JsonValue::Number(Number::new(major.to_string()))));
+            }
+        }
+        if !fields.is_empty() {
+            pairs.push((
+                "capability",
+                JsonValue::Object(
+                    fields
+                        .into_iter()
+                        .map(|(key, value)| (key.to_string(), value))
+                        .collect(),
+                ),
+            ));
+        }
+    }
+    if let Some(permissions) = sanitize_string_list(value.lookup("permissions")) {
+        pairs.push(("permissions", permissions));
+    }
+    if let Some(requires) = value
+        .lookup("requiresApproval")
+        .and_then(JsonValue::as_bool)
+    {
+        pairs.push(("requiresApproval", JsonValue::Bool(requires)));
+    }
+    if let Some(cost) = value.lookup("costUnits").and_then(JsonValue::as_integer) {
+        if cost >= 0 {
+            pairs.push((
+                "costUnits",
+                JsonValue::Number(Number::new(cost.to_string())),
+            ));
+        }
+    }
+    if let Some(cost) = value.lookup("inputDigest").and_then(JsonValue::as_str) {
+        pairs.push(("inputDigest", JsonValue::String(cost.to_string())));
+    }
+    if let Some(install) = value.lookup("install").and_then(sanitize_install) {
+        pairs.push(("install", install));
+    }
+    if let Some(grant) = value.lookup("grant").and_then(sanitize_grant) {
+        pairs.push(("grant", grant));
+    }
+    if let Some(baseline) = value.lookup("baseline").and_then(sanitize_baseline) {
+        pairs.push(("baseline", baseline));
+    }
+    Some(JsonValue::Object(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    ))
+}
+
+fn sanitize_install(value: &JsonValue) -> Option<JsonValue> {
+    let _ = value.as_object()?;
+    let mut pairs: Vec<(&str, JsonValue)> = Vec::new();
+    for key in ["providerId", "version", "packageDigest", "reason"] {
+        if let Some(text) = value.lookup(key).and_then(JsonValue::as_str) {
+            pairs.push((key, JsonValue::String(text.to_string())));
+        }
+    }
+    Some(JsonValue::Object(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    ))
+}
+
+fn sanitize_grant(value: &JsonValue) -> Option<JsonValue> {
+    let _ = value.as_object()?;
+    let mut pairs: Vec<(&str, JsonValue)> = Vec::new();
+    if let Some(subject) = value
+        .lookup("subject")
+        .and_then(|value| sanitize_principal(value, 4))
+    {
+        pairs.push(("subject", subject));
+    }
+    if let Some(capabilities) = sanitize_string_list(value.lookup("capabilities")) {
+        pairs.push(("capabilities", capabilities));
+    }
+    if let Some(resources) = sanitize_string_list(value.lookup("resources")) {
+        pairs.push(("resources", resources));
+    }
+    if let Some(reason) = value.lookup("reason").and_then(JsonValue::as_str) {
+        pairs.push(("reason", JsonValue::String(reason.to_string())));
+    }
+    Some(JsonValue::Object(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    ))
+}
+
+fn sanitize_baseline(value: &JsonValue) -> Option<JsonValue> {
+    let _ = value.as_object()?;
+    let mut pairs: Vec<(&str, JsonValue)> = Vec::new();
+    for key in ["signature", "sourceRevocation", "platform", "permissions"] {
+        if let Some(text) = value.lookup(key).and_then(JsonValue::as_str) {
+            pairs.push((key, JsonValue::String(text.to_string())));
+        }
+    }
+    if let Some(clear) = value.lookup("clear").and_then(JsonValue::as_bool) {
+        pairs.push(("clear", JsonValue::Bool(clear)));
+    }
+    if let Some(notes) = sanitize_string_list(value.lookup("notes")) {
+        pairs.push(("notes", notes));
+    }
+    Some(JsonValue::Object(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    ))
+}
+
+fn sanitize_workflow_card(value: &JsonValue) -> Option<JsonValue> {
+    let Some(_) = value.as_object() else {
+        return None;
+    };
+    let mut pairs: Vec<(&str, JsonValue)> = Vec::new();
+    for key in [
+        "approvalId",
+        "runId",
+        "traceId",
+        "nodeId",
+        "prompt",
+        "capability",
+        "materialDigest",
+    ] {
+        if let Some(text) = value.lookup(key).and_then(JsonValue::as_str) {
+            pairs.push((key, JsonValue::String(text.to_string())));
+        }
+    }
+    for key in ["permissions", "effects", "gates"] {
+        if let Some(items) = sanitize_string_list(value.lookup(key)) {
+            pairs.push((key, items));
+        }
+    }
+    for key in ["inputs", "resources"] {
+        if let Some(items) = value.lookup(key).and_then(JsonValue::as_array) {
+            let sanitized: Vec<JsonValue> = items
+                .iter()
+                .filter_map(|item| {
+                    let mut fields: Vec<(&str, JsonValue)> = Vec::new();
+                    let allow: Vec<&str> = if key == "inputs" {
+                        vec![
+                            "node",
+                            "port",
+                            "type",
+                            "source",
+                            "resolved",
+                            "digest",
+                            "description",
+                        ]
+                    } else {
+                        vec![
+                            "node",
+                            "port",
+                            "fileId",
+                            "mediaType",
+                            "size",
+                            "revision",
+                            "digest",
+                        ]
+                    };
+                    for field in allow {
+                        if let Some(text) = item.lookup(field).and_then(JsonValue::as_str) {
+                            fields.push((field, JsonValue::String(text.to_string())));
+                        } else if field == "resolved" {
+                            if let Some(flag) = item.lookup(field).and_then(JsonValue::as_bool) {
+                                fields.push((field, JsonValue::Bool(flag)));
+                            }
+                        }
+                    }
+                    (!fields.is_empty()).then(|| {
+                        JsonValue::Object(
+                            fields
+                                .into_iter()
+                                .map(|(key, value)| (key.to_string(), value))
+                                .collect(),
+                        )
+                    })
+                })
+                .collect();
+            pairs.push((key, JsonValue::Array(sanitized)));
+        }
+    }
+    Some(JsonValue::Object(
+        pairs
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    ))
+}
+
 fn safe_text(value: &str, max_chars: usize) -> String {
     value
         .chars()
@@ -201,7 +458,7 @@ impl ApprovalResolutionView {
 
 /// 可上 Console wire 的审批卡。公开构造器只有 `from_agent_card` /
 /// `from_workflow_request` / `for_test`；它们都会生成 `cardDigest`。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ApprovalView {
     pub approval_id: String,
     /// Phase 1 兼容别名，等于 approval_id；不表示 governance 的 request_id。
@@ -230,11 +487,32 @@ pub struct ApprovalView {
     pub workflow: Option<JsonValue>,
 }
 
+impl std::fmt::Debug for ApprovalView {
+    /// 日志/Debug 只打印标识与状态；不打印 action/workflow/summary/reason，
+    /// 避免任何被误注入的 input 原文随 `{:?}` 进入日志。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ApprovalView")
+            .field("approval_id", &self.approval_id)
+            .field("source", &self.source)
+            .field("kind", &self.kind)
+            .field("status", &self.status)
+            .field("run_id", &self.run_id)
+            .field("trace_id", &self.trace_id)
+            .field("node_id", &self.node_id)
+            .field("capability", &self.capability)
+            .field("provider", &self.provider)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("card_digest", &self.card_digest)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ApprovalView {
     /// 从 Agent `approval_card_json`（`run_agent` 传给 decide 的 JSON）构造脱敏卡。
     ///
-    /// **安全约束**：复制 action 时显式去掉 `input`，只保留 inputDigest；
-    /// 额外拒绝任何含非对象 action 的卡。
+    /// **安全约束**：action 只按 `sanitize_agent_action` 的显式白名单投影，
+    /// input（含任意嵌套）与未知字段一律丢弃；额外拒绝非对象 action。
     pub fn from_agent_card(
         card: &JsonValue,
         run_id: &str,
@@ -250,16 +528,10 @@ impl ApprovalView {
             .lookup("action")
             .and_then(JsonValue::as_object)
             .ok_or_else(|| "approval card 缺少 action 对象".to_string())?;
-        let mut sanitized: Vec<(String, JsonValue)> = Vec::with_capacity(action.len());
-        for (key, value) in action {
-            // 绝不把 input 原文放上 wire；只保留 runtime 已生成的 inputDigest。
-            if key.as_str() == "input" {
-                continue;
-            }
-            sanitized.push((key.clone(), value.clone()));
-        }
-        let action_json = JsonValue::Object(sanitized);
-        let class = string_field(&action_json, "class").unwrap_or("unknown");
+        // 只复制显式白名单字段；input 以及未来未知字段一律丢弃。
+        let action_json = sanitize_agent_action(&JsonValue::Object(action.clone()))
+            .ok_or_else(|| "approval card action 无法投影".to_string())?;
+        let class = safe_text(string_field(&action_json, "class").unwrap_or("unknown"), 64);
         let capability = action_json.lookup("capability").and_then(|value| {
             let id = string_field(value, "id")?;
             let major = value.lookup("major").and_then(JsonValue::as_integer)?;
@@ -268,7 +540,7 @@ impl ApprovalView {
         let summary = safe_text(
             string_field(&action_json, "summary")
                 .or_else(|| string_field(card, "reason"))
-                .unwrap_or(class),
+                .unwrap_or(class.as_str()),
             MAX_REASON_CHARS,
         );
         let reason = safe_text(string_field(card, "reason").unwrap_or(""), MAX_REASON_CHARS);
@@ -276,7 +548,7 @@ impl ApprovalView {
             approval_id: approval_id.clone(),
             request_id: approval_id,
             source: "agent".to_string(),
-            kind: class.to_string(),
+            kind: class.clone(),
             status: ApprovalStatus::Pending,
             run_id: run_id.to_string(),
             trace_id: trace_id.to_string(),
@@ -328,7 +600,7 @@ impl ApprovalView {
             resolution: None,
             card_digest: String::new(),
             action: None,
-            workflow: Some(request.to_json()),
+            workflow: sanitize_workflow_card(&request.to_json()),
         };
         view.card_digest = view.compute_digest();
         view
@@ -388,8 +660,20 @@ impl ApprovalView {
             ("requiresApproval", JsonValue::Bool(self.requires_approval)),
             ("createdAtMs", number(self.created_at_ms)),
             ("expiresAtMs", number(self.expires_at_ms)),
-            ("action", self.action.clone().unwrap_or(JsonValue::Null)),
-            ("workflow", self.workflow.clone().unwrap_or(JsonValue::Null)),
+            (
+                "action",
+                self.action
+                    .as_ref()
+                    .and_then(sanitize_agent_action)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            (
+                "workflow",
+                self.workflow
+                    .as_ref()
+                    .and_then(sanitize_workflow_card)
+                    .unwrap_or(JsonValue::Null),
+            ),
         ])
     }
 
@@ -429,8 +713,20 @@ impl ApprovalView {
                     .unwrap_or(JsonValue::Null),
             ),
             ("cardDigest", text(&self.card_digest)),
-            ("action", self.action.clone().unwrap_or(JsonValue::Null)),
-            ("workflow", self.workflow.clone().unwrap_or(JsonValue::Null)),
+            (
+                "action",
+                self.action
+                    .as_ref()
+                    .and_then(sanitize_agent_action)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            (
+                "workflow",
+                self.workflow
+                    .as_ref()
+                    .and_then(sanitize_workflow_card)
+                    .unwrap_or(JsonValue::Null),
+            ),
         ])
     }
 }
@@ -1094,8 +1390,15 @@ mod tests {
                 object(vec![
                     ("class", text("side_effect_tool")),
                     ("summary", text("设置桌面壁纸")),
-                    ("input", text("SECRET-SENTINEL-INPUT")),
+                    (
+                        "input",
+                        object(vec![(
+                            "nested",
+                            object(vec![("input", text("SECRET-SENTINEL-INPUT"))]),
+                        )]),
+                    ),
                     ("inputDigest", text("sha256:inputdigest")),
+                    ("futureUnknown", text("SECRET-FUTURE-FIELD")),
                     ("node", text("pc-node")),
                     ("provider", text("kitx.builtin.system@0.1.0-m2")),
                     (
@@ -1123,13 +1426,81 @@ mod tests {
         );
         let serialized = to_json_string(&view.to_json());
         assert!(!serialized.contains("SECRET-SENTINEL-INPUT"));
+        assert!(!serialized.contains("SECRET-FUTURE-FIELD"));
         assert!(serialized.contains("inputDigest"));
-        let action = view.action.expect("action");
+        let action = view.action.as_ref().expect("action");
         assert!(action.lookup("input").is_none());
+        assert!(action.lookup("futureUnknown").is_none());
         assert_eq!(
             action.lookup("inputDigest").and_then(JsonValue::as_str),
             Some("sha256:inputdigest")
         );
+        let debug = format!("{:?}", view);
+        assert!(!debug.contains("SECRET-SENTINEL-INPUT"));
+        assert!(!debug.contains("SECRET-FUTURE-FIELD"));
+
+        // 防御纵深：ApprovalView 字段 pub，外部若塞回 raw action/workflow，to_json/Debug 也不得带出。
+        let mut mutated = view;
+        mutated.action = Some(object(vec![
+            ("input", text("SECRET-MUTATED-INPUT")),
+            ("futureUnknown", text("SECRET-MUTATED-FUTURE")),
+        ]));
+        mutated.workflow = Some(object(vec![
+            ("approvalId", text("wf-1")),
+            ("input", text("SECRET-WORKFLOW-INPUT")),
+            ("futureUnknown", text("SECRET-WORKFLOW-FUTURE")),
+        ]));
+        let serialized = to_json_string(&mutated.to_json());
+        assert!(!serialized.contains("SECRET-MUTATED-INPUT"));
+        assert!(!serialized.contains("SECRET-MUTATED-FUTURE"));
+        assert!(!serialized.contains("SECRET-WORKFLOW-INPUT"));
+        assert!(!serialized.contains("SECRET-WORKFLOW-FUTURE"));
+        let debug = format!("{:?}", mutated);
+        assert!(!debug.contains("SECRET-MUTATED-INPUT"));
+        assert!(!debug.contains("SECRET-WORKFLOW-INPUT"));
+    }
+
+    #[test]
+    fn real_action_request_nested_input_never_reaches_wire_or_debug() {
+        use kitx_agent_runtime::{ActionRequest, ApprovalRequest, CapabilityRef};
+        use kitx_kernel::Effects;
+
+        let input = object(vec![
+            (
+                "nested",
+                object(vec![("input", text("NESTED-ACTION-INPUT-SENTINEL"))]),
+            ),
+            ("token", text("NESTED-ACTION-TOKEN-SENTINEL")),
+        ]);
+        let action = ActionRequest::for_tool(
+            CapabilityRef::new("kitx.test.echo", 1),
+            "测试嵌套输入脱敏",
+            Effects::Reads,
+            false,
+        )
+        .with_input(input)
+        .with_permissions(vec!["test.echo".to_string()]);
+        let request = ApprovalRequest {
+            approval_id: "apr-nested-input".to_string(),
+            action,
+            reason: "嵌套 input 不得泄漏".to_string(),
+            requested_at_ms: 1_000,
+        };
+        let raw_card = request.to_json();
+        let raw = to_json_string(&raw_card);
+        assert!(raw.contains("NESTED-ACTION-INPUT-SENTINEL"));
+        assert!(raw.contains("NESTED-ACTION-TOKEN-SENTINEL"));
+
+        let view =
+            ApprovalView::from_agent_card(&raw_card, "run-nested", "trace-nested", 1_000, 301_000)
+                .expect("agent card");
+        let serialized = to_json_string(&view.to_json());
+        assert!(!serialized.contains("NESTED-ACTION-INPUT-SENTINEL"));
+        assert!(!serialized.contains("NESTED-ACTION-TOKEN-SENTINEL"));
+        assert!(serialized.contains("inputDigest"));
+        let debug = format!("{:?}", view);
+        assert!(!debug.contains("NESTED-ACTION-INPUT-SENTINEL"));
+        assert!(!debug.contains("NESTED-ACTION-TOKEN-SENTINEL"));
     }
 
     #[test]

@@ -30,10 +30,56 @@ fn write_frame(writer: &SharedWriter, frame: &JsonValue) {
     }
 }
 
-fn truncated_line(bytes: &mut Vec<u8>) {
-    while matches!(bytes.last(), Some(b'\n') | Some(b'\r')) {
-        bytes.pop();
+/// 一帧有界读取的结果。
+enum FrameRead {
+    Eof,
+    Line(Vec<u8>),
+    TooLarge,
+}
+
+/// 有界 NDJSON 行读取（替代无界 read_until）：用 BufRead::fill_buf / consume 分块扫描，
+/// 最多缓存 MAX_FRAME_BYTES + 1 字节（4 MiB payload + 可选 CR；\n 不入缓存）。
+/// 语义与旧实现一致：payload 不含行结束符（行尾 CR 全去掉），payload 长度 <= 4 MiB 才接受。
+/// 超限时立即返回 TooLarge（不继续缓存/解析巨行），由调用方回 protocol.frame_too_large 并关闭服务。
+fn read_frame_bounded<R: BufRead>(reader: &mut R) -> io::Result<FrameRead> {
+    // 4 MiB payload 之外至多允许一个 CR（CRLF 的 \r）；\n 不计入缓存。
+    const RAW_LIMIT: usize = MAX_FRAME_BYTES + 1;
+    let mut raw: Vec<u8> = Vec::new();
+    let mut saw_any = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(FrameRead::Eof);
+            }
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let content = newline.unwrap_or(available.len());
+        let take = newline
+            .map(|position| position + 1)
+            .unwrap_or(available.len());
+        if raw.len().saturating_add(content) > RAW_LIMIT {
+            return Ok(FrameRead::TooLarge);
+        }
+        raw.extend_from_slice(&available[..content]);
+        reader.consume(take);
+        saw_any = true;
+        if newline.is_some() {
+            break;
+        }
     }
+    while raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+    if raw.len() > MAX_FRAME_BYTES {
+        return Ok(FrameRead::TooLarge);
+    }
+    Ok(FrameRead::Line(raw))
 }
 
 /// 在进程 stdin/stdout 上提供协议 1 的 NDJSON 服务，直到 stdin 关闭或收到 shutdown。
@@ -62,28 +108,28 @@ where
     write_frame(&writer, &node.ready_frame());
 
     let mut reader = io::BufReader::new(input);
-    let mut buffer: Vec<u8> = Vec::new();
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
 
     loop {
-        buffer.clear();
-        match reader.read_until(b'\n', &mut buffer) {
-            Ok(0) => break,
-            Ok(_) => {}
+        // 有界读帧：不再用 read_until（会在检查 4 MiB 前无界分配巨行）。
+        let buffer = match read_frame_bounded(&mut reader) {
+            Ok(FrameRead::Eof) => break,
+            Ok(FrameRead::TooLarge) => {
+                // 未解析超长帧，因此 id 未知（省略）；回 frame_too_large 后结束服务关闭连接，
+                // 与 Console NodeIpcClient 的 MaxFrameBytes 超限关闭行为对齐。
+                write_frame(
+                    &writer,
+                    &wire::error_frame(
+                        None,
+                        &WireError::protocol("protocol.frame_too_large", "frame exceeds 4 MiB"),
+                    ),
+                );
+                break;
+            }
+            Ok(FrameRead::Line(buffer)) => buffer,
             Err(_) => break,
-        }
-        truncated_line(&mut buffer);
+        };
         if buffer.is_empty() {
-            continue;
-        }
-        if buffer.len() > MAX_FRAME_BYTES {
-            write_frame(
-                &writer,
-                &wire::error_frame(
-                    None,
-                    &WireError::protocol("protocol.frame_too_large", "frame exceeds 4 MiB"),
-                ),
-            );
             continue;
         }
         let line = match std::str::from_utf8(&buffer) {
@@ -248,4 +294,67 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod frame_limit_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_reader_accepts_exact_max_payload_with_crlf_terminator() {
+        let mut payload = vec![b'a'; MAX_FRAME_BYTES];
+        payload.extend_from_slice(b"\r\n");
+        let mut reader = Cursor::new(payload);
+        match read_frame_bounded(&mut reader).expect("bounded read") {
+            FrameRead::Line(line) => assert_eq!(line.len(), MAX_FRAME_BYTES),
+            _ => panic!("exact 4 MiB payload + CRLF must be accepted"),
+        }
+        assert!(matches!(
+            read_frame_bounded(&mut reader).expect("eof read"),
+            FrameRead::Eof
+        ));
+    }
+
+    #[test]
+    fn bounded_reader_rejects_oversize_line_without_consuming_it_all() {
+        let mut oversized = vec![b'a'; MAX_FRAME_BYTES + 2];
+        let total = oversized.len();
+        oversized.push(b'\n');
+        let mut reader = Cursor::new(oversized);
+        assert!(matches!(
+            read_frame_bounded(&mut reader).expect("oversize read"),
+            FrameRead::TooLarge
+        ));
+        // 第一块就超限时直接 TooLarge，不会把整行读进额外缓冲；游标没被推到整行末尾。
+        assert!(
+            reader.position() < total as u64,
+            "must stop before consuming the whole oversize line"
+        );
+    }
+
+    #[test]
+    fn bounded_reader_keeps_normal_lines_and_blank_lines() {
+        let mut reader = Cursor::new(b"one\n\r\ntwo\r\nlast".to_vec());
+        match read_frame_bounded(&mut reader).unwrap() {
+            FrameRead::Line(line) => assert_eq!(line, b"one"),
+            _ => panic!("first line"),
+        }
+        match read_frame_bounded(&mut reader).unwrap() {
+            FrameRead::Line(line) => assert!(line.is_empty()),
+            _ => panic!("blank line"),
+        }
+        match read_frame_bounded(&mut reader).unwrap() {
+            FrameRead::Line(line) => assert_eq!(line, b"two"),
+            _ => panic!("crlf line"),
+        }
+        match read_frame_bounded(&mut reader).unwrap() {
+            FrameRead::Line(line) => assert_eq!(line, b"last"),
+            _ => panic!("last line without newline"),
+        }
+        assert!(matches!(
+            read_frame_bounded(&mut reader).unwrap(),
+            FrameRead::Eof
+        ));
+    }
 }

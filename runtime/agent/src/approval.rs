@@ -12,7 +12,7 @@ use crate::capability::{CapabilityRef, GrantRequest, InstallRequest};
 use crate::json::{digest, strings, Obj};
 
 /// 审批 / 自主判断 / Trace 共用的动作事实。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ActionRequest {
     pub class: ActionClass,
     /// 用户可读的一句话动作描述。
@@ -30,6 +30,26 @@ pub struct ActionRequest {
     pub install: Option<InstallRequest>,
     pub grant: Option<GrantRequest>,
     pub baseline: Option<BaselineReport>,
+}
+
+impl std::fmt::Debug for ActionRequest {
+    /// 动作事实的 Debug 不含 `input` 原文（只含摘要与 inputDigest），避免日志泄漏。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let input_digest = self.input.as_ref().map(digest);
+        formatter
+            .debug_struct("ActionRequest")
+            .field("class", &self.class)
+            .field("summary_chars", &self.summary.chars().count())
+            .field("capability", &self.capability)
+            .field("node", &self.node)
+            .field("provider", &self.provider)
+            .field("permissions", &self.permissions)
+            .field("effects", &self.effects)
+            .field("input_digest", &input_digest)
+            .field("requires_approval", &self.requires_approval)
+            .field("cost_units", &self.cost_units)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ActionRequest {
@@ -546,5 +566,27 @@ mod tests {
         memory.remember(key.clone(), ApprovalScope::Session);
         assert_eq!(memory.allows(&key), Some(ApprovalScope::Always));
         assert_eq!(memory.len(), 1);
+    }
+
+    #[test]
+    fn action_request_debug_omits_input_plaintext() {
+        let secret = "ACTION-DEBUG-INPUT-SENTINEL";
+        let input = JsonValue::Object(vec![(
+            "nested".to_string(),
+            JsonValue::Object(vec![(
+                "input".to_string(),
+                JsonValue::String(secret.to_string()),
+            )]),
+        )]);
+        let action = ActionRequest::for_tool(
+            CapabilityRef::new("kitx.test.echo", 1),
+            "测试 Debug 脱敏",
+            Effects::Reads,
+            false,
+        )
+        .with_input(input);
+        let debug = format!("{:?}", action);
+        assert!(!debug.contains(secret));
+        assert!(debug.contains("input_digest"));
     }
 }

@@ -66,12 +66,25 @@ pub struct AgentRunHostConfig {
 }
 
 /// `run.start` 的服务端请求；不包含 principal/policy/grant。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AgentRunStartRequest {
     pub goal: String,
     pub goal_id: Option<String>,
     pub trace_id: Option<String>,
     pub script: Vec<JsonValue>,
+}
+
+impl std::fmt::Debug for AgentRunStartRequest {
+    /// 只打印元数据；script 里可能含工具输入，绝不能随 Debug 进日志。
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentRunStartRequest")
+            .field("goal_chars", &self.goal.chars().count())
+            .field("goal_id", &self.goal_id)
+            .field("trace_id", &self.trace_id)
+            .field("script_steps", &self.script.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

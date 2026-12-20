@@ -215,6 +215,25 @@ impl StdioServer {
             .unwrap_or_else(|| panic!("expected ErrorFrame.error for {method}: {frame:?}"))
     }
 
+    /// 等待服务器线程自然结束（read EOF / frame_too_large 后的 shutdown 收尾）。
+    fn wait_closed(&mut self) {
+        let Some(handle) = self.thread.take() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                panic!("stdio server did not close within timeout");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        handle
+            .join()
+            .expect("stdio server thread panicked")
+            .expect("serve_stdio_io returned Err");
+        self.input.take();
+    }
+
     fn shutdown(&mut self) {
         if self.thread.is_none() {
             return;
@@ -767,4 +786,75 @@ fn stdio_ndjson_deny_and_cancel_never_execute_tool() {
 
         server.shutdown();
     }
+}
+
+#[test]
+fn stdio_oversize_input_line_returns_frame_too_large_and_closes() {
+    let mut world = assembly_world("stdio-frame-too-large");
+    let mut server = start_stdio_server(&mut world);
+
+    let filler = "x".repeat(wire::MAX_FRAME_BYTES + 1);
+    let huge =
+        format!("{{\"protocol\":1,\"id\":\"huge\",\"method\":\"ping\",\"pad\":\"{filler}\"}}\n");
+    assert!(huge.len() > wire::MAX_FRAME_BYTES);
+    server.send_line(&huge);
+
+    let frame = server.next_frame();
+    assert!(
+        frame.lookup("result").is_none(),
+        "oversize must be an ErrorFrame, not ControlResult: {frame:?}"
+    );
+    let error = frame.lookup("error").expect("frame_too_large error object");
+    assert_eq!(
+        error.lookup("code").and_then(JsonValue::as_str),
+        Some("protocol.frame_too_large")
+    );
+    assert_eq!(
+        error.lookup("layer").and_then(JsonValue::as_str),
+        Some("protocol")
+    );
+    // 未解析超长行，id 未知所以省略（旧路径也没有 id）。
+    assert!(frame.lookup("id").is_none());
+
+    // 读完错误后服务器必须自己结束（不再继续读余下行），不会 panic。
+    server.wait_closed();
+}
+
+#[test]
+fn stdio_bounded_reader_accepts_exact_boundary_and_eof_still_works() {
+    let mut world = assembly_world("stdio-frame-boundary");
+    let mut server = start_stdio_server(&mut world);
+
+    // 恰好 4 MiB payload（不含 CRLF）必须被接受：证明行结束符未计入上限。
+    let prefix = "{\"protocol\":1,\"id\":\"frame-boundary\",\"method\":\"ping\",\"pad\":\"";
+    let suffix = "\"}";
+    let pad_len = wire::MAX_FRAME_BYTES - prefix.len() - suffix.len();
+    let mut boundary = String::with_capacity(wire::MAX_FRAME_BYTES + 2);
+    boundary.push_str(prefix);
+    boundary.extend(std::iter::repeat('a').take(pad_len));
+    boundary.push_str(suffix);
+    boundary.push_str("\r\n");
+    assert_eq!(boundary.len(), wire::MAX_FRAME_BYTES + 2);
+    server.send_line(&boundary);
+
+    let frame = server.next_frame();
+    assert_eq!(
+        frame.lookup("id").and_then(JsonValue::as_str),
+        Some("frame-boundary")
+    );
+    assert_eq!(
+        frame
+            .lookup("result")
+            .and_then(|result| result.lookup("pong"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    // 普通小行仍工作。
+    let pong = server.request_ok("ping", None);
+    assert_eq!(pong.lookup("pong").and_then(JsonValue::as_bool), Some(true));
+
+    // stdin EOF（drop input sender）仍走正常收尾：server 线程结束且 serve_stdio_io 返回 Ok。
+    server.input.take();
+    server.wait_closed();
 }

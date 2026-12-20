@@ -17,7 +17,7 @@
 - 进程：`kitx-node --stdio`（或等价子命令 `kitx node`）。无 UI、无网络、无桌面会话依赖；只用标准输入输出。
 - 编码：UTF-8，无 BOM，每行一个 JSON 对象（NDJSON）；行结束 `\n`（读到 `\r\n` 时容错去掉 `\r`）。
 - **stdout 只出现协议帧**；日志、`[kitx-record]` 调用记录、诊断一律走 **stderr**。
-- 帧大小上限 **4 MiB（4 × 1024 × 1024 字节，不含行结束符）**。超限的帧不解析，回 `protocol.frame_too_large`。
+- 帧大小上限 **4 MiB（4 × 1024 × 1024 字节，不含行结束符）**。Node 读取时用 BufRead 的 fill_buf/consume 分块有界缓存（不再用无界 read_until）；超过 4 MiB payload 的超长行不会被继续缓存/解析，Node 回 `protocol.frame_too_large`（未解析出 id 时省略 `id`）后关闭连接。与 Console `NodeIpcClient.MaxFrameBytes = 4 MiB` 对齐（该客户端超限时也会关闭 stdin/连接）。
 - 宿主可以在 `ready` 之前写请求；Node 在进入 `ready` 后按序处理（与 M0 行为一致）。
 - 同一连接内 `id` 在途期间不得重复；重复时回 `protocol.error`（`details.reason="duplicate_request_id"`，不进入契约错误）。
 - 节点可以**乱序**回帧（长调用不阻塞后续 invoke/cancel）；宿主应以 `id` 关联 invoke 的结果，以 `invocationId` 关联事件与取消。
@@ -31,7 +31,7 @@
 | 行不是合法 JSON / 根不是对象 / 缺 `method` | `protocol.error` | 继续 |
 | 同一对象出现重复键 | `protocol.duplicate_key` | 继续（该帧不执行） |
 | 缺失或非 1 的 `protocol` | `protocol.error`（缺失）/ `protocol.version_unsupported`（其它值） | **关闭连接**（spec/10 §4） |
-| 帧超过 4 MiB | `protocol.frame_too_large` | 继续 |
+| 帧超过 4 MiB（不含行结束符） | `protocol.frame_too_large`（`id` 省略，因未解析巨行） | **关闭连接**（回包后结束服务；不再读余下行；与 NodeIpcClient MaxFrameBytes 对齐） |
 | 缺 `id`、`id` 非字符串或长度 >128 | `protocol.error`（`id` 省略） | 继续 |
 | `method` 未知 | `protocol.error` | 继续 |
 
