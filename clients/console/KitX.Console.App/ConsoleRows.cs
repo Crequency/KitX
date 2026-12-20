@@ -1,0 +1,277 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using Avalonia.Media;
+using KitX.Console.Node;
+
+namespace KitX.Console.App;
+
+internal static class ConsoleText
+{
+    public static string Time(long? unixMs)
+    {
+        if (unixMs is null)
+            return "—";
+        try
+        {
+            var local = DateTimeOffset.FromUnixTimeMilliseconds(unixMs.Value).ToLocalTime();
+            return local.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                + " (" + unixMs.Value.ToString(CultureInfo.InvariantCulture) + ")";
+        }
+        catch
+        {
+            return unixMs.Value.ToString(CultureInfo.InvariantCulture);
+        }
+    }
+
+    public static string Optional(string? value) => string.IsNullOrEmpty(value) ? "—" : value;
+
+    public static string Join(IReadOnlyList<string> values) =>
+        values.Count == 0 ? "—" : string.Join(", ", values);
+
+    public static string Principal(NodePrincipalInfo? principal)
+    {
+        if (principal is null)
+            return "—";
+
+        var text = principal.Kind + "/" + principal.Id;
+        var extras = new List<string>();
+        if (!string.IsNullOrEmpty(principal.AccountId))
+            extras.Add("accountId=" + principal.AccountId);
+        if (!string.IsNullOrEmpty(principal.DeviceId))
+            extras.Add("deviceId=" + principal.DeviceId);
+        if (principal.OnBehalfOf is not null)
+            extras.Add("onBehalfOf=" + Principal(principal.OnBehalfOf));
+        return extras.Count == 0 ? text : text + " [" + string.Join(", ", extras) + "]";
+    }
+
+    public static string Principal(JsonElement? element)
+    {
+        if (element is not { ValueKind: JsonValueKind.Object } value)
+            return "—";
+
+        var kind = ReadString(value, "kind");
+        var id = ReadString(value, "id");
+        if (string.IsNullOrEmpty(kind) && string.IsNullOrEmpty(id))
+            return Trim(value.GetRawText(), 240);
+
+        var text = (kind ?? "?") + "/" + (id ?? "?");
+        if (value.TryGetProperty("accountId", out var accountId) && accountId.ValueKind == JsonValueKind.String)
+            text += " [accountId=" + accountId.GetString() + "]";
+        if (value.TryGetProperty("deviceId", out var deviceId) && deviceId.ValueKind == JsonValueKind.String)
+            text += " [deviceId=" + deviceId.GetString() + "]";
+        return text;
+    }
+
+    public static string DurationMs(JsonElement? timing)
+    {
+        if (timing is not { ValueKind: JsonValueKind.Object } value)
+            return "—";
+        if (value.TryGetProperty("durationMs", out var duration) && duration.ValueKind == JsonValueKind.Number
+            && duration.TryGetInt64(out var ms))
+            return ms.ToString(CultureInfo.InvariantCulture) + " ms";
+        return "—";
+    }
+
+    public static string TimeWindow(NodeGrantTimeWindow? window) =>
+        window is null
+            ? "—"
+            : window.From + "–" + window.To + (string.IsNullOrEmpty(window.TimeZone) ? "" : " (" + window.TimeZone + ")");
+
+    public static string Trim(string text, int maxLength) =>
+        text.Length <= maxLength ? text : text.Substring(0, maxLength) + "…";
+
+    public static string ReadString(JsonElement element, string propertyName) =>
+        element.TryGetProperty(propertyName, out var property) && property.ValueKind == JsonValueKind.String
+            ? property.GetString() ?? string.Empty
+            : string.Empty;
+}
+
+public sealed class GrantRow
+{
+    private static readonly IBrush ActiveBackground = new SolidColorBrush(Color.Parse("#163A2B"));
+    private static readonly IBrush ActiveForeground = new SolidColorBrush(Color.Parse("#7BE3A8"));
+    private static readonly IBrush RevokedBackground = new SolidColorBrush(Color.Parse("#3A1E22"));
+    private static readonly IBrush RevokedForeground = new SolidColorBrush(Color.Parse("#FF9AA2"));
+
+    public required string GrantId { get; init; }
+
+    public required string StatusText { get; init; }
+
+    public required IBrush StatusBackground { get; init; }
+
+    public required IBrush StatusForeground { get; init; }
+
+    public required string Details { get; init; }
+
+    public required bool CanRevoke { get; init; }
+
+    public static GrantRow From(NodeGrant grant)
+    {
+        var revoked = grant.RevokedAtUnixMs is not null;
+        var constraints = grant.Constraints;
+        var usage = grant.Usage;
+        var remaining = grant.Remaining;
+
+        var builder = new StringBuilder();
+        builder.Append("subject: ").Append(ConsoleText.Principal(grant.Subject)).Append('\n');
+        builder.Append("issuer: ").Append(ConsoleText.Principal(grant.Issuer)).Append('\n');
+        builder.Append("capabilities: ").Append(ConsoleText.Join(grant.Capabilities)).Append('\n');
+        builder.Append("resources: ");
+        if (grant.Resources.Count == 0)
+            builder.Append("—");
+        else
+            builder.Append(string.Join("; ", grant.Resources.Select(resource =>
+                string.IsNullOrEmpty(resource.Spec) ? resource.Kind + ":" + resource.Pattern : resource.Spec)));
+        builder.Append('\n');
+
+        builder.Append("constraints: expiresAt=").Append(ConsoleText.Time(constraints.ExpiresAtUnixMs))
+            .Append(" · maxCalls=").Append(constraints.MaxCalls?.ToString(CultureInfo.InvariantCulture) ?? "—")
+            .Append(" · maxConcurrency=").Append(constraints.MaxConcurrency?.ToString(CultureInfo.InvariantCulture) ?? "—")
+            .Append(" · maxBytes=").Append(constraints.MaxBytes?.ToString(CultureInfo.InvariantCulture) ?? "—")
+            .Append(" · costUnits=").Append(constraints.CostUnits.ToString(CultureInfo.InvariantCulture))
+            .Append(" · requireApproval=").Append(constraints.RequireApproval ? "true" : "false")
+            .Append(" · timeWindow=").Append(ConsoleText.TimeWindow(constraints.TimeWindow))
+            .Append('\n');
+
+        builder.Append("usage: callsUsed=").Append(usage.CallsUsed.ToString(CultureInfo.InvariantCulture))
+            .Append(" · bytesUsed=").Append(usage.BytesUsed.ToString(CultureInfo.InvariantCulture))
+            .Append(" · costUnitsUsed=").Append(usage.CostUnitsUsed.ToString(CultureInfo.InvariantCulture))
+            .Append(" · activeCalls=").Append(usage.ActiveCalls.ToString(CultureInfo.InvariantCulture))
+            .Append('\n');
+
+        builder.Append("remaining: calls=").Append(remaining.Calls?.ToString(CultureInfo.InvariantCulture) ?? "—")
+            .Append(" · bytes=").Append(remaining.Bytes?.ToString(CultureInfo.InvariantCulture) ?? "—")
+            .Append(" · concurrency=").Append(remaining.Concurrency?.ToString(CultureInfo.InvariantCulture) ?? "—")
+            .Append(" · costUnits=").Append(remaining.CostUnits.ToString(CultureInfo.InvariantCulture))
+            .Append('\n');
+
+        builder.Append("delegable=").Append(grant.Delegable ? "true" : "false")
+            .Append(" · delegationChain=").Append(ConsoleText.Join(grant.DelegationChain))
+            .Append(" · revokedAt=").Append(ConsoleText.Time(grant.RevokedAtUnixMs));
+
+        return new GrantRow
+        {
+            GrantId = grant.GrantId,
+            StatusText = revoked ? "已撤销" : "生效中",
+            StatusBackground = revoked ? RevokedBackground : ActiveBackground,
+            StatusForeground = revoked ? RevokedForeground : ActiveForeground,
+            Details = builder.ToString(),
+            CanRevoke = !revoked,
+        };
+    }
+}
+
+public sealed class InvocationRow
+{
+    private static readonly IBrush SuccessBackground = new SolidColorBrush(Color.Parse("#163A2B"));
+    private static readonly IBrush SuccessForeground = new SolidColorBrush(Color.Parse("#7BE3A8"));
+    private static readonly IBrush FailureBackground = new SolidColorBrush(Color.Parse("#3A1E22"));
+    private static readonly IBrush FailureForeground = new SolidColorBrush(Color.Parse("#FF9AA2"));
+    private static readonly IBrush PendingBackground = new SolidColorBrush(Color.Parse("#3A3016"));
+    private static readonly IBrush PendingForeground = new SolidColorBrush(Color.Parse("#F1C56A"));
+    private static readonly IBrush NeutralBackground = new SolidColorBrush(Color.Parse("#2A3340"));
+    private static readonly IBrush NeutralForeground = new SolidColorBrush(Color.Parse("#9FB0C3"));
+
+    public required string StatusText { get; init; }
+
+    public required IBrush StatusBackground { get; init; }
+
+    public required IBrush StatusForeground { get; init; }
+
+    public required string TitleText { get; init; }
+
+    public required string Details { get; init; }
+
+    public static InvocationRow From(NodeInvocationSummary item)
+    {
+        var (background, foreground) = item.Status switch
+        {
+            "succeeded" => (SuccessBackground, SuccessForeground),
+            "failed" or "cancelled" or "timed_out" => (FailureBackground, FailureForeground),
+            "running" => (PendingBackground, PendingForeground),
+            _ => (NeutralBackground, NeutralForeground),
+        };
+
+        var builder = new StringBuilder();
+        builder.Append("capability: ").Append(item.Capability).Append('@').Append(item.Major).Append('\n');
+        builder.Append("principal: ").Append(ConsoleText.Principal(item.Principal)).Append('\n');
+        builder.Append("startedAt: ").Append(ConsoleText.Time(item.StartedAtUnixMs)).Append('\n');
+        builder.Append("traceId: ").Append(ConsoleText.Optional(item.TraceId)).Append('\n');
+        builder.Append("invocationId: ").Append(ConsoleText.Optional(item.InvocationId)).Append('\n');
+        builder.Append("requestId: ").Append(ConsoleText.Optional(item.RequestId)).Append('\n');
+        builder.Append("duration: ").Append(ConsoleText.DurationMs(item.Timing))
+            .Append(" · replayed=").Append(item.Replayed ? "true" : "false")
+            .Append(" · errorCode=").Append(ConsoleText.Optional(item.ErrorCode));
+        if (!string.IsNullOrEmpty(item.ParentInvocationId))
+            builder.Append('\n').Append("parentInvocationId: ").Append(item.ParentInvocationId);
+
+        return new InvocationRow
+        {
+            StatusText = item.Status,
+            StatusBackground = background,
+            StatusForeground = foreground,
+            TitleText = item.Capability + "@" + item.Major.ToString(CultureInfo.InvariantCulture),
+            Details = builder.ToString(),
+        };
+    }
+}
+
+public sealed class AuditRow
+{
+    private static readonly IBrush AllowBackground = new SolidColorBrush(Color.Parse("#163A2B"));
+    private static readonly IBrush AllowForeground = new SolidColorBrush(Color.Parse("#7BE3A8"));
+    private static readonly IBrush DenyBackground = new SolidColorBrush(Color.Parse("#3A1E22"));
+    private static readonly IBrush DenyForeground = new SolidColorBrush(Color.Parse("#FF9AA2"));
+    private static readonly IBrush OtherBackground = new SolidColorBrush(Color.Parse("#3A3016"));
+    private static readonly IBrush OtherForeground = new SolidColorBrush(Color.Parse("#F1C56A"));
+
+    public required string DecisionText { get; init; }
+
+    public required IBrush DecisionBackground { get; init; }
+
+    public required IBrush DecisionForeground { get; init; }
+
+    public required string TitleText { get; init; }
+
+    public required string Details { get; init; }
+
+    public static AuditRow From(NodeAuditRecord record)
+    {
+        var (background, foreground) = record.Decision switch
+        {
+            "allow" => (AllowBackground, AllowForeground),
+            "deny" => (DenyBackground, DenyForeground),
+            _ => (OtherBackground, OtherForeground),
+        };
+
+        var builder = new StringBuilder();
+        builder.Append("at: ").Append(ConsoleText.Time(record.AtUnixMs)).Append('\n');
+        builder.Append("principal: ").Append(record.Principal.Kind).Append('/').Append(record.Principal.Id);
+        if (record.Principal.OnBehalfOf.Count > 0)
+            builder.Append(" · onBehalfOf=").Append(string.Join(", ", record.Principal.OnBehalfOf));
+        builder.Append('\n');
+        builder.Append("grantId: ").Append(ConsoleText.Optional(record.GrantId))
+            .Append(" · capabilityPattern: ").Append(ConsoleText.Optional(record.CapabilityPattern)).Append('\n');
+        builder.Append("errorCode: ").Append(ConsoleText.Optional(record.ErrorCode))
+            .Append(" · reason: ").Append(ConsoleText.Optional(record.Reason))
+            .Append(" · approvalId: ").Append(ConsoleText.Optional(record.ApprovalId)).Append('\n');
+        builder.Append("matchedResources: ").Append(ConsoleText.Join(record.MatchedResources))
+            .Append(" · requestedResources: ").Append(ConsoleText.Join(record.RequestedResources))
+            .Append(" · missing: ").Append(ConsoleText.Join(record.Missing)).Append('\n');
+        builder.Append("inputDigest: ").Append(ConsoleText.Optional(record.InputDigest))
+            .Append(" · binding: ").Append(ConsoleText.Optional(record.Binding)).Append('\n');
+        builder.Append("traceId: ").Append(ConsoleText.Optional(record.TraceId))
+            .Append(" · runId: ").Append(ConsoleText.Optional(record.RunId))
+            .Append(" · nodeId: ").Append(ConsoleText.Optional(record.NodeId));
+
+        return new AuditRow
+        {
+            DecisionText = record.Decision,
+            DecisionBackground = background,
+            DecisionForeground = foreground,
+            TitleText = record.Capability + "@" + record.Major.ToString(CultureInfo.InvariantCulture),
+            Details = builder.ToString(),
+        };
+    }
+}

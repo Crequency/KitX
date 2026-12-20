@@ -117,3 +117,124 @@ public sealed record NodeInvokeRequest(
         return new NodeInvokeRequest("kitx.system.info", 1, input, requestId);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Console local API (protocol 1 additive; PROTOCOL.md §3.6 / runtime/node/src/console_api.rs)
+// grants.list / grants.revoke / audit.list / invocations.list — all ControlResult + ErrorFrame.
+// ---------------------------------------------------------------------------
+
+/// <summary>grants.list result (includes a snapshot timestamp; no pagination in the Node API).</summary>
+public sealed record NodeGrantsResult(
+    IReadOnlyList<NodeGrant> Grants,
+    long Total,
+    long NowUnixMs
+);
+
+public sealed record NodeGrant(
+    string GrantId,
+    NodePrincipalInfo? Issuer,
+    NodePrincipalInfo? Subject,
+    IReadOnlyList<string> Capabilities,
+    IReadOnlyList<NodeGrantResource> Resources,
+    NodeGrantConstraints Constraints,
+    bool Delegable,
+    IReadOnlyList<string> DelegationChain,
+    long? RevokedAtUnixMs,
+    NodeGrantUsage Usage,
+    NodeGrantRemaining Remaining
+);
+
+public sealed record NodeGrantResource(string Kind, string Pattern, string? Spec);
+
+public sealed record NodeGrantTimeWindow(string? From, string? To, string? TimeZone);
+
+public sealed record NodeGrantConstraints(
+    long? ExpiresAtUnixMs,
+    long? MaxCalls,
+    long? MaxConcurrency,
+    long? MaxBytes,
+    long CostUnits,
+    bool RequireApproval,
+    NodeGrantTimeWindow? TimeWindow
+);
+
+public sealed record NodeGrantUsage(long CallsUsed, long BytesUsed, long CostUnitsUsed, long ActiveCalls);
+
+public sealed record NodeGrantRemaining(long? Calls, long? Bytes, long? Concurrency, long CostUnits);
+
+/// <summary>grants.revoke result. Revocation is immediate and not revivable; alreadyRevoked is idempotent.</summary>
+public sealed record NodeGrantRevokeResult(string GrantId, bool Revoked, bool AlreadyRevoked, long RevokedAtUnixMs);
+
+/// <summary>audit.list result. Records are summaries only (no input/output plaintext; inputDigest is a digest).</summary>
+public sealed record NodeAuditListResult(
+    IReadOnlyList<NodeAuditRecord> Records,
+    int Total,
+    int Limit,
+    int Offset,
+    bool HasMore,
+    bool NewestFirst
+);
+
+public sealed record NodeAuditPrincipal(string Kind, string Id, IReadOnlyList<string> OnBehalfOf);
+
+public sealed record NodeAuditRecord(
+    long AtUnixMs,
+    NodeAuditPrincipal Principal,
+    string Capability,
+    int Major,
+    string? GrantId,
+    string? CapabilityPattern,
+    IReadOnlyList<string> MatchedResources,
+    IReadOnlyList<string> RequestedResources,
+    string Decision,
+    string? ErrorCode,
+    string? Reason,
+    IReadOnlyList<string> Missing,
+    string? ApprovalId,
+    string? InputDigest,
+    string? Binding,
+    string? TraceId,
+    string? RunId,
+    string? NodeId
+);
+
+/// <summary>Optional filters for invocations.list; all provided fields are ANDed by the Node.</summary>
+public sealed record NodeInvocationListQuery(
+    int Limit = 50,
+    int Offset = 0,
+    string? Status = null,
+    string? Capability = null,
+    int? Major = null,
+    string? TraceId = null
+);
+
+public sealed record NodeInvocationsListResult(
+    bool Available,
+    string? Source,
+    string? Retention,
+    int MaxRetained,
+    IReadOnlyList<NodeInvocationSummary> Invocations,
+    int Total,
+    int Limit,
+    int Offset,
+    bool HasMore
+);
+
+/// <summary>
+/// One in-memory invocation summary from invocations.list (no output/error.message/binding).
+/// Principal and Timing are kept as raw JSON because they mirror the invoke frames.
+/// </summary>
+public sealed record NodeInvocationSummary(
+    string InvocationId,
+    string RequestId,
+    string Capability,
+    int Major,
+    string Status,
+    string? TraceId,
+    JsonElement? Principal,
+    long StartedAtUnixMs,
+    JsonElement? Timing,
+    bool Replayed,
+    string? ParentInvocationId,
+    string? ErrorCode
+);

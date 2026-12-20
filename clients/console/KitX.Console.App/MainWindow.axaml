@@ -38,6 +38,22 @@
             <Setter Property="Background" Value="{DynamicResource KitXAccent}"/>
             <Setter Property="Foreground" Value="#FFFFFF"/>
         </Style>
+        <Style Selector="Button.nav">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="10,8"/>
+            <Setter Property="Margin" Value="0,1"/>
+            <Setter Property="HorizontalAlignment" Value="Stretch"/>
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+            <Setter Property="Foreground" Value="#A9B8C9"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="FontSize" Value="13"/>
+        </Style>
+        <Style Selector="Button.nav.active">
+            <Setter Property="Background" Value="#1B2839"/>
+            <Setter Property="Foreground" Value="#EAF1F9"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+        </Style>
     </Window.Styles>
 
     <Grid ColumnDefinitions="216,*">
@@ -49,24 +65,13 @@
                     <TextBlock Text="Console" FontSize="12" Foreground="{DynamicResource KitXTextMuted}"/>
                 </StackPanel>
                 <StackPanel DockPanel.Dock="Top" Spacing="2">
-                    <Border Classes="navItem navItemActive">
-                        <TextBlock Text="启动" FontSize="13" Foreground="{DynamicResource KitXTextStrong}"/>
-                    </Border>
+                    <Button x:Name="NavStartupButton" Classes="nav active" Content="启动" Tag="startup" Click="OnNavClick"/>
+                    <Button x:Name="NavGrantsButton" Classes="nav" Content="授权 · 审批" Tag="grants" Click="OnNavClick"/>
+                    <Button x:Name="NavInvocationsButton" Classes="nav" Content="运行历史" Tag="invocations" Click="OnNavClick"/>
+                    <Button x:Name="NavAuditButton" Classes="nav" Content="审计" Tag="audit" Click="OnNavClick"/>
                     <Border Classes="navItem">
                         <StackPanel Orientation="Horizontal" Spacing="8">
                             <TextBlock Text="设备" FontSize="13" Foreground="#7D8EA3"/>
-                            <TextBlock Text="待 Node API" FontSize="10" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Border>
-                    <Border Classes="navItem">
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <TextBlock Text="授权 / 审批" FontSize="13" Foreground="#7D8EA3"/>
-                            <TextBlock Text="待 Node API" FontSize="10" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Border>
-                    <Border Classes="navItem">
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <TextBlock Text="运行历史" FontSize="13" Foreground="#7D8EA3"/>
                             <TextBlock Text="待 Node API" FontSize="10" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Border>
@@ -75,7 +80,7 @@
             </DockPanel>
         </Border>
 
-        <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Margin="22,18,22,18">
+        <Grid x:Name="StartupPanel" Grid.Column="1" RowDefinitions="Auto,Auto,*" Margin="22,18,22,18">
             <!-- Header -->
             <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
                 <StackPanel Spacing="3">
@@ -165,5 +170,146 @@
                 </Border>
             </Grid>
         </Grid>
+
+            <Grid x:Name="GrantsPanel" Grid.Column="1" IsVisible="False" RowDefinitions="Auto,Auto,*" Margin="22,18,22,18">
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                    <StackPanel Spacing="3">
+                        <TextBlock Text="授权 · 审批（grants）" FontSize="23" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
+                        <TextBlock Text="grants.list — GrantStore 的只读快照（usage / remaining / revoked）。只有撤销接口，没有签发 Grant 的 API；审批（resolve_approval）尚未实现，本页只展示 grants。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                    </StackPanel>
+                    <Button x:Name="GrantsRefreshButton" Grid.Column="1" Content="刷新 grants" Margin="12,0,0,0" Classes="primary" VerticalAlignment="Center"/>
+                </Grid>
+
+                <StackPanel Grid.Row="1" Spacing="8" Margin="0,12,0,10">
+                    <TextBlock x:Name="GrantsSummaryText" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="GrantsErrorText" FontSize="12" Foreground="#FF9AA2" TextWrapping="Wrap" IsVisible="False"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="GrantsRevokeSelectedButton" Content="撤销所选的 Grant…" IsEnabled="False"/>
+                        <TextBlock Text="先在列表中选中一条「生效中」的 Grant；点击后还需二次确认。" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <Border x:Name="GrantConfirmPanel" IsVisible="False" Background="#3A2318" BorderBrush="#C9823B" BorderThickness="1" CornerRadius="6" Padding="12,10">
+                        <StackPanel Spacing="8">
+                            <TextBlock x:Name="GrantConfirmText" FontSize="12" Foreground="#FFD19A" TextWrapping="Wrap"/>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="ConfirmRevokeButton" Content="确认撤销（不可恢复）" Background="#B5483F" Foreground="#FFFFFF"/>
+                                <Button x:Name="CancelRevokeButton" Content="取消"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                    <TextBlock x:Name="GrantsFeedbackText" FontSize="12" Foreground="#BFE3C9" TextWrapping="Wrap" IsVisible="False"/>
+                </StackPanel>
+
+                <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+                    <ListBox x:Name="GrantsListBox" Background="Transparent" BorderThickness="0" SelectionMode="Single">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border Classes="card" Margin="0,0,0,8" Padding="14">
+                                    <StackPanel Spacing="5">
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <TextBlock Text="{Binding GrantId}" FontSize="13" FontWeight="SemiBold" Foreground="#E6EDF6"/>
+                                            <Border Background="{Binding StatusBackground}" CornerRadius="4" Padding="6,1" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding StatusText}" Foreground="{Binding StatusForeground}" FontSize="10" FontWeight="SemiBold"/>
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock Text="{Binding Details}" FontSize="12" Foreground="#A9B8C9" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </ScrollViewer>
+            </Grid>
+
+            <Grid x:Name="InvocationsPanel" Grid.Column="1" IsVisible="False" RowDefinitions="Auto,Auto,Auto,*" Margin="22,18,22,18">
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                    <StackPanel Spacing="3">
+                        <TextBlock Text="运行历史（invocations）" FontSize="23" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
+                        <TextBlock Text="invocations.list — Node 内存中最近 200 条 invocation 摘要（新→旧；重启即清空，不持久化）。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                    </StackPanel>
+                    <Button x:Name="InvocationsRefreshButton" Grid.Column="1" Content="刷新 invocations" Margin="12,0,0,0" Classes="primary" VerticalAlignment="Center"/>
+                </Grid>
+
+                <WrapPanel Grid.Row="1" Margin="0,12,0,0">
+                    <StackPanel Spacing="2" Margin="0,0,12,6">
+                        <TextBlock Text="status（可选，如 succeeded / failed）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
+                        <TextBox x:Name="InvStatusFilterBox" Width="190" FontSize="12" Watermark="succeeded"/>
+                    </StackPanel>
+                    <StackPanel Spacing="2" Margin="0,0,12,6">
+                        <TextBlock Text="capability（可选，如 kitx.system.info）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
+                        <TextBox x:Name="InvCapabilityFilterBox" Width="220" FontSize="12" Watermark="kitx.system.info"/>
+                    </StackPanel>
+                    <StackPanel Spacing="2" Margin="0,0,12,6">
+                        <TextBlock Text="traceId（可选）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
+                        <TextBox x:Name="InvTraceFilterBox" Width="220" FontSize="12"/>
+                    </StackPanel>
+                    <Button x:Name="InvocationsApplyFilterButton" Content="应用筛选" Margin="0,18,8,0" VerticalAlignment="Top"/>
+                    <Button x:Name="InvocationsClearFilterButton" Content="清空筛选" Margin="0,18,0,0" VerticalAlignment="Top"/>
+                </WrapPanel>
+
+                <StackPanel Grid.Row="2" Spacing="6" Margin="0,6,0,8">
+                    <TextBlock x:Name="InvocationsSummaryText" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="InvocationsErrorText" FontSize="12" Foreground="#FF9AA2" TextWrapping="Wrap" IsVisible="False"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="InvocationsPrevButton" Content="上一页"/>
+                        <Button x:Name="InvocationsNextButton" Content="下一页"/>
+                        <TextBlock x:Name="InvocationsPageText" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </StackPanel>
+
+                <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto">
+                    <ListBox x:Name="InvocationsListBox" Background="Transparent" BorderThickness="0" SelectionMode="Single">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border BorderBrush="#1E2835" BorderThickness="0,0,0,1" Padding="4,9">
+                                    <Grid ColumnDefinitions="Auto,*">
+                                        <Border Background="{Binding StatusBackground}" CornerRadius="4" Padding="7,2" VerticalAlignment="Top">
+                                            <TextBlock Text="{Binding StatusText}" Foreground="{Binding StatusForeground}" FontSize="11" FontWeight="SemiBold"/>
+                                        </Border>
+                                        <StackPanel Grid.Column="1" Margin="10,0,0,0" Spacing="3">
+                                            <TextBlock Text="{Binding TitleText}" FontSize="13" FontWeight="SemiBold" Foreground="#E6EDF6"/>
+                                            <TextBlock Text="{Binding Details}" FontSize="12" Foreground="#A9B8C9" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </ScrollViewer>
+            </Grid>
+
+            <Grid x:Name="AuditPanel" Grid.Column="1" IsVisible="False" RowDefinitions="Auto,Auto,*" Margin="22,18,22,18">
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                    <StackPanel Spacing="3">
+                        <TextBlock Text="审计（audit）" FontSize="23" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
+                        <TextBlock Text="audit.list — Authorizer 环形缓冲的摘要（最多 1024 条，newestFirst）。只有 inputDigest，不含 input / output 原文。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                    </StackPanel>
+                    <Button x:Name="AuditRefreshButton" Grid.Column="1" Content="刷新 audit" Margin="12,0,0,0" Classes="primary" VerticalAlignment="Center"/>
+                </Grid>
+
+                <StackPanel Grid.Row="1" Spacing="6" Margin="0,12,0,8">
+                    <TextBlock x:Name="AuditSummaryText" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="AuditErrorText" FontSize="12" Foreground="#FF9AA2" TextWrapping="Wrap" IsVisible="False"/>
+                </StackPanel>
+
+                <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+                    <ListBox x:Name="AuditListBox" Background="Transparent" BorderThickness="0" SelectionMode="Single">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border BorderBrush="#1E2835" BorderThickness="0,0,0,1" Padding="4,9">
+                                    <Grid ColumnDefinitions="Auto,*">
+                                        <Border Background="{Binding DecisionBackground}" CornerRadius="4" Padding="7,2" VerticalAlignment="Top">
+                                            <TextBlock Text="{Binding DecisionText}" Foreground="{Binding DecisionForeground}" FontSize="11" FontWeight="SemiBold"/>
+                                        </Border>
+                                        <StackPanel Grid.Column="1" Margin="10,0,0,0" Spacing="3">
+                                            <TextBlock Text="{Binding TitleText}" FontSize="13" FontWeight="SemiBold" Foreground="#E6EDF6"/>
+                                            <TextBlock Text="{Binding Details}" FontSize="12" Foreground="#A9B8C9" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </ScrollViewer>
+            </Grid>
     </Grid>
 </Window>

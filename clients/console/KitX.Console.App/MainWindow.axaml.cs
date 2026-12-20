@@ -36,6 +36,58 @@ public partial class MainWindow : Window
     private TextBlock _capabilitiesSummaryText = null!;
     private ItemsControl _capabilityList = null!;
 
+    // --- Console local API pages (grants / invocations / audit) ---
+    private readonly ObservableCollection<GrantRow> _grantRows = new();
+    private readonly ObservableCollection<InvocationRow> _invocationRows = new();
+    private readonly ObservableCollection<AuditRow> _auditRows = new();
+
+    private Grid _startupPanel = null!;
+    private Grid _grantsPanel = null!;
+    private Grid _invocationsPanel = null!;
+    private Grid _auditPanel = null!;
+
+    private Button _navStartupButton = null!;
+    private Button _navGrantsButton = null!;
+    private Button _navInvocationsButton = null!;
+    private Button _navAuditButton = null!;
+
+    private Button _grantsRefreshButton = null!;
+    private Button _grantsRevokeSelectedButton = null!;
+    private Button _confirmRevokeButton = null!;
+    private Button _cancelRevokeButton = null!;
+    private ListBox _grantsListBox = null!;
+    private TextBlock _grantsSummaryText = null!;
+    private TextBlock _grantsErrorText = null!;
+    private Border _grantConfirmPanel = null!;
+    private TextBlock _grantConfirmText = null!;
+    private TextBlock _grantsFeedbackText = null!;
+
+    private Button _invocationsRefreshButton = null!;
+    private Button _invocationsApplyFilterButton = null!;
+    private Button _invocationsClearFilterButton = null!;
+    private Button _invocationsPrevButton = null!;
+    private Button _invocationsNextButton = null!;
+    private TextBox _invStatusFilterBox = null!;
+    private TextBox _invCapabilityFilterBox = null!;
+    private TextBox _invTraceFilterBox = null!;
+    private TextBlock _invocationsSummaryText = null!;
+    private TextBlock _invocationsErrorText = null!;
+    private TextBlock _invocationsPageText = null!;
+    private ListBox _invocationsListBox = null!;
+
+    private Button _auditRefreshButton = null!;
+    private TextBlock _auditSummaryText = null!;
+    private TextBlock _auditErrorText = null!;
+    private ListBox _auditListBox = null!;
+
+    private NodeGrantsResult? _renderedGrants;
+    private NodeInvocationsListResult? _renderedInvocations;
+    private NodeAuditListResult? _renderedAudit;
+    private string? _pendingRevokeGrantId;
+    private int _invocationsOffset;
+
+    private const int InvocationsPageSize = 50;
+
     private bool _busy;
     private bool _opened;
     private bool _closing;
@@ -74,6 +126,65 @@ public partial class MainWindow : Window
         _capabilityList = FindRequired<ItemsControl>("CapabilityList");
 
         _capabilityList.ItemsSource = _capabilityRows;
+
+        // Console local API pages.
+        _startupPanel = FindRequired<Grid>("StartupPanel");
+        _grantsPanel = FindRequired<Grid>("GrantsPanel");
+        _invocationsPanel = FindRequired<Grid>("InvocationsPanel");
+        _auditPanel = FindRequired<Grid>("AuditPanel");
+        _navStartupButton = FindRequired<Button>("NavStartupButton");
+        _navGrantsButton = FindRequired<Button>("NavGrantsButton");
+        _navInvocationsButton = FindRequired<Button>("NavInvocationsButton");
+        _navAuditButton = FindRequired<Button>("NavAuditButton");
+
+        _grantsRefreshButton = FindRequired<Button>("GrantsRefreshButton");
+        _grantsRevokeSelectedButton = FindRequired<Button>("GrantsRevokeSelectedButton");
+        _confirmRevokeButton = FindRequired<Button>("ConfirmRevokeButton");
+        _cancelRevokeButton = FindRequired<Button>("CancelRevokeButton");
+        _grantsListBox = FindRequired<ListBox>("GrantsListBox");
+        _grantsSummaryText = FindRequired<TextBlock>("GrantsSummaryText");
+        _grantsErrorText = FindRequired<TextBlock>("GrantsErrorText");
+        _grantConfirmPanel = FindRequired<Border>("GrantConfirmPanel");
+        _grantConfirmText = FindRequired<TextBlock>("GrantConfirmText");
+        _grantsFeedbackText = FindRequired<TextBlock>("GrantsFeedbackText");
+
+        _invocationsRefreshButton = FindRequired<Button>("InvocationsRefreshButton");
+        _invocationsApplyFilterButton = FindRequired<Button>("InvocationsApplyFilterButton");
+        _invocationsClearFilterButton = FindRequired<Button>("InvocationsClearFilterButton");
+        _invocationsPrevButton = FindRequired<Button>("InvocationsPrevButton");
+        _invocationsNextButton = FindRequired<Button>("InvocationsNextButton");
+        _invStatusFilterBox = FindRequired<TextBox>("InvStatusFilterBox");
+        _invCapabilityFilterBox = FindRequired<TextBox>("InvCapabilityFilterBox");
+        _invTraceFilterBox = FindRequired<TextBox>("InvTraceFilterBox");
+        _invocationsSummaryText = FindRequired<TextBlock>("InvocationsSummaryText");
+        _invocationsErrorText = FindRequired<TextBlock>("InvocationsErrorText");
+        _invocationsPageText = FindRequired<TextBlock>("InvocationsPageText");
+        _invocationsListBox = FindRequired<ListBox>("InvocationsListBox");
+
+        _auditRefreshButton = FindRequired<Button>("AuditRefreshButton");
+        _auditSummaryText = FindRequired<TextBlock>("AuditSummaryText");
+        _auditErrorText = FindRequired<TextBlock>("AuditErrorText");
+        _auditListBox = FindRequired<ListBox>("AuditListBox");
+
+        _grantsListBox.ItemsSource = _grantRows;
+        _invocationsListBox.ItemsSource = _invocationRows;
+        _auditListBox.ItemsSource = _auditRows;
+
+        _navStartupButton.Click += OnNavClick;
+        _navGrantsButton.Click += OnNavClick;
+        _navInvocationsButton.Click += OnNavClick;
+        _navAuditButton.Click += OnNavClick;
+        _grantsRefreshButton.Click += OnGrantsRefreshClick;
+        _grantsRevokeSelectedButton.Click += OnGrantRevokeSelectedClick;
+        _confirmRevokeButton.Click += OnConfirmRevokeClick;
+        _cancelRevokeButton.Click += OnCancelRevokeClick;
+        _grantsListBox.SelectionChanged += OnGrantSelectionChanged;
+        _invocationsRefreshButton.Click += OnInvocationsRefreshClick;
+        _invocationsApplyFilterButton.Click += OnInvocationsApplyFilterClick;
+        _invocationsClearFilterButton.Click += OnInvocationsClearFilterClick;
+        _invocationsPrevButton.Click += OnInvocationsPrevClick;
+        _invocationsNextButton.Click += OnInvocationsNextClick;
+        _auditRefreshButton.Click += OnAuditRefreshClick;
 
         _connectButton.Click += OnConnectClick;
         _disconnectButton.Click += OnDisconnectClick;
@@ -233,6 +344,33 @@ public partial class MainWindow : Window
 
         if (_cli.AutoInvoke && _session.State == NodeConnectionState.Connected)
             await InvokeSystemInfoAsync();
+
+        if (_cli.AutoPages && _session.State == NodeConnectionState.Connected)
+            await RunAutoPagesSmokeAsync();
+    }
+
+    /// <summary>--auto-pages (short UI smoke): drive the same page handlers the nav buttons call.</summary>
+    private async Task RunAutoPagesSmokeAsync()
+    {
+        foreach (var page in new[] { "grants", "audit", "invocations", "startup" })
+        {
+            await ShowPageAsync(page);
+            switch (page)
+            {
+                case "grants":
+                    System.Console.WriteLine("[app] auto-page grants: total="
+                        + (_session.Grants?.Total.ToString() ?? "null") + " error=" + (_session.GrantsErrorText ?? "-"));
+                    break;
+                case "audit":
+                    System.Console.WriteLine("[app] auto-page audit: total="
+                        + (_session.Audit?.Total.ToString() ?? "null") + " error=" + (_session.AuditErrorText ?? "-"));
+                    break;
+                case "invocations":
+                    System.Console.WriteLine("[app] auto-page invocations: total="
+                        + (_session.Invocations?.Total.ToString() ?? "null") + " error=" + (_session.InvocationsErrorText ?? "-"));
+                    break;
+            }
+        }
     }
 
     private async Task DisconnectAsync()
@@ -395,6 +533,9 @@ public partial class MainWindow : Window
         }
 
         RenderInvoke();
+        RenderGrants();
+        RenderInvocations();
+        RenderAudit();
     }
 
     private void RenderInvoke()
@@ -471,6 +612,372 @@ public partial class MainWindow : Window
         {
             _invokeErrorText.Text = "status=" + result.Status + "（无 error 对象）";
         }
+    }
+
+    // ------------------------------------------------------------------ navigation / local API pages
+
+    private async void OnNavClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not Control control || control.Tag is not string page)
+            return;
+        await ShowPageAsync(page);
+    }
+
+    private async Task ShowPageAsync(string page)
+    {
+        _startupPanel.IsVisible = page == "startup";
+        _grantsPanel.IsVisible = page == "grants";
+        _invocationsPanel.IsVisible = page == "invocations";
+        _auditPanel.IsVisible = page == "audit";
+
+        SetNavActive(_navStartupButton, page == "startup");
+        SetNavActive(_navGrantsButton, page == "grants");
+        SetNavActive(_navInvocationsButton, page == "invocations");
+        SetNavActive(_navAuditButton, page == "audit");
+
+        Render();
+
+        if (_session.State != NodeConnectionState.Connected)
+            return;
+
+        switch (page)
+        {
+            case "grants":
+                await RefreshGrantsAsync();
+                break;
+            case "invocations":
+                await RefreshInvocationsAsync(resetOffset: false);
+                break;
+            case "audit":
+                await RefreshAuditAsync();
+                break;
+        }
+    }
+
+    private static void SetNavActive(Button button, bool active)
+    {
+        if (active)
+        {
+            if (!button.Classes.Contains("active"))
+                button.Classes.Add("active");
+        }
+        else
+        {
+            button.Classes.Remove("active");
+        }
+    }
+
+    private async Task RefreshGrantsAsync()
+    {
+        if (_session.State != NodeConnectionState.Connected)
+        {
+            Render();
+            return;
+        }
+
+        await _session.RefreshGrantsAsync();
+        Render();
+    }
+
+    private async Task RefreshInvocationsAsync(bool resetOffset)
+    {
+        if (resetOffset)
+            _invocationsOffset = 0;
+
+        if (_session.State != NodeConnectionState.Connected)
+        {
+            Render();
+            return;
+        }
+
+        var query = new NodeInvocationListQuery(
+            Limit: InvocationsPageSize,
+            Offset: _invocationsOffset,
+            Status: BlankToNull(_invStatusFilterBox.Text),
+            Capability: BlankToNull(_invCapabilityFilterBox.Text),
+            TraceId: BlankToNull(_invTraceFilterBox.Text)
+        );
+        await _session.RefreshInvocationsAsync(query);
+        if (_session.Invocations is { } result)
+            _invocationsOffset = result.Offset;
+        Render();
+    }
+
+    private async Task RefreshAuditAsync()
+    {
+        if (_session.State != NodeConnectionState.Connected)
+        {
+            Render();
+            return;
+        }
+
+        // limit 200 is the Node's page maximum; audit.list is newest first.
+        await _session.RefreshAuditAsync(200, 0);
+        Render();
+    }
+
+    private static string? BlankToNull(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    private async void OnGrantsRefreshClick(object? sender, RoutedEventArgs e) => await RefreshGrantsAsync();
+
+    private async void OnInvocationsRefreshClick(object? sender, RoutedEventArgs e) => await RefreshInvocationsAsync(resetOffset: false);
+
+    private async void OnInvocationsApplyFilterClick(object? sender, RoutedEventArgs e) => await RefreshInvocationsAsync(resetOffset: true);
+
+    private async void OnInvocationsClearFilterClick(object? sender, RoutedEventArgs e)
+    {
+        _invStatusFilterBox.Text = string.Empty;
+        _invCapabilityFilterBox.Text = string.Empty;
+        _invTraceFilterBox.Text = string.Empty;
+        await RefreshInvocationsAsync(resetOffset: true);
+    }
+
+    private async void OnInvocationsPrevClick(object? sender, RoutedEventArgs e)
+    {
+        _invocationsOffset = Math.Max(0, _invocationsOffset - InvocationsPageSize);
+        await RefreshInvocationsAsync(resetOffset: false);
+    }
+
+    private async void OnInvocationsNextClick(object? sender, RoutedEventArgs e)
+    {
+        if (_session.Invocations?.HasMore != true)
+            return;
+        _invocationsOffset += InvocationsPageSize;
+        await RefreshInvocationsAsync(resetOffset: false);
+    }
+
+    private async void OnAuditRefreshClick(object? sender, RoutedEventArgs e) => await RefreshAuditAsync();
+
+    // ------------------------------------------------------------------ grants: selection + revoke confirmation
+
+    private void OnGrantSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_pendingRevokeGrantId is not null)
+        {
+            var selected = _grantsListBox.SelectedItem as GrantRow;
+            if (selected is null || selected.GrantId != _pendingRevokeGrantId)
+            {
+                _pendingRevokeGrantId = null;
+                _grantConfirmPanel.IsVisible = false;
+            }
+        }
+
+        RenderGrantsSelection();
+    }
+
+    private void OnGrantRevokeSelectedClick(object? sender, RoutedEventArgs e)
+    {
+        if (_grantsListBox.SelectedItem is not GrantRow row || !row.CanRevoke)
+            return;
+
+        _pendingRevokeGrantId = row.GrantId;
+        _grantConfirmText.Text = "确认撤销 Grant " + row.GrantId + " 吗？\n"
+            + "Node 的 grants.revoke 立即生效且不可恢复（记录保留为已撤销、不能复活）；撤销后该主体的后续调用会被拒绝。\n"
+            + "再次点击「确认撤销」才会真正发送请求。";
+        _grantConfirmPanel.IsVisible = true;
+        _grantsFeedbackText.IsVisible = false;
+        RenderGrantsSelection();
+    }
+
+    private void OnCancelRevokeClick(object? sender, RoutedEventArgs e)
+    {
+        _pendingRevokeGrantId = null;
+        _grantConfirmPanel.IsVisible = false;
+        _grantsFeedbackText.IsVisible = true;
+        _grantsFeedbackText.Foreground = new SolidColorBrush(Color.Parse("#9FB0C3"));
+        _grantsFeedbackText.Text = "已取消：未发送 grants.revoke。";
+        RenderGrantsSelection();
+    }
+
+    private async void OnConfirmRevokeClick(object? sender, RoutedEventArgs e)
+    {
+        var grantId = _pendingRevokeGrantId;
+        if (grantId is null)
+            return;
+
+        _confirmRevokeButton.IsEnabled = false;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var result = await _session.RevokeGrantAsync(grantId, timeout.Token);
+            System.Console.WriteLine(
+                "[app] grants.revoke grantId=" + result.GrantId + " revoked=" + result.Revoked
+                + " alreadyRevoked=" + result.AlreadyRevoked + " revokedAt=" + result.RevokedAtUnixMs
+            );
+
+            _pendingRevokeGrantId = null;
+            _grantConfirmPanel.IsVisible = false;
+            _grantsFeedbackText.IsVisible = true;
+            _grantsFeedbackText.Foreground = new SolidColorBrush(Color.Parse("#BFE3C9"));
+            _grantsFeedbackText.Text = "已撤销：" + result.GrantId
+                + "（revoked=" + (result.Revoked ? "true" : "false")
+                + " · alreadyRevoked=" + (result.AlreadyRevoked ? "true" : "false")
+                + " · revokedAt=" + ConsoleText.Time(result.RevokedAtUnixMs) + "）";
+
+            await _session.RefreshGrantsAsync(timeout.Token);
+        }
+        catch (Exception exception)
+        {
+            _pendingRevokeGrantId = null;
+            _grantConfirmPanel.IsVisible = false;
+            _grantsFeedbackText.IsVisible = true;
+            _grantsFeedbackText.Foreground = new SolidColorBrush(Color.Parse("#FF9AA2"));
+            _grantsFeedbackText.Text = "撤销失败：" + DescribeRevokeError(exception);
+            System.Console.WriteLine("[app] grants.revoke failed: " + ConsoleStartupSession.DescribeError(exception));
+        }
+        finally
+        {
+            _confirmRevokeButton.IsEnabled = true;
+            Render();
+        }
+    }
+
+    private static string DescribeRevokeError(Exception exception)
+    {
+        var text = ConsoleStartupSession.DescribeError(exception);
+        if (exception is NodeIpcException { Error: { } error })
+        {
+            text += " · error.code=" + error.Code + " · layer=" + error.Layer
+                + " · retryable=" + (error.Retryable ? "true" : "false");
+            if (error.Details is { } details)
+                text += " · details=" + details.GetRawText();
+        }
+        return text;
+    }
+
+    // ------------------------------------------------------------------ page renderers
+
+    private void RenderGrantsSelection()
+    {
+        var selected = _grantsListBox.SelectedItem as GrantRow;
+        _grantsRevokeSelectedButton.IsEnabled = _session.State == NodeConnectionState.Connected
+            && _pendingRevokeGrantId is null
+            && selected is { CanRevoke: true };
+    }
+
+    private void RenderGrants()
+    {
+        if (!ReferenceEquals(_renderedGrants, _session.Grants))
+        {
+            _renderedGrants = _session.Grants;
+            _grantRows.Clear();
+            if (_session.Grants is not null)
+            {
+                foreach (var grant in _session.Grants.Grants)
+                    _grantRows.Add(GrantRow.From(grant));
+            }
+
+            _pendingRevokeGrantId = null;
+            _grantConfirmPanel.IsVisible = false;
+        }
+
+        _grantsErrorText.IsVisible = !string.IsNullOrEmpty(_session.GrantsErrorText);
+        _grantsErrorText.Text = _session.GrantsErrorText ?? string.Empty;
+        _grantsRefreshButton.IsEnabled = _session.State == NodeConnectionState.Connected;
+
+        if (_session.Grants is not { } result)
+        {
+            _grantsSummaryText.Text = _session.State == NodeConnectionState.Connected
+                ? "尚未加载 grants：点击「刷新 grants」。"
+                : "尚未连接 Node：请先在「启动」页连接。";
+        }
+        else if (result.Grants.Count == 0)
+        {
+            _grantsSummaryText.Text = "共 " + result.Total + " 条 — 当前没有任何 Grant（本地 grant store 为空）。"
+                + "默认 u-local 没有授权，invoke 会被 Node 以 permission.denied 拒绝；这里也没有 grants.create（不能造 Grant）。"
+                + " · nowUnixMs=" + result.NowUnixMs;
+        }
+        else
+        {
+            _grantsSummaryText.Text = "共 " + result.Total + " 条 · revoked "
+                + result.Grants.Count(g => g.RevokedAtUnixMs is not null)
+                + " · nowUnixMs=" + result.NowUnixMs
+                + " · 选中一条后点击「撤销所选的 Grant…」→ 还需二次确认。grants.revoke 立即生效且不可恢复。";
+        }
+
+        RenderGrantsSelection();
+    }
+
+    private void RenderInvocations()
+    {
+        var result = _session.Invocations;
+        if (!ReferenceEquals(_renderedInvocations, result))
+        {
+            _renderedInvocations = result;
+            _invocationRows.Clear();
+            if (result is not null)
+            {
+                foreach (var item in result.Invocations)
+                    _invocationRows.Add(InvocationRow.From(item));
+            }
+        }
+
+        _invocationsErrorText.IsVisible = !string.IsNullOrEmpty(_session.InvocationsErrorText);
+        _invocationsErrorText.Text = _session.InvocationsErrorText ?? string.Empty;
+
+        var connected = _session.State == NodeConnectionState.Connected;
+        _invocationsRefreshButton.IsEnabled = connected;
+        _invocationsApplyFilterButton.IsEnabled = connected;
+        _invocationsClearFilterButton.IsEnabled = connected;
+
+        if (result is null)
+        {
+            _invocationsSummaryText.Text = connected
+                ? "尚未加载 invocations：点击「刷新 invocations」或「应用筛选」。"
+                : "尚未连接 Node：请先在「启动」页连接。";
+            _invocationsPageText.Text = string.Empty;
+            _invocationsPrevButton.IsEnabled = false;
+            _invocationsNextButton.IsEnabled = false;
+            return;
+        }
+
+        _invocationsSummaryText.Text = "共 " + result.Total + " 条（过滤后） · 本页 " + result.Invocations.Count
+            + " 条 · limit=" + result.Limit + " · offset=" + result.Offset
+            + " · hasMore=" + (result.HasMore ? "true" : "false")
+            + " · source=" + ConsoleText.Optional(result.Source)
+            + " · maxRetained=" + result.MaxRetained
+            + (result.Available ? "" : " · available=false")
+            + "\nretention: " + ConsoleText.Optional(result.Retention);
+
+        _invocationsPageText.Text = "offset " + result.Offset + " · 每页 " + result.Limit + " 条"
+            + (result.HasMore ? " · 还有下一页" : " · 已到末页");
+        _invocationsPrevButton.IsEnabled = result.Offset > 0;
+        _invocationsNextButton.IsEnabled = result.HasMore;
+    }
+
+    private void RenderAudit()
+    {
+        var result = _session.Audit;
+        if (!ReferenceEquals(_renderedAudit, result))
+        {
+            _renderedAudit = result;
+            _auditRows.Clear();
+            if (result is not null)
+            {
+                foreach (var record in result.Records)
+                    _auditRows.Add(AuditRow.From(record));
+            }
+        }
+
+        _auditErrorText.IsVisible = !string.IsNullOrEmpty(_session.AuditErrorText);
+        _auditErrorText.Text = _session.AuditErrorText ?? string.Empty;
+        _auditRefreshButton.IsEnabled = _session.State == NodeConnectionState.Connected;
+
+        if (result is null)
+        {
+            _auditSummaryText.Text = _session.State == NodeConnectionState.Connected
+                ? "尚未加载 audit：点击「刷新 audit」。"
+                : "尚未连接 Node：请先在「启动」页连接。";
+            return;
+        }
+
+        _auditSummaryText.Text = "共 " + result.Total + " 条（audit 环形缓冲，最多 1024） · 本页 " + result.Records.Count
+            + " 条 · limit=" + result.Limit + " · offset=" + result.Offset
+            + " · hasMore=" + (result.HasMore ? "true" : "false")
+            + " · newestFirst=" + (result.NewestFirst ? "true" : "false")
+            + "\n只显示摘要：无 input / output 原文（inputDigest 仅为摘要）。"
+            + (result.Records.Count == 0 ? " 当前没有审计记录。" : "");
     }
 
     private static string? ReadString(JsonElement element, string propertyName) =>

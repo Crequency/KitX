@@ -360,6 +360,138 @@ public sealed class NodeIpcClient : IAsyncDisposable
         );
     }
 
+    // ------------------------------------------------------------------ Console local API (protocol 1 additive)
+    // grants.list / grants.revoke / audit.list / invocations.list (PROTOCOL.md §3.6).
+    // All are ControlResult + ErrorFrame; there is no grants.create / grant signing here.
+
+    /// <summary>grants.list — read-only grants from the Node governance store, with usage/remaining snapshots.</summary>
+    public async Task<NodeGrantsResult> GetGrantsAsync(CancellationToken cancellationToken = default)
+    {
+        var frame = await SendRequestAsync(NewRequestId("console-grants"), "grants.list", null, cancellationToken)
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "grants.list");
+
+        var grants = new List<NodeGrant>();
+        if (result.TryGetProperty("grants", out var array) && array.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in array.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object)
+                    grants.Add(ParseGrant(item));
+            }
+        }
+
+        return new NodeGrantsResult(grants, GetLong(result, "total") ?? grants.Count, GetLong(result, "nowUnixMs") ?? 0);
+    }
+
+    /// <summary>
+    /// grants.revoke {grantId} — the only mutating Console local API. Immediate; a revoked grant is
+    /// never revived and repeated revocation is idempotent (alreadyRevoked=true, same revokedAt).
+    /// Unknown grants produce NodeIpcException with Error.Details.reason == "grant_not_found".
+    /// </summary>
+    public async Task<NodeGrantRevokeResult> RevokeGrantAsync(string grantId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(grantId))
+            throw new ArgumentException("grantId must be non-empty.", nameof(grantId));
+
+        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?> { ["grantId"] = grantId });
+        var frame = await SendRequestAsync(NewRequestId("console-grant-revoke"), "grants.revoke", parameters, cancellationToken)
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "grants.revoke");
+
+        return new NodeGrantRevokeResult(
+            ReadString(result, "grantId") ?? grantId,
+            GetBool(result, "revoked"),
+            GetBool(result, "alreadyRevoked"),
+            GetLong(result, "revokedAt") ?? 0
+        );
+    }
+
+    /// <summary>audit.list — audit summaries (newest first by default); never input/output plaintext.</summary>
+    public async Task<NodeAuditListResult> GetAuditAsync(int limit = 50, int offset = 0, CancellationToken cancellationToken = default)
+    {
+        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["limit"] = limit,
+            ["offset"] = offset,
+        });
+        var frame = await SendRequestAsync(NewRequestId("console-audit"), "audit.list", parameters, cancellationToken)
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "audit.list");
+
+        var records = new List<NodeAuditRecord>();
+        if (result.TryGetProperty("records", out var array) && array.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in array.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object)
+                    records.Add(ParseAuditRecord(item));
+            }
+        }
+
+        return new NodeAuditListResult(
+            records,
+            GetInt(result, "total") ?? records.Count,
+            GetInt(result, "limit") ?? limit,
+            GetInt(result, "offset") ?? offset,
+            GetBool(result, "hasMore"),
+            GetBool(result, "newestFirst")
+        );
+    }
+
+    /// <summary>invocations.list — in-memory recent invocation summaries; newest first, paged, optional AND filters.</summary>
+    public async Task<NodeInvocationsListResult> GetInvocationsAsync(
+        NodeInvocationListQuery? query = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        query ??= new NodeInvocationListQuery();
+        var parameters = new Dictionary<string, object?>
+        {
+            ["limit"] = query.Limit,
+            ["offset"] = query.Offset,
+        };
+        if (!string.IsNullOrWhiteSpace(query.Status))
+            parameters["status"] = query.Status;
+        if (!string.IsNullOrWhiteSpace(query.Capability))
+            parameters["capability"] = query.Capability;
+        if (query.Major is not null)
+            parameters["major"] = query.Major.Value;
+        if (!string.IsNullOrWhiteSpace(query.TraceId))
+            parameters["traceId"] = query.TraceId;
+
+        var frame = await SendRequestAsync(
+                NewRequestId("console-invocations"),
+                "invocations.list",
+                JsonSerializer.SerializeToElement(parameters),
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "invocations.list");
+
+        var invocations = new List<NodeInvocationSummary>();
+        if (result.TryGetProperty("invocations", out var array) && array.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in array.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object)
+                    invocations.Add(ParseInvocationSummary(item));
+            }
+        }
+
+        return new NodeInvocationsListResult(
+            GetBool(result, "available"),
+            ReadString(result, "source"),
+            ReadString(result, "retention"),
+            GetInt(result, "maxRetained") ?? 0,
+            invocations,
+            GetInt(result, "total") ?? invocations.Count,
+            GetInt(result, "limit") ?? query.Limit,
+            GetInt(result, "offset") ?? query.Offset,
+            GetBool(result, "hasMore")
+        );
+    }
+
     // ------------------------------------------------------------------ transport internals
 
     private async Task<JsonElement> SendRequestAsync(
@@ -982,4 +1114,167 @@ public sealed class NodeIpcClient : IAsyncDisposable
             return null;
         return property.TryGetInt32(out var value) ? value : null;
     }
+
+    private static long? GetLong(JsonElement element, string propertyName)
+    {
+        if (!element.TryGetProperty(propertyName, out var property) || property.ValueKind != JsonValueKind.Number)
+            return null;
+        return property.TryGetInt64(out var value) ? value : null;
+    }
+
+    private static bool GetBool(JsonElement element, string propertyName) =>
+        element.TryGetProperty(propertyName, out var property) && property.ValueKind == JsonValueKind.True;
+
+    private static IReadOnlyList<string> ReadStringArray(JsonElement element, string propertyName)
+    {
+        var values = new List<string>();
+        if (element.TryGetProperty(propertyName, out var property) && property.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in property.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                    values.Add(item.GetString() ?? string.Empty);
+            }
+        }
+        return values;
+    }
+
+    private static NodeGrant ParseGrant(JsonElement item)
+    {
+        NodePrincipalInfo? issuer = null;
+        if (item.TryGetProperty("issuer", out var issuerProperty) && issuerProperty.ValueKind == JsonValueKind.Object)
+            issuer = ParsePrincipal(issuerProperty);
+
+        NodePrincipalInfo? subject = null;
+        if (item.TryGetProperty("subject", out var subjectProperty) && subjectProperty.ValueKind == JsonValueKind.Object)
+            subject = ParsePrincipal(subjectProperty);
+
+        var resources = new List<NodeGrantResource>();
+        if (item.TryGetProperty("resources", out var resourcesProperty) && resourcesProperty.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var resource in resourcesProperty.EnumerateArray())
+            {
+                if (resource.ValueKind != JsonValueKind.Object)
+                    continue;
+                resources.Add(new NodeGrantResource(
+                    ReadString(resource, "kind") ?? string.Empty,
+                    ReadString(resource, "pattern") ?? string.Empty,
+                    ReadString(resource, "spec")
+                ));
+            }
+        }
+
+        var constraints = item.TryGetProperty("constraints", out var constraintsProperty) && constraintsProperty.ValueKind == JsonValueKind.Object
+            ? ParseGrantConstraints(constraintsProperty)
+            : new NodeGrantConstraints(null, null, null, null, 0, false, null);
+
+        var usage = new NodeGrantUsage(0, 0, 0, 0);
+        if (item.TryGetProperty("usage", out var usageProperty) && usageProperty.ValueKind == JsonValueKind.Object)
+        {
+            usage = new NodeGrantUsage(
+                GetLong(usageProperty, "callsUsed") ?? 0,
+                GetLong(usageProperty, "bytesUsed") ?? 0,
+                GetLong(usageProperty, "costUnitsUsed") ?? 0,
+                GetLong(usageProperty, "activeCalls") ?? 0
+            );
+        }
+
+        var remaining = new NodeGrantRemaining(null, null, null, 0);
+        if (item.TryGetProperty("remaining", out var remainingProperty) && remainingProperty.ValueKind == JsonValueKind.Object)
+        {
+            remaining = new NodeGrantRemaining(
+                GetLong(remainingProperty, "calls"),
+                GetLong(remainingProperty, "bytes"),
+                GetLong(remainingProperty, "concurrency"),
+                GetLong(remainingProperty, "costUnits") ?? 0
+            );
+        }
+
+        return new NodeGrant(
+            ReadString(item, "grantId") ?? string.Empty,
+            issuer,
+            subject,
+            ReadStringArray(item, "capabilities"),
+            resources,
+            constraints,
+            GetBool(item, "delegable"),
+            ReadStringArray(item, "delegationChain"),
+            GetLong(item, "revokedAt"),
+            usage,
+            remaining
+        );
+    }
+
+    private static NodeGrantConstraints ParseGrantConstraints(JsonElement value)
+    {
+        NodeGrantTimeWindow? timeWindow = null;
+        if (value.TryGetProperty("timeWindow", out var window) && window.ValueKind == JsonValueKind.Object)
+        {
+            timeWindow = new NodeGrantTimeWindow(
+                ReadString(window, "from"),
+                ReadString(window, "to"),
+                ReadString(window, "timeZone")
+            );
+        }
+
+        return new NodeGrantConstraints(
+            GetLong(value, "expiresAt"),
+            GetLong(value, "maxCalls"),
+            GetLong(value, "maxConcurrency"),
+            GetLong(value, "maxBytes"),
+            GetLong(value, "costUnits") ?? 0,
+            GetBool(value, "requireApproval"),
+            timeWindow
+        );
+    }
+
+    private static NodeAuditRecord ParseAuditRecord(JsonElement item)
+    {
+        var principal = new NodeAuditPrincipal(string.Empty, string.Empty, Array.Empty<string>());
+        if (item.TryGetProperty("principal", out var principalProperty) && principalProperty.ValueKind == JsonValueKind.Object)
+        {
+            principal = new NodeAuditPrincipal(
+                ReadString(principalProperty, "kind") ?? string.Empty,
+                ReadString(principalProperty, "id") ?? string.Empty,
+                ReadStringArray(principalProperty, "onBehalfOf")
+            );
+        }
+
+        return new NodeAuditRecord(
+            GetLong(item, "atMs") ?? 0,
+            principal,
+            ReadString(item, "capability") ?? string.Empty,
+            GetInt(item, "major") ?? 0,
+            ReadString(item, "grantId"),
+            ReadString(item, "capabilityPattern"),
+            ReadStringArray(item, "matchedResources"),
+            ReadStringArray(item, "requestedResources"),
+            ReadString(item, "decision") ?? string.Empty,
+            ReadString(item, "errorCode"),
+            ReadString(item, "reason"),
+            ReadStringArray(item, "missing"),
+            ReadString(item, "approvalId"),
+            ReadString(item, "inputDigest"),
+            ReadString(item, "binding"),
+            ReadString(item, "traceId"),
+            ReadString(item, "runId"),
+            ReadString(item, "nodeId")
+        );
+    }
+
+    private static NodeInvocationSummary ParseInvocationSummary(JsonElement item) =>
+        new(
+            ReadString(item, "invocationId") ?? string.Empty,
+            ReadString(item, "requestId") ?? string.Empty,
+            ReadString(item, "capability") ?? string.Empty,
+            GetInt(item, "major") ?? 0,
+            ReadString(item, "status") ?? "unknown",
+            ReadString(item, "traceId"),
+            item.TryGetProperty("principal", out var principal) ? principal.Clone() : null,
+            GetLong(item, "startedAtUnixMs") ?? 0,
+            item.TryGetProperty("timing", out var timing) && timing.ValueKind == JsonValueKind.Object ? timing.Clone() : null,
+            GetBool(item, "replayed"),
+            ReadString(item, "parentInvocationId"),
+            ReadString(item, "errorCode")
+        );
 }

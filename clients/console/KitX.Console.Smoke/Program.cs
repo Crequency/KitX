@@ -59,6 +59,7 @@ internal static class Program
         {
             await RunStartupFlowAsync(nodePath, identity);
             await RunPermissionDeniedFlowAsync(nodePath);
+            await RunConsoleApiFlowAsync(nodePath);
             await RunPendingRegressionFlowAsync();
         }
         catch (Exception exception)
@@ -294,7 +295,178 @@ internal static class Program
                 Require(result.Error?.Code == "permission.denied", "error.code == permission.denied");
                 Require(result.Error?.Layer == "permission", "error.layer == permission");
 
+                // Default u-local: the Console local API lists work normally (empty grants, one denied record).
+                var grants = await client.GetGrantsAsync(Seconds(20));
+                Require(grants.Total == 0 && grants.Grants.Count == 0, "default u-local grants.list returns an empty list");
+                System.Console.WriteLine("[console-api:no-grant] grants total=" + grants.Total);
+
+                var invocations = await client.GetInvocationsAsync(new NodeInvocationListQuery(Limit: 5), Seconds(20));
+                Require(invocations.Available && invocations.Total == 1 && invocations.Invocations.Count == 1,
+                    "the denied invoke is recorded in invocations.list");
+                Require(invocations.Invocations[0].Status == "failed" && invocations.Invocations[0].ErrorCode == "permission.denied",
+                    "invocations.list shows failed permission.denied");
+                System.Console.WriteLine("[console-api:no-grant] invocations total=" + invocations.Total
+                    + " status=" + invocations.Invocations[0].Status + " errorCode=" + invocations.Invocations[0].ErrorCode);
+
+                var audit = await client.GetAuditAsync(50, 0, Seconds(20));
+                Require(audit.Total >= 1 && audit.Records.Count >= 1, "the denied invoke is recorded in audit.list");
+                var latestAudit = audit.Records[0];
+                Require(latestAudit.Decision == "deny" && latestAudit.ErrorCode == "permission.denied",
+                    "audit.list newest record is a permission.denied deny");
+                System.Console.WriteLine("[console-api:no-grant] audit total=" + audit.Total
+                    + " decision=" + latestAudit.Decision + " errorCode=" + latestAudit.ErrorCode);
+
                 await client.DisconnectAsync(Seconds(20));
+            }
+        );
+    }
+
+    private static async Task RunConsoleApiFlowAsync(string nodePath)
+    {
+        var options = NodeIpcOptions.ForKitxNodeWithIsolatedTestIdentity(nodePath, "console-ui");
+        await using var client = new NodeIpcClient(options);
+        client.StateChanged += (_, e) => System.Console.WriteLine("[state:console-api] " + e.State);
+
+        await Case(
+            "console api: grants.list shows the isolated test grant (usage/remaining shape)",
+            async () =>
+            {
+                await client.ConnectAsync(Seconds(20));
+                var grants = await client.GetGrantsAsync(Seconds(20));
+                System.Console.WriteLine("[grants] total=" + grants.Total + " count=" + grants.Grants.Count + " nowUnixMs=" + grants.NowUnixMs);
+                foreach (var listed in grants.Grants)
+                    System.Console.WriteLine("  grant " + listed.GrantId + " revokedAt=" + (listed.RevokedAtUnixMs?.ToString() ?? "null"));
+
+                Require(grants.Grants.Count == 1, "exactly one isolated test grant expected");
+                var grant = grants.Grants[0];
+                Require(grant.GrantId == "grant-test-console-ui", "grantId == grant-test-console-ui");
+                Require(grant.RevokedAtUnixMs is null, "test grant is not revoked before revoke");
+                Require(grant.Subject?.Kind == "local_user" && grant.Subject.Id == "u-kitx-test-console-ui", "subject is the isolated test user");
+                Require(grant.Capabilities.Count == 1 && grant.Capabilities[0] == "*", "wildcard test capability");
+                Require(grant.Constraints.MaxCalls is null && grant.Remaining.Calls is null, "no maxCalls -> remaining.calls is null");
+                Require(grant.Usage.CallsUsed == 0 && grant.Usage.ActiveCalls == 0, "fresh usage snapshot");
+                Require(grant.Resources.Count == 0, "test grant has no resources");
+            }
+        );
+
+        await Case(
+            "console api: audit.list / invocations.list start empty with retention metadata",
+            async () =>
+            {
+                var audit = await client.GetAuditAsync(50, 0, Seconds(20));
+                Require(audit.Total == 0 && audit.Records.Count == 0, "audit is empty before any call");
+                Require(audit.NewestFirst && audit.Limit == 50 && audit.Offset == 0 && !audit.HasMore, "audit paging metadata");
+
+                var invocations = await client.GetInvocationsAsync(new NodeInvocationListQuery(Limit: 10), Seconds(20));
+                Require(invocations.Available && invocations.Total == 0 && invocations.Invocations.Count == 0, "invocations are empty before any call");
+                Require(invocations.Source == "in-memory" && invocations.MaxRetained == 200, "in-memory source with maxRetained 200");
+                Require(invocations.Limit == 10 && invocations.Offset == 0 && !invocations.HasMore, "invocations paging metadata");
+            }
+        );
+
+        NodeInvokeResult? invoke = null;
+        await Case(
+            "console api: invoke then invocations.list summary + filters + paging",
+            async () =>
+            {
+                invoke = await client.InvokeAsync(NodeInvokeRequest.ForSystemInfo(includeProcess: true, requestId: "smoke-console-api"), Seconds(20));
+                Require(invoke.IsSuccess, "system.info invoke succeeds with the test identity");
+
+                var invocations = await client.GetInvocationsAsync(new NodeInvocationListQuery(Limit: 10), Seconds(20));
+                Require(invocations.Total == 1 && invocations.Invocations.Count == 1, "one invocation summary after invoke");
+                var item = invocations.Invocations[0];
+                System.Console.WriteLine("[invocations] " + item.InvocationId + " status=" + item.Status
+                    + " capability=" + item.Capability + "@" + item.Major + " traceId=" + item.TraceId);
+                Require(item.InvocationId == invoke.InvocationId, "invocationId matches the invoke result");
+                Require(item.Status == "succeeded" && item.ErrorCode is null, "summary status succeeded, no errorCode");
+                Require(item.Capability == "kitx.system.info" && item.Major == 1, "summary capability@major");
+                Require(item.TraceId == invoke.TraceId, "summary traceId matches");
+                Require(item.Principal is not null, "summary principal present");
+                Require(item.StartedAtUnixMs > 0 && item.Timing is not null, "startedAt / timing present");
+                Require(!item.Replayed, "replayed == false");
+
+                var byStatus = await client.GetInvocationsAsync(new NodeInvocationListQuery(Status: "succeeded"), Seconds(20));
+                Require(byStatus.Total == 1, "status filter succeeded -> 1");
+                var byFailed = await client.GetInvocationsAsync(new NodeInvocationListQuery(Status: "failed"), Seconds(20));
+                Require(byFailed.Total == 0, "status filter failed -> 0");
+                var byCapability = await client.GetInvocationsAsync(new NodeInvocationListQuery(Capability: "kitx.system.info"), Seconds(20));
+                Require(byCapability.Total == 1, "capability filter -> 1");
+                var byTrace = await client.GetInvocationsAsync(new NodeInvocationListQuery(TraceId: invoke.TraceId), Seconds(20));
+                Require(byTrace.Total == 1, "traceId filter -> 1");
+                var byMissingTrace = await client.GetInvocationsAsync(new NodeInvocationListQuery(TraceId: "no-such-trace"), Seconds(20));
+                Require(byMissingTrace.Total == 0, "unknown traceId filter -> 0");
+
+                var beyond = await client.GetInvocationsAsync(new NodeInvocationListQuery(Limit: 1, Offset: 1), Seconds(20));
+                Require(beyond.Total == 1 && beyond.Invocations.Count == 0 && !beyond.HasMore, "offset 1 of total 1 -> empty page, hasMore false");
+            }
+        );
+
+        await Case(
+            "console api: audit.list records the allow decision (summary only)",
+            async () =>
+            {
+                if (invoke is null)
+                    throw new InvalidOperationException("previous invoke missing");
+                var audit = await client.GetAuditAsync(50, 0, Seconds(20));
+                Require(audit.Total >= 1 && audit.Records.Count >= 1, "audit has a record after the allow");
+                var record = audit.Records[0];
+                System.Console.WriteLine("[audit] decision=" + record.Decision + " capability=" + record.Capability + "@" + record.Major
+                    + " errorCode=" + (record.ErrorCode ?? "-") + " grantId=" + (record.GrantId ?? "-"));
+                Require(record.Decision == "allow" && record.ErrorCode is null, "latest audit record is allow");
+                Require(record.Capability == "kitx.system.info" && record.Major == 1, "audit capability@major");
+                Require(record.GrantId == "grant-test-console-ui", "audit grantId");
+                Require(record.TraceId == invoke.TraceId, "audit traceId matches the invoke");
+                Require(record.Principal.Kind == "local_user" && record.Principal.Id == "u-kitx-test-console-ui", "audit principal");
+                Require(audit.NewestFirst && audit.Limit == 50 && audit.Offset == 0, "audit paging metadata");
+
+                var limited = await client.GetAuditAsync(1, 0, Seconds(20));
+                Require(limited.Records.Count == 1 && limited.Limit == 1 && limited.Offset == 0, "audit limit 1 respected");
+            }
+        );
+
+        await Case(
+            "console api: grants.revoke → revokedAt, idempotent repeat, permission.revoked afterwards",
+            async () =>
+            {
+                var revoked = await client.RevokeGrantAsync("grant-test-console-ui", Seconds(20));
+                System.Console.WriteLine("[revoke] grantId=" + revoked.GrantId + " revoked=" + revoked.Revoked
+                    + " alreadyRevoked=" + revoked.AlreadyRevoked + " revokedAt=" + revoked.RevokedAtUnixMs);
+                Require(revoked.Revoked && !revoked.AlreadyRevoked, "first revoke: revoked=true, alreadyRevoked=false");
+                Require(revoked.RevokedAtUnixMs > 0, "revokedAt > 0");
+
+                var grants = await client.GetGrantsAsync(Seconds(20));
+                Require(grants.Total == 1 && grants.Grants.Count == 1, "revoked grant stays in the list");
+                Require(grants.Grants[0].RevokedAtUnixMs == revoked.RevokedAtUnixMs, "grants.list shows revokedAt");
+
+                var repeat = await client.RevokeGrantAsync("grant-test-console-ui", Seconds(40));
+                Require(repeat.AlreadyRevoked && repeat.Revoked && repeat.RevokedAtUnixMs == revoked.RevokedAtUnixMs,
+                    "second revoke is idempotent and keeps the first revokedAt");
+
+                var afterRevoke = await client.InvokeAsync(NodeInvokeRequest.ForSystemInfo(), Seconds(20));
+                Require(afterRevoke.Status == "failed" && afterRevoke.Error?.Code == "permission.revoked",
+                    "invoke after revoke is permission.revoked");
+            }
+        );
+
+        await Case(
+            "console api: grants.revoke unknown grant → invalid_argument + grant_not_found",
+            async () =>
+            {
+                var exception = await RequireThrowsAsync<NodeIpcException>(() => client.RevokeGrantAsync("smoke-no-such-grant", Seconds(20)));
+                System.Console.WriteLine("[revoke-missing] code=" + exception.Code + " message=" + exception.Message);
+                Require(exception.Code == "invalid_argument", "error code invalid_argument");
+                Require(exception.Error?.Details is { } details
+                    && details.TryGetProperty("reason", out var reason) && reason.GetString() == "grant_not_found",
+                    "details.reason == grant_not_found");
+            }
+        );
+
+        await Case(
+            "console api: disconnect",
+            async () =>
+            {
+                await client.DisconnectAsync(Seconds(20));
+                Require(client.State == NodeConnectionState.Disconnected, "State == Disconnected after DisconnectAsync");
             }
         );
     }
