@@ -321,9 +321,9 @@ Dart `NativeNodeBridge` 是它的进程内客户端。对「电脑调用手机�
 2. 真机验收时：Android 把 `libkitx_node.so` 放进 `jniLibs/<abi>/`，Dart `NativeNodeBridge` 在
    `start()` 内 create/start；iOS 静态链入 `libkitx_node.a`，走 `DynamicLibrary.process()`。
    `invoke(kitx.camera.capture)` 的完成回调即手机侧结果。**本轮未构建/未运行，不得当已验证**。
-3. 注意：FFI 内嵌相机 provider 只是模拟实现（合成字节、未实现真实存储/跨设备传输）；
-   完整「拍照并保存+校验内容摘要」的端到端场景由 `runtime/remote` 的内存 `SimulatedCamera` +
-   `ResourceBytes` 验收；两者契约字段/digest 对齐，可互为参照。
+3. 注意：FFI 内嵌相机 provider 只是模拟实现（合成字节；WP3 起 `publish_bytes` 到共享 `ResourceBytes`）。
+   经 FFI network listener 的同一个 KSH-1 会话，客户端可拿到 ResourceRef 后 download 并校验 digest/size
+   （`tests/network_listener.rs` 的 loopback 自动测试，test-support）；真实相机/真实照片存储/真机/LAN 仍未验证。
 4. 跨设备权限（Grant）不属于本地 ABI 调用；网络路径（§13）现在由 `network.grants[]` 接入
    `GovernanceAuthorizer`，显式 Grant 才放行；test-only `allowAnyVerifiedPeer` 仅用于模拟/LAN 测试。
 
@@ -440,8 +440,9 @@ stderr 日志（`log=true`）：listener 的 `addr/nodeId/identity/revocations`�
 - **吊销**：`identityFile` 必须配 `revocationsUrl`；启动时立即拉取并验签，后台刷新。CAP 请求失败、
   列表 stale、seq 回退或签名失败 → oracle Unknown → 握手/会话 fail-closed。test-only
   `ephemeralLabel` 未配 URL 时是显式 local-fresh 测试模式，不能用于生产。
-- `ResourceBytes` 为空：`kitx.system.info@1`（无 resource）可端到端；camera 的 ResourceRef
-  下载未接（WP3）。
+- `ResourceBytes` 已接（WP3）：FFI `HandleInner` 与内嵌 test-only CameraProvider 共享同一个 Arc；
+  camera 的 ResourceRef 可经同一 KSH-1 会话 download 并校验 digest/size；system.info 亦可用。
+  真实相机/真实照片存储/LAN/真机仍未验证。
 - 尚未构建 Android/iOS；Linux x86_64 C harness 只验证 FFI→KSH-1 平台路径，不能替代真机。
 
 ### 13.5 可运行 harness / 测试
@@ -450,7 +451,8 @@ stderr 日志（`log=true`）：listener 的 `addr/nodeId/identity/revocations`�
   用法见 `harness/README.md`。
 - `examples/lan_probe.rs`：PC/WSL 侧用 identity bundle 发起真实 TCP + KSH-1 调 system.info。
 - `tests/network_listener.rs`（`--features test-support`）：真实 TCP socket + KSH-1 握手 +
-  签名远程调用的自动化用例（test-only ephemeral 身份；不冒充 LAN）。
+  签名远程调用（system.info；camera capture→ResourceRef→download→digest→maxCalls）自动化用例
+  （test-only ephemeral 身份；不冒充 LAN）。
 
 ```bash
 cargo test -p kitx-node-ffi --features test-support --test network_listener -j 4 -- --test-threads=4

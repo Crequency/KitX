@@ -19,7 +19,7 @@
 | `src/embedded.rs` | 内嵌 Kernel + 契约（`include_str!` 读 standard，不改 standard）+ 轻量 Provider：greet / system.info / test-only slow / test-only 模拟相机。 |
 | `src/payload.rs` | M2 Node 结果帧 → ABI 完成载荷（`ok=1` 仅 output；`ok=0` `{code,message}`）。 |
 | `tests/abi_v1.rs` | Rust ABI v1 用例（**已写、本轮未运行**）：见 `abi-v1.md` 第 9 节。 |
-| `tests/network_listener.rs` | WP2 真实 TCP/KSH-1 远程 system.info 用例（`test-support`；test-only ephemeral 身份）。 |
+| `tests/network_listener.rs` | WP2/WP3 真实 TCP/KSH-1 远程 system.info + camera capture→ResourceRef→download→digest→maxCalls 用例（`test-support`；test-only ephemeral 身份）。 |
 | `tests/cap_revocation_e2e.rs` | R14：mock CAP（真实 Ed25519 签名页 + loopback HTTP）+ production identityFile/revocationsUrl；未撤销成功、device 撤销拒绝、stale/坏签名/seq 回退 fail-closed。 |
 | `examples/lan_probe.rs` | PC/WSL 侧 identity bundle + 真实 KSH-1 探测 system.info。 |
 | `harness/` | Linux x86_64 真实 `dlopen` C harness + runbook（不实现客户端）。 |
@@ -134,8 +134,9 @@ FFI Node 可被另一进程/主机调用：`kitx_node_network_start(config_json)
   lastInvocationId`；stderr 打 `[kitx-ffi-net] listener/session/invocation` 日志。
 - `shutdown`/`destroy` 先停 listener；`network_stop` 幂等，未运行时返回 `running:false`。
 - **限制**：identityFile 已接 CAP revocation（立即拉取 + 后台刷新 + stale fail-closed）；test-only
-  ephemeral 仍可显式 local-fresh。`ResourceBytes` 为空（system.info 可用，camera ResourceRef 下载归 WP3）；
-  未构建 Android/iOS。
+  ephemeral 仍可显式 local-fresh。`HandleInner` 与内嵌 test-only CameraProvider 共享 `ResourceBytes`：
+  camera capture 返回 ResourceRef，可经同一 KSH-1 会话 download 并校验 digest/size（test-support loopback
+  自动测试；真实 LAN/手机/真实相机另验）。未构建 Android/iOS。
 - Linux 验收：`harness/README.md` 的 dlopen C harness + `examples/lan_probe.rs`；自动化用例
   `tests/network_listener.rs` 是真实 TCP loopback，不是 LAN 证据。
 
@@ -156,7 +157,7 @@ FFI Node 可被另一进程/主机调用：`kitx_node_network_start(config_json)
 - 未运行 `cargo check/test`；Dart 未 `flutter analyze/test`；未构建 Android/iOS 产物或测 16KB page size/
   iOS 符号/`NativeCallable.listener` AOT 真机行为；
 - 未做固定线程池 ≤4（M3 仍复用 M2 Node 每调用线程 + FFI waiter 线程；无忙轮询）；
-- 网络 listener 的 identityFile 已接 CAP 吊销刷新；ephemeral 仍是显式 local-fresh test-only；未接 ResourceBytes 存储/传输；
+- 网络 listener 的 identityFile 已接 CAP 吊销刷新；ephemeral 仍是显式 local-fresh test-only；ResourceBytes 仅接 test-support 模拟相机存储（未实现真实相机/真实照片存储）；
 - 未构建 Android/iOS；Linux C harness/`lan_probe` 需要 Lead/CI 在 VM 上实跑，本轮未运行；
 - 未做 Dart 逐契约 schema 输出校验（依赖 Kernel 契约校验；Dart 缺 `message` 校验不在本地做）；
 - `on_event` 保留/忽略（Node 不产生事件）、未做 progress/stream。

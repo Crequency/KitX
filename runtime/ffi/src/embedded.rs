@@ -24,7 +24,13 @@ use kitx_kernel::{
     KernelError, Principal, Provider, ProviderCall, ProviderDescriptor,
 };
 use kitx_node::{Node, NodeConfig};
+use kitx_remote::ResourceBytes;
 use kitx_standard::json::Number;
+
+#[cfg(feature = "test-support")]
+use kitx_governance::ResourceOwner;
+#[cfg(feature = "test-support")]
+use kitx_remote::resource_ref_to_json;
 
 use crate::config::FfiConfig;
 
@@ -209,7 +215,21 @@ impl BuildError {
 }
 
 /// 按 FfiConfig 构造一个未 start 的内嵌 Node（Node state = Created）。
+///
+/// 兼容入口：使用新建的 `ResourceBytes`（test-support 相机也不共享给外层）。
+/// 需要远程 camera→ResourceRef→download 的 FFI 路径用 `build_node_with_resources` 注入共享存储。
 pub fn build_node(config: &FfiConfig) -> Result<Node, BuildError> {
+    build_node_with_resources(config, Arc::new(ResourceBytes::new()))
+}
+
+/// 与 `build_node` 相同，但把 `ResourceBytes` 共享给内嵌 test-only 模拟相机；
+/// 网络启动（`NetworkRuntime::start_with_resources`）必须传入同一个 Arc，
+/// 否则 capture 返回的 ResourceRef 会找不到 bytes。
+pub fn build_node_with_resources(
+    config: &FfiConfig,
+    resources: Arc<ResourceBytes>,
+) -> Result<Node, BuildError> {
+    let _ = &resources;
     let instance_id = config
         .instance_id
         .clone()
@@ -270,7 +290,7 @@ pub fn build_node(config: &FfiConfig) -> Result<Node, BuildError> {
             })?;
     }
     #[cfg(feature = "test-support")]
-    register_test_support(&kernel, config)?;
+    register_test_support(&kernel, config, &resources)?;
 
     let mut node_config = NodeConfig::default();
     node_config.instance_id = instance_id;
@@ -293,7 +313,11 @@ pub fn build_node(config: &FfiConfig) -> Result<Node, BuildError> {
 
 /// test-support feature 专用：注册慢调用/模拟相机契约与 provider。
 #[cfg(feature = "test-support")]
-fn register_test_support(kernel: &Kernel, config: &FfiConfig) -> Result<(), BuildError> {
+fn register_test_support(
+    kernel: &Kernel,
+    config: &FfiConfig,
+    resources: &Arc<ResourceBytes>,
+) -> Result<(), BuildError> {
     let slow_digest: Option<String> = if config.providers.test_slow {
         let document = parse_embedded("test.ffi.slow", SLOW_CONTRACT_WITHOUT_DIGEST)?;
         let document = stamp_digest(document, "test.ffi.slow")?;
@@ -327,7 +351,7 @@ fn register_test_support(kernel: &Kernel, config: &FfiConfig) -> Result<(), Buil
             })?;
     }
     if let Some(digest) = &camera_digest {
-        let provider = CameraProvider::new(digest);
+        let provider = CameraProvider::new(digest, Arc::clone(resources));
         kernel
             .register_provider(Arc::new(provider))
             .map_err(|error| {
@@ -626,20 +650,21 @@ impl Provider for SlowProvider {
     }
 }
 
-/// 内嵌 test-only 模拟相机：每次调用返回新的不可变 ResourceRef。
+/// 内嵌 test-only 模拟相机：每次调用向共享 `ResourceBytes` publish_bytes，输出新的不可变 ResourceRef。
 ///
 /// 字节是 `runtime/remote/src/scenario.rs::synthetic_photo_bytes` 的合成占位字节（不是可解码 PNG），
-/// digest 对字节做 SHA-256；**不**提供真实照片存储/传输（那归资源/远程调用层）。
+/// digest/大小由 ResourceBytes 计算；FFI 网络启动必须共享同一 Arc，远程 ResourceService 才能读取。
+/// 不接真实相机/真实照片存储（真实硬件另验）。
 #[cfg(feature = "test-support")]
-#[derive(Debug)]
 pub struct CameraProvider {
     descriptor: ProviderDescriptor,
     next_photo: AtomicU64,
+    resources: Arc<ResourceBytes>,
 }
 
 #[cfg(feature = "test-support")]
 impl CameraProvider {
-    pub fn new(contract_digest: &str) -> Self {
+    pub fn new(contract_digest: &str, resources: Arc<ResourceBytes>) -> Self {
         Self {
             descriptor: ProviderDescriptor::new(
                 CAMERA_PROVIDER_ID,
@@ -648,6 +673,7 @@ impl CameraProvider {
             )
             .with_test_only(true),
             next_photo: AtomicU64::new(0),
+            resources,
         }
     }
 }
@@ -667,44 +693,35 @@ impl Provider for CameraProvider {
         }
         let sequence = self.next_photo.fetch_add(1, Ordering::SeqCst);
         let bytes = synthetic_photo_bytes(sequence);
-        let digest = format!("sha256:{}", kitx_standard::sha256::sha256_hex(&bytes));
         let now_ms = kitx_node::ulid::now_unix_ms() as i64;
-        let uploaded_at = kitx_node::time::format_unix_ms(now_ms);
-        let expires_at = kitx_node::time::format_unix_ms(now_ms.saturating_add(600_000));
-        let reference = JsonValue::Object(vec![
-            (
-                "owner".to_string(),
-                JsonValue::Object(vec![
-                    (
-                        "account".to_string(),
-                        JsonValue::String("acct-photo".to_string()),
-                    ),
-                    (
-                        "device".to_string(),
-                        JsonValue::String("dev-phone-sim".to_string()),
-                    ),
-                ]),
-            ),
-            (
-                "fileId".to_string(),
-                JsonValue::String(photo_file_id(sequence)),
-            ),
-            ("revision".to_string(), JsonValue::String("1".to_string())),
-            ("digest".to_string(), JsonValue::String(digest)),
-            (
-                "size".to_string(),
-                JsonValue::String(bytes.len().to_string()),
-            ),
-            (
-                "mediaType".to_string(),
-                JsonValue::String("image/png".to_string()),
-            ),
-            ("immutable".to_string(), JsonValue::Bool(true)),
-            ("uploadedAt".to_string(), JsonValue::String(uploaded_at)),
-            ("expiresAt".to_string(), JsonValue::String(expires_at)),
-        ]);
-        Ok(JsonValue::Object(vec![("photo".to_string(), reference)]))
+        let owner = ResourceOwner::new("acct-photo", "dev-phone-sim");
+        // WP3：发布到共享 ResourceBytes（同一 Arc 交给 RemoteService）；bytes/digest 可被远程 read。
+        let reference = self
+            .resources
+            .publish_bytes(
+                owner,
+                photo_file_id(sequence),
+                1,
+                "image/png",
+                &bytes,
+                now_ms,
+                Some(600_000),
+            )
+            .map_err(remote_error_to_kernel)?;
+        Ok(JsonValue::Object(vec![(
+            "photo".to_string(),
+            resource_ref_to_json(&reference),
+        )]))
     }
+}
+
+#[cfg(feature = "test-support")]
+fn remote_error_to_kernel(error: kitx_remote::RemoteError) -> KernelError {
+    let mut converted = KernelError::new(error.code, error.message.clone());
+    if let Some(details) = &error.details {
+        converted = converted.with_details(details.clone());
+    }
+    converted
 }
 
 #[cfg(feature = "test-support")]

@@ -15,7 +15,9 @@
 //!   失败即拒绝启动，后台按 interval 刷新；刷新失败/过期由 cap oracle 返回 Unknown，
 //!   `IdentityAdapter` fail-closed。test-only `ephemeralLabel` 未配置 revocationsUrl 时才是
 //!   local-fresh 测试模式，status 会明确标注 `revocations: local-fresh-test`。
-//! - 资源字节传输尚未接入（`ResourceBytes` 为空；system.info 这种无 resource 的能力可用）。
+//! - 资源字节：FFI `HandleInner` 持有与内嵌 test-only CameraProvider 共享的 `ResourceBytes`；
+//!   provider `publish_bytes` 产出 ResourceRef，`RemoteService` 使用同一 Arc 提供 read/download
+//!   （camera capture→ResourceRef→bytes→digest 与 system.info 均可用；真实 LAN/手机硬件另验）。
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -795,6 +797,24 @@ impl NetworkRuntime {
         config_json: &[u8],
         allow_test_network: bool,
     ) -> Result<Self, NetworkError> {
+        Self::start_with_resources(
+            node,
+            local_authorizer,
+            config_json,
+            allow_test_network,
+            Arc::new(ResourceBytes::new()),
+        )
+    }
+
+    /// WP3：与内嵌 provider 共享同一个 `ResourceBytes`（相机 `publish_bytes` → RemoteService 下载）。
+    /// 其它语义与 `start` 完全相同；`start` 保留为不共享存储的兼容入口。
+    pub fn start_with_resources(
+        node: &Node,
+        local_authorizer: Arc<dyn KernelAuthorizer>,
+        config_json: &[u8],
+        allow_test_network: bool,
+        resources: Arc<ResourceBytes>,
+    ) -> Result<Self, NetworkError> {
         if node.state() != NodeState::Ready {
             return Err(NetworkError::not_ready(format!(
                 "node is {}; start it before network",
@@ -876,7 +896,7 @@ impl NetworkRuntime {
             engine,
             signer,
             verifier,
-            Arc::new(ResourceBytes::new()),
+            resources,
             trust_check,
         ));
 

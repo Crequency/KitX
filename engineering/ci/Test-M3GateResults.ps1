@@ -12,7 +12,7 @@
     14-cap-revocation-e2e.log
   Asserts:
     - workspace tests: >= 810 passed, 0 failed, no non-ok blocks (observed baseline 810/0/2, 106 blocks)
-    - FFI --features test-support: >= 38 passed, 0 failed (observed 38/0/0; lib 18, abi_v1 14, cap_revocation_e2e 5, network_listener 1)
+    - FFI --features test-support: >= 39 passed, 0 failed (observed 39/0/0; lib 18, abi_v1 14, cap_revocation_e2e 5, network_listener 2)
     - kitx-node + kitx-cli suite: >= 133 passed, 0 failed (node lib >= 48) and both loopback e2e names passed
     - kitx-network: >= 104 passed, 0 failed
     - single-host live suites m3_discovery_live / m3_multi_node_live / m3_discovery_remote_live: each >= 1 passed, 0 failed; expected test names and snapshot endpoint evidence present
@@ -138,8 +138,8 @@ $ffiLib = Measure-LibTestBlock -Text $ffi.text -CratePrefix 'kitx_node_ffi'
 
 $workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 810
 Add-Check 'workspace tests (>=810 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
-$ffiOk = $ffi.exists -and $ffi.failed -eq 0 -and $ffi.badBlocks -eq 0 -and $ffi.passed -ge 38
-Add-Check 'FFI test-support tests (>=38 passed, 0 failed)' $ffiOk "exists=$($ffi.exists) blocks=$($ffi.blocks) passed=$($ffi.passed) failed=$($ffi.failed) ignored=$($ffi.ignored) badBlocks=$($ffi.badBlocks)"
+$ffiOk = $ffi.exists -and $ffi.failed -eq 0 -and $ffi.badBlocks -eq 0 -and $ffi.passed -ge 39
+Add-Check 'FFI test-support tests (>=39 passed, 0 failed)' $ffiOk "exists=$($ffi.exists) blocks=$($ffi.blocks) passed=$($ffi.passed) failed=$($ffi.failed) ignored=$($ffi.ignored) badBlocks=$($ffi.badBlocks)"
 $ffiLibOk = $ffiLib.exists -and $ffiLib.status -eq 'ok' -and $ffiLib.failed -eq 0 -and $ffiLib.passed -ge 18
 Add-Check 'FFI lib suite (>=18 passed, 0 failed)' $ffiLibOk "exists=$($ffiLib.exists) status=$($ffiLib.status) passed=$($ffiLib.passed) failed=$($ffiLib.failed) ignored=$($ffiLib.ignored)"
 $nodeCliOk = $nodeCli.exists -and $nodeCli.failed -eq 0 -and $nodeCli.badBlocks -eq 0 -and $nodeCli.passed -ge 133
@@ -163,12 +163,12 @@ if ($ffiTargets.ContainsKey('network_listener')) { $ffiNetworkListener = $ffiTar
 if ($ffiTargets.ContainsKey('cap_revocation_e2e')) { $ffiCapRevocation = $ffiTargets['cap_revocation_e2e'] }
 $ffiAbiOk = $ffiTargets.ContainsKey('abi_v1') -and $ffiAbi.status -eq 'ok' -and $ffiAbi.failed -eq 0 -and $ffiAbi.passed -ge 14
 Add-Check 'FFI abi_v1 suite (>=14 passed, 0 failed)' $ffiAbiOk "status=$($ffiAbi.status) passed=$($ffiAbi.passed) failed=$($ffiAbi.failed) ignored=$($ffiAbi.ignored)"
-$ffiNetworkListenerOk = $ffiTargets.ContainsKey('network_listener') -and $ffiNetworkListener.status -eq 'ok' -and $ffiNetworkListener.failed -eq 0 -and $ffiNetworkListener.passed -ge 1
-Add-Check 'FFI network_listener suite (>=1 passed, 0 failed)' $ffiNetworkListenerOk "status=$($ffiNetworkListener.status) passed=$($ffiNetworkListener.passed) failed=$($ffiNetworkListener.failed) ignored=$($ffiNetworkListener.ignored)"
+$ffiNetworkListenerOk = $ffiTargets.ContainsKey('network_listener') -and $ffiNetworkListener.status -eq 'ok' -and $ffiNetworkListener.failed -eq 0 -and $ffiNetworkListener.passed -ge 2
+Add-Check 'FFI network_listener suite (>=2 passed, 0 failed)' $ffiNetworkListenerOk "status=$($ffiNetworkListener.status) passed=$($ffiNetworkListener.passed) failed=$($ffiNetworkListener.failed) ignored=$($ffiNetworkListener.ignored)"
 $ffiCapRevocationOk = $ffiTargets.ContainsKey('cap_revocation_e2e') -and $ffiCapRevocation.status -eq 'ok' -and $ffiCapRevocation.failed -eq 0 -and $ffiCapRevocation.passed -ge 5
 Add-Check 'FFI feature cap_revocation_e2e target (>=5 passed, 0 failed)' $ffiCapRevocationOk "status=$($ffiCapRevocation.status) passed=$($ffiCapRevocation.passed) failed=$($ffiCapRevocation.failed) ignored=$($ffiCapRevocation.ignored)"
-$hasFfiNetworkName = $ffi.text.Contains('test ffi_node_listener_accepts_real_tcp_remote_system_info ... ok')
-Add-Check 'FFI network_listener loopback e2e test name' $hasFfiNetworkName 'expected ffi_node_listener_accepts_real_tcp_remote_system_info ... ok line not found in 04-ffi-test.log'
+$hasFfiNetworkName = $ffi.text.Contains('test ffi_node_listener_accepts_real_tcp_remote_system_info ... ok') -and $ffi.text.Contains('test ffi_node_listener_capture_resource_download_digest_and_max_calls ... ok')
+Add-Check 'FFI network_listener loopback e2e test names (2/2)' $hasFfiNetworkName 'expected both network_listener test names in 04-ffi-test.log'
 $discoverInvokeOk = $discoverInvoke.exists -and $discoverInvoke.failed -eq 0 -and $discoverInvoke.badBlocks -eq 0 -and $discoverInvoke.passed -ge 3
 Add-Check 'discover_invoke_cli suite (>=3 passed, 0 failed)' $discoverInvokeOk "exists=$($discoverInvoke.exists) blocks=$($discoverInvoke.blocks) passed=$($discoverInvoke.passed) failed=$($discoverInvoke.failed) ignored=$($discoverInvoke.ignored) badBlocks=$($discoverInvoke.badBlocks)"
 $hasDiscoverInvokeNames = $discoverInvoke.text.Contains('discover_invoke_cli_consumes_snapshot_then_operator_grant_authorizes') -and $discoverInvoke.text.Contains('discover_invoke_help_documents_product_path_and_operator_grant') -and $discoverInvoke.text.Contains('discover_invoke_rejects_revoked_peer_via_signed_cap_revocation_list')
@@ -223,10 +223,10 @@ Add-Check 'FFI release build has cargo Finished line (no test-support)' $ffiRele
 $status = if ($script:failures.Count -eq 0) { 'pass' } else { 'fail' }
 $suites = @(
     [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 810; ok = $workspaceOk }
-    [ordered]@{ name = 'ffi-test-support'; log = 'logs/04-ffi-test.log'; blocks = $ffi.blocks; passed = $ffi.passed; failed = $ffi.failed; ignored = $ffi.ignored; minimumPassed = 38; ok = $ffiOk }
+    [ordered]@{ name = 'ffi-test-support'; log = 'logs/04-ffi-test.log'; blocks = $ffi.blocks; passed = $ffi.passed; failed = $ffi.failed; ignored = $ffi.ignored; minimumPassed = 39; ok = $ffiOk }
     [ordered]@{ name = 'ffi-lib'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiLib.passed; failed = $ffiLib.failed; ignored = $ffiLib.ignored; minimumPassed = 18; ok = $ffiLibOk }
     [ordered]@{ name = 'ffi-abi-v1'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiAbi.passed; failed = $ffiAbi.failed; ignored = $ffiAbi.ignored; minimumPassed = 14; ok = $ffiAbiOk }
-    [ordered]@{ name = 'ffi-network-listener'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiNetworkListener.passed; failed = $ffiNetworkListener.failed; ignored = $ffiNetworkListener.ignored; minimumPassed = 1; ok = $ffiNetworkListenerOk }
+    [ordered]@{ name = 'ffi-network-listener'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiNetworkListener.passed; failed = $ffiNetworkListener.failed; ignored = $ffiNetworkListener.ignored; minimumPassed = 2; ok = $ffiNetworkListenerOk }
     [ordered]@{ name = 'node-cli-loopback'; log = 'logs/06-node-cli.log'; blocks = $nodeCli.blocks; passed = $nodeCli.passed; failed = $nodeCli.failed; ignored = $nodeCli.ignored; minimumPassed = 133; ok = $nodeCliOk }
     [ordered]@{ name = 'node-lib'; log = 'logs/06-node-cli.log'; blocks = 1; passed = $nodeLib.passed; failed = $nodeLib.failed; ignored = $nodeLib.ignored; minimumPassed = 48; ok = $nodeLibOk }
     [ordered]@{ name = 'kitx-network'; log = 'logs/07-network.log'; blocks = $network.blocks; passed = $network.passed; failed = $network.failed; ignored = $network.ignored; minimumPassed = 104; ok = $networkOk }
@@ -249,8 +249,8 @@ $summary = [ordered]@{
     suites = $suites
     loopbackE2e = [ordered]@{ cli = $hasCliE2e; nodeListener = $hasNodeE2e }
     singleHostLive = [ordered]@{ discovery = $hasDiscoveryName; multiNode = $hasMultiNodeName; discoveryRemote = $hasDiscoveryRemoteName; snapshotEndpointEvidence = $hasSnapshotEvidence }
-    scope = 'Single-host loopback only (CLI discover-invoke with signed CAP revocations, operator grants, FFI cap_revocation_e2e mock loopback HTTP + network listener included); NOT roadmap M3 acceptance. Mock CAP is loopback HTTP only; FFI ResourceBytes is empty; C harness, real LAN, phone, Flutter and Android/iOS are not run.'
-    caveats = @('R14P1-01/R14P1-02 closed: FFI concrete grants and CAP-revocation behavior tests are present', 'Mock CAP is loopback HTTP only; the real CAP TLS path is not covered by e2e', 'FFI ResourceBytes is empty; camera ResourceRef download is not available through FFI', 'C harness, real LAN, Android/iOS, Dart/Flutter and real devices were not run', 'R13P1-03: operator grant runtime revoke has no CLI path', 'FFI network.grants subject does not enforce operator-style accountId/deviceId consistency')
+    scope = 'Single-host loopback only (CLI discover-invoke with signed CAP revocations, operator grants, FFI cap_revocation_e2e mock loopback HTTP + network listener + ResourceBytes capture/download included); NOT roadmap M3 acceptance. Mock CAP is loopback HTTP only; FFI ResourceBytes is test-support loopback evidence and has no total cap/eviction; C harness, real LAN, phone, Flutter and Android/iOS are not run; WP3 CLI camera/download is still missing.'
+    caveats = @('R14P1-01/R14P1-02 closed: FFI concrete grants and CAP-revocation behavior tests are present', 'Mock CAP is loopback HTTP only; the real CAP TLS path is not covered by e2e', 'R16P2-01: FFI ResourceBytes has no total byte cap or TTL/revocation eviction', 'FFI ResourceBytes/camera resource download evidence is test-support loopback only; C harness, real LAN, Android/iOS, Dart/Flutter and real devices were not run', 'WP3 CLI SimulatedCamera + resource download are still missing', 'R13P1-03: operator grant runtime revoke has no CLI path', 'FFI network.grants subject does not enforce operator-style accountId/deviceId consistency')
     logs = [ordered]@{ check = 'logs/01-check.log'; workspaceTest = 'logs/02-test.log'; buildAll = 'logs/03-build-all.log'; ffiTest = 'logs/04-ffi-test.log'; fmt = 'logs/05-fmt.log'; nodeCli = 'logs/06-node-cli.log'; network = 'logs/07-network.log'; discoveryLive = 'logs/08-discovery-live.log'; multiNodeLive = 'logs/09-multi-node-live.log'; discoveryRemoteLive = 'logs/10-discovery-remote-live.log'; discoverInvokeCli = 'logs/11-discover-invoke-cli.log'; operatorPeerGrant = 'logs/12-operator-peer-grant.log'; ffiRelease = 'logs/13-ffi-release.log'; capRevocationE2e = 'logs/14-cap-revocation-e2e.log' }
 }
 $summaryJsonPath = Join-Path $outDir 'gate-summary.json'
@@ -274,7 +274,7 @@ $md.Add("- Single-host live names — discovery: **$hasDiscoveryName**; multi-no
 $md.Add("- Integrated live snapshot endpoint evidence (DiscoveryRunner snapshot, verified trust, system.info OK): **$hasSnapshotEvidence**")
 $md.Add("- New: discover_invoke_cli **$discoverInvokeOk** ($($discoverInvoke.passed) passed); operator_peer_grant **$operatorPeerGrantOk** ($($operatorPeerGrant.passed) passed); FFI abi_v1 **$ffiAbiOk** ($($ffiAbi.passed)); FFI network_listener **$ffiNetworkListenerOk** ($($ffiNetworkListener.passed)); FFI release build **$ffiReleaseOk**")
 $md.Add("- cap_revocation_e2e **$capRevocationE2eOk** ($($capRevocationE2e.passed) passed); FFI feature cap target **$ffiCapRevocationOk** ($($ffiCapRevocation.passed)); FFI lib **$ffiLibOk** ($($ffiLib.passed)); node lib **$nodeLibOk** ($($nodeLib.passed))")
-$md.Add("- Scope: single-host loopback only (CLI discover-invoke with signed CAP revocations + operator grants + FFI cap_revocation_e2e mock loopback HTTP + network listener included); **not roadmap M3 acceptance**. Mock CAP is loopback HTTP only; FFI ResourceBytes is empty; C harness, real LAN, phone, Flutter and Android/iOS are not run.")
+$md.Add("- Scope: single-host loopback only (CLI discover-invoke with signed CAP revocations + operator grants + FFI cap_revocation_e2e mock loopback HTTP + network listener + ResourceBytes capture/download included); **not roadmap M3 acceptance**. Mock CAP is loopback HTTP only; FFI ResourceBytes is test-support loopback evidence with no total cap/eviction; C harness, real LAN, phone, Flutter and Android/iOS are not run; WP3 CLI camera/download still missing.")
 if ($script:failures.Count -gt 0) {
     $md.Add('')
     $md.Add("## Failures ($($script:failures.Count))")

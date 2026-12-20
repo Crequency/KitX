@@ -28,7 +28,7 @@ use kitx_node::{Node, NodeError, NodeState, PendingInvocation};
 use kitx_standard::json::{parse_json, JsonValue};
 
 use crate::config::FfiConfig;
-use crate::embedded::{build_node, BuildError};
+use crate::embedded::{build_node_with_resources, BuildError};
 use crate::network::{not_started_status, NetworkRuntime};
 use crate::payload::completion_from_result_frame;
 
@@ -84,6 +84,8 @@ impl SyncState {
 struct HandleInner {
     node: Node,
     local_authorizer: Arc<dyn Authorizer>,
+    /// WP3：与内嵌 CameraProvider 共享的 ResourceBytes；network_start 把它交给 RemoteService。
+    resources: Arc<kitx_remote::ResourceBytes>,
     allow_test_network: bool,
     network: Mutex<NetworkSlot>,
     sync: Mutex<SyncState>,
@@ -800,7 +802,8 @@ unsafe fn create_inner(
             return KITX_REFUSED;
         }
     };
-    let node = match build_node(&config) {
+    let resources = Arc::new(kitx_remote::ResourceBytes::new());
+    let node = match build_node_with_resources(&config, Arc::clone(&resources)) {
         Ok(node) => node,
         Err(BuildError { code, message }) => {
             write_error(error_out, code, &message, None);
@@ -816,6 +819,7 @@ unsafe fn create_inner(
     let inner = Arc::new(HandleInner {
         node,
         local_authorizer,
+        resources,
         allow_test_network,
         network: Mutex::new(NetworkSlot::default()),
         sync: Mutex::new(SyncState::new()),
@@ -1034,11 +1038,12 @@ unsafe fn network_start_inner(
             }
         }
     };
-    match NetworkRuntime::start(
+    match NetworkRuntime::start_with_resources(
         &handle.inner.node,
         Arc::clone(&handle.inner.local_authorizer),
         bytes,
         handle.inner.allow_test_network,
+        Arc::clone(&handle.inner.resources),
     ) {
         Ok(runtime) => {
             let status = runtime.status_json();

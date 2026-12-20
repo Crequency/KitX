@@ -267,3 +267,158 @@ fn ffi_node_listener_accepts_real_tcp_remote_system_info() {
         Some(false)
     );
 }
+
+/// WP3：FFI Node 的 SimulatedCamera 产出的 ResourceRef 必须能在同一个 KSH-1 会话中
+/// 真正 download → bytes → verify_resource_bytes(digest/size)；2 次 maxCalls 后第 3 次被 Governance 拒绝。
+#[test]
+fn ffi_node_listener_capture_resource_download_digest_and_max_calls() {
+    let label = "wp3-ffi-resource-e2e";
+    let now = now_ms();
+    let client = client_identity(label, now);
+    let client_node = client
+        .local_identity()
+        .expect("client local identity")
+        .view
+        .node_id
+        .to_text();
+    let node = unsafe { FfiNode::create(r#"{"testSupport":true}"#) };
+
+    let expires_at = now + 1_800_000;
+    let subject_json = format!(
+        r#"{{"kind":"device","id":"{client_node}","accountId":"kitx.local.test/acct-local-test","deviceId":"{client_node}"}}"#
+    );
+    let camera_constraints = format!(r#"{{"maxCalls":2,"expiresAt":{expires_at}}}"#);
+    let read_constraints = format!(r#"{{"maxCalls":50,"expiresAt":{expires_at}}}"#);
+    let camera_grant = format!(
+        r#"{{"grantId":"grant-wp3-camera","subject":{subject_json},"capabilities":["kitx.camera.capture@1"],"resources":["device:camera"],"constraints":{camera_constraints}}}"#
+    );
+    let read_grant = format!(
+        r#"{{"grantId":"grant-wp3-read","subject":{subject_json},"capabilities":["kitx.tmpfs.read@1"],"resources":["resource:acct-photo"],"constraints":{read_constraints}}}"#
+    );
+    let network_config = format!(
+        r#"{{"bind":"127.0.0.1:0","ephemeralLabel":"{label}","peerPolicy":"sameAccountOnly","grants":[{camera_grant},{read_grant}]}}"#
+    );
+
+    let mut status = empty_slice();
+    let mut error = empty_slice();
+    let code = unsafe {
+        kitx_node_network_start(
+            node.handle,
+            network_config.as_ptr(),
+            network_config.len(),
+            &mut status as *mut KitxSlice,
+            &mut error as *mut KitxSlice,
+        )
+    };
+    assert_eq!(
+        code,
+        0,
+        "network_start failed: {}",
+        String::from_utf8_lossy(&unsafe { slice_bytes(&error) })
+    );
+    let status_value = unsafe { read_json(&status) };
+    let addr: SocketAddr = field_text(&status_value, "localAddr")
+        .parse()
+        .expect("local addr");
+    let server_node = field_text(&status_value, "nodeId");
+    assert!(!server_node.is_empty());
+
+    let crypto = Arc::new(kitx_network::crypto::software::SoftwareCrypto::new());
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let parts = TcpFrameParts::connect(addr, Duration::from_secs(5), DEFAULT_FRAME_LIMIT)
+        .expect("TCP connect to FFI listener");
+    let outcome = handshake_as_client(
+        parts.into_connection(),
+        client.as_ref(),
+        crypto,
+        Arc::clone(&clock),
+        &HandshakeConfig::default(),
+    )
+    .expect("KSH-1 handshake with FFI listener");
+    let transport = NetworkTransport::start(outcome.session, None, clock);
+    let signer = Arc::new(IdentityAdapterEnvelopeSigner::new(Arc::clone(&client)).expect("signer"));
+    let transport_dyn: Arc<dyn RemoteTransport> = transport.clone();
+    let remote = RemoteClient::new(transport_dyn, signer, Arc::new(IdentityEnvelopeVerifier));
+
+    let mut digests: Vec<String> = Vec::new();
+    for attempt in 0..2 {
+        let request = CallRequest::new(
+            server_node.clone(),
+            "kitx.camera.capture".to_string(),
+            1,
+            JsonValue::Object(vec![]),
+            8_000,
+        );
+        let result = remote
+            .call(&request, now_ms())
+            .expect("remote camera capture call");
+        assert!(
+            result.is_success(),
+            "capture attempt {attempt} failed: {:?}",
+            result.error()
+        );
+        let photo = result
+            .output()
+            .and_then(|output| output.lookup("photo"))
+            .expect("capture output has photo ResourceRef");
+        let reference = kitx_remote::resource_ref_from_json(photo).expect("valid ResourceRef");
+        assert!(reference.immutable);
+        assert_eq!(reference.media_type, "image/png");
+        assert_eq!(reference.owner.account, "acct-photo");
+
+        let bytes = remote
+            .download_resource(&reference, now_ms(), 8_000, 64 * 1024)
+            .expect("download resource bytes through same KSH-1 session");
+        kitx_remote::verify_resource_bytes(&reference, &bytes)
+            .expect("downloaded bytes match ResourceRef digest/size");
+        assert_eq!(bytes.len() as u64, reference.size);
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        digests.push(reference.digest);
+    }
+    assert_eq!(digests.len(), 2);
+    assert_ne!(
+        digests[0], digests[1],
+        "two captures should be distinct revisions"
+    );
+
+    let third_request = CallRequest::new(
+        server_node,
+        "kitx.camera.capture".to_string(),
+        1,
+        JsonValue::Object(vec![]),
+        8_000,
+    );
+    let third = remote
+        .call(&third_request, now_ms())
+        .expect("third camera call gets a result frame");
+    assert!(!third.is_success());
+    assert_eq!(third.error_code(), Some("permission.denied"));
+    let reason = third
+        .error()
+        .and_then(|error| error.lookup("details"))
+        .and_then(|details| details.lookup("reason"))
+        .and_then(JsonValue::as_str);
+    assert_eq!(
+        reason,
+        Some("quota_exceeded"),
+        "third call should hit maxCalls=2"
+    );
+
+    transport.close();
+    let mut stopped = empty_slice();
+    let mut stop_error = empty_slice();
+    let stop_code = unsafe {
+        kitx_node_network_stop(
+            node.handle,
+            2_000,
+            &mut stopped as *mut KitxSlice,
+            &mut stop_error as *mut KitxSlice,
+        )
+    };
+    assert_eq!(
+        stop_code,
+        0,
+        "network_stop failed: {}",
+        String::from_utf8_lossy(&unsafe { slice_bytes(&stop_error) })
+    );
+}
