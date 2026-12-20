@@ -49,6 +49,7 @@ class NativeNodeBridge implements NodeBridge {
   NodeBridgeState _state = NodeBridgeState.stopped;
   Pointer<KitxNodeHandle>? _handle;
   bool _closing = false;
+  bool _networkRunning = false;
   int _nextRequestId = 1;
   int _generatedInvocationSequence = 0;
   final Map<int, _PendingInvocation> _pendingByRequestId = <int, _PendingInvocation>{};
@@ -56,6 +57,9 @@ class NativeNodeBridge implements NodeBridge {
 
   @override
   NodeBridgeState get state => _state;
+
+  /// 网络 listener 是否由本桥报告为运行中（状态以 native `network_status` 为准）。
+  bool get networkRunning => _networkRunning;
 
   @override
   Stream<NodeBridgeState> get states => _states.stream;
@@ -108,6 +112,7 @@ class NativeNodeBridge implements NodeBridge {
         throw _bridgeExceptionFromErrorOut(errorOut);
       }
       _handle = handle;
+      _networkRunning = false;
       created = null;
       _setState(NodeBridgeState.ready);
     } on NodeBridgeException {
@@ -404,6 +409,116 @@ class NativeNodeBridge implements NodeBridge {
     _setState(NodeBridgeState.ready);
   }
 
+  /// 启动 FFI 内嵌 Node 的网络 listener（KSH-1 + RemoteService）。
+  ///
+  /// config 直接对应 `runtime/ffi/abi-v1.md` 的 network JSON：至少 `bind` +
+  /// `identityFile`（或 test-only `ephemeralLabel`）；显式授权用 `grants[]`。
+  Future<Map<String, Object?>> startNetwork(Map<String, Object?> config) async {
+    if (_state == NodeBridgeState.closed) {
+      throw const NodeBridgeException(NodeBridgeFailure.closed, 'The bridge is closed.');
+    }
+    if (_state != NodeBridgeState.ready) {
+      throw const NodeBridgeException(NodeBridgeFailure.notReady, 'Network can only start when the Node bridge is ready.');
+    }
+    final handle = _handle;
+    if (handle == null) {
+      throw const NodeBridgeException(NodeBridgeFailure.notReady, 'The bridge has no native node handle.');
+    }
+    final allocator = KitxFfiAllocator.instance;
+    Pointer<Uint8> configPointer = nullptr.cast<Uint8>();
+    Pointer<KitxSlice> statusOut = nullptr.cast<KitxSlice>();
+    Pointer<KitxSlice> errorOut = nullptr.cast<KitxSlice>();
+    try {
+      final encoded = Uint8List.fromList(utf8.encode(jsonEncode(config)));
+      configPointer = allocator.allocateBytes(encoded);
+      statusOut = allocator.allocateSlice();
+      errorOut = allocator.allocateSlice();
+      final code = abi.networkStart(handle, configPointer, encoded.length, statusOut, errorOut);
+      if (code != 0) {
+        throw _bridgeExceptionFromErrorOut(errorOut);
+      }
+      final object = _decodeNetworkStatus(statusOut);
+      _networkRunning = object['running'] == true;
+      return object;
+    } finally {
+      if (configPointer.address != 0) allocator.release(configPointer);
+      if (statusOut.address != 0) allocator.release(statusOut);
+      if (errorOut.address != 0) allocator.release(errorOut);
+    }
+  }
+
+  /// 停止网络 listener（幂等；Node 未 ready 或句柄已释放时返回 `running:false`）。
+  Future<Map<String, Object?>> stopNetwork({Duration timeout = const Duration(seconds: 2)}) async {
+    if (_state == NodeBridgeState.closed) {
+      throw const NodeBridgeException(NodeBridgeFailure.closed, 'The bridge is closed.');
+    }
+    final handle = _handle;
+    if (handle == null) {
+      _networkRunning = false;
+      return <String, Object?>{'running': false};
+    }
+    final allocator = KitxFfiAllocator.instance;
+    Pointer<KitxSlice> statusOut = nullptr.cast<KitxSlice>();
+    Pointer<KitxSlice> errorOut = nullptr.cast<KitxSlice>();
+    try {
+      statusOut = allocator.allocateSlice();
+      errorOut = allocator.allocateSlice();
+      final code = abi.networkStop(handle, timeout.inMilliseconds, statusOut, errorOut);
+      if (code != 0) {
+        throw _bridgeExceptionFromErrorOut(errorOut);
+      }
+      final object = _decodeNetworkStatus(statusOut);
+      _networkRunning = object['running'] == true;
+      return object;
+    } finally {
+      if (statusOut.address != 0) allocator.release(statusOut);
+      if (errorOut.address != 0) allocator.release(errorOut);
+    }
+  }
+
+  /// 读取网络 listener 状态；未启动时返回 `running:false`。
+  Future<Map<String, Object?>> networkStatus() async {
+    final handle = _handle;
+    if (handle == null) {
+      _networkRunning = false;
+      return <String, Object?>{'running': false};
+    }
+    final allocator = KitxFfiAllocator.instance;
+    Pointer<KitxSlice> statusOut = nullptr.cast<KitxSlice>();
+    Pointer<KitxSlice> errorOut = nullptr.cast<KitxSlice>();
+    try {
+      statusOut = allocator.allocateSlice();
+      errorOut = allocator.allocateSlice();
+      final code = abi.networkStatus(handle, statusOut, errorOut);
+      if (code != 0) {
+        throw _bridgeExceptionFromErrorOut(errorOut);
+      }
+      final object = _decodeNetworkStatus(statusOut);
+      _networkRunning = object['running'] == true;
+      return object;
+    } finally {
+      if (statusOut.address != 0) allocator.release(statusOut);
+      if (errorOut.address != 0) allocator.release(errorOut);
+    }
+  }
+
+  Map<String, Object?> _decodeNetworkStatus(Pointer<KitxSlice> statusOut) {
+    final bytes = copySliceBytes(statusOut.ref);
+    if (bytes.isEmpty) {
+      return <String, Object?>{'running': false};
+    }
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(bytes));
+    } catch (error) {
+      throw NodeBridgeException(NodeBridgeFailure.protocolViolation, 'Invalid network status JSON: $error');
+    }
+    if (decoded is! Map<String, dynamic>) {
+      throw const NodeBridgeException(NodeBridgeFailure.protocolViolation, 'Network status must be a JSON object.');
+    }
+    return Map<String, Object?>.from(decoded);
+  }
+
   @override
   Future<void> close() async {
     if (_state == NodeBridgeState.closed) return;
@@ -413,14 +528,24 @@ class NativeNodeBridge implements NodeBridge {
     if (handle != null) {
       final allocator = KitxFfiAllocator.instance;
       Pointer<KitxSlice> errorOut = nullptr.cast<KitxSlice>();
+      Pointer<KitxSlice> statusOut = nullptr.cast<KitxSlice>();
       try {
         errorOut = allocator.allocateSlice();
+        statusOut = allocator.allocateSlice();
+        // 先显式停 listener（native shutdown 也会停；这里让端口尽快释放）。
+        try {
+          abi.networkStop(handle, 0, statusOut, errorOut);
+        } catch (_) {
+          // 清理路径不抛出；随后 shutdown 仍会停止 listener。
+        }
+        _networkRunning = false;
         abi.shutdown(handle, shutdownTimeout.inMilliseconds, errorOut);
         // 0 或 1（lifecycle.shutdown_timeout）都意味着返回后不再有回调；
         // 超时的 runtimeCode 只是诊断，不合成契约错误。
       } catch (_) {
         // 清理路径不抛出：后续 destroy 尽力释放。
       } finally {
+        if (statusOut.address != 0) allocator.release(statusOut);
         if (errorOut.address != 0) allocator.release(errorOut);
       }
       try {

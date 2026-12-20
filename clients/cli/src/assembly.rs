@@ -103,6 +103,9 @@ pub struct HeadlessOptions {
     pub trusted_keys: Option<kitx_packages::TrustedKeySet>,
     /// Wave10：显式 operator 本地吊销快照（--revocation-list）；None=未检查。
     pub revocation_list: Option<kitx_packages::RevocationList>,
+    /// WP6 operator peer Grant 文件（--operator-grant-file，可重复）：显式 operator 配置，
+    /// 由 kitx_node::operator_grant 解析校验后装入 GrantStore；没有缺省 wildcard。
+    pub operator_grant_files: Vec<PathBuf>,
     /// 仅测试 fixture：为远程 peer 添加的 --listen Grant（(accountScope, nodeId)）。
     pub listen_e2e_grants: Vec<(String, String)>,
     /// 仅测试 fixture：CLI --listen 时发布的一个 text/plain 资源。
@@ -330,6 +333,24 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
         store
             .insert(grant)
             .map_err(|error| AssemblyError::new(error.code_str(), error.message().to_string()))?;
+    }
+    // WP6：显式 operator 配置的 peer Grant 文件（--operator-grant-file）。
+    // 与测试 fixture 的 --listen-e2e-grant-peer wildcard 无关；文件由
+    // kitx_node::operator_grant 严格解析/校验后安装（审计摘要逐条打 stderr）。
+    for path in &options.operator_grant_files {
+        match kitx_node::operator_grant::install_operator_grant_file(&store, path) {
+            Ok(summaries) => {
+                for summary in summaries {
+                    eprintln!("[kitx-cli] {}", summary.to_line());
+                }
+            }
+            Err(error) => {
+                return Err(AssemblyError::new(
+                    "invalid_argument",
+                    format!("--operator-grant-file {}: {error}", path.display()),
+                ));
+            }
+        }
     }
     let grant_count = store.list().len();
     let governance = Arc::new(Authorizer::new(Arc::clone(&store)));

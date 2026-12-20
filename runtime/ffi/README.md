@@ -1,6 +1,7 @@
 # Runtime FFI · KitX Node C ABI v1（M3 落盘）
 
-> **状态：M3 轻量阶段已写码，尚未编译/测试；未产出 Android/iOS 产物，未在真机运行。**
+> **状态：M3 轻量阶段已写码，尚未编译/测试；WP2 网络 listener/harness 已落码但未 LAN/VM 实跑；
+> 未产出 Android/iOS 产物，未在真机运行。**
 > 本目录不再是 M0 草案：crate `kitx-node-ffi` 实现了 `abi-v1.md` 的 C ABI（含 M3 additive
 > `kitx_node_release_completion`），供移动端/进程内嵌入使用。详细契约、竞态语义与验收用例见
 > `abi-v1.md`，头文件 `include/kitx_node.h`。
@@ -10,13 +11,17 @@
 | 文件 | 内容 |
 | --- | --- |
 | `Cargo.toml` | 普通 workspace crate（**不带独立 `[workspace]`**；等 M3 集成 owner 加入根 members）。`crate-type = cdylib/staticlib/rlib`。不加 `[lints] workspace = true`（FFI 需 unsafe）。 |
-| `src/lib.rs` | crate 根，导出 `abi::*` 与 `FfiConfig`。 |
-| `src/abi.rs` | C ABI 导出实现：create/start/submit/cancel/suspend/resume/shutdown/destroy + release_completion；线程/锁/回调/关闭抑制。 |
-| `src/config.rs` | config JSON 解析（`FfiConfig` / `ProviderSelection`）。 |
+| `src/lib.rs` | crate 根，导出 `abi::*`、`FfiConfig` 与网络配置类型。 |
+| `src/abi.rs` | C ABI 导出实现：create/start/submit/cancel/suspend/resume/shutdown/destroy + release_completion + network_start/stop/status；线程/锁/回调/关闭抑制。 |
+| `src/config.rs` | create config JSON 解析（`FfiConfig` / `ProviderSelection`）。 |
+| `src/network.rs` | M3 WP2：内嵌 Node 的 KSH-1/RemoteService listener、identity bundle 加载、Governance Grant、网络状态/日志。 |
 | `src/embedded.rs` | 内嵌 Kernel + 契约（`include_str!` 读 standard，不改 standard）+ 轻量 Provider：greet / system.info / test-only slow / test-only 模拟相机。 |
 | `src/payload.rs` | M2 Node 结果帧 → ABI 完成载荷（`ok=1` 仅 output；`ok=0` `{code,message}`）。 |
 | `tests/abi_v1.rs` | Rust ABI v1 用例（**已写、本轮未运行**）：见 `abi-v1.md` 第 9 节。 |
-| `include/kitx_node.h` | C 头文件（契约；M3 追加 `kitx_node_release_completion` 声明）。 |
+| `tests/network_listener.rs` | WP2 真实 TCP/KSH-1 远程 system.info 用例（`test-support`；test-only ephemeral 身份）。 |
+| `examples/lan_probe.rs` | PC/WSL 侧 identity bundle + 真实 KSH-1 探测 system.info。 |
+| `harness/` | Linux x86_64 真实 `dlopen` C harness + runbook（不实现客户端）。 |
+| `include/kitx_node.h` | C 头文件（契约；M3 追加 `kitx_node_release_completion`、network_* 声明）。 |
 
 ## 已定结论（M3）
 
@@ -84,6 +89,40 @@
 - `providers.testSlow`/`testCamera` 在 testSupport=true 时缺省开启；testSupport=false 时显式 true（含 `testSlowIgnoreCancel`）→
   `lifecycle.invalid_config`。
 
+## 网络 listener（M3 WP2）
+
+FFI Node 可被另一进程/主机调用：`kitx_node_network_start(config_json)` 在已 Ready 的 Node 上启动
+`kitx_node::NodeListener`（KSH-1 → `kitx_remote::RemoteService`），身份来自
+`kitx_network::IdentityAdapter`，授权由 `kitx_governance::GovernanceAuthorizer` 执行。
+
+```json
+{
+  "bind": "0.0.0.0:56895",
+  "identityFile": "/path/to/cap-identity.json",
+  "peerPolicy": "sameAccountOnly",
+  "log": true,
+  "grants": [{
+    "grantId": "grant-wp2-lan-1",
+    "subject": {"kind":"device","id":"<peerNodeId>",
+                "accountId":"<issuer>/<account>","deviceId":"<peerNodeId>"},
+    "capabilities": ["kitx.system.info@1"],
+    "resources": []
+  }]
+}
+
+```
+
+- `identityFile` 与 CLI `--identity-file` 同 schema；`grants[]` 是显式 Grant（subject 为会话 peer
+  的 device+scoped account+deviceId）。test-only `ephemeralLabel`/`allowAnyVerifiedPeer` 仅用于
+  `test-support` 构建，默认/release 构建会被 `lifecycle.invalid_config` 拒绝。
+- `kitx_node_network_status` 返回 `running/bind/localAddr/nodeId/identity/...lastSession/
+  lastInvocationId`；stderr 打 `[kitx-ffi-net] listener/session/invocation` 日志。
+- `shutdown`/`destroy` 先停 listener；`network_stop` 幂等，未运行时返回 `running:false`。
+- **限制**：吊销 oracle 是 local-fresh（不拉 CAP）；`ResourceBytes` 为空（system.info 可用，
+  camera ResourceRef 下载归 WP3）；未构建 Android/iOS。
+- Linux 验收：`harness/README.md` 的 dlopen C harness + `examples/lan_probe.rs`；自动化用例
+  `tests/network_listener.rs` 是真实 TCP loopback，不是 LAN 证据。
+
 ## Dart 侧（在 `clients/mobile/kitx_mobile/lib/runtime/`）
 
 - `ffi/kitx_node_abi.dart`：dart:ffi 低层绑定（`KitxSlice`/`KitxNodeHandle`/回调 typedef/函数指针）+
@@ -101,8 +140,8 @@
 - 未运行 `cargo check/test`；Dart 未 `flutter analyze/test`；未构建 Android/iOS 产物或测 16KB page size/
   iOS 符号/`NativeCallable.listener` AOT 真机行为；
 - 未做固定线程池 ≤4（M3 仍复用 M2 Node 每调用线程 + FFI waiter 线程；无忙轮询）；
-- 未做与 governance/session 的真实 Grant 授权接入（FFI 只有默认 DenyUnlessNoPermissions 与
-  test-only AllowAll）；
+- 网络 listener 的吊销只用 local-fresh（未接 CAP 吊销刷新）；未接 ResourceBytes 存储/传输；
+- 未构建 Android/iOS；Linux C harness/`lan_probe` 需要 Lead/CI 在 VM 上实跑，本轮未运行；
 - 未做 Dart 逐契约 schema 输出校验（依赖 Kernel 契约校验；Dart 缺 `message` 校验不在本地做）；
 - `on_event` 保留/忽略（Node 不产生事件）、未做 progress/stream。
 

@@ -21,6 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kitx_kernel::{Authorizer, DenyUnlessNoPermissions};
 use kitx_node::protocol::{CancelTarget, InvokeWire};
 use kitx_node::wire::WireError;
 use kitx_node::{Node, NodeError, NodeState, PendingInvocation};
@@ -28,6 +29,7 @@ use kitx_standard::json::{parse_json, JsonValue};
 
 use crate::config::FfiConfig;
 use crate::embedded::{build_node, BuildError};
+use crate::network::{not_started_status, NetworkRuntime};
 use crate::payload::completion_from_result_frame;
 
 /// C ABI 主版本（`KITX_NODE_ABI_VERSION`）。
@@ -81,13 +83,28 @@ impl SyncState {
 
 struct HandleInner {
     node: Node,
+    local_authorizer: Arc<dyn Authorizer>,
+    allow_test_network: bool,
+    network: Mutex<NetworkSlot>,
     sync: Mutex<SyncState>,
     cond: Condvar,
+}
+
+#[derive(Default)]
+struct NetworkSlot {
+    runtime: Option<NetworkRuntime>,
+    last_status: Option<JsonValue>,
 }
 
 impl HandleInner {
     fn lock(&self) -> MutexGuard<'_, SyncState> {
         self.sync
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_network(&self) -> MutexGuard<'_, NetworkSlot> {
+        self.network
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -116,6 +133,7 @@ pub struct KitxNodeHandle {
 
 thread_local! {
     static LAST_ERROR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static LAST_STATUS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn clear_error(error_out: *mut KitxSlice) {
@@ -166,6 +184,47 @@ fn write_error(error_out: *mut KitxSlice, code: &str, message: &str, details: Op
     });
 }
 
+fn clear_status(out_status: *mut KitxSlice) {
+    if out_status.is_null() {
+        return;
+    }
+    unsafe {
+        *out_status = KitxSlice {
+            ptr: ptr::null(),
+            len: 0,
+        };
+    }
+}
+
+/// 把状态 JSON 写入 thread-local 缓冲；调用方必须在下一次 FFI 调用前复制。
+fn write_status(out_status: *mut KitxSlice, status: &JsonValue) {
+    if out_status.is_null() {
+        return;
+    }
+    let mut text = String::new();
+    kitx_standard::json::write_json(status, &mut text);
+    let bytes = text.into_bytes();
+    LAST_STATUS.with(|slot| {
+        let mut buffer = slot.borrow_mut();
+        *buffer = bytes;
+        let slice = KitxSlice {
+            ptr: buffer.as_ptr(),
+            len: buffer.len(),
+        };
+        unsafe {
+            *out_status = slice;
+        }
+    });
+}
+
+fn local_authorizer_for(config: &FfiConfig) -> Arc<dyn Authorizer> {
+    #[cfg(feature = "test-support")]
+    if config.test_support {
+        return Arc::new(kitx_kernel::AllowAllAuthorizer);
+    }
+    let _ = config;
+    Arc::new(DenyUnlessNoPermissions)
+}
 fn state_details(state: &str) -> JsonValue {
     JsonValue::Object(vec![(
         "state".to_string(),
@@ -559,6 +618,7 @@ unsafe fn shutdown_inner(
         return KITX_INVALID_HANDLE;
     };
     let inner = &handle.inner;
+    stop_network_for_shutdown(inner, Duration::from_millis(timeout_ms as u64));
 
     if timeout_ms == 0 {
         // 立即置 suppressed（不再开始新回调），等已经进入的回调返回，立刻调用 Node shutdown(0)。
@@ -637,6 +697,7 @@ unsafe fn destroy_inner(handle: *mut KitxNodeHandle) {
     }
     let inner = Arc::clone(&(*handle).inner);
     // 等价于 shutdown(0) + 抑制 + 释放；不等待 Node 的等待窗口。
+    stop_network_for_shutdown(&inner, Duration::from_millis(0));
     inner.suppress_and_wait();
     let _ = inner.node.shutdown(Duration::from_millis(0));
     {
@@ -748,8 +809,13 @@ unsafe fn create_inner(
             };
         }
     };
+    let local_authorizer = local_authorizer_for(&config);
+    let allow_test_network = config.test_support;
     let inner = Arc::new(HandleInner {
         node,
+        local_authorizer,
+        allow_test_network,
+        network: Mutex::new(NetworkSlot::default()),
         sync: Mutex::new(SyncState::new()),
         cond: Condvar::new(),
     });
@@ -893,6 +959,199 @@ pub unsafe extern "C" fn kitx_node_release_completion(
             state.retained.remove(&request_id);
         }
     }));
+}
+
+/// M3 additive：启动网络 listener（KSH-1 + RemoteService）。必须在 start 之后调用。
+#[no_mangle]
+pub unsafe extern "C" fn kitx_node_network_start(
+    handle: *mut KitxNodeHandle,
+    config_json: *const u8,
+    config_len: usize,
+    out_status: *mut KitxSlice,
+    error_out: *mut KitxSlice,
+) -> i32 {
+    clear_error(error_out);
+    clear_status(out_status);
+    match catch_unwind(AssertUnwindSafe(|| unsafe {
+        network_start_inner(handle, config_json, config_len, out_status, error_out)
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            write_error(
+                error_out,
+                "ffi.internal",
+                "panic in kitx_node_network_start",
+                None,
+            );
+            KITX_INVALID_HANDLE
+        }
+    }
+}
+
+unsafe fn network_start_inner(
+    handle: *mut KitxNodeHandle,
+    config_json: *const u8,
+    config_len: usize,
+    out_status: *mut KitxSlice,
+    error_out: *mut KitxSlice,
+) -> i32 {
+    let Some(handle) = handle_ref(handle) else {
+        write_error(error_out, "ffi.internal", "handle is null", None);
+        return KITX_INVALID_HANDLE;
+    };
+    if handle.inner.node.state() != NodeState::Ready {
+        write_error(
+            error_out,
+            "lifecycle.not_ready",
+            &format!(
+                "network_start requires a ready node (state: {})",
+                handle.inner.node.state().as_str()
+            ),
+            None,
+        );
+        return KITX_REFUSED;
+    }
+    let mut slot = handle.inner.lock_network();
+    if slot.runtime.is_some() {
+        write_error(
+            error_out,
+            "lifecycle.invalid_state",
+            "network listener is already running",
+            None,
+        );
+        return KITX_REFUSED;
+    }
+    let bytes = if config_len == 0 {
+        &b"{}"[..]
+    } else {
+        match raw_bytes(config_json, config_len) {
+            Ok(bytes) => bytes,
+            Err(message) => {
+                write_error(error_out, "lifecycle.invalid_config", &message, None);
+                return KITX_REFUSED;
+            }
+        }
+    };
+    match NetworkRuntime::start(
+        &handle.inner.node,
+        Arc::clone(&handle.inner.local_authorizer),
+        bytes,
+        handle.inner.allow_test_network,
+    ) {
+        Ok(runtime) => {
+            let status = runtime.status_json();
+            slot.runtime = Some(runtime);
+            slot.last_status = Some(status.clone());
+            write_status(out_status, &status);
+            KITX_OK
+        }
+        Err(error) => {
+            write_error(error_out, error.code, &error.message, None);
+            KITX_REFUSED
+        }
+    }
+}
+
+/// M3 additive：停止网络 listener（幂等；未运行时返回当前状态）。
+#[no_mangle]
+pub unsafe extern "C" fn kitx_node_network_stop(
+    handle: *mut KitxNodeHandle,
+    timeout_ms: u32,
+    out_status: *mut KitxSlice,
+    error_out: *mut KitxSlice,
+) -> i32 {
+    clear_error(error_out);
+    clear_status(out_status);
+    match catch_unwind(AssertUnwindSafe(|| unsafe {
+        network_stop_inner(handle, timeout_ms, out_status, error_out)
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            write_error(
+                error_out,
+                "ffi.internal",
+                "panic in kitx_node_network_stop",
+                None,
+            );
+            KITX_INVALID_HANDLE
+        }
+    }
+}
+
+unsafe fn network_stop_inner(
+    handle: *mut KitxNodeHandle,
+    timeout_ms: u32,
+    out_status: *mut KitxSlice,
+    error_out: *mut KitxSlice,
+) -> i32 {
+    let Some(handle) = handle_ref(handle) else {
+        write_error(error_out, "ffi.internal", "handle is null", None);
+        return KITX_INVALID_HANDLE;
+    };
+    let mut slot = handle.inner.lock_network();
+    let status = match slot.runtime.take() {
+        Some(runtime) => runtime.stop(Duration::from_millis(timeout_ms as u64)),
+        None => slot.last_status.clone().unwrap_or_else(not_started_status),
+    };
+    slot.last_status = Some(status.clone());
+    write_status(out_status, &status);
+    KITX_OK
+}
+
+/// M3 additive：读取网络 listener 状态（不启动/不停止）。
+#[no_mangle]
+pub unsafe extern "C" fn kitx_node_network_status(
+    handle: *mut KitxNodeHandle,
+    out_status: *mut KitxSlice,
+    error_out: *mut KitxSlice,
+) -> i32 {
+    clear_error(error_out);
+    clear_status(out_status);
+    match catch_unwind(AssertUnwindSafe(|| unsafe {
+        network_status_inner(handle, out_status, error_out)
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            write_error(
+                error_out,
+                "ffi.internal",
+                "panic in kitx_node_network_status",
+                None,
+            );
+            KITX_INVALID_HANDLE
+        }
+    }
+}
+
+unsafe fn network_status_inner(
+    handle: *mut KitxNodeHandle,
+    out_status: *mut KitxSlice,
+    error_out: *mut KitxSlice,
+) -> i32 {
+    let Some(handle) = handle_ref(handle) else {
+        write_error(error_out, "ffi.internal", "handle is null", None);
+        return KITX_INVALID_HANDLE;
+    };
+    let slot = handle.inner.lock_network();
+    let status = match &slot.runtime {
+        Some(runtime) => runtime.status_json(),
+        None => slot.last_status.clone().unwrap_or_else(not_started_status),
+    };
+    write_status(out_status, &status);
+    KITX_OK
+}
+
+/// shutdown/destroy 前停止 listener，避免 accept 线程继续接受新会话。
+fn stop_network_for_shutdown(inner: &HandleInner, timeout: Duration) {
+    let runtime = {
+        let mut slot = inner.lock_network();
+        slot.runtime.take()
+    };
+    if let Some(runtime) = runtime {
+        let status = runtime.stop(timeout);
+        let mut slot = inner.lock_network();
+        slot.last_status = Some(status);
+    }
 }
 
 /// 本 Crate 的上游 M2 节点状态名（诊断/测试用；不是新增 C 符号）。

@@ -400,8 +400,12 @@ dependencies = [
 name = "kitx-node-ffi"
 version = "0.1.0-m0"
 dependencies = [
+ "kitx-governance",
+ "kitx-identity",
  "kitx-kernel",
+ "kitx-network",
  "kitx-node",
+ "kitx-remote",
  "kitx-standard",
 ]
 

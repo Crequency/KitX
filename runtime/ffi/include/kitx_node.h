@@ -2,7 +2,7 @@
  * KitX Node · C ABI v1（M3：实现落盘，未编译/未在 Android/iOS 构建）
  *
  * 状态：runtime/ffi/src 已实现本 ABI；本头文件与 abi-v1.md 是契约。
- * M3 additive：追加导出 kitx_node_release_completion，payload 生命周期见下（仍为 v1）。
+ * M3 additive：追加导出 kitx_node_release_completion 与 kitx_node_network_start/stop/status（仍为 v1）。
  * 目标：Android (arm64/armv7/x86_64) 与 iOS (device/sim) 进程内嵌入 Rust Node。
  *
  * 完整语义、请求/响应 JSON、错误分工与可复验用例见：
@@ -154,6 +154,58 @@ void kitx_node_destroy(kitx_node_handle *handle);
  * 复制完 payload 后调用；调用后不得再读该 payload。destroy 之后不得调用（句柄失效）。
  */
 void kitx_node_release_completion(kitx_node_handle *handle, uint64_t request_id);
+
+/*
+ * M3 additive（v1 内追加导出）：启动网络 listener。
+ * 必须在 kitx_node_start 成功后调用；Node 需为 Ready。
+ *
+ * config_json 为 UTF-8 JSON 对象：
+ * {
+ *   "bind":"0.0.0.0:56895",
+ *   "identityFile":"/path/identity.json",   // CAP identity bundle；与 CLI --identity-file 同 schema
+ *   "peerPolicy":"sameAccountOnly",         // 或 anyVerified
+ *   "grants":[{"grantId":"grant-lan-1",
+ *               "subject":{"kind":"device","id":"<peerNodeId>",
+ *                           "accountId":"<issuer>/<account>","deviceId":"<peerNodeId>"},
+ *               "capabilities":["kitx.system.info@1"],"resources":[]}]
+ * }
+ * test-only（需 create config testSupport=true 且 test-support feature 构建）：
+ *   "ephemeralLabel" 或 "allowAnyVerifiedPeer"+ "testPeerCapabilities"。
+ *
+ * out_status 为本次调用期间有效的 JSON（thread-local），调用方返回前复制；可传 NULL。
+ * 返回 0：已启动（或状态成功）；2：未受理（error_out 为 lifecycle./ffi.）；-1：无效句柄/panic。
+ * 同一句柄只能启动一个 listener；重复 start 返回 2（lifecycle.invalid_state）。
+ */
+int32_t kitx_node_network_start(
+    kitx_node_handle *handle,
+    const uint8_t *config_json,
+    size_t config_len,
+    kitx_slice *out_status,
+    kitx_slice *error_out);
+
+/*
+ * M3 additive（v1 内追加导出）：停止网络 listener。
+ * 幂等；未运行也返回 0，并在 out_status 给出当前状态。
+ * timeout_ms 是等待握手线程/会话关闭的上限；0 表示立即。
+ * 返回 0 / -1（句柄无效）。
+ */
+int32_t kitx_node_network_stop(
+    kitx_node_handle *handle,
+    uint32_t timeout_ms,
+    kitx_slice *out_status,
+    kitx_slice *error_out);
+
+/*
+ * M3 additive（v1 内追加导出）：读取网络 listener 状态 JSON。
+ * 字段：running/bind/localAddr/nodeId/identity/acceptedSessions/handshakeFailures/
+ * rejectedOverLimit/heldSessions/activeHandshakes/authorizedCalls/deniedCalls/
+ * lastSession/lastPeerNode/lastInvocationId/lastCapability（可能为 null）。
+ * out_status 仅在本次调用期间有效。返回 0 / -1。
+ */
+int32_t kitx_node_network_status(
+    kitx_node_handle *handle,
+    kitx_slice *out_status,
+    kitx_slice *error_out);
 
 #ifdef __cplusplus
 }

@@ -1,13 +1,13 @@
 name: M3 · Network
 
-# M3 network-stack CI: workspace gate with --all-targets, FFI test-support, fmt,
-# real loopback e2e suites (kitx-node listener / kitx-cli node --listen), and
-# single-host discovery API / integrated library / independent remote-call live demos.
-# The live demos are single-host loopback only; they do not establish roadmap M3
-# acceptance or CLI automatic discovery dialing. Existing m0/m1/m2/m4 workflows untouched.
+# M3 network-stack CI: workspace gate with --all-targets, FFI test-support (incl. abi_v1 + network_listener),
+# fmt, loopback e2e suites, single-host live demos, CLI discover-invoke dialing with operator grant,
+# operator peer grant suite, and FFI release build.
+# Tests are single-host loopback only; they do not establish roadmap M3 acceptance.
+# Identity revocation on the new discovery and FFI paths is local-fresh (no CAP revocations).
+# C harness, real LAN, phone, Flutter and Android/iOS validation are not run here.
 # Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
-# Not included here: live_cap_ed25519 (needs the private KitX-Cloud CAP service),
-# real LAN / phone / Flutter, TLS — those remain open roadmap M3 acceptance items.
+# Not included here: live_cap_ed25519 (needs the private KitX-Cloud CAP service).
 
 on:
   push:
@@ -175,6 +175,30 @@ jobs:
           cargo test -j 4 --locked -p kitx-cli --test m3_discovery_remote_live -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/10-discovery-remote-live.log
           $code = $LASTEXITCODE
           Write-Host "m3_discovery_remote_live exit=$code"
+          exit $code
+
+      - name: M3 CLI discovery dialing with operator grant (kitx-cli)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test discover_invoke_cli -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/11-discover-invoke-cli.log
+          $code = $LASTEXITCODE
+          Write-Host "discover_invoke_cli exit=$code"
+          exit $code
+
+      - name: M3 operator peer grant suite (kitx-node)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-node --test operator_peer_grant -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/12-operator-peer-grant.log
+          $code = $LASTEXITCODE
+          Write-Host "operator_peer_grant exit=$code"
+          exit $code
+
+      - name: M3 FFI release build (no test-support)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo build -p kitx-node-ffi --release --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/13-ffi-release.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-node-ffi release build exit=$code"
           exit $code
 
       - name: Summarize and assert M3 gate logs

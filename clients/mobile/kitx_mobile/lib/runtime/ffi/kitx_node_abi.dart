@@ -82,6 +82,34 @@ typedef _DestroyNative = Void Function(Pointer<KitxNodeHandle> handle);
 typedef _DestroyDart = void Function(Pointer<KitxNodeHandle> handle);
 typedef _ReleaseNative = Void Function(Pointer<KitxNodeHandle> handle, Uint64 requestId);
 typedef _ReleaseDart = void Function(Pointer<KitxNodeHandle> handle, int requestId);
+typedef _NetworkStartNative = Int32 Function(
+  Pointer<KitxNodeHandle> handle,
+  Pointer<Uint8> configJson,
+  IntPtr configLen,
+  Pointer<KitxSlice> outStatus,
+  Pointer<KitxSlice> errorOut,
+);
+typedef _NetworkStartDart = int Function(
+  Pointer<KitxNodeHandle> handle,
+  Pointer<Uint8> configJson,
+  int configLen,
+  Pointer<KitxSlice> outStatus,
+  Pointer<KitxSlice> errorOut,
+);
+typedef _NetworkStopNative = Int32 Function(
+  Pointer<KitxNodeHandle> handle,
+  Uint32 timeoutMs,
+  Pointer<KitxSlice> outStatus,
+  Pointer<KitxSlice> errorOut,
+);
+typedef _NetworkStopDart = int Function(
+  Pointer<KitxNodeHandle> handle,
+  int timeoutMs,
+  Pointer<KitxSlice> outStatus,
+  Pointer<KitxSlice> errorOut,
+);
+typedef _NetworkStatusNative = Int32 Function(Pointer<KitxNodeHandle> handle, Pointer<KitxSlice> outStatus, Pointer<KitxSlice> errorOut);
+typedef _NetworkStatusDart = int Function(Pointer<KitxNodeHandle> handle, Pointer<KitxSlice> outStatus, Pointer<KitxSlice> errorOut);
 
 /// 对 `DynamicLibrary` 的类型化 C ABI v1 入口。
 final class KitxNodeAbi {
@@ -110,6 +138,12 @@ final class KitxNodeAbi {
   late final _ShutdownDart _shutdown;
   late final _DestroyDart _destroy;
   late final _ReleaseDart _release;
+  // 网络导出是 v1 内 additive：延迟 lookup，旧 v1 库仍可只用本地 ABI。
+  late final _NetworkStartDart _networkStart = _library.lookupFunction<_NetworkStartNative, _NetworkStartDart>('kitx_node_network_start');
+  late final _NetworkStopDart _networkStop = _library.lookupFunction<_NetworkStopNative, _NetworkStopDart>('kitx_node_network_stop');
+  late final _NetworkStatusDart _networkStatus = _library.lookupFunction<_NetworkStatusNative, _NetworkStatusDart>(
+    'kitx_node_network_status',
+  );
 
   /// 读取 `kitx_node_abi_version()`；宿主必须与 [kitxNodeAbiVersion] 比对。
   int abiVersion() => _abiVersion();
@@ -150,6 +184,23 @@ final class KitxNodeAbi {
 
   /// M3 additive：调用 `kitx_node_release_completion`（回调复制完 payload 后）。
   void releaseCompletion(Pointer<KitxNodeHandle> handle, int requestId) => _release(handle, requestId);
+
+  /// 调用 `kitx_node_network_start`；`0` 成功、`2` 未受理、`-1` 无效句柄。
+  int networkStart(
+    Pointer<KitxNodeHandle> handle,
+    Pointer<Uint8> configJson,
+    int configLen,
+    Pointer<KitxSlice> outStatus,
+    Pointer<KitxSlice> errorOut,
+  ) => _networkStart(handle, configJson, configLen, outStatus, errorOut);
+
+  /// 调用 `kitx_node_network_stop`（幂等）。
+  int networkStop(Pointer<KitxNodeHandle> handle, int timeoutMs, Pointer<KitxSlice> outStatus, Pointer<KitxSlice> errorOut) =>
+      _networkStop(handle, timeoutMs, outStatus, errorOut);
+
+  /// 调用 `kitx_node_network_status`。
+  int networkStatus(Pointer<KitxNodeHandle> handle, Pointer<KitxSlice> outStatus, Pointer<KitxSlice> errorOut) =>
+      _networkStatus(handle, outStatus, errorOut);
 
   /// 底层库；仅诊断/测试使用。
   DynamicLibrary get library => _library;

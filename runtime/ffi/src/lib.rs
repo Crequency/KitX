@@ -11,6 +11,7 @@
 //! - `kitx_node_suspend` / `kitx_node_resume`（M3 仍返回 3）
 //! - `kitx_node_shutdown` / `kitx_node_destroy`
 //! - **M3 additive** `kitx_node_release_completion`（v1 内追加导出；见 abi-v1.md）
+//! - **M3 WP2 additive** `kitx_node_network_start/stop/status`（KSH-1/RemoteService/Governance；见 abi-v1.md §13）
 //!
 //! **Cargo feature `test-support`（非默认，test-only）**：只有启用它才编译 test-only 的
 //! slow/模拟相机 provider 与 `AllowAllAuthorizer`；`config.testSupport` 在未启用时会被拒绝为
@@ -30,7 +31,9 @@ compile_error!(
 mod abi;
 mod config;
 mod embedded;
+mod network;
 mod payload;
 
 pub use abi::*;
 pub use config::{FfiConfig, ProviderSelection};
+pub use network::{GrantSpec, IdentitySource, NetworkConfig, NetworkError, NetworkRuntime};

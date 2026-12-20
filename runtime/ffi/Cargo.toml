@@ -1,6 +1,6 @@
 # KitX M3 Mobile Node · C ABI v1
 #
-# 普通 workspace 成员写法（由 M3 集成 owner 把 runtime/ffi 加入根 Cargo.toml members）。
+# 普通 workspace 成员（根 Cargo.toml members 已包含 runtime/ffi）。
 # 本 crate 是 FFI 边界，导出函数必须使用 unsafe；因此**不要**加 `[lints] workspace = true`
 # （根 workspace.lints 的 unsafe_code = forbid 不适用于 FFI 边界）。
 
@@ -21,6 +21,10 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 kitx-node = { workspace = true }
 kitx-kernel = { workspace = true }
 kitx-standard = { workspace = true }
+kitx-identity = { workspace = true }
+kitx-network = { workspace = true }
+kitx-remote = { workspace = true }
+kitx-governance = { workspace = true, features = ["kernel-adapter"] }
 
 # tests/abi_v1.rs 由 cargo test -p kitx-node-ffi --test abi_v1 自动发现。
 #

@@ -25,6 +25,8 @@ pub const USAGE: &str = r#"kitx · KitX M2 命令行（无头 Node / 本地 IPC�
   kitx capabilities [选项]
   kitx capabilities search <query> [选项]   按意图检索能力（capability-index）
   kitx invoke <capability>@<major> [选项]
+  kitx discover-invoke <capability>@<major> --node <nodeId> --identity-file <path> --discover-peer <udp> [选项]
+                                发现→拨号→授权远程调用（snapshot 的 discovered endpoint，KSH-1）
   kitx status --idempotency-key <key> [选项]
   kitx status --invocation-id <id> [选项]
   kitx ping [选项]
@@ -47,7 +49,8 @@ node --listen 选项:
   --tls-webpki-roots           --revocations-url 为 https:// 时用内建 Mozilla CA bundle
   --revocations-interval-ms <ms> 刷新间隔（缺省 min(maxRevocationAgeMs/2, 60000)）
                                --identity-file 必须配 --revocations-url（含 loopback）；仅无 identity-file 的 loopback 临时身份用 local-fresh
-  --listen-e2e-grant-peer <accountScope>|<nodeId>  仅测试 fixture：给远程 peer 下 Grant（cap *，Resource acct-photo）
+  --operator-grant-file <json> 显式 operator 配置的 peer Grant 文件（可重复；kitx_node::operator_grant 校验，无缺省 wildcard）
+  --listen-e2e-grant-peer <accountScope>|<nodeId>  仅测试 fixture：给远程 peer 下 Grant（cap *，Resource acct-photo）；验收不得依赖
   --listen-e2e-resource <text> 仅测试 fixture：发布 text/plain 资源并打印 "[kitx-cli] e2e resource <ResourceRef JSON>"
 
 node --discover 选项（自发现；需同时 --listen）:
@@ -59,6 +62,21 @@ node --discover 选项（自发现；需同时 --listen）:
   --discover-group <ip:port>   可选 IPv4 组播组（注意：同端口多进程需系统允许端口复用）
   --discover-interval-ms <ms>  Announce 间隔，缺省 1000
   --discover-ttl-ms <ms>       发现表 TTL，缺省 7000
+
+discover-invoke 选项（产品路径：DiscoveryRunner::snapshot → discovered endpoint 拨号 → KSH-1 → mark_session_verified → RemoteClient）:
+  --node <nodeId>              目标 NodeId（必须在 fresh 的 snapshot 中且 is_dialable）
+  --identity-file <path>       本机设备身份 bundle（KSH-1 客户端证书/密钥）
+  --discover-peer <udp>        UDP 引导 peer（可重复；用它收签名 Announce，不是 TCP 拨号地址）
+  --discover-group <ip:port>   可选 IPv4 组播组
+  --discover-bind <addr>       UDP 绑定地址（缺省 0.0.0.0:0；loopback 测试建议 127.0.0.1:0）
+  --discover-interval-ms <ms>  Announce 间隔（缺省 1000；被动模式不发 Announce）
+  --discover-ttl-ms <ms>       发现表 TTL（缺省 7000）
+  --discover-wait-ms <ms>      等目标进入 fresh+dialable snapshot 的最长时间（缺省 8000）
+  --input <json> / --input-file <file>   调用输入（缺省 {}）
+  --timeout-ms <ms>            RemoteClient 调用超时（缺省 10000）
+  --json                       输出 RemoteResult JSON（成功与失败均）
+  stderr 日志: snapshot trust=discovered → dialing discovered endpoint ... → KSH-1 OK → mark_session_verified trust=verified → call succeeded
+  授权：目标节点须由 operator grant 文件（上）显式授予；无 Grant 返回 permission.denied，计数由 Governance GrantStore 权威执行。
 
 account 选项:
   --state <file>               账户状态 JSON（也读 KITX_ACCOUNT_STATE）；init 时创建
@@ -255,6 +273,7 @@ pub fn run(args: Vec<String>) -> CliOutcome {
             stderr: String::new(),
         },
         "invoke" => run_invoke(&args[1..]),
+        "discover-invoke" => run_discover_invoke(&args[1..]),
         "capabilities" => run_capabilities(&args[1..]),
         "status" => run_status(&args[1..]),
         "ping" => run_ping(&args[1..]),
@@ -418,6 +437,7 @@ fn headless_options(common: &CommonOptions) -> HeadlessOptions {
         store_dir: common.store_dir.clone(),
         trusted_keys: common.trusted_keys.clone(),
         revocation_list: common.revocation_list.clone(),
+        operator_grant_files: Vec::new(),
         listen_e2e_grants: Vec::new(),
         listen_e2e_resource: None,
     }
@@ -1913,6 +1933,523 @@ fn render_invoke_result(frame: &JsonValue, as_json: bool) -> CliOutcome {
 }
 
 // ---------------------------------------------------------------------------
+// discover-invoke：产品路径 发现 → 拨号 → 授权调用
+// ---------------------------------------------------------------------------
+
+fn run_discover_invoke(args: &[String]) -> CliOutcome {
+    let Some(target) = args.first() else {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: 缺少能力标识；用法为 kitx discover-invoke <capability>@<major> --node <nodeId> --identity-file <path> --discover-peer <udp-addr>\n",
+        );
+    };
+    if target.starts_with("--") {
+        if target == "--help" || target == "-h" {
+            return CliOutcome::help();
+        }
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: 缺少能力标识；用法为 kitx discover-invoke <capability>@<major> ...\n",
+        );
+    }
+    let (capability, major) = match split_target(target) {
+        Ok(parsed) => parsed,
+        Err(failure) => return render_failure(failure, false),
+    };
+
+    let mut as_json = false;
+    let mut node_text: Option<String> = None;
+    let mut identity_file: Option<PathBuf> = None;
+    let mut discover_bind_text: Option<String> = None;
+    let mut discover_peer_texts: Vec<String> = Vec::new();
+    let mut discover_group_text: Option<String> = None;
+    let mut discover_interval_ms: u64 =
+        kitx_network::discovery::runner::DEFAULT_ANNOUNCE_INTERVAL_MS;
+    let mut discover_ttl_ms: i64 = kitx_network::discovery::runner::DEFAULT_TABLE_TTL_MS;
+    let mut discover_wait_ms: u64 = 8_000;
+    let mut input_text: Option<String> = None;
+    let mut input_file: Option<String> = None;
+    let mut timeout_ms: u64 = 10_000;
+
+    let mut index = 1usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match flag {
+            "--json" => {
+                as_json = true;
+                index += 1;
+            }
+            "--node" => match next_value(args, &mut index, flag) {
+                Ok(value) => node_text = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--identity-file" => match next_value(args, &mut index, flag) {
+                Ok(value) => identity_file = Some(PathBuf::from(value)),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--discover-bind" => match next_value(args, &mut index, flag) {
+                Ok(value) => discover_bind_text = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--discover-peer" => match next_value(args, &mut index, flag) {
+                Ok(value) => discover_peer_texts.push(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--discover-group" => match next_value(args, &mut index, flag) {
+                Ok(value) => discover_group_text = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--discover-interval-ms" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.parse::<u64>() {
+                    Ok(parsed) if parsed > 0 => discover_interval_ms = parsed,
+                    _ => {
+                        return CliOutcome::error(
+                            2,
+                            "error [invalid_argument]: --discover-interval-ms 必须是正整数\n",
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--discover-ttl-ms" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.parse::<i64>() {
+                    Ok(parsed) if parsed > 0 => discover_ttl_ms = parsed,
+                    _ => {
+                        return CliOutcome::error(
+                            2,
+                            "error [invalid_argument]: --discover-ttl-ms 必须是正整数\n",
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--discover-wait-ms" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.parse::<u64>() {
+                    Ok(parsed) if parsed > 0 => discover_wait_ms = parsed,
+                    _ => {
+                        return CliOutcome::error(
+                            2,
+                            "error [invalid_argument]: --discover-wait-ms 必须是正整数\n",
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--input" => match next_value(args, &mut index, flag) {
+                Ok(value) => input_text = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--input-file" => match next_value(args, &mut index, flag) {
+                Ok(value) => input_file = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--timeout-ms" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.parse::<u64>() {
+                    Ok(parsed) if parsed > 0 => timeout_ms = parsed,
+                    _ => {
+                        return CliOutcome::error(
+                            2,
+                            "error [invalid_argument]: --timeout-ms 必须是正整数\n",
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--help" | "-h" => return CliOutcome::help(),
+            other => {
+                return CliOutcome::error(
+                    2,
+                    format!("error [invalid_argument]: 未知选项：{other}\n"),
+                )
+            }
+        }
+    }
+
+    let Some(node_text) = node_text else {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: discover-invoke 需要 --node <nodeId>\n",
+        );
+    };
+    let target_node = match kitx_network::NodeId::parse(&node_text) {
+        Ok(node_id) => node_id,
+        Err(_) => {
+            return CliOutcome::error(
+                2,
+                format!("error [invalid_argument]: --node 不是合法 NodeId：{node_text}\n"),
+            )
+        }
+    };
+    let Some(identity_file) = identity_file else {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: discover-invoke 需要 --identity-file <path>\n",
+        );
+    };
+    let discover_bind_addr = match discover_bind_text.as_deref() {
+        Some(text) => match parse_discovery_socket_addr("--discover-bind", text) {
+            Ok(addr) => addr,
+            Err(outcome) => return outcome,
+        },
+        None => std::net::SocketAddr::from(([0u8, 0u8, 0u8, 0u8], 0)),
+    };
+    let mut discover_peer_addrs: Vec<std::net::SocketAddr> = Vec::new();
+    for text in &discover_peer_texts {
+        match parse_discovery_socket_addr("--discover-peer", text) {
+            Ok(addr) => discover_peer_addrs.push(addr),
+            Err(outcome) => return outcome,
+        }
+    }
+    let discover_group_addr = match discover_group_text.as_deref() {
+        Some(text) => {
+            let addr = match parse_discovery_socket_addr("--discover-group", text) {
+                Ok(addr) => addr,
+                Err(outcome) => return outcome,
+            };
+            if !addr.is_ipv4() {
+                return CliOutcome::error(
+                    2,
+                    format!(
+                        "error [invalid_argument]: --discover-group 需要 IPv4 的 ip:port：{text}\n"
+                    ),
+                );
+            }
+            Some(addr)
+        }
+        None => None,
+    };
+    if discover_peer_addrs.is_empty() && discover_group_addr.is_none() {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: discover-invoke 需要至少一个 --discover-peer <udp-addr>（或 --discover-group）\n",
+        );
+    }
+
+    let input = match (input_text, input_file) {
+        (Some(_), Some(_)) => {
+            return CliOutcome::error(
+                2,
+                "error [invalid_argument]: --input 与 --input-file 只能给一个\n",
+            )
+        }
+        (Some(text), None) => match kitx_standard::json::parse_json(text.trim()) {
+            Ok(value) if value.as_object().is_some() => value,
+            Ok(_) => {
+                return CliOutcome::error(2, "error [invalid_argument]: --input 必须是 JSON 对象\n")
+            }
+            Err(error) => {
+                return CliOutcome::error(
+                    2,
+                    format!("error [invalid_argument]: --input 不是合法 JSON：{error}\n"),
+                )
+            }
+        },
+        (None, Some(path)) => match read_input_json(&path) {
+            Ok(value) if value.as_object().is_some() => value,
+            Ok(_) => {
+                return CliOutcome::error(
+                    2,
+                    "error [invalid_argument]: --input-file 必须是 JSON 对象\n",
+                )
+            }
+            Err(failure) => return render_failure(failure, false),
+        },
+        (None, None) => JsonValue::Object(Vec::new()),
+    };
+
+    let identity = match crate::identity::load_identity_file(&identity_file, None) {
+        Ok(identity) => identity,
+        Err(message) => {
+            return CliOutcome::error(
+                2,
+                format!("error [invalid_argument]: --identity-file: {message}\n"),
+            )
+        }
+    };
+    if identity.node_id == target_node.to_text() {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: --node 指向本机 identity，discover-invoke 只拨号发现到的对端\n",
+        );
+    }
+    eprintln!(
+        "[discover-invoke] identity nodeId={} (bundle, handshake certificate)",
+        identity.node_id
+    );
+
+    let crypto: std::sync::Arc<dyn kitx_network::CryptoSuite> =
+        std::sync::Arc::new(kitx_network::crypto::software::SoftwareCrypto::new());
+    let clock: std::sync::Arc<dyn kitx_network::Clock> =
+        std::sync::Arc::new(kitx_network::SystemClock);
+    let provider: std::sync::Arc<dyn kitx_network::IdentityProvider> = identity.adapter.clone();
+    let mut discovery_config = kitx_network::discovery::runner::DiscoveryRunnerConfig::default();
+    discovery_config.bind_addr = discover_bind_addr;
+    // 拨号端只收签名 Announce（被动模式）；公告里的 endpoint 仅是线索。
+    discovery_config.advertised_endpoints = Vec::new();
+    discovery_config.bootstrap_peers = discover_peer_addrs.clone();
+    discovery_config.multicast_group = discover_group_addr;
+    discovery_config.announce_interval_ms = discover_interval_ms;
+    discovery_config.table_ttl_ms = discover_ttl_ms;
+    let mut runner = match kitx_network::discovery::runner::spawn_discovery_runner(
+        discovery_config,
+        crypto.clone(),
+        provider,
+        clock.clone(),
+        Box::new(|notice| eprintln!("{}", notice.to_line())),
+    ) {
+        Ok(runner) => runner,
+        Err(error) => {
+            return CliOutcome::error(70, format!("[discover-invoke] discovery failed: {error}\n"))
+        }
+    };
+
+    // 显式消费 DiscoveryRunner::snapshot()：只认该 NodeId、fresh 且 is_dialable 的条目。
+    let wait_deadline = std::time::Instant::now() + Duration::from_millis(discover_wait_ms);
+    let mut last_state: Option<String> = None;
+    let selected = loop {
+        let now = now_unix_ms();
+        let snapshot = runner.snapshot();
+        if let Some(entry) = snapshot.iter().find(|entry| entry.node_id == target_node) {
+            let fresh = entry.is_fresh(now);
+            let dialable = entry.is_dialable();
+            let endpoints = entry
+                .endpoints
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let state = format!(
+                "{}|{}|{}|{}",
+                entry.trust.as_str(),
+                fresh,
+                dialable,
+                endpoints
+            );
+            if last_state.as_deref() != Some(state.as_str()) {
+                eprintln!(
+                    "[discover-invoke] snapshot nodeId={} trust={} fresh={} dialable={} endpoints={}",
+                    target_node.to_text(),
+                    entry.trust.as_str(),
+                    fresh,
+                    dialable,
+                    endpoints
+                );
+                last_state = Some(state);
+            }
+            if fresh && dialable {
+                break Some(entry.clone());
+            }
+        } else if last_state.as_deref() != Some("missing") {
+            eprintln!(
+                "[discover-invoke] snapshot no entry for nodeId={} (waiting up to {}ms)",
+                target_node.to_text(),
+                discover_wait_ms
+            );
+            last_state = Some("missing".to_string());
+        }
+        if std::time::Instant::now() >= wait_deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let Some(selected) = selected else {
+        return CliOutcome::error(
+            70,
+            format!(
+                "[discover-invoke] timed out after {}ms waiting for a fresh+is_dialable snapshot entry for nodeId={}\n",
+                discover_wait_ms,
+                target_node.to_text()
+            ),
+        );
+    };
+
+    let mut handshake_outcome: Option<kitx_network::HandshakeOutcome> = None;
+    let mut last_dial_error: Option<String> = None;
+    for endpoint in &selected.endpoints {
+        eprintln!(
+            "[discover-invoke] dialing discovered endpoint {} (nodeId={} trust={})",
+            endpoint,
+            target_node.to_text(),
+            selected.trust.as_str()
+        );
+        let parts = match kitx_network::TcpFrameParts::connect(
+            *endpoint,
+            Duration::from_secs(5),
+            kitx_network::DEFAULT_FRAME_LIMIT,
+        ) {
+            Ok(parts) => parts,
+            Err(error) => {
+                eprintln!(
+                    "[discover-invoke] connect failed endpoint={}: {error}",
+                    endpoint
+                );
+                last_dial_error = Some(error.to_string());
+                continue;
+            }
+        };
+        match kitx_network::handshake_as_client(
+            parts.into_connection(),
+            identity.adapter.as_ref(),
+            crypto.clone(),
+            clock.clone(),
+            &kitx_network::HandshakeConfig::default(),
+        ) {
+            Ok(outcome) => {
+                let peer_node = outcome.info().peer.node_id;
+                if peer_node != target_node {
+                    eprintln!(
+                        "[discover-invoke] handshake peer mismatch endpoint={} expected={} got={}",
+                        endpoint,
+                        target_node.to_text(),
+                        peer_node.to_text()
+                    );
+                    last_dial_error = Some(format!(
+                        "handshake peer mismatch: expected {}, got {}",
+                        target_node.to_text(),
+                        peer_node.to_text()
+                    ));
+                    continue;
+                }
+                eprintln!(
+                    "[discover-invoke] KSH-1 OK endpoint={} nodeId={} sessionId={}",
+                    endpoint,
+                    peer_node.to_text(),
+                    outcome.info().session_id
+                );
+                handshake_outcome = Some(outcome);
+                break;
+            }
+            Err(error) => {
+                eprintln!(
+                    "[discover-invoke] KSH-1 failed endpoint={}: {error}",
+                    endpoint
+                );
+                last_dial_error = Some(error.to_string());
+            }
+        }
+    }
+    let Some(outcome) = handshake_outcome else {
+        return CliOutcome::error(
+            70,
+            format!(
+                "[discover-invoke] no discovered endpoint completed KSH-1: {}\n",
+                last_dial_error.unwrap_or_else(|| "snapshot has no endpoint".to_string())
+            ),
+        );
+    };
+
+    // 只有握手成功且对端 NodeId 匹配后，才显式 mark_session_verified。
+    let peer_identity = outcome.info().peer.clone();
+    if let Err(error) = runner.mark_session_verified(&peer_identity, now_unix_ms()) {
+        return CliOutcome::error(
+            70,
+            format!("[discover-invoke] mark_session_verified failed: {error}\n"),
+        );
+    }
+    let marked_trust = runner
+        .peer(&target_node)
+        .map(|entry| entry.trust.as_str().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    eprintln!(
+        "[discover-invoke] mark_session_verified nodeId={} trust={}",
+        target_node.to_text(),
+        marked_trust
+    );
+
+    let signer = match kitx_remote::IdentityAdapterEnvelopeSigner::new(std::sync::Arc::clone(
+        &identity.adapter,
+    )) {
+        Ok(signer) => std::sync::Arc::new(signer),
+        Err(error) => {
+            return CliOutcome::error(70, format!("[discover-invoke] envelope signer: {error}\n"))
+        }
+    };
+    let network_transport =
+        kitx_remote::NetworkTransport::start(outcome.session, None, clock.clone());
+    let transport_dyn: std::sync::Arc<dyn kitx_remote::RemoteTransport> = network_transport.clone();
+    let remote = kitx_remote::RemoteClient::new(
+        transport_dyn,
+        signer,
+        std::sync::Arc::new(kitx_remote::IdentityEnvelopeVerifier),
+    );
+    let request = kitx_remote::CallRequest::new(
+        target_node.to_text(),
+        capability.clone(),
+        major,
+        input,
+        timeout_ms,
+    );
+    eprintln!(
+        "[discover-invoke] calling {}@{} via RemoteClient nodeId={}",
+        capability,
+        major,
+        target_node.to_text()
+    );
+    let outcome = match remote.call(&request, now_unix_ms()) {
+        Ok(result) => {
+            let exit_code = if result.is_success() {
+                0
+            } else {
+                result
+                    .error_code()
+                    .and_then(kitx_standard::error::exit_code_for)
+                    .map(i32::from)
+                    .unwrap_or(70)
+            };
+            eprintln!(
+                "[discover-invoke] call {} invocationId={} sessionId={} errorCode={}",
+                if result.is_success() {
+                    "succeeded"
+                } else {
+                    "failed"
+                },
+                result.invocation_id,
+                result.session_id,
+                result.error_code().unwrap_or("-")
+            );
+            if as_json {
+                CliOutcome {
+                    exit_code,
+                    stdout: format!("{}\n", wire::to_line(&result.to_json())),
+                    stderr: String::new(),
+                }
+            } else if result.is_success() {
+                let output = result
+                    .output()
+                    .cloned()
+                    .unwrap_or_else(|| JsonValue::Object(Vec::new()));
+                let text =
+                    if let Some(message) = output.lookup("message").and_then(JsonValue::as_str) {
+                        message.to_string()
+                    } else {
+                        kitx_standard::json::to_json_string(&output)
+                    };
+                CliOutcome {
+                    exit_code,
+                    stdout: format!("{text}\n"),
+                    stderr: String::new(),
+                }
+            } else {
+                let error = result.error().cloned().unwrap_or(JsonValue::Null);
+                let mut rendered = render_failure(Failure::from_error_json(error), false);
+                rendered.exit_code = exit_code;
+                rendered
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "[discover-invoke] call failed before result: code={} message={}",
+                error.code, error.message
+            );
+            render_failure(Failure::from_error_json(error.to_json()), as_json)
+        }
+    };
+    network_transport.close();
+    runner.stop();
+    outcome
+}
+
+// ---------------------------------------------------------------------------
 // status / ping
 // ---------------------------------------------------------------------------
 
@@ -2465,6 +3002,7 @@ fn run_node(args: &[String]) -> CliOutcome {
     let mut revocations_interval_ms: Option<u64> = None;
     let mut revocations_tls_ca: Option<PathBuf> = None;
     let mut revocations_webpki_roots = false;
+    let mut operator_grant_files: Vec<PathBuf> = Vec::new();
     let mut listen_e2e_grant_peers: Vec<(String, String)> = Vec::new();
     let mut listen_e2e_resource: Option<String> = None;
     let mut discover = false;
@@ -2519,6 +3057,10 @@ fn run_node(args: &[String]) -> CliOutcome {
                 revocations_webpki_roots = true;
                 index += 1;
             }
+            "--operator-grant-file" => match next_value(args, &mut index, flag) {
+                Ok(value) => operator_grant_files.push(PathBuf::from(value)),
+                Err(failure) => return render_failure(failure, false),
+            },
             "--listen-e2e-grant-peer" => match next_value(args, &mut index, flag) {
                 Ok(value) => match value.split_once('|') {
                     Some((scope, node)) if !scope.is_empty() && !node.is_empty() => {
@@ -2631,6 +3173,7 @@ fn run_node(args: &[String]) -> CliOutcome {
         None => None,
     };
     let mut options = headless_options(&common);
+    options.operator_grant_files = operator_grant_files;
     options.listen_e2e_grants = listen_e2e_grant_peers;
     options.listen_e2e_resource = listen_e2e_resource;
     let assembled = match assembly::build_assembled(&options) {

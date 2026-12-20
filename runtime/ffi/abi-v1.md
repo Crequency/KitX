@@ -1,6 +1,6 @@
 # KitX Node · C ABI v1（M3：实现落盘，尚未编译/设备验证）
 
-> 状态（2026-12-18，M3）：`runtime/ffi` 已从 M0 草案变为可编译骨架——Rust crate `kitx-node-ffi`
+> 状态（2026-12-20，M3 + WP2）：`runtime/ffi` 已从 M0 草案变为可编译骨架——Rust crate `kitx-node-ffi`
 > （`src/abi.rs`、`src/embedded.rs`、`src/config.rs`、`src/payload.rs`、`tests/abi_v1.rs`）实现本文件
 > 的 C ABI；Dart 侧（`clients/mobile/kitx_mobile/lib/runtime/ffi/*`、`node_ffi.dart`）实现
 > `NativeNodeBridge`。**本轮禁止编译/测试，也未在 Android/iOS 上构建或运行**；见 §10。
@@ -15,6 +15,8 @@
 > 3. request JSON 额外接受 M2 invoke 的可选字段（`timeoutMs`、`deadline`、`budget`、`binding`、
 >    `idempotencyKey`、`expectedContractDigest`、`traceId`、`parentInvocationId`、`principal`）；
 >    全部可选，旧发送方仍只用 canonical 三字段。
+> 4. **M3 WP2**：追加网络导出 `kitx_node_network_start/stop/status`（见 §13）；FFI Node 可经
+>    `NodeListener` + KSH-1 被另一进程/主机调用。仍为 v1，无既有签名变化。
 >
 > **Cargo feature（非默认，test-only）**：`test-support` 是唯一能启用 `config.testSupport`、test-only
 > slow/模拟相机 provider 与 `AllowAllAuthorizer` 的构建开关；默认构建不编译这些代码。该 feature
@@ -322,5 +324,122 @@ Dart `NativeNodeBridge` 是它的进程内客户端。对「电脑调用手机�
 3. 注意：FFI 内嵌相机 provider 只是模拟实现（合成字节、未实现真实存储/跨设备传输）；
    完整「拍照并保存+校验内容摘要」的端到端场景由 `runtime/remote` 的内存 `SimulatedCamera` +
    `ResourceBytes` 验收；两者契约字段/digest 对齐，可互为参照。
-4. 跨设备权限（Grant）不属于 FFI ABI；后续集成将把 session/remote 的授权上下文接到 Node 的
-   Authorizer/Kernel（FFI 本轮只有默认无权限放行 + test-only AllowAll 两种）。
+4. 跨设备权限（Grant）不属于本地 ABI 调用；网络路径（§13）现在由 `network.grants[]` 接入
+   `GovernanceAuthorizer`，显式 Grant 才放行；test-only `allowAnyVerifiedPeer` 仅用于模拟/LAN 测试。
+
+## 13. 网络 listener（M3 WP2）
+
+FFI 内嵌 Node 不再只是本地 ABI 节点：`kitx_node_network_start` 在同一个 Kernel 上启动
+`kitx_node::NodeListener`（KSH-1 握手 → `kitx_remote::RemoteService`），身份来自
+`kitx_network::IdentityAdapter`，授权由 `kitx_governance::GovernanceAuthorizer` 执行。
+
+### 13.1 导出
+
+```c
+int32_t kitx_node_network_start(kitx_node_handle *handle,
+    const uint8_t *config_json, size_t config_len,
+    kitx_slice *out_status, kitx_slice *error_out);
+int32_t kitx_node_network_stop(kitx_node_handle *handle, uint32_t timeout_ms,
+    kitx_slice *out_status, kitx_slice *error_out);
+int32_t kitx_node_network_status(kitx_node_handle *handle,
+    kitx_slice *out_status, kitx_slice *error_out);
+```
+
+- 必须在 `kitx_node_start` 成功（Ready）后调用；否则 `2 / lifecycle.not_ready`。
+- 同一句柄重复 `network_start` → `2 / lifecycle.invalid_state`；`network_stop` 幂等。
+- `out_status` 是 thread-local JSON，只在本次调用期间有效；调用方返回前复制，可传 NULL。
+- `shutdown(0)`/`destroy` 会先停 listener，再抑制本地 ABI 回调；返回后端口关闭。
+
+### 13.2 config
+
+```json
+{
+  "bind": "0.0.0.0:56895",
+  "identityFile": "/path/to/identity.json",
+  "peerPolicy": "sameAccountOnly",
+  "maxHandshakes": 16,
+  "handshakeTimeoutMs": 10000,
+  "sessionTtlMs": 600000,
+  "clockSkewMs": 5000,
+  "maxRevocationAgeMs": 300000,
+  "log": true,
+  "grants": [
+    {
+      "grantId": "grant-wp2-lan-1",
+      "subject": {
+        "kind": "device",
+        "id": "<peerNodeId>",
+        "accountId": "<issuerId>/<accountId>",
+        "deviceId": "<peerNodeId>"
+      },
+      "capabilities": ["kitx.system.info@1"],
+      "resources": [],
+      "constraints": { "maxCalls": 10, "expiresAt": 1790000000000 }
+    }
+  ]
+}
+```
+
+`identityFile` 与 CLI `--identity-file` 同一 bundle schema（issuerId/issuerRootPublicKey/keyMaterial/
+certificate/clockSkewMs/maxRevocationAgeMs）。`peerPolicy` 取 `sameAccountOnly`（默认）或
+`anyVerified`。`grants[]` 是显式 governance Grant；`subject` 为会话 peer 的
+`device(nodeId).with_account_id(issuer/account).with_device_id(nodeId)`。
+
+test-only（需 create config `testSupport=true` **且** `--features test-support` 构建）：
+`"ephemeralLabel":"..."` 用确定性 issuer seed 生成临时设备身份；`"allowAnyVerifiedPeer":true`
+则对每个通过握手的 device peer 动态生成 `testPeerCapabilities`（默认 `kitx.system.info@1`）的 Grant。
+两者在默认/release 构建中会被 `lifecycle.invalid_config` 拒绝；**不得用于生产**。
+
+### 13.3 status
+
+`out_status` 示例：
+
+```json
+{
+  "running": true,
+  "bind": "0.0.0.0:56895",
+  "localAddr": "0.0.0.0:56895",
+  "nodeId": "<43-char nodeId>",
+  "identity": "bundle",
+  "acceptedSessions": 1,
+  "handshakeFailures": 0,
+  "rejectedOverLimit": 0,
+  "heldSessions": 1,
+  "activeHandshakes": 0,
+  "authorizedCalls": 1,
+  "deniedCalls": 0,
+  "lastSession": "<sessionId>",
+  "lastPeerNode": "<peer nodeId>",
+  "lastInvocationId": "<invocationId>",
+  "lastCapability": "kitx.system.info@1"
+}
+```
+
+stderr 日志（`log=true`）：listener 的 `addr/nodeId/identity`、每条新 session 的
+`session/peer/account`、每次授权调用的 `invocation/capability/principal/session`、以及 denied 码。
+`lastSession`/`lastInvocationId` 是诊断用的最近值，不用于审计；并发下可能被后续调用覆盖。
+
+### 13.4 授权与安全边界
+
+- 本地 ABI 调用仍走每个句柄的本地 authorizer（默认 `DenyUnlessNoPermissions`；testSupport 下
+  `AllowAll`），网络路径走 `FfiNetworkAuthorizer`：remote principal 必须命中 `grants[]`
+  （或 test-only `allowAnyVerifiedPeer`），本地 principal 才回退本地 authorizer。
+- **吊销**：当前 oracle 是 local-fresh（不拉 CAP 列表）。`identityFile` 仅 pin issuer/证书/
+  有效期，不提供 CAP 撤销同步；生产接入必须注入真实 `RevocationSource`，不得把本实现
+  当完整生产吊销。
+- `ResourceBytes` 为空：`kitx.system.info@1`（无 resource）可端到端；camera 的 ResourceRef
+  下载未接（WP3）。
+- 尚未构建 Android/iOS；Linux x86_64 C harness 只验证 FFI→KSH-1 平台路径，不能替代真机。
+
+### 13.5 可运行 harness / 测试
+
+- `harness/kitx_ffi_lan_node.c`：Linux `dlopen` 真实加载 `libkitx_node.so`，打印网络状态；
+  用法见 `harness/README.md`。
+- `examples/lan_probe.rs`：PC/WSL 侧用 identity bundle 发起真实 TCP + KSH-1 调 system.info。
+- `tests/network_listener.rs`（`--features test-support`）：真实 TCP socket + KSH-1 握手 +
+  签名远程调用的自动化用例（test-only ephemeral 身份；不冒充 LAN）。
+
+```bash
+cargo test -p kitx-node-ffi --features test-support --test network_listener -j 4 -- --test-threads=4
+cargo build -p kitx-node-ffi --release -j 4
+```
