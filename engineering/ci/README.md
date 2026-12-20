@@ -2,7 +2,7 @@
 
 2026-12-17 · 责任人 `m0-ci-engineering`（M0 D + M0 §6）· 入口：[engineering/README.md](../README.md)
 
-> **状态（2026-12-20）：M0 / M1 / M2 / M3 / M4 CI 已跑通。** M0 最新 50138391346 success（首跑 50092983738、clean_rebuild 50093793865）；M1 上一轮 50138391279 success（当时三语言 40/40；上一轮 50116666868）；当前 standard 51 例，Compare 动态比较；M2 run 50138391687 success（36/36 smoke、108 passed / 1 ignored；commit 86ef0658）。**M3 Network CI（重启 round19，2026-12-20）：819 passed / 0 failed / 2 ignored（109 批）、FFI test-support 39（lib 18 + abi 14 + cap 5 + network_listener 2）、node+cli 138（node lib 50）、kitx-remote 24、lap_persistence 3、lap_cli 1、account_offline_wp5_e2e 1（env-gated skip/pass）、kitx-network 104、discover 4、operator 4、cap 5、FFI release exit 0、gate 33/33 pass。** R18P1-01 关闭（WP5 真 CAP/TLS e2e 本地实测）；R18P1-02 仍开（WP4 LAP 非安全选举）；无新 P0/P1；默认 CI 的 WP5 仅 env-gated skip/pass，**M3 roadmap 尚未签收**。**M4 Intelligence CI 已接入（2026-12-20）：最终门禁 workspace 784/0/2（102 批）、kitx-workflow test-support 116、kernel-adapter 116、governance kernel-adapter 29、CLI targets 35、harness import 8、agent-runtime lib 95、node lib 42、kitx-packages 29、trusted_keys_cli 13、kitx-cli lib 16、workflow/harness observability 5+5、FFI 24、gate 20/20 pass。** 证据见仓库外 relaunch 记录（不随仓库分发）。
+> **状态（2026-12-20）：M0 / M1 / M2 / M3 / M4 CI 已跑通。** M0 最新 50138391346 success（首跑 50092983738、clean_rebuild 50093793865）；M1 上一轮 50138391279 success（当时三语言 40/40；上一轮 50116666868）；当前 standard 51 例，Compare 动态比较；M2 run 50138391687 success（36/36 smoke、108 passed / 1 ignored；commit 86ef0658）。**M3 Network CI（重启 round20，2026-12-20）：820 passed / 0 failed / 2 ignored（110 批）、FFI test-support 39（lib 18 + abi 14 + cap 5 + network_listener 2）、node+cli 139（node lib 50）、kitx-remote 24、lap_persistence 3、lap_cli 1、account_offline_wp5_e2e 1（env-gated）、lap_wp4_real_cap_e2e 1（env-gated skip/pass）、kitx-network 104、discover 4、operator 4、cap 5、FFI release exit 0、gate 35/35 pass。** WP4 真 CAP 3-state 验收证据成立（PASS x2）；R18P1-02 部分关闭但仍 P1（非安全选举/无 fencing）；无新 P0；真 e2e 由脚本 env，默认 CI 是 skip/pass；**M3 roadmap 尚未签收**。**M4 Intelligence CI 已接入（2026-12-20）：最终门禁 workspace 784/0/2（102 批）、kitx-workflow test-support 116、kernel-adapter 116、governance kernel-adapter 29、CLI targets 35、harness import 8、agent-runtime lib 95、node lib 42、kitx-packages 29、trusted_keys_cli 13、kitx-cli lib 16、workflow/harness observability 5+5、FFI 24、gate 20/20 pass。** 证据见仓库外 relaunch 记录（不随仓库分发）。
 
 ## 文件
 
@@ -20,8 +20,8 @@
 | `engineering/ci/m1-dotnet/global.json` | 作为 cwd 的 .NET SDK 选择：10.0.100 + latestFeature → 已装 10.0.x |
 | `.github/workflows/m2-kernel.yml` | M2 Kernel CI：workspace cargo check/test/build + acceptance smoke（windows-latest） |
 | `engineering/ci/Invoke-M2Acceptance.ps1` | M2 smoke：7 条 CLI 的 JSON/exit-code 断言 + logs/summary；临时 store |
-| `.github/workflows/m3-network.yml` | M3 Network CI：workspace gate（--all-targets）+ FFI test-support（lib/abi_v1/cap_revocation_e2e/network_listener）+ fmt + loopback e2e + kitx-network + 三条 single-host live + discover_invoke_cli + operator_peer_grant + FFI release build + cap_revocation_e2e + kitx-remote + lap_persistence + lap_cli + env-gated WP5 account e2e（windows-latest，25 steps）；round19 增量，非 roadmap 验收 |
-| `engineering/ci/Test-M3GateResults.ps1` | 读 18 个 M3 gate 日志并断言 819+/0、FFI 39+（lib 18+、abi_v1 14+、cap 5+、network_listener 2+）、node+cli 138+（node lib 50+）、kitx-remote 24+、lap_persistence 3+、lap_cli 1+、account_offline_wp5_e2e 1+（env-gated skip/pass）、kitx-network 104+、discover_invoke_cli 4+、operator_peer_grant 4+、cap_revocation_e2e 5+、三条 single-host live 各 1+、loopback/snapshot 证据、Finished 与 FFI release Finished；写 gate-summary（33 checks / 18 suites） |
+| `.github/workflows/m3-network.yml` | M3 Network CI：workspace gate（--all-targets）+ FFI test-support（lib/abi_v1/cap_revocation_e2e/network_listener）+ fmt + loopback e2e + kitx-network + 三条 single-host live + discover_invoke_cli + operator_peer_grant + FFI release build + cap_revocation_e2e + kitx-remote + lap_persistence + lap_cli + env-gated WP5 account e2e + env-gated WP4 real CAP e2e（windows-latest，26 steps）；round20 增量，非 roadmap 验收 |
+| `engineering/ci/Test-M3GateResults.ps1` | 读 19 个 M3 gate 日志并断言 820+/0、FFI 39+（lib 18+、abi_v1 14+、cap 5+、network_listener 2+）、node+cli 139+（node lib 50+）、kitx-remote 24+、lap_persistence 3+、lap_cli 1+、account_offline_wp5_e2e 1+（env-gated）、lap_wp4_real_cap_e2e 1+（env-gated skip/pass）、kitx-network 104+、discover_invoke_cli 4+、operator_peer_grant 4+、cap_revocation_e2e 5+、三条 live 各 1+、loopback/snapshot 证据、Finished 与 FFI release Finished；写 gate-summary（35 checks / 19 suites） |
 | `.github/workflows/m4-intelligence.yml` | M4 Intelligence CI：workspace gate（--all-targets）+ FFI test-support + kitx-workflow test-support + kernel-adapter + governance kernel-adapter + CLI targets + harness import + agent-runtime lib + node lib + kitx-packages + trusted_keys_cli + observability + fmt（windows-latest） |
 | `engineering/ci/Test-M4GateResults.ps1` | 读 M4 gate 日志并断言 784+/0、FFI 24+、workflow test-support/kernel-adapter 各 116+、governance kernel-adapter 29+、kitx-cli targets 35+（agent_cli 10+ / draft_cli 7+ / trace_privacy_cli 1+ / workflow_cli 7+ / workflow_scenario_cli 10+）、harness import 8+、agent-runtime lib 95+、node lib 42+、kitx-packages 29+（kxp_install 24+）、trusted_keys_cli 13+、kitx-cli lib 16+、workflow/harness observability 各 5+、AllowAllBroker gate test 名、Finished；写 gate-summary |
 
@@ -72,38 +72,40 @@
 
 ## M3 Network CI（`.github/workflows/m3-network.yml`）
 
-- **状态（2026-12-20，M3 重启第 6 轮 / m3-review round19）：R18P1-01 关闭（WP5 真 CAP e2e 本地实测）；R18P1-02 仍开（WP4 LAP 仅本地持久化/协调提案，非安全选举）；无新 P0，无新增 P1；可增量提交，不是 WP3/M3 roadmap 完成。** 最终门禁（BelowNormal、-j4、串行）：workspace **819 passed / 0 failed / 2 ignored**（109 批）、FFI test-support **39**（lib 18 + abi_v1 14 + cap 5 + network_listener 2）、kitx-node+kitx-cli **138**（node lib **50**）、kitx-remote 24、**lap_persistence 3**、**lap_cli 1**、**account_offline_wp5_e2e 1（默认 CI env-gated skip/pass）**、kitx-network 104、discover 4、operator 4、cap 5、三条 single-host live 各 1、FFI release exit 0、check/build/fmt exit 0；gate **33/33 PASS**（18 suites）。
-- **WP4 LAP 边界**：本地持久化/协调状态（LapState roundtrip、lap-state.json 原子写、CLI init/elect/lease/recover/submit/sync）真实；**不是安全选举**：无签名选票/租约、无 fencing、无共识/quorum/认证成员，旧 LAP 不因新 LAP 失效，可能双 LAP（R18P1-02 仍开）。LapStore 无跨进程锁/fsync。只能称 LAP 本地持久化/协调提案，不能称生产故障切换。
-- **WP5 边界**：默认 CI 的 `account_offline_wp5_e2e` 在 `KITX_ACCOUNT_WP5_CAP_EXE` 未设置时打印 skip 并 return（结果为 1 passed，0.00s）——**默认 CI 不能声称真实 CAP e2e**。真实 CAP/TLS/Ed25519、离线 rename、CLI 重启、CAP 重启、双向 sync/幂等已由 `clients/cli/scripts/account-cli-wp5-e2e.ps1` 设 env 本地实测：`m3-wp5-e2e.log` 1 passed / 6.51s、`m3-wp5-e2e-run1.log` 1 passed / 6.79s（非 skip）；R18P1-01 关闭。工件含测试私钥/issuer seed，**只留 .meta，不入库/外传**。
-- **范围/边界（不可扩大）**：仅单机 loopback/本地增量。WP4 LAP 仍非安全选举/无故障切换验收；WP5 真 CAP e2e 是本地脚本环境，不是默认 CI 产物；WP3 LAN camera/真手机未复跑；C harness/真 LAN FFI/Android-iOS 未跑；WP4/WP5 未完成。**M3 roadmap 尚未签收**。
+- **状态（2026-12-20，M3 重启第 7 轮 / m3-review round20）：WP4 真 CAP 3-state 验收证据成立（PASS x2）；R18P1-02 部分关闭但仍 P1（非安全选举/无 fencing）；无新 P0，可增量提交，不是 WP3/M3 roadmap 完成。** 最终门禁（BelowNormal、-j4、串行）：workspace **820 passed / 0 failed / 2 ignored**（110 批）、FFI test-support **39**（lib 18 + abi_v1 14 + cap 5 + network_listener 2）、kitx-node+kitx-cli **139**（node lib **50**）、kitx-remote 24、lap_persistence 3、lap_cli 1、account_offline_wp5_e2e 1（env-gated）、**lap_wp4_real_cap_e2e 1（env-gated skip/pass）**、kitx-network 104、discover 4、operator 4、cap 5、三条 single-host live 各 1、FFI release exit 0、check/build/fmt exit 0；额外 agent-runtime lib **95**、workflow test-support **116**、workflow kernel-adapter **116**、kitx-packages **29**；gate **35/35 PASS**（19 suites）。
+- **WP4 证据与边界**：本地 `m3-wp4-real-cap-e2e.log` 1 passed / 3.74s、run2 1 passed / 3.80s（非 skip，真实 CAP/Ed25519/TLS/自签 CA）；流程：A 离线 rename pending → lap init term1 elect A lease/heartbeat → `--now-ms` 推过期/observe → B recover term2 保留 pending → B elect term2 → sync 真 CAP accepted1 pendingBefore1→After0 rev6→7、idempotent repeat 0/0、C 见新名。**限制**：3 个 state dir 同机 + loopback CAP + `--now-ms` 合成时间；无签名选票/租约、无 fencing/共识/认证成员、无 3 VM/LAN、无真实常驻 LAP 进程 kill/重启（observe 软租约过期），LapStore 无跨进程锁/fsync、cooldownUntilMs 出现 i64::MIN 哨兵（P2）。**R18P1-02 部分关闭但仍 P1**；不能称安全 LAP/生产故障切换。
+- **WP5 边界**：默认 CI `account_offline_wp5_e2e` 在 `KITX_ACCOUNT_WP5_CAP_EXE` 未设置时打印 skip 并 return（1 passed，0.00s）；真实 CAP/TLS/Ed25519、离线 rename、CLI/CAP 重启、双向 sync/幂等由 `clients/cli/scripts/account-cli-wp5-e2e.ps1` 设 env 本地实测（`m3-wp5-e2e.log` 1 passed / 6.51s，run1 6.79s）；R18P1-01 已关闭。**默认 CI 不能声称真实 CAP e2e**。工件含测试私钥/issuer seed，只留 .meta、不入库/外传。
+- **新增默认 CI 项目（round20）**：`lap_wp4_real_cap_e2e` 在 `KITX_ACCOUNT_WP4_CAP_EXE` 未设置时同样 skip/pass（1 passed，0.00s）；gate 记录 `lapWp4EnvGatedSkip`。真实 WP4 e2e 仅由脚本设 env 运行，日志/工件在 .meta，不进默认 CI artifact。
+- **范围/边界（不可扩大）**：仅单机 loopback/本地增量。WP4 安全边界仍未闭环（R18P1-02 P1）、无 fencing/共识，3 state dir 同机；WP5 真 CAP e2e 是本地脚本环境；WP3 LAN camera/真手机未复跑；C harness/真 LAN FFI/Android-iOS 未跑。**M3 roadmap 尚未签收**。
 - **触发**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m3-network-<ref>` 不取消。`M3_OUT_DIR=artifacts/m3-network`、`KITX_STANDARD`/`KITX_STANDARD_DIR` 指向 repo `standard`。M0/M1/M2/M4 workflow 未改逻辑。
 - **Rust**：`rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy`；断言 rustc 版本 `^rustc 1\.99\.0 `；`context.txt` 记录 commit/event/ref/runner_os/rustc/cargo。
-- **门禁步骤（cwd=repo root；共 25 steps；各步 `$ErrorActionPreference='Continue'` + `2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/...` + 显式 `$LASTEXITCODE` → `exit $code`）**：
+- **门禁步骤（cwd=repo root；共 26 steps；各步 `$ErrorActionPreference='Continue'` + `2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/...` + 显式 `$LASTEXITCODE` → `exit $code`）**：
   1. `cargo check --workspace --all-targets --locked -j 4` → `01-check.log`
-  2. `cargo test --workspace --locked -j 4 -- --test-threads=4` → `02-test.log`（**819 passed / 0 failed / 2 ignored，109 批**）
+  2. `cargo test --workspace --locked -j 4 -- --test-threads=4` → `02-test.log`（**820 passed / 0 failed / 2 ignored，110 批**）
   3. `cargo build --workspace --all-targets --locked -j 4` → `03-build-all.log`
   4. `cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4` → `04-ffi-test.log`（**39 passed**：lib 18 + abi_v1 14 + cap 5 + network_listener 2）
   5. `cargo fmt --all -- --check` → `05-fmt.log`
-  6. `cargo test -p kitx-node -p kitx-cli --locked -j 4 -- --test-threads=4` → `06-node-cli.log`（**138 passed**，25 块；node lib **50**、discover 4、operator 4、lap_cli 1、default WP5 1 等）
+  6. `cargo test -p kitx-node -p kitx-cli --locked -j 4 -- --test-threads=4` → `06-node-cli.log`（**139 passed**，26 块；node lib **50**、discover 4、operator 4、lap_cli 1、default WP5 1、default WP4 1 等）
   7. `cargo test -p kitx-network --locked -j 4 -- --test-threads=4` → `07-network.log`（**104 passed**）
   8. `cargo test -j 4 --locked -p kitx-cli --test m3_discovery_live -- --nocapture --test-threads=1` → `08-discovery-live.log`（**1 passed**）
   9. `cargo test -j 4 --locked -p kitx-cli --test m3_multi_node_live -- --nocapture --test-threads=1` → `09-multi-node-live.log`（**1 passed**）
   10. `cargo test -j 4 --locked -p kitx-cli --test m3_discovery_remote_live -- --nocapture --test-threads=1` → `10-discovery-remote-live.log`（**1 passed**）
   11. `cargo test -j 4 --locked -p kitx-cli --test discover_invoke_cli -- --nocapture --test-threads=1` → `11-discover-invoke-cli.log`（**4 passed**）
   12. `cargo test -j 4 --locked -p kitx-node --test operator_peer_grant -- --nocapture --test-threads=1` → `12-operator-peer-grant.log`（**4 passed**）
-  13. `cargo build -p kitx-node-ffi --release --locked -j 4` → `13-ffi-release.log`（**无 test-support**，含 cargo `Finished`）
-  14. `cargo test -j 4 --locked -p kitx-node-ffi --test cap_revocation_e2e -- --nocapture --test-threads=1` → `14-cap-revocation-e2e.log`（**5 passed**；mock CAP loopback HTTP）
+  13. `cargo build -p kitx-node-ffi --release --locked -j 4` → `13-ffi-release.log`（无 test-support，含 Finished）
+  14. `cargo test -j 4 --locked -p kitx-node-ffi --test cap_revocation_e2e -- --nocapture --test-threads=1` → `14-cap-revocation-e2e.log`（**5 passed**）
   15. `cargo test -p kitx-remote --locked -j 4 -- --test-threads=4` → `15-kitx-remote.log`（**24 passed**）
   16. `cargo test -j 4 --locked -p kitx-account --test lap_persistence -- --nocapture --test-threads=1` → `16-lap-persistence.log`（**3 passed**）
   17. `cargo test -j 4 --locked -p kitx-cli --test lap_cli -- --nocapture --test-threads=1` → `17-lap-cli.log`（**1 passed**）
-  18. `cargo test -j 4 --locked -p kitx-cli --test account_offline_wp5_e2e -- --nocapture --test-threads=1` → `18-account-offline-wp5.log`（默认 env 未设置 → skip/return，**1 passed**；不是真实 CAP e2e）
-- **live 运行注意**：三条 live 仍是**单机 loopback**，串行 `--test-threads=1` + `--nocapture` 跑；UDP 回环在 CI 上可能受调度影响而 flaky，失败先读上传日志区分 flake/回归。不可把它们表述为真 LAN、手机验收或 roadmap M3 验收完成。
-- **日志断言（`engineering/ci/Test-M3GateResults.ps1`）**：读 18 个 log，断言 workspace ≥819/0（ignored 2、109 块）、FFI ≥39/0（lib ≥18、abi_v1 ≥14、cap target ≥5、network_listener ≥2/2 names）、node+cli ≥138/0（node lib ≥50）、kitx-remote ≥24/0、kitx-account **lap_persistence ≥3/0 且 3/3 名**、kitx-cli **lap_cli ≥1/0 且名字**、kitx-cli **account_offline_wp5_e2e ≥1/0**（并记录 `accountOfflineWp5EnvGatedSkip`）、kitx-network ≥104/0、三条 live 各 ≥1/0、discover ≥4/4 名、operator ≥4/4 名、cap_revocation_e2e ≥5/5 名；01/03 log Finished、05-fmt 存在、13-ffi-release Finished；写 gate-summary（**33 checks / 18 suites**）。summary `scope`/`caveats` 明示 WP4 LAP 非安全选举（R18P1-02 仍开）、默认 WP5 是 env-gated skip、真实 CAP e2e 仅本地脚本、工件密钥仅 .meta、ResourceBytes 无 cap、testOnly 无编译期门。
+  18. `cargo test -j 4 --locked -p kitx-cli --test account_offline_wp5_e2e -- --nocapture --test-threads=1` → `18-account-offline-wp5.log`（默认 env 未设置 → skip，**1 passed**）
+  19. `cargo test -j 4 --locked -p kitx-cli --test lap_wp4_real_cap_e2e -- --nocapture --test-threads=1` → `19-lap-wp4-real-cap-e2e.log`（默认 env 未设置 → skip，**1 passed**；不是真实 CAP 证据）
+- **live 运行注意**：三条 live 仍是单机 loopback，串行 `--test-threads=1` + `--nocapture`；UDP 回环偶发 flaky，读日志区分 flake/回归。不可把它们表述为真 LAN、手机验收或 roadmap M3 验收完成。
+- **日志断言（`engineering/ci/Test-M3GateResults.ps1`）**：读 19 个 log，断言 workspace ≥820/0（ignored 2、110 块）、FFI ≥39/0（lib ≥18、abi_v1 ≥14、cap target ≥5、network_listener ≥2/2 names）、node+cli ≥139/0（node lib ≥50）、kitx-remote ≥24/0、lap_persistence ≥3/0 且3/3 名、lap_cli ≥1/0 且名字、account_offline_wp5_e2e ≥1/0 + env-gated skip 标记、lap_wp4_real_cap_e2e ≥1/0 + 名字 + env-gated skip 标记、kitx-network ≥104/0、三条 live 各 ≥1/0、discover ≥4/4 名、operator ≥4/4 名、cap_revocation_e2e ≥5/5 名；01/03 log Finished、05-fmt 存在、13-ffi-release Finished；写 gate-summary（**35 checks / 19 suites**）。summary `scope`/`caveats` 明示 R18P1-02 部分关闭仍 P1、WP4 非安全选举/无 fencing、默认 WP4/WP5 env-gated skip、真实 WP4 同机 3 state dir+loopback CAP+--now-ms、工件密钥仅 .meta、ResourceBytes 无 cap、testOnly 无编译期门。
 - **最终工作树断言**：成功后 `git status --porcelain` 必须为空（target/artifacts 已忽略）。
-- **Artifact**：`m3-network-evidence-<run_id>-<run_attempt>`（`artifacts/m3-network`，`if: always()`，14 天）：context.txt、01-check.log … 18-account-offline-wp5.log、gate-summary.{json,md}（18 logs）。
-- **本地门禁（2026-12-20 21:41:37–21:43:04，BelowNormal、-j4、串行）**：check exit0（11.62s）；workspace **819/0/2**（109 块，33.76s）；FFI test-support 39/0/0（5 块，5.20s）；node+cli **138/0/0**（25 块，19.37s；node lib 50）；kitx-remote 24（0.35s）；lap_persistence 3（1.08s）；lap_cli 1（0.32s）；account_offline_wp5_e2e 1（0.19s；日志有 `skip … KITX_ACCOUNT_WP5_CAP_EXE not set`）；kitx-network 104（0.55s）；三条 live 各1；discover4（5.63s）；operator4（0.77s）；cap5（3.71s）；FFI release exit0（177ms）；build all-targets exit0（380ms）；fmt exit0（1.35s）；额外 kitx-packages 29（0.90s）。日志与 gate 摘要见仓库外 relaunch 记录。
-- **本地 gate 自测**：用 `m3-ci-r19-*` 日志在临时副本运行 `Test-M3GateResults.ps1` → **33/33 PASS**（workspace 819/0/2、ffi 39、lib18、abi14、network_listener2、cap5、node+cli138、node lib50、remote24、lap_persistence3、lap_cli1、WP5 default1 envGatedSkip=true、kitx-network104、三条 live1、discover4、operator4、cap5、FFI release Finished）。
-- **未在 CI gate 跑 / 仍开放**：真实 WP5 CAP/TLS e2e 需 `clients/cli/scripts/account-cli-wp5-e2e.ps1` 设 env，默认 CI 是 env-gated skip；本次本地两次真实 e2e 1 passed（6.51s/6.79s）见 .meta 日志，不入库。WP4 LAP 非安全选举（无签名选票/租约/fencing/共识/认证成员），R18P1-02 仍开；LapStore 无跨进程锁/fsync；WP3 camera LAN/真机未；C harness/真 LAN FFI/Android-iOS/Dart/真机未；operator CLI revoke 无 CLI；WP4/WP5 未完成。CI 绿 ≠ roadmap M3 签收。
+- **Artifact**：`m3-network-evidence-<run_id>-<run_attempt>`（`artifacts/m3-network`，`if: always()`，14 天）：context.txt、01-check.log … 19-lap-wp4-real-cap-e2e.log、gate-summary.{json,md}（19 logs）。
+- **本地门禁（2026-12-20 22:12:21–22:13:06，BelowNormal、-j4、串行）**：check exit0（276ms）；workspace **820/0/2**（110 块，13.32s）；FFI 39（4.26s）；node+cli **139/0/0**（26 块，10.30s；node lib 50）；kitx-remote 24（0.36s）；lap_persistence3（0.18s）；lap_cli1（0.38s）；account_offline_wp5 1（0.28s，日志 skip）；**lap_wp4_real_cap_e2e 1（0.23s，日志 skip）**；kitx-network104（0.57s）；三条 live 各1；discover4（5.75s）；operator4（0.76s）；cap5（3.07s）；FFI release exit0（177ms）；build all-targets exit0（255ms）；fmt exit0（1.28s）；额外 kitx-packages 29（0.91s）、agent-runtime lib 95（0.13s）、workflow test-support116（0.78s）、workflow kernel-adapter116（0.35s）。日志与 gate 摘要见仓库外 relaunch 记录。
+- **本地 gate 自测**：用 `m3-ci-r20-*` 日志在临时副本运行 `Test-M3GateResults.ps1` → **35/35 PASS**（workspace 820/0/2、ffi39、lib18、abi14、network_listener2、cap5、node+cli139、node lib50、remote24、lap_persistence3、lap_cli1、WP5 default1 skip=true、**WP4 default1 skip=true**、kitx-network104、三条 live1、discover4、operator4、cap5、FFI release Finished）。
+- **未在 CI gate 跑 / 仍开放**：WP4 真 CAP 3-state e2e 默认 CI 是 env-gated skip，真实 x2 证据在 .meta；WP4 LAP 非安全选举（无签名选票/租约/fencing/共识/认证成员），R18P1-02 仍 P1；LapStore 无跨进程锁/fsync；WP5 真 CAP e2e 需脚本 env（默认 CI skip）；WP3 camera LAN/真机未；C harness/真 LAN FFI/Android-iOS/Dart/真机未；operator CLI revoke 无 CLI；WP4/WP5 未完成。CI 绿 ≠ roadmap M3 签收。
 
 ## M4 Intelligence CI（`.github/workflows/m4-intelligence.yml`）
 
@@ -266,19 +268,4 @@ Lead 授权扩大写范围到 `.cheese/**` 后，正式配置落盘于仓库根�
 pwsh -NoProfile -File engineering/ci/Invoke-CheesePipeline.ps1
 # 只测脚本/查看参数
 Get-Help engineering/ci/Invoke-CheesePipeline.ps1 -Detailed
-```
-
-`Invoke-CheesePipeline.ps1` 支持 `-Cheese <name或exe路径>`、`-Steps a,b,c`、`-LogDirectory`、`-ExtraArgs`（M0 不需要）、`-CleanRebuild`。它不安装 Cheese；本地运行前需自行按 Cheese 的安装脚本准备好。
-
-## 源码忽略规则例外（根 `.gitignore`，2026-12-17）
-
-根 `.gitignore` 的 `[Bb]bin/` 构建输出规则曾误忽略 3 个 Rust 二进制入口源码：`clients/cli/src/bin/kitx.rs`、`clients/cli/src/bin/kitx-node.rs`、`examples/hello-kitx/client/src/bin/kitx-hello.rs`。
-
-已在根 `.gitignore` 的 `[Bb]in/`/`[Oo]bj/` 后添加安全例外（同时放行目录与内容）：
-
-```gitignore
-!clients/cli/src/bin/
-!clients/cli/src/bin/**
-!examples/hello-kitx/client/src/bin/
-!examples/hello-kitx/client/src/bin/**
 ```

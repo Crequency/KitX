@@ -4,9 +4,10 @@ name: M3 · Network
 # fmt, loopback e2e suites, single-host live demos, CLI discover-invoke dialing with signed CAP revocations,
 # operator peer grant suite, FFI CAP revocation e2e (mock CAP over loopback HTTP), FFI ResourceBytes camera capture/download,
 # opt-in testOnly SimulatedCamera CLI coverage, kitx-remote suite, kitx-account LAP persistence, kitx-cli LAP CLI,
-# env-gated WP5 account offline e2e (default CI skip/pass; not proof of CAP e2e), and an FFI release build.
-# Tests are single-host loopback only; they do not establish roadmap M3 acceptance.
-# WP4 LAP is local persistence/coordination only (not a secure election); WP5 real CAP e2e was run via script env.
+# env-gated WP5 account offline e2e and WP4 real CAP 3-state takeover e2e (default CI skip/pass; not proof of CAP e2e),
+# and an FFI release build. Tests are single-host loopback only; they do not establish roadmap M3 acceptance.
+# WP4 LAP is local persistence/coordination only (not a secure election; R18P1-02 partially closed, still P1).
+# Real WP4 e2e = 3 state dirs on one host + loopback CAP + synthetic --now-ms (no 3VM/LAN, no daemon kill).
 # C harness, real LAN phone/Android/iOS and real devices are not validated here; ResourceBytes has no total cap.
 # Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
 # Not included here: live_cap_ed25519 (needs the private KitX-Cloud CAP service).
@@ -241,6 +242,14 @@ jobs:
           cargo test -j 4 --locked -p kitx-cli --test account_offline_wp5_e2e -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/18-account-offline-wp5.log
           $code = $LASTEXITCODE
           Write-Host "account_offline_wp5_e2e exit=$code (env-gated)"
+          exit $code
+
+      - name: M3 LAP WP4 real CAP takeover e2e (env-gated; default may skip)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test lap_wp4_real_cap_e2e -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/19-lap-wp4-real-cap-e2e.log
+          $code = $LASTEXITCODE
+          Write-Host "lap_wp4_real_cap_e2e exit=$code (env-gated)"
           exit $code
 
       - name: Summarize and assert M3 gate logs

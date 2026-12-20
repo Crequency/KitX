@@ -275,7 +275,14 @@ kitx lap sync --state-dir state-b --url https://<cap> --token <t> --tls-ca <pem>
   这里只是 07 §3.2 的协调提议，**不是安全选举或共识**；允许同时多个有效 LAP；`LapLease` 是软状态，**不是 fencing token**，
   不延长证书 / Grant / 数据访问期限。`recover_from` 信任本机可读的副本状态，但不验证其它 LAP 的选票。
   若需安全选举，须另加签名投票 / 证书绑定 / 防重放与 quorum 证明（本轮未做，不声称已做）。
-- 本轮只写码 + rustfmt，**未编译未运行**（Lead 指示）；`runtime/account/tests/lap_persistence.rs` 与 `runtime/node/src/lap.rs` 内测试为静态新增，待集成 owner 跑。
+- 初始写码轮只做 rustfmt（Lead 指示）；后续真实联调见下。
+
+#### WP4 真实验收（3 state dirs + 真实 CAP；2026-12-20）
+
+- `clients/cli/scripts/lap-wp4-real-cap-e2e.ps1` + `clients/cli/tests/lap_wp4_real_cap_e2e.rs`：测试自己 init/spawn 真实 `KitX-Cloud kitx-account.exe`（`--signer identity --self-signed`，TLS，文件存储），创建账户并注册 3 个 Ed25519 设备 A/B/C；
+  三个 state dirs 分别 `account init+sync` → A `account rename --identity-file` 离线签名为 pending → 各自 `lap init --from-account` → 3 次 `lap elect --term 1 --grant-lease`（winner A）→ A `lap lease --heartbeat` → 时间推进到租约过期后三节点 `--observe`（lease 清空/冷却）→ B `lap recover --from A --from C --term 2`（pending 仍在）→ B 在 term 2 当选 → B `lap sync` 真 CAP `accepted=1, pendingBefore=1, pendingAfter=0, revision 6→7` → 再 sync `accepted=0, changesReceived=0, revision 7` → C `account sync` 后 `account devices` 看到 A 的 `WP4 Device A (offline rename)`。
+- 运行：`pwsh -NoProfile -File clients\cli\scripts\lap-wp4-real-cap-e2e.ps1`（BelowNormal / `cargo test -j 4 --locked ... --test-threads=1`）；工件/日志默认写 `.meta\crequency\kitx\relaunch\records\logs\m3-wp4\run-<time>`（`-ArtifactRoot` 可改；含测试密钥，禁止入库）。
+- **边界仍成立**：3 个 state dir 在同一台机器 + loopback TLS CAP，不是 3 VM/LAN；没有真实网络选票/租约传输（`--vote` 显式注入）；“失效”是租约到期 + `observe` 清空，不是真正常驻进程被 kill；无签名/MAC/fencing，仍不是安全选举。
 
 ## Live CAP E2E（真实联调；m3-review 第二轮）
 
