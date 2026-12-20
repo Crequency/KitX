@@ -24,7 +24,10 @@ use crate::manifest::{
     check_provider_summary, is_valid_package_id, validate_package_manifest, PackageManifest,
 };
 use crate::semver;
-use crate::signature::{SignaturePolicy, SignatureReport};
+use crate::signature::{
+    self, verify_package_signatures, SignatureEvidence, SignaturePolicy, SignatureReport,
+    TrustedKeySet,
+};
 
 pub const RECEIPT_SCHEMA: &str = "kitx.install-receipt/1";
 const RECEIPT_DIR: &str = ".kitx";
@@ -212,6 +215,7 @@ pub struct PackageStore {
     protocol_wire: i64,
     limits: ArchiveLimits,
     signature_policy: SignaturePolicy,
+    trusted_keys: TrustedKeySet,
 }
 
 impl PackageStore {
@@ -224,6 +228,7 @@ impl PackageStore {
             protocol_wire: 1,
             limits: ArchiveLimits::default(),
             signature_policy: SignaturePolicy::default(),
+            trusted_keys: TrustedKeySet::new(),
         }
     }
 
@@ -284,6 +289,17 @@ impl PackageStore {
     pub fn with_signature_policy(mut self, policy: SignaturePolicy) -> Self {
         self.signature_policy = policy;
         self
+    }
+
+    /// 显式提供受信任的发布者 key 集合；缺省为空集（不信任任何 key）。
+    /// 不会从包内自带的公钥/默认全局 key 推断信任。
+    pub fn with_trusted_keys(mut self, trusted_keys: TrustedKeySet) -> Self {
+        self.trusted_keys = trusted_keys;
+        self
+    }
+
+    pub fn trusted_keys(&self) -> &TrustedKeySet {
+        &self.trusted_keys
     }
 
     pub fn store_root(&self) -> &Path {
@@ -442,6 +458,18 @@ impl PackageStore {
                 .then_with(|| a.manifest_digest.cmp(&b.manifest_digest))
         });
         Ok(packages)
+    }
+
+    /// 按 packageDigest（provider manifest 的 distribution.packageDigest / identity digest）筛选已安装包。
+    pub fn list_by_package_digest(
+        &self,
+        package_digest: &str,
+    ) -> Result<Vec<InstalledPackage>, PackageError> {
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|package| package.package_digest == package_digest)
+            .collect())
     }
 
     /// 移除一个已安装包。`manifest_digest=None` 时要求该 version 在 store 中只有一份摘要。
@@ -668,24 +696,32 @@ impl PackageStore {
             });
         }
 
-        let signature = SignatureReport::from_manifest(&manifest);
-        if self.signature_policy == SignaturePolicy::RequireSignature {
-            return Err(PackageError::signature_required(
-                "signature_unverified",
-                "Ed25519 signature verification is not implemented in M2; the package cannot satisfy require-signature",
-            ));
+        // Wave9: 用显式 trusted key set 做真实 Ed25519 验证（不再有“恒 false”）。
+        let signature = verify_package_signatures(&manifest, &entries, &self.trusted_keys);
+        if self.signature_policy == SignaturePolicy::RequireSignature && !signature.verified {
+            let (reason, message) = if signature.status == signature::STATUS_INVALID {
+                (
+                    "signature_invalid",
+                    "package signature is invalid; require-signature policy rejects it",
+                )
+            } else {
+                (
+                    "signature_unverified",
+                    "package signature is absent or not verified against the trusted key set; require-signature policy rejects it",
+                )
+            };
+            return Err(PackageError::signature_required(reason, message));
         }
         let mut warnings: Vec<String> = Vec::new();
-        if signature.status == "absent" {
+        if signature.status == signature::STATUS_ABSENT {
+            warnings.push("package is unsigned; signature.verified=false".to_string());
+        } else if signature.status == signature::STATUS_PRESENT_UNVERIFIED {
             warnings.push(
-                "package is unsigned; M2 accepts unsigned local packages but reports signature.verified=false"
+                "signature artifacts are present but were not verified against the trusted key set"
                     .to_string(),
             );
-        } else {
-            warnings.push(
-                "signature artifacts are present but Ed25519 verification is not implemented in M2; the signature was NOT verified"
-                    .to_string(),
-            );
+        } else if signature.status == signature::STATUS_INVALID {
+            warnings.push("package signature is invalid; signature.verified=false".to_string());
         }
 
         Ok((
@@ -733,10 +769,10 @@ fn verify_file_set(
     entries: &[ArchiveEntry],
     manifest: &PackageManifest,
 ) -> Result<(), PackageError> {
-    if entries.len() != manifest.files.len() + 1 {
+    if entries.len() != manifest.files.len() + 1 + manifest.signatures.len() {
         return Err(PackageError::invalid(
             "file_table",
-            "archive entry count does not match the manifest file table",
+            "archive entry count does not match the manifest file table and signature artifacts",
         ));
     }
     for file in &manifest.files {
@@ -763,16 +799,32 @@ fn verify_file_set(
             ));
         }
     }
+    for signature in &manifest.signatures {
+        if !entries.iter().any(|entry| entry.path == signature.path) {
+            return Err(PackageError::invalid(
+                "file_table",
+                "a signature artifact declared in the manifest is missing from the archive",
+            ));
+        }
+    }
     for entry in entries {
         if entry.path == "manifest.json" {
             continue;
         }
-        if !manifest.files.iter().any(|file| file.path == entry.path) {
-            return Err(PackageError::invalid(
-                "file_table",
-                "archive contains a file that the manifest does not declare",
-            ));
+        if manifest.files.iter().any(|file| file.path == entry.path) {
+            continue;
         }
+        if manifest
+            .signatures
+            .iter()
+            .any(|signature| signature.path == entry.path)
+        {
+            continue;
+        }
+        return Err(PackageError::invalid(
+            "file_table",
+            "archive contains a file that the manifest does not declare",
+        ));
     }
     Ok(())
 }
@@ -889,6 +941,8 @@ fn signature_from_json(value: &JsonValue) -> Result<SignatureReport, PackageErro
     let status = match value.lookup("status").and_then(|item| item.as_str()) {
         Some("absent") => "absent",
         Some("present-unverified") => "present-unverified",
+        Some("invalid") => "invalid",
+        Some("verified") => "verified",
         _ => {
             return Err(PackageError::invalid(
                 "receipt_invalid",
@@ -917,10 +971,27 @@ fn signature_from_json(value: &JsonValue) -> Result<SignatureReport, PackageErro
             }
         }
     }
+    let key_id = value
+        .lookup("keyId")
+        .and_then(|item| item.as_str())
+        .map(|text| text.to_string());
+    let reason = value
+        .lookup("reason")
+        .and_then(|item| item.as_str())
+        .map(|text| text.to_string());
+    let mut evidence: Vec<SignatureEvidence> = Vec::new();
+    if let Some(items) = value.lookup("evidence").and_then(|item| item.as_array()) {
+        for item in items {
+            evidence.push(SignatureEvidence::from_json_value(item)?);
+        }
+    }
     Ok(SignatureReport {
         status: status.to_string(),
-        verified: false,
+        verified: status == "verified",
         artifacts,
+        key_id,
+        evidence,
+        reason,
     })
 }
 

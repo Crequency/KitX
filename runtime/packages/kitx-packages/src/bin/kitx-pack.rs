@@ -8,22 +8,23 @@
 use std::path::{Path, PathBuf};
 
 use kitx_packages::jsonutil::{bool_value, object};
-use kitx_packages::{PackageError, PackageStore, SignaturePolicy};
+use kitx_packages::{PackageError, PackageStore, SignaturePolicy, TrustedKeySet};
 
 fn usage() -> String {
     let lines = [
         "kitx-pack · KitX M2 KXP v2 安装 CLI",
         "",
         "用法:",
-        "  kitx-pack install <archive.kxp> --store <dir> [--standard <dir>] [--require-signature] [--json]",
-        "  kitx-pack verify  <archive.kxp> [--standard <dir>] [--json]",
+        "  kitx-pack install <archive.kxp> --store <dir> [--standard <dir>] [--trusted-keys <file>] [--require-signature] [--json]",
+        "  kitx-pack verify  <archive.kxp> [--standard <dir>] [--trusted-keys <file>] [--json]",
         "  kitx-pack list    --store <dir> [--json]",
         "  kitx-pack remove  <packageId> <version> --store <dir> [--digest <sha256:...>] [--json]",
         "  kitx-pack --help",
         "",
         "说明:",
         "  --standard 缺省取环境变量 KITX_STANDARD，否则 ./standard（读取 VERSION.json 与 samples/contracts）。",
-        "  --require-signature 在 M2 中必然拒装（Ed25519 验签尚未实现）；缺省 AllowUnsigned。",
+        "  --trusted-keys 显式信任密钥文件（schema kitx.trusted-keys/1，ed25519 publicKey 为无填充 base64url）；缺省不信任任何 key。",
+        "  --require-signature 要求至少一条签名由 trusted key 验签通过；未通过则拒装（exit 8）。缺省 AllowUnsigned。",
         "  --json 成功时 stdout 输出结果 JSON；失败时 stdout 输出 {ok:false,error:...}。",
         "",
         "退出码: 0 成功；2 用法或无效包；4 版本不支持；5 摘要不符/冲突；8 需要签名；9 未找到；70 I/O。",
@@ -98,6 +99,7 @@ fn run_install(rest: &[String]) -> i32 {
     let mut positional: Vec<String> = Vec::new();
     let mut store_dir: Option<PathBuf> = None;
     let mut standard_dir: Option<PathBuf> = None;
+    let mut trusted_keys_path: Option<PathBuf> = None;
     let mut as_json = false;
     let mut require_signature = false;
     let mut index = 0usize;
@@ -129,6 +131,13 @@ fn run_install(rest: &[String]) -> i32 {
                 standard_dir = Some(PathBuf::from(&rest[index + 1]));
                 index += 2;
             }
+            "--trusted-keys" => {
+                if index + 1 >= rest.len() {
+                    return usage_failure("--trusted-keys requires a value");
+                }
+                trusted_keys_path = Some(PathBuf::from(&rest[index + 1]));
+                index += 2;
+            }
             other if other.starts_with("--") => {
                 return usage_failure(&format!("unknown option: {}", other));
             }
@@ -152,6 +161,12 @@ fn run_install(rest: &[String]) -> i32 {
     };
     if require_signature {
         store = store.with_signature_policy(SignaturePolicy::RequireSignature);
+    }
+    if let Some(path) = &trusted_keys_path {
+        match TrustedKeySet::from_file(path) {
+            Ok(keys) => store = store.with_trusted_keys(keys),
+            Err(error) => return emit_error(as_json, &error),
+        }
     }
     match store.install_path(Path::new(&positional[0])) {
         Ok(result) => {
@@ -187,6 +202,9 @@ fn run_install(rest: &[String]) -> i32 {
                     "  signature:      {} (verified={})",
                     result.signature.status, result.signature.verified
                 );
+                if let Some(key_id) = &result.signature.key_id {
+                    println!("  signatureKeyId: {}", key_id);
+                }
                 for warning in &result.warnings {
                     println!("  warning:        {}", warning);
                 }
@@ -200,6 +218,7 @@ fn run_install(rest: &[String]) -> i32 {
 fn run_verify(rest: &[String]) -> i32 {
     let mut positional: Vec<String> = Vec::new();
     let mut standard_dir: Option<PathBuf> = None;
+    let mut trusted_keys_path: Option<PathBuf> = None;
     let mut as_json = false;
     let mut index = 0usize;
     while index < rest.len() {
@@ -219,6 +238,13 @@ fn run_verify(rest: &[String]) -> i32 {
                 standard_dir = Some(PathBuf::from(&rest[index + 1]));
                 index += 2;
             }
+            "--trusted-keys" => {
+                if index + 1 >= rest.len() {
+                    return usage_failure("--trusted-keys requires a value");
+                }
+                trusted_keys_path = Some(PathBuf::from(&rest[index + 1]));
+                index += 2;
+            }
             other if other.starts_with("--") => {
                 return usage_failure(&format!("unknown option: {}", other));
             }
@@ -232,10 +258,16 @@ fn run_verify(rest: &[String]) -> i32 {
         return usage_failure("verify requires exactly one <archive.kxp> argument");
     }
     let standard_dir = standard_dir.unwrap_or_else(default_standard);
-    let store = match PackageStore::open_store(".").with_standard(standard_dir.as_path()) {
+    let mut store = match PackageStore::open_store(".").with_standard(standard_dir.as_path()) {
         Ok(value) => value,
         Err(error) => return emit_error(as_json, &error),
     };
+    if let Some(path) = &trusted_keys_path {
+        match TrustedKeySet::from_file(path) {
+            Ok(keys) => store = store.with_trusted_keys(keys),
+            Err(error) => return emit_error(as_json, &error),
+        }
+    }
     let archive_bytes = match read_archive(Path::new(&positional[0])) {
         Ok(bytes) => bytes,
         Err(error) => return emit_error(as_json, &error),
@@ -258,6 +290,9 @@ fn run_verify(rest: &[String]) -> i32 {
                     "  signature:      {} (verified={})",
                     verified.signature.status, verified.signature.verified
                 );
+                if let Some(key_id) = &verified.signature.key_id {
+                    println!("  signatureKeyId: {}", key_id);
+                }
                 for warning in &verified.warnings {
                     println!("  warning:        {}", warning);
                 }

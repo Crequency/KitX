@@ -408,6 +408,7 @@ dependencies = [
 name = "kitx-packages"
 version = "0.2.0-m2"
 dependencies = [
+ "kitx-identity",
  "kitx-standard",
 ]
 

@@ -34,6 +34,8 @@ CLI 选项、JSON 形状、错误码与安全边界见 `runtime/packages/README.
 
 ## 注意
 
-- M2 **不做 Ed25519 验签**：示例包 `signatures: []`，安装结果 `signature.status="absent"`、`verified=false`。
-- `--require-signature` 在 M2 一律拒装（exit 8）。
+- Wave9（M4）起真实 Ed25519 验签已实现（复用 `kitx-identity` / `ed25519-dalek` `verify_strict`）。示例包未签名 → `signature.status="absent"`、`verified=false`。
+- 验签必须显式给信任根：`--trusted-keys <file>`（schema `kitx.trusted-keys/1`，publicKey 为无填充 base64url）；不给则带签包为 `present-unverified`，不会默认信任。
+- `--require-signature` 仅当 `signature.verified == true` 接受；否则 exit 8（invalid → reason `signature_invalid`；absent/present-unverified → `signature_unverified`）。
+- Wave9 签名模型（detached artifact 不进 `files[]`、signedDigest 只在 artifact、domain `kitx.package-manifest.v1`）见 `runtime/packages/README.md` §6。
 - 不要用通用 tar 工具重新打包（目录条目、PAX 头、非确定性元数据都会被安装器拒绝或改变摘要）。请用 `build_example_package.py` 或同 profile 的生成器。

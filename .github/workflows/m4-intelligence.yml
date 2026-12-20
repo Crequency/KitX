@@ -195,6 +195,14 @@ jobs:
           Write-Host "kitx-node lib suite exit=$code"
           exit $code
 
+      - name: M4 kitx-packages signature suite (kitx-packages)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-packages --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/16-packages.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-packages suite exit=$code"
+          exit $code
+
       - name: Summarize and assert M4 gate logs
         run: pwsh -NoProfile -File engineering/ci/Test-M4GateResults.ps1 -LogDirectory $env:M4_OUT_DIR/logs -OutputDirectory $env:M4_OUT_DIR
 

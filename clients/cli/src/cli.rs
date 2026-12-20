@@ -3051,6 +3051,11 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
                     .collect()
             })
             .unwrap_or_default();
+        if provider_manifests.is_empty() {
+            eprintln!(
+                "[kitx-agent] 警告：本次未取得任何已注册 Provider manifest；BaselineGuard 没有真实 facts，工具动作将按 Unknown 阻断"
+            );
+        }
         let user_principal =
             kitx_kernel::Principal::from_json(&principal_json).map_err(|error| {
                 Failure::internal(format!(

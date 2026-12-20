@@ -59,7 +59,7 @@ pub struct ProviderSummary {
 pub struct SignatureRef {
     pub algorithm: String,
     pub key_id: String,
-    pub signed_digest: String,
+    /// `signatures/` 下的 detached signature artifact 路径（不列入 `files[]`）。
     pub path: String,
 }
 
@@ -406,6 +406,11 @@ pub fn validate_package_manifest(doc: &JsonValue) -> Result<PackageManifest, Pac
         if path == "manifest.json" {
             return Err(invalid("files[] must not list manifest.json"));
         }
+        if path.starts_with("signatures/") {
+            return Err(invalid(
+                "files[] must not list detached signature artifacts under signatures/",
+            ));
+        }
         let lowercase = path.to_lowercase();
         if lowercase_paths
             .iter()
@@ -481,22 +486,27 @@ pub fn validate_package_manifest(doc: &JsonValue) -> Result<PackageManifest, Pac
             }
             let key_id = require_str(item, "keyId")?.to_string();
             check_len("signatures[].keyId", &key_id, 1, 128)?;
-            let signed_digest = require_str(item, "signedDigest")?.to_string();
-            if !regex_lite::is_match(SHA_PATTERN, &signed_digest) {
-                return Err(invalid("signatures[].signedDigest must be a sha256 digest"));
+            if item.lookup("signedDigest").is_some() {
+                return Err(invalid(
+                    "signatures[].signedDigest is not allowed in the manifest; it belongs to the detached signature artifact",
+                ));
             }
             let path = require_str(item, "path")?.to_string();
             validate_relative_path(&path)?;
             if !path.starts_with("signatures/") {
                 return Err(invalid("signatures[].path must be under signatures/"));
             }
-            if !files.iter().any(|entry| entry.path == path) {
-                return Err(invalid("signatures[].path must be listed in files[]"));
+            if files.iter().any(|entry| entry.path == path) {
+                return Err(invalid(
+                    "signatures[].path must not be listed in files[] (detached signature artifacts are outside the file table)",
+                ));
+            }
+            if signatures.iter().any(|existing| existing.path == path) {
+                return Err(invalid("signatures[] contains a duplicate path"));
             }
             signatures.push(SignatureRef {
                 algorithm,
                 key_id,
-                signed_digest,
                 path,
             });
         }
@@ -530,15 +540,6 @@ pub fn validate_package_manifest(doc: &JsonValue) -> Result<PackageManifest, Pac
             "package_digest",
             "packageDigest does not match the identity projection",
         ));
-    }
-
-    for signature in &signatures {
-        if signature.signed_digest != declared_digest {
-            return Err(PackageError::invalid(
-                "signature_digest",
-                "signature signedDigest must equal the manifest digest",
-            ));
-        }
     }
 
     Ok(PackageManifest {

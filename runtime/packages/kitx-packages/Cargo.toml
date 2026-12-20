@@ -16,3 +16,5 @@ path = "src/bin/kitx-pack.rs"
 
 [dependencies]
 kitx-standard = { path = "../../../sdk/rust" }
+# Wave9：包签名 Ed25519 验签复用 runtime/identity 的统一域分离原语（ed25519-dalek verify_strict）。
+kitx-identity = { path = "../../identity" }

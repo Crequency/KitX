@@ -1,12 +1,12 @@
 # runtime/packages · KXP v2 安装（M2）
 
-> 状态：**M2 轻量实现阶段已写码，尚未编译/测试**（本轮禁编译；命令列在 §13）。
+> 状态：**M2 轻量实现阶段已写码，尚未编译/测试**（本轮禁编译；命令列在 §13）。Wave9（2026-12-20）已实现真实 Ed25519 包签名验证（见 §6），仍未编译/测试。
 > 责任人：`m2-kxp-install`。记录：仓库外 relaunch 记录 `m2-kxp-install.md`（不随仓库分发）。
 > standard 未改；本文的全部 KXP v2 容器 / 包 manifest / 错误码是 M2 的**最小实现草案**，需后续纳入 standard。
 
 ## 1. 范围
 
-本目录提供一个零第三方依赖（仅 path 依赖 `sdk/rust` 的 `kitx-standard`）的 Rust 库与 CLI：
+本目录提供一个 Rust 库与 CLI：只依赖仓内 `kitx-standard`（`sdk/rust`）与 `kitx-identity`（`runtime/identity`，Wave9 验签原语）。
 
 | 路径 | 内容 |
 | --- | --- |
@@ -16,7 +16,7 @@
 | `../../tools/kitx-pack/build_example_package.py` | 重新生成示例包 / 重算摘要的轻量脚本（Python 标准库） |
 | `../../tools/kitx-pack/README.md` | 生成脚本与 CLI 的速查 |
 
-M2 只做：容器读取、包 manifest 校验、文件摘要校验、包内 Provider manifest 校验、签名状态识别、
+做：容器读取、包 manifest 校验、文件摘要校验、包内 Provider manifest 校验、Ed25519 签名验证（Wave9）、
 安全解包、安装到指定目录、列已安装、移除；**不**执行包内任何脚本，**不**动态加载 Provider 代码。
 
 ```text
@@ -105,7 +105,7 @@ runtime/packages/
   "files": [                                   // 除 manifest.json 外全部归档文件；path 唯一（大小写不敏感）、sha256/size 必填
     { "path": "providers/.../provider-manifest.json", "sha256": "sha256:...", "size": 1295 }
   ],
-  "signatures": [],                            // 可选数组（≤16）：ed25519 引用（M2 不验签，见 §6）
+  "signatures": [],                            // 可选数组（≤16）：{algorithm,keyId,path} detached 签名引用（见 §6）
   "packageDigest": "sha256:...",               // identity digest（见 §4）
   "digest": "sha256:..."                       // manifestDigest（见 §4）
 }
@@ -133,8 +133,8 @@ M2 的裁决（Lead 已认可）：`packageDigest` 只覆盖 identity 投影（�
 `digest`（manifestDigest）覆盖完整 manifest（含 files 与 providers）。安装器**同时**校验两者与所有文件摘要。
 **这是 M2 的临时解释；standard 的“包摘要”字节域尚未定义，交 Lead 后续纳入规范。**
 
-摘要自洽顺序（`manifest.rs`）：先校验结构，再 `document_digest(doc)` 对比 `digest`，再 `package_identity_digest(doc)` 对比 `packageDigest`，
-再校验 signature.signedDigest == digest（仅结构，不做密码学验证）。`signedDigest` 若存在必须填 manifestDigest。
+摘要自洽顺序（`manifest.rs`）：先校验结构，再 `document_digest(doc)` 对比 `digest`，再 `package_identity_digest(doc)` 对比 `packageDigest`。
+签名绑定（Wave9）在 `verify_package_signatures` 里：签名 artifact 的 `signedDigest` 必须等于 `manifestDigest`（见 §6；`signedDigest` 不再放 manifest 内，签名 artifact 不进 `files[]`）。
 
 ## 5. 校验顺序（`PackageStore::verify_inner`）
 
@@ -143,24 +143,82 @@ M2 的裁决（Lead 已认可）：`packageDigest` 只覆盖 identity 投影（�
    schema/format、字段形状、provider 摘要、files 形状、semver、两摘要自洽、签名引用形状。
 3. 标准兼容：`host_satisfies_standard(compatibility.standardVersion, host)`（同 major 且 host ≥ 声明；宿主版本读 `standard/VERSION.json`）；
    不满足 → `lifecycle.package_unsupported_version`（reason `standard_version_not_supported`）；`protocol` 不等 → 同码 reason `protocol_not_supported`。
-4. **全量文件校验** `verify_file_set`：归档条目数 == `files.len()+1`；每个文件 size、sha256 逐字核对；不允许未声明文件；
-   失败 `lifecycle.package_digest_mismatch`（reason `file_size` / `file_digest`）。
+4. **全量文件校验** `verify_file_set`：归档条目数 == `files.len()+1+signatures.len()`；每个 `files[]` 文件 size、sha256 逐字核对；`signatures[].path` 必须存在（detached，不哈希）；不允许未声明文件；
+   失败 `lifecycle.package_digest_mismatch`（reason `file_size` / `file_digest`）或 `file_table`。
 5. 每个 provider manifest：解析 → `check_provider_summary` → sdk `validate_manifest`（contractDigest 必须与 `standard/samples/contracts/` 的契约一致；
    契约缺失/主版本缺失 → `lifecycle.package_invalid` reason `contract_unavailable`；摘要不符 → `lifecycle.package_digest_mismatch` reason `contract_digest_mismatch`）。
-6. 签名状态 & 策略（见 §6）。任何拒绝都发生在写盘之前。
+6. **Ed25519 签名验证** `verify_package_signatures(manifest, entries, trusted_keys)` → `SignatureReport`；再按 `SignaturePolicy` 决定接受/拒装（见 §6）。任何拒绝都发生在写盘之前。
 
-## 6. 签名 / Ed25519 边界（M2 不验签）
+## 6. 签名 / Ed25519 验签（Wave9 / M4 已实现）
 
-- 仓库内没有 Ed25519/SHA-512 依赖；本轮不新增依赖、不下载工具链。**M2 未实现密码学验签。**
-- 只做签名引用的**存在/结构**识别：`signatures[]` 项必须 `algorithm=="ed25519"`、`keyId` 1..=128 字符、`signedDigest` 为 sha256 且等于 manifestDigest、
-  `path` 在 `signatures/` 下并列入 `files[]`；`signatures/` 下的文件也计入 `artifacts`。
-- `SignatureReport { status, verified, artifacts }`：`status` 只可能是 `"absent"` 或 `"present-unverified"`；**`verified` 恒为 `false`**。
-  `signature::ed25519_verification_implemented()` 返回 `false`。不要把 present-unverified 说成已验签。
-- `SignaturePolicy::AllowUnsigned`（默认，M2）：可安装未签名包 / 带签包，但照实报 absent / present-unverified，并带 warning。
-- `SignaturePolicy::RequireSignature`（CLI `--require-signature`）：M2 一律 `lifecycle.package_signature_required`（reason `signature_unverified`）拒装——即使带签名文件也不放行。
-- M3 计划：引入审计过的 Ed25519 实现（如 ed25519-dalek 2.x `verify_strict`）或 RFC 8032 参考实现 + 官方 test vectors；
-  建立发布者公钥/信任根注册表、密钥轮换/吊销、签名覆盖 `signedDigest`＝manifestDigest 的绑定；把 `verified` 置 true 前必须通过密码学验证与测试向量。
-  预估：零依赖手写 SHA-512 + 字段算术 + 点解压 + 标量乘约 500–700 行且需向量测试，不建议本轮冒险；用审计 crate 更稳。
+**状态：已实现真实 Ed25519 验证**（复用 `runtime/identity` 的 `kitx-identity`：`ed25519-dalek` 的 `verify_strict` + 统一域分离前缀）。
+`signature::ed25519_verification_implemented()` 返回 `true`。信任根只来自调用方显式传入的 `TrustedKeySet`；默认空集，不存在“默认信任所有 key”。
+
+### 6.1 detached 签名模型（Wave9 对 M2 结构草案的修正）
+
+M2 草案曾把 `signedDigest` 放进 `manifest.signatures[]` 并让 `files[]` 收录签名文件。真实验签时这两个都会造成 hash 自指：
+`digest` 覆盖 `signedDigest`（嵌套字段不会被 `document_digest` 去掉）；`digest` 覆盖签名 artifact 的哈希、而 artifact 又包含对 `digest` 的签名。
+Wave9 改为 **detached signature**：
+
+- `manifest.signatures[]` 每项只有 `{ "algorithm": "ed25519", "keyId": "<1..=128 chars>", "path": "signatures/..." }`；**不再允许** `signedDigest` 字段（出现即 `lifecycle.package_invalid`）。
+- 签名 artifact **不列入 `files[]`**；`files[]` 也不得出现 `signatures/` 前缀路径。归档条目集合恰好是：
+  `manifest.json` ∪ `files[]` ∪ `signatures[].path`。
+- `manifestDigest` 仍 = `document_digest(完整 manifest 去顶层 digest)`：覆盖签名元数据（keyId/path/algorithm）与全部 `files[]` 摘要，但**不覆盖**签名 artifact 字节（否则自指）。
+- 被签 payload = `manifestDigest` 的 ASCII 文本字节（`sha256:<64 hex>`）。`kitx-identity` 的 `signature_input` 套前缀：
+  `b"kitx-signature-v1\0" || u16be(domain.len()) || domain || payload`，`domain = "kitx.package-manifest.v1"`（`KXP_SIGNATURE_DOMAIN`）。
+- artifact 的 `signedDigest` 必须等于 `manifestDigest`（同时也必须等于 manifest 的顶层 `digest`）。
+
+### 6.2 签名 artifact 结构（`schema = "kitx.package-signature/1"`）
+
+`signatures/ed25519.json`（示例名）：
+```json
+{
+  "schema": "kitx.package-signature/1",
+  "algorithm": "ed25519",
+  "keyId": "kitx.example.release-2026",
+  "signedDigest": "sha256:...",
+  "signature": "<unpadded base64url, 64-byte Ed25519 signature>"
+}
+```
+- `algorithm` 必须 `ed25519`；`keyId` 1..=128 字符；`signature` 用 `kitx-identity::Ed25519Signature::from_base64url` 严格解析（无填充、canonical base64url、64 字节）。
+- artifact 的 `algorithm/keyId/signedDigest` 必须与 manifest 对应 `signatures[]` 条目及 `manifestDigest` 一致，否则 `invalid`（reason `artifact_metadata_mismatch`）。
+- artifact 是 JSON（UTF-8）；未知字段忽略（open）。
+
+### 6.3 显式信任根（`TrustedKeySet`）
+
+- 只能显式传：`PackageStore::with_trusted_keys(TrustedKeySet)`，或 CLI `--trusted-keys <file>`；**默认 `TrustedKeySet::new()` 为空集**。
+- 构造：`TrustedKeySet::new().with_key(key_id, Ed25519PublicKey)?`、`insert(...)`；`Ed25519PublicKey` 来自 `kitx_identity`（`from_base64url` 严格解码并拒绝弱公钥）。
+- JSON 文件格式（`kitx.trusted-keys/1`）：
+```json
+{
+  "schema": "kitx.trusted-keys/1",
+  "keys": [
+    { "keyId": "kitx.example.release-2026", "algorithm": "ed25519", "publicKey": "<unpadded base64url 32B>" }
+  ]
+}
+```
+  `TrustedKeySet::from_file(path)` / `from_json_str` / `from_json_value`；重复 keyId / 非法公钥 → `lifecycle.package_invalid`（reason `trusted_keys_invalid` / `trusted_key_duplicate`）。
+- 包内**不携带**可信公钥；不会从包里的任何字段自动加信任。密钥轮换 = trusted set 里同时放新旧 keyId；移除旧 key 后旧签名为 unknown（`present-unverified`）。
+
+### 6.4 判定（`SignatureReport`）
+
+字段：`status`, `verified`, `artifacts`, `key_id`(JSON `keyId`), `evidence`, `reason`。
+`evidence[]` = `{ keyId, artifact, outcome: "verified" | "invalid" | "unknown-key", reason? }`。
+
+| status | verified | 含义 |
+| --- | --- | --- |
+| `absent` | false | 无 `manifest.signatures[]`（未签名） |
+| `verified` | **true** | 至少一条签名由 trusted key 验证通过，且没有 invalid 签名；`keyId` = 首个通过的 trusted keyId |
+| `invalid` | false | artifact 缺失/结构错/元数据不符，或匹配到 trusted key 但 `verify_strict` 失败；`reason` 给首个 invalid reason（`signature_invalid` / `artifact_*` / `artifact_metadata_mismatch`） |
+| `present-unverified` | false | 有签名但无法确认：无 trusted keys（reason `no_trusted_keys`）或所有 keyId 不在 trusted set（reason `unknown_key`） |
+
+- 多条签名：任何一条 invalid → 整体 `invalid`（严格）；至少一条 verified 且无 invalid → `verified`；只有 unknown key → `present-unverified`。
+- 签名验证在 `verify_file_set` 之后、任何写盘之前。`SignatureReport` 保存在 `InstallResult.signature`、`VerifiedPackage.signature` 与安装回执；`list()` 读回的 `InstalledPackage.signature` 保留 `status/verified/keyId/evidence/reason`（`verified` 由 receipt 的 status 推导）。
+- `SignaturePolicy::AllowUnsigned`（默认）：以上任何状态都允许安装，但如实报告（warnings 也说明）。
+- `SignaturePolicy::RequireSignature`（CLI `--require-signature`）：只有 `verified == true` 才接受；否则 `lifecycle.package_signature_required`：
+  - `status=invalid` → reason `signature_invalid`
+  - `absent` / `present-unverified` → reason `signature_unverified`
+- 未实现：发布者吊销/过期、公钥发现、密钥历史、签名时间戳；这些由 M4/后续信任根策略负责（`RevocationFacts` 仍无来源）。
 
 ## 7. 安装存储布局与原子性
 
@@ -204,7 +262,7 @@ message 是英文单行稳定短语，不含路径/主机名/凭据；细分原�
 | `lifecycle.package_invalid` | 容器/路径/上限/包 manifest/provider manifest 形状/契约缺失 | `archive_format` `archive_entry_type` `archive_checksum` `archive_truncated` `archive_duplicate_path` `unsafe_path` `limit_exceeded` `manifest_schema` `manifest_missing` `file_table` `provider_manifest_invalid` `contract_unavailable` `standard_unavailable` `invalid_argument` `signature_digest` 等 |
 | `lifecycle.package_digest_mismatch` | 摘要/大小/契约摘要不符 | `manifest_digest` `package_digest` `file_size` `file_digest` `contract_digest_mismatch` |
 | `lifecycle.package_unsupported_version` | format/标准/protocol/runtime 不兼容 | `format_not_supported` `standard_version_not_supported` `protocol_not_supported` `runtime_unsupported` |
-| `lifecycle.package_signature_required` | RequireSignature 策略（M2 无法验签） | `signature_unverified` |
+| `lifecycle.package_signature_required` | RequireSignature 策略未通过验签 | `signature_unverified`（absent/present-unverified）、`signature_invalid`（invalid） |
 | `lifecycle.package_not_found` | remove 找不到目标 | `install_not_found` |
 | `lifecycle.package_conflict` | version 多摘要未指定 digest | `ambiguous_version` |
 | `lifecycle.package_io_error` | 文件系统 I/O | `io_error` |
@@ -214,14 +272,16 @@ message 是英文单行稳定短语，不含路径/主机名/凭据；细分原�
 ## 9. Rust API（`kitx_packages`）
 
 ```rust
-use kitx_packages::{PackageStore, SignaturePolicy, ArchiveLimits};
+use kitx_packages::{PackageStore, SignaturePolicy, ArchiveLimits, TrustedKeySet};
 
 let store = PackageStore::open(store_root, standard_root)?;      // Result<PackageStore, PackageError>
 let store = store.with_signature_policy(SignaturePolicy::RequireSignature); // 可选 builder
 let store = store.with_limits(ArchiveLimits::default());         // 可选 builder
+let store = store.with_trusted_keys(trusted_keys);               // 显式信任根（默认空集！）
 let store = PackageStore::open_store(store_root);                // 仅 list/remove；不需要 standard
 let store = store.with_standard(standard_root)?;                 // 之后可 install/verify
 
+let trusted: TrustedKeySet = TrustedKeySet::from_file(Path::new("trusted-keys.json"))?;
 let verified: VerifiedPackage = store.verify_bytes(&archive_bytes)?; // 只校验，不写盘
 let result: InstallResult = store.install_bytes(&archive_bytes)?;
 let result: InstallResult = store.install_path(Path::new("x.kxp"))?;
@@ -232,6 +292,12 @@ let dir: PathBuf = store.package_dir("kitx.example.hello-kitx", "sha256:<64hex>"
 
 所有结果类型都有 `to_json_value()`；`InstallResult` 另有 `to_json_string()`。`PackageError` 字段 pub（`code`/`reason`/`message`），并有 `layer()`、`retryable()`、`to_json_value()`。
 
+按 packageDigest 查已安装包：`store.list_by_package_digest(&package_digest) -> Result<Vec<InstalledPackage>, PackageError>`（identity digest 匹配；可同时取 `signature` 与 `manifest_digest`）。
+
+`TrustedKeySet`（`kitx_packages::signature` / 根 re-export）：`new()`、`with_key(key_id, Ed25519PublicKey) -> Result<Self, PackageError>`、
+`insert(...)`、`get(key_id)`、`len()`、`is_empty()`、`keys()`、`from_json_str(text)`、`from_json_value(&JsonValue)`、`from_file(path)`。
+`Ed25519PublicKey` 来自 `kitx_identity`（`from_base64url` / `from_bytes`）；`kitx-packages` 已增加 `kitx-identity` 依赖。
+
 主要类型字段（camelCase 为 JSON 名）：
 
 - `InstallResult { package_id, version, manifest_digest, package_digest, install_dir, already_installed, providers: Vec<InstalledProvider>, signature: SignatureReport, warnings: Vec<String> }`
@@ -239,7 +305,10 @@ let dir: PathBuf = store.package_dir("kitx.example.hello-kitx", "sha256:<64hex>"
 - `InstalledPackage { package_id, version, manifest_digest, package_digest, install_dir, installed_at, providers, signature }`
 - `VerifiedPackage { package_id, version, manifest_digest, package_digest, providers, signature, warnings }`
 - `RemoveResult { removed, package_id, version, manifest_digest }`
-- `SignatureReport { status: "absent" | "present-unverified", verified: false, artifacts: Vec<String> }`
+- `SignatureReport { status: "absent" | "verified" | "invalid" | "present-unverified", verified: bool, artifacts: Vec<String>, key_id: Option<String>, evidence: Vec<SignatureEvidence>, reason: Option<String> }`
+- `SignatureEvidence { key_id, artifact, outcome: SignatureOutcome, reason: Option<String> }`；`SignatureOutcome::{Verified, Invalid, UnknownKey}` → JSON `"verified" | "invalid" | "unknown-key"`
+- `SignatureReport::to_json_value()`：`{status, verified, artifacts, evidence[], keyId?, reason?}`；`verified == true` 只在 `status == "verified"` 时出现。
+- 常量：`KXP_SIGNATURE_DOMAIN = "kitx.package-manifest.v1"`、`SIGNATURE_ARTIFACT_SCHEMA = "kitx.package-signature/1"`、`TRUSTED_KEYS_SCHEMA = "kitx.trusted-keys/1"`；函数 `verify_package_signatures(manifest, entries, trusted_keys) -> SignatureReport`、`signing_payload(manifest_digest) -> &[u8]`。
 
 ## 10. `kitx-pack` CLI
 
@@ -251,14 +320,17 @@ kitx-pack verify  runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --standard s
 kitx-pack install runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --store .kitx-store --standard standard --json
 kitx-pack list    --store .kitx-store --json
 kitx-pack remove  kitx.example.hello-kitx 0.2.0-m2 --store .kitx-store --json
-kitx-pack install ... --store .kitx-store --standard standard --require-signature   # M2 必然拒装（exit 8）
+# 验签：显式信任根（schema kitx.trusted-keys/1；不提供则带签包为 present-unverified）
+kitx-pack verify  signed.kxp --standard standard --trusted-keys trusted-keys.json --json
+kitx-pack install signed.kxp --store .kitx-store --standard standard --trusted-keys trusted-keys.json --require-signature --json
+# 示例包未签名：即使提供 --trusted-keys 仍是 absent；--require-signature 拒装 exit 8
 ```
 
 `--standard` 缺省取 `KITX_STANDARD` 环境变量，否则 `./standard`。`--json` 成功时 stdout 输出结果 JSON；失败时 stdout 输出 `{ok:false,error:<PackageError JSON>}`。
 退出码：0 成功；2 用法 / `lifecycle.package_invalid`；4 unsupported version；5 digest mismatch 或 conflict；8 signature required；9 not found；70 I/O。
 
 JSON 成功形状（与 IPC 复用）：
-- install → `InstallResult` 对象（`packageId, version, manifestDigest, packageDigest, installDir, alreadyInstalled, providers[], signature{status,verified,artifacts}, warnings[]`）
+- install → `InstallResult` 对象（`packageId, version, manifestDigest, packageDigest, installDir, alreadyInstalled, providers[], signature{status,verified,artifacts,evidence[],keyId?,reason?}, warnings[]`）
 - verify → `VerifiedPackage` 对象（无 installDir/alreadyInstalled）
 - list → `{ "packages": [InstalledPackage...] }`
 - remove → `{ "removed": true, "packageId", "version", "manifestDigest" }`
@@ -274,7 +346,9 @@ JSON 成功形状（与 IPC 复用）：
 | `package.remove` | `{ "packageId": "...", "version": "...", "manifestDigest"?: "sha256:..." }` | `RemoveResult` JSON |
 
 - 失败时把 `PackageError::to_json_value()` 原样作为 ErrorFrame 的 `error`（`code` 为 `lifecycle.package_*`，`details.reason`）。
-- `requireSignature:true` ⇒ `SignaturePolicy::RequireSignature`；M2 任何包（无论有无签名）都会 `lifecycle.package_signature_required`。默认 false/省略 = AllowUnsigned。
+- `requireSignature:true` ⇒ `SignaturePolicy::RequireSignature`：只有 `signature.verified == true`（存在由 trusted key 验证通过的签名且无 invalid）才接受；否则 `lifecycle.package_signature_required`（invalid → reason `signature_invalid`；absent/present-unverified → `signature_unverified`）。默认 false/省略 = AllowUnsigned。
+- **信任根必须由组合根显式配置**：`PackageStore::with_trusted_keys(TrustedKeySet)`（可从 `kitx.trusted-keys/1` JSON 文件加载）。不配置 → `TrustedKeySet` 为空 → 任何带签包都 `present-unverified`、`verified=false`。`clients/cli` 现有 `StorePackageHost` 还没有接 trusted keys（Wave9 前）；m4-node-link/组合根需用 `with_trusted_keys` 注入显式信任根后验签才会通过。
+- **供 BaselineFacts.signature 使用**：`InstallResult.signature` / `VerifiedPackage.signature` / `InstalledPackage.signature`（`list()`）都是同一个 `SignatureReport`。映射建议：`verified` → `SignatureFacts::Verified { key_id }`；`invalid` → `Invalid { reason }`；`absent` → `Absent`；`present-unverified` → `PresentUnverified { artifacts, reason }`。不要用 `status != invalid` 当已验证。
 - Node 侧 store 目录自行配置（测试建议隔离在临时目录：`--store <temp>/kxp-store`）；Node 需要提供 `--standard` 所指标准目录（含 VERSION.json 与 samples/contracts）。
 - **发现/注册**：安装后 `InstallResult.providers[]` 给 `id/version/manifestPath/manifestSha256/capabilities[]`；`installDir.join(manifestPath)` 即 standard provider manifest 文件。
   由 provider-runtime / Node 决定如何把它注册进能力目录（本库不依赖 kernel/node）。Node 重启后可 `PackageStore::list()` 重新得到全部 installDir + providers。
@@ -316,14 +390,18 @@ $exe = 'target/debug/kitx-pack.exe'
 & $exe verify  runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --standard standard --json
 & $exe install runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --store "$env:TEMP\kitx-kxp-store" --standard standard --json
 & $exe list    --store "$env:TEMP\kitx-kxp-store" --json
-& $exe install runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --store "$env:TEMP\kitx-kxp-store2" --standard standard --require-signature --json   # 期望 exit 8
+& $exe install runtime/packages/examples/hello-kitx-0.2.0-m2.kxp --store "$env:TEMP\kitx-kxp-store2" --standard standard --require-signature --json   # 未签名 → 期望 exit 8（reason signature_unverified）
 & $exe remove  kitx.example.hello-kitx 0.2.0-m2 --store "$env:TEMP\kitx-kxp-store" --json
+
+# Wave9 验签测试（kitx-packages/tests/kxp_install.rs）：DeviceSecretKeys::generate() 真实 key → 签 manifestDigest → 验证。
+# 覆盖：verified（显式 trusted key）、RequireSignature 接受 verified、无 trusted keys → present-unverified、未知 keyId → present-unverified、
+# 同 keyId 错公钥 → invalid、篡改签名 → invalid、签名后改 manifest → invalid（artifact_metadata_mismatch）、trusted-keys JSON 解析。
 ```
 
 ## 14. 已知缺口 / 交 Lead
 
 1. **standard 未定义 KXP v2 容器 / 包 manifest / 包摘要字节域**：本文 §2–§4 为 M2 临时草案；`packageDigest` 双摘要解释待标准后续修订（Lead 已认可 M2 临时解释）。
-2. **M2 不验签**：仅有存在/结构识别与 `verified=false`；`--require-signature` 一律拒装；M3 补 Ed25519 + 信任根/吊销。
+2. **Ed25519 验签已在 Wave9 实现**（`kitx-identity` / `ed25519-dalek` `verify_strict`）：状态 `absent`/`verified`/`invalid`/`present-unverified`，`verified` 仅在真实验签通过时为 true；`--require-signature` 只在 `verified==true` 时接受。**仍未做**：发布者公钥注册表/默认信任根、密钥吊销/过期/时间戳/密钥历史、签名 artifact 之外的信任策略；trusted keys 必须调用方显式提供（空集不信任）。`RevocationFacts` 仍无来源。
 3. **未支持包自带自定义契约**：`provides[].contractDigest` 必须能在 `standard_root/samples/contracts/` 找到并吻合；包内 `contracts/` 或 `schemas/` 只作为文件摘要校验的普通文件，不会注册为契约。`schemas/` 的自定义契约解析留 M3。
 4. **不做 Provider 动态加载/注册/授权**：安装只落地与校验；Provider Runtime 负责把 manifest 变成可调用实现。示例的 rust-native 需宿主编译期绑定（hello-kitx 目前是 M0/M1 示例实现）。
 5. **不执行任何安装脚本**：归档里没有脚本执行入口；未来也不得自动执行未声明的安装脚本。
@@ -331,4 +409,4 @@ $exe = 'target/debug/kitx-pack.exe'
 7. 无跨进程 store 锁、无回执认证、无垃圾回收（孤儿 staging 目录需手工清理）；`list` 遇到损坏回执会报错。
 8. `providers[].provides[].minor`（provider manifest 可选的契约次版本）未进入摘要比对；比对的是 capability/major/contractDigest。
 9. M2 新拟宿主层错误码 `lifecycle.package_*` 与 `details.reason` 词汇未进 standard；交 Lead 决定是否纳入（否则只作本地约定）。
-10. 未在真实 Windows/Linux 上跑过（本轮禁编译/测试）；测试与 CLI 命令已列 §13 待排期。
+10. 未在真实 Windows/Linux 上跑过（Wave9 仍禁编译/测试）；新增 Ed25519 测试与 CLI 命令已列 §13 待排期。

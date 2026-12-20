@@ -13,6 +13,7 @@
 //! 由 CLI 逐卡回调决定（exact approvalId，或交互 y）；未列出的默认 Denied。批准后才把该
 //! 审批上下文写入 recorder 供 GovernanceAuthorizer 的 challenge 全匹配，仍不绕过 Kernel 授权。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -30,7 +31,7 @@ use kitx_agent_runtime::{
 };
 pub use kitx_agent_runtime::{ActionClass, AutonomyLevel, AutonomyPolicy, RunLimits};
 use kitx_capability_index::{CapabilityKey, ContractRecord, OfferOrigin};
-use kitx_kernel::{Kernel, Principal};
+use kitx_kernel::{BindingRequest, Kernel, Principal};
 use kitx_model_gateway::{
     CallControl, DeterministicMockBackend, Message, ModelDescriptor, ModelGateway, ModelLocality,
     ModelOutput, ModelRef, ModelRequest as GatewayModelRequest, ModelTarget, PrivacyClass, Usage,
@@ -175,10 +176,35 @@ impl AgentCapabilityIndex for NodeCapabilityIndex {
 /// run_agent 在 AgentRuntime 构造后调用 set_cancel_token(runtime.cancel_token())，并按
 /// runtime.budget_snapshot() 的剩余墙钟期限设置 deadline_unix_ms。KernelToolInvoker 在每次
 /// invoke 时把它翻译成 Kernel 的 CallControl 取消信号与 InvocationRequest.deadline_unix_ms。
+/// NodeBaselineGuard 在 gate 时记下、KernelToolInvoker 在 invoke 时强制使用的 provider pin。
+/// 它来自 AgentRuntime 的 ActionRequest.provider（审批与基线看到的那一个），不是调用方另选。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProviderBindingPin {
+    provider_id: String,
+    provider_version: Option<String>,
+    contract_digest: String,
+    package_digest: Option<String>,
+}
+
+fn provider_pin_matches_binding(pin: &ProviderBindingPin, binding: &kitx_kernel::Binding) -> bool {
+    if binding.provider_id != pin.provider_id || binding.contract_digest != pin.contract_digest {
+        return false;
+    }
+    if let Some(version) = pin.provider_version.as_deref() {
+        if binding.provider_version != version {
+            return false;
+        }
+    }
+    binding.package_digest.as_deref() == pin.package_digest.as_deref()
+}
+
 pub struct KernelCallContext {
     cancel: Mutex<Option<CancelToken>>,
     deadline_unix_ms: Mutex<Option<u64>>,
     next_sequence: AtomicU64,
+    /// capability@major → gate 时 action.provider 的 pin。单线程 Agent 运行内次序确定；
+    /// 即便以后 Kernel 放开多 Provider，这里也避免「基线查 A、实际执行 B」。
+    provider_pins: Mutex<HashMap<(String, u32), ProviderBindingPin>>,
 }
 
 impl KernelCallContext {
@@ -187,7 +213,39 @@ impl KernelCallContext {
             cancel: Mutex::new(None),
             deadline_unix_ms: Mutex::new(None),
             next_sequence: AtomicU64::new(0),
+            provider_pins: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// 只记 NodeBaselineGuard 已确认有真实 manifest facts 的 action.provider。
+    fn remember_provider_pin(
+        &self,
+        capability: &AgentCapabilityRef,
+        provider: &str,
+        contract_digest: &str,
+        package_digest: Option<String>,
+    ) {
+        let (provider_id, provider_version) = match provider.split_once('@') {
+            Some((id, version)) => (id.to_string(), Some(version.to_string())),
+            None => (provider.to_string(), None),
+        };
+        let pin = ProviderBindingPin {
+            provider_id,
+            provider_version,
+            contract_digest: contract_digest.to_string(),
+            package_digest,
+        };
+        if let Ok(mut pins) = self.provider_pins.lock() {
+            pins.insert((capability.id.clone(), capability.major), pin);
+        }
+    }
+
+    fn provider_pin(&self, capability: &AgentCapabilityRef) -> Option<ProviderBindingPin> {
+        self.provider_pins
+            .lock()
+            .ok()?
+            .get(&(capability.id.clone(), capability.major))
+            .cloned()
     }
 
     pub fn set_cancel_token(&self, token: CancelToken) {
@@ -282,6 +340,16 @@ impl ToolInvoker for KernelToolInvoker {
         )
         .with_trace_id(self.trace_id.clone())
         .with_budget(call.budget);
+        // Wave9：把 AgentRuntime 审批/基线看到的 provider 作为 Pinned binding 送进 Kernel。
+        // 不能依赖「目前每能力只有一个 Provider」的不变量；pin 不一致就让 Kernel 拒绝。
+        let provider_pin = self.context.provider_pin(&call.capability);
+        if let Some(pin) = &provider_pin {
+            request = request.with_binding(BindingRequest::pinned(
+                pin.provider_id.clone(),
+                pin.provider_version.clone(),
+                Some(pin.contract_digest.clone()),
+            ));
+        }
         // 第四波：Kernel 的 timeout_ms 与 deadline_unix_ms 互斥（同时给会 invalid）。
         // 有运行级 deadline 时优先用它（AgentRuntime 的墙钟期限已换算）；否则用调用自带 timeout。
         let deadline = self.context.deadline_unix_ms();
@@ -347,7 +415,32 @@ impl ToolInvoker for KernelToolInvoker {
         let duration_ms = result.timing.duration_ms;
         let binding = ToolBinding::from_kernel(&result.binding);
         let evidence = binding.location_evidence();
+        // 纵深防御：即使 Kernel 未来改了 Pinned 的选择逻辑，成功结果的实际 binding 也必须
+        // 与 gate 时 action.provider/事实 pin 完全一致，否则不把这次结果当作成功。
         if result.is_success() {
+            if let Some(pin) = &provider_pin {
+                if !provider_pin_matches_binding(pin, &result.binding) {
+                    let failure = ToolFailure::new(
+                        "binding_mismatch",
+                        format!(
+                            "Kernel 实际绑定 {}@{} 与 gate 时 pin {}@{} 不一致",
+                            result.binding.provider_id,
+                            result.binding.provider_version,
+                            pin.provider_id,
+                            pin.provider_version.as_deref().unwrap_or("")
+                        ),
+                    );
+                    let mut outcome = ToolOutcome::failed(
+                        result.invocation_id.clone(),
+                        ToolStatus::Failed,
+                        failure,
+                        duration_ms,
+                    );
+                    outcome.binding = Some(binding);
+                    outcome.evidence = Some(evidence);
+                    return Ok(outcome);
+                }
+            }
             let output = result.output.clone().unwrap_or(JsonValue::Null);
             Ok(ToolOutcome::succeeded(
                 result.invocation_id.clone(),
@@ -644,11 +737,22 @@ impl HostBridge for NodeHostBridge {
 pub struct NodeBaselineGuard {
     kernel: Arc<Kernel>,
     index: kitx_capability_index::CapabilityIndex,
+    /// 与 KernelToolInvoker 共享：把 gate 时 action.provider 的 pin 传给真正 invoke。
+    pin_context: Option<Arc<KernelCallContext>>,
 }
 
 impl NodeBaselineGuard {
     pub fn new(kernel: Arc<Kernel>, index: kitx_capability_index::CapabilityIndex) -> Self {
-        Self { kernel, index }
+        Self {
+            kernel,
+            index,
+            pin_context: None,
+        }
+    }
+
+    fn with_pin_context(mut self, context: Arc<KernelCallContext>) -> Self {
+        self.pin_context = Some(context);
+        self
     }
 
     fn install_facts(&self, action: &ActionRequest) -> BaselineFacts {
@@ -743,6 +847,19 @@ impl NodeBaselineGuard {
                 test_only: offer.test_only,
             }
         };
+        // 只有来源已确认的 facts 才把 action.provider 记成 pin；KernelToolInvoker 从这里取，
+        // 把审批/基线看到的 provider@version + 契约摘要 + 包摘要固定进 BindingRequest。
+        if !matches!(&origin, ProviderOrigin::Unknown { .. }) {
+            if let (Some(context), Some(provider)) = (&self.pin_context, action.provider.as_deref())
+            {
+                context.remember_provider_pin(
+                    capability,
+                    provider,
+                    &contract.digest,
+                    offer.package_digest.clone(),
+                );
+            }
+        }
         let (signature, revocation) = match &origin {
             ProviderOrigin::Package { .. } => (
                 SignatureFacts::Unknown {
@@ -943,6 +1060,8 @@ fn approval_card_json(request: &kitx_agent_runtime::ApprovalRequest, kernel: &Ke
 /// - 只有 ApproveOnce 时才为当前 approval_id 记录 run/trace/principal/capability/requestId 上下文；
 ///   随后真实 GovernanceAuthorizer 的 challenge 必须逐项匹配这个记录，才可能放行。
 /// - Kernel 授权仍由调用方的真实 GovernanceAuthorizer 判定（本函数不构造 Grant）。
+/// - `AgentRunOptions.provider_manifests` 必须来自真实 ProviderRuntime；库调用方漏传时
+///   不会放行猜测的内建事实：工具动作的 BaselineGuard 会四维 Unknown 并阻断（fail-closed）。
 pub fn run_agent<F>(
     kernel: &Arc<Kernel>,
     options: AgentRunOptions,
@@ -995,10 +1114,10 @@ where
         Box::new(model),
         Box::new(index),
         Box::new(tools),
-        Box::new(EvaluatedBaselineGuard::new(NodeBaselineGuard::new(
-            Arc::clone(kernel),
-            baseline_index,
-        ))),
+        Box::new(EvaluatedBaselineGuard::new(
+            NodeBaselineGuard::new(Arc::clone(kernel), baseline_index)
+                .with_pin_context(Arc::clone(&call_context)),
+        )),
         Box::new(NodeHostBridge),
     )
     .with_policy(options.policy)
@@ -1338,9 +1457,18 @@ mod tests {
         }
 
         fn invoke(&self, _call: ProviderCall<'_>) -> Result<JsonValue, KernelError> {
-            Err(KernelError::internal(
-                "baseline test provider is not invoked",
-            ))
+            let byte_order = if cfg!(target_endian = "little") {
+                "little"
+            } else {
+                "big"
+            };
+            Ok(wire::object(vec![
+                ("os", wire::string(&host_os_for_manifest())),
+                ("arch", wire::string(&host_arch_for_manifest())),
+                ("cpuCount", wire::number(1)),
+                ("pointerWidthBits", wire::number(usize::BITS as i64)),
+                ("byteOrder", wire::string(byte_order)),
+            ]))
         }
     }
 
@@ -1520,5 +1648,185 @@ mod tests {
         );
         assert_eq!(outcome.status, ToolStatus::TimedOut);
         assert_eq!(outcome.failure.as_ref().expect("failure").code, "timed_out");
+    }
+
+    #[test]
+    fn baseline_guard_records_action_provider_pin_for_kernel_tool_invoker() {
+        let manifest = baseline_system_info_manifest();
+        let (kernel, index) = baseline_system_info_index(&manifest);
+        kernel.allow_all_authorizer();
+        let context = KernelCallContext::new();
+        let guard = EvaluatedBaselineGuard::new(
+            NodeBaselineGuard::new(Arc::clone(&kernel), index)
+                .with_pin_context(Arc::clone(&context)),
+        );
+        let action = baseline_system_info_action();
+        assert!(guard.check(&action).is_clear());
+        let capability = AgentCapabilityRef::new("kitx.system.info", 1);
+        let pin = context.provider_pin(&capability).expect("pin recorded");
+        assert_eq!(pin.provider_id, "kitx.builtin.system");
+        assert_eq!(pin.provider_version.as_deref(), Some("0.1.0-m2"));
+        assert_eq!(
+            pin.contract_digest,
+            kernel
+                .contract("kitx.system.info", 1)
+                .expect("contract")
+                .digest
+        );
+        assert_eq!(pin.package_digest, None);
+
+        let mut invoker = KernelToolInvoker::new(
+            Arc::clone(&kernel),
+            kitx_kernel::Principal::agent_session("as-pin-success"),
+            "trace-pin-success",
+            Arc::clone(&context),
+        );
+        let outcome = invoker
+            .invoke(&ToolCall::new(
+                capability,
+                parse_json("{}").expect("system info input"),
+            ))
+            .expect("pinned invoker call");
+        assert_eq!(outcome.status, ToolStatus::Succeeded);
+        let binding = outcome.binding.expect("binding");
+        assert_eq!(binding.provider_id, "kitx.builtin.system");
+        assert_eq!(binding.provider_version, "0.1.0-m2");
+    }
+
+    #[test]
+    fn kernel_tool_invoker_rejects_when_pinned_provider_is_not_registered() {
+        let kernel = baseline_system_info_kernel();
+        kernel.allow_all_authorizer();
+        let context = KernelCallContext::new();
+        let capability = AgentCapabilityRef::new("kitx.system.info", 1);
+        let digest = kernel
+            .contract("kitx.system.info", 1)
+            .expect("system.info contract")
+            .digest
+            .clone();
+        context.remember_provider_pin(&capability, "some.other.provider@1.0.0", &digest, None);
+        let mut invoker = KernelToolInvoker::new(
+            Arc::clone(&kernel),
+            kitx_kernel::Principal::agent_session("as-pin-mismatch"),
+            "trace-pin-mismatch",
+            Arc::clone(&context),
+        );
+        let outcome = invoker
+            .invoke(&ToolCall::new(
+                capability,
+                parse_json("{}").expect("system info input"),
+            ))
+            .expect("invoke");
+        assert_eq!(outcome.status, ToolStatus::Failed);
+        let failure = outcome.failure.expect("failure");
+        assert_eq!(failure.code, "capability_unavailable");
+        assert!(
+            failure
+                .message
+                .contains("no provider matches the requested binding"),
+            "{}",
+            failure.message
+        );
+    }
+
+    fn package_origin_system_info_manifest() -> JsonValue {
+        let mut manifest = baseline_system_info_manifest();
+        if let JsonValue::Object(root) = &mut manifest {
+            for (key, value) in root.iter_mut() {
+                if key != "provider" {
+                    continue;
+                }
+                if let JsonValue::Object(provider) = value {
+                    for (field, item) in provider.iter_mut() {
+                        if field != "distribution" {
+                            continue;
+                        }
+                        if let JsonValue::Object(distribution) = item {
+                            for (name, value) in distribution.iter_mut() {
+                                if name == "kind" {
+                                    *value = JsonValue::String("kxp".to_string());
+                                }
+                            }
+                            distribution.push((
+                                "packageDigest".to_string(),
+                                JsonValue::String(format!("sha256:{}", "a".repeat(64))),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        manifest
+    }
+
+    #[test]
+    fn baseline_guard_blocks_package_origin_tool_call_on_unverified_signature() {
+        let manifest = package_origin_system_info_manifest();
+        let (kernel, index) = baseline_system_info_index(&manifest);
+        let source = NodeBaselineGuard::new(kernel, index);
+        let facts = source.facts_for(&baseline_system_info_action());
+        assert!(
+            matches!(
+                &facts.origin,
+                ProviderOrigin::Package {
+                    package_digest: Some(_)
+                }
+            ),
+            "package manifest with packageDigest must map to Package origin: {:?}",
+            facts.origin
+        );
+        assert!(matches!(&facts.signature, SignatureFacts::Unknown { .. }));
+        assert!(matches!(
+            &facts.revocation,
+            RevocationFacts::NoRevocationSource { .. }
+        ));
+        let guard = EvaluatedBaselineGuard::new(source);
+        let report = guard.check(&baseline_system_info_action());
+        assert!(!report.is_clear());
+        assert_eq!(report.signature, BaselineCheck::Unknown);
+        assert_eq!(report.source_revocation, BaselineCheck::Unknown);
+        assert_eq!(report.platform, BaselineCheck::Pass);
+        assert_eq!(report.permissions, BaselineCheck::Pass);
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("签名状态未知")));
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("没有可查询的发布者吊销源")));
+        assert!(!report
+            .notes
+            .iter()
+            .any(|note| note.contains("in_repo_or_builtin")));
+    }
+
+    #[test]
+    fn provider_pin_matches_only_the_exact_kernel_binding() {
+        use kitx_kernel::Binding;
+        let pin = ProviderBindingPin {
+            provider_id: "kitx.builtin.system".to_string(),
+            provider_version: Some("0.1.0-m2".to_string()),
+            contract_digest: "sha256:contract".to_string(),
+            package_digest: None,
+        };
+        let mut binding = Binding {
+            capability: "kitx.system.info".to_string(),
+            major: 1,
+            contract_digest: "sha256:contract".to_string(),
+            provider_id: "kitx.builtin.system".to_string(),
+            provider_version: "0.1.0-m2".to_string(),
+            node: "node".to_string(),
+            package_digest: None,
+        };
+        assert!(provider_pin_matches_binding(&pin, &binding));
+        binding.provider_id = "another.provider".to_string();
+        assert!(!provider_pin_matches_binding(&pin, &binding));
+        binding.provider_id = "kitx.builtin.system".to_string();
+        binding.provider_version = "9.9.9".to_string();
+        assert!(!provider_pin_matches_binding(&pin, &binding));
+        binding.provider_version = "0.1.0-m2".to_string();
+        binding.package_digest = Some("sha256:package".to_string());
+        assert!(!provider_pin_matches_binding(&pin, &binding));
     }
 }
