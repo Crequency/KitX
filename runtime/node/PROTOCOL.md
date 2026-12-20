@@ -82,6 +82,7 @@
 - `protocol`：**必须**为 1。缺失 → `protocol.error`；其它值 → `protocol.version_unsupported` 并关闭连接。
 - `id`：调用方生成的关联串，1–128 字符，不可解析；Node 原样带回。
 - `method`：`invoke` / `cancel` / `status` / `capabilities` / `ping` / `shutdown` / `resolve_approval`（后者 M2 不支持，回 `lifecycle.unsupported_operation`）。
+- Console 本地 API（协议 1 additive）：`grants.list` / `grants.revoke` / `audit.list` / `invocations.list`，见 §3.6。
 
 ### 3.1 `invoke`
 
@@ -177,6 +178,79 @@
 ```
 
 - `resolve_approval` 在 M2 不支持：回 `ErrorFrame` `lifecycle.unsupported_operation`。
+
+### 3.6 Console 本地 API（协议 1 additive；只读 + Grant 撤销）
+
+这些方法复用 ControlResult / ErrorFrame，均为本地控制面方法（非能力调用，不产生 invocationId）。
+Node 由组合根注入与 Kernel 共享同一 GrantStore 的 governance Authorizer；未注入时 grants.list / grants.revoke / audit.list 回 ErrorFrame lifecycle.unsupported_operation（不伪造空列表）。UI 不能签发 Grant。
+
+#### grants.list
+
+Request: {"protocol":1,"id":"g-1","method":"grants.list"}（params 可省或 {}）
+
+ControlResult.result:
+    {"grants":[
+      {"grantId":"grant-...",
+       "issuer":{"kind":"local_user","id":"operator"},
+       "subject":{"kind":"device","id":"node-1","accountId":"issuer/account","deviceId":"node-1"},
+       "capabilities":["kitx.system.info@1"],
+       "resources":[{"kind":"device","pattern":"camera","spec":"device:camera"}],
+       "constraints":{"expiresAt":1890000000000,"maxCalls":4,"maxConcurrency":null,"maxBytes":4096,"costUnits":0,"requireApproval":false,"timeWindow":null},
+       "delegable":false,"delegationChain":[],
+       "revokedAt":null,
+       "usage":{"callsUsed":0,"bytesUsed":0,"costUnitsUsed":0,"activeCalls":0},
+       "remaining":{"calls":4,"bytes":4096,"concurrency":null,"costUnits":0}}
+    ],"total":1,"nowUnixMs":1790000000000}
+
+- 数据来自 Authorizer::store() 的 GrantStore::list() + usage()；字段与 Grant/Constraints 模型一致。
+- revokedAt 是 Unix epoch 毫秒或 null（撤销后保留已撤销记录，不复活）。
+- remaining 仅对显式限值 saturating_sub(usage)；无该限值时为 null（表示无限）。usage 原样来自 GrantStore::usage。
+
+#### grants.revoke
+
+Request: {"protocol":1,"id":"g-2","method":"grants.revoke","params":{"grantId":"grant-..."}}
+Result: {"grantId":"grant-...","revoked":true,"alreadyRevoked":false,"revokedAt":1790000000000}
+
+- 调用 Authorizer::revoke → GrantStore::revoke（立即语义、不可复活、重复调用幂等，alreadyRevoked=true 且 revokedAt 保持首次撤销时间）。
+- 不存在 grant：ErrorFrame code=invalid_argument，details={reason:"grant_not_found",grantId}（不伪装成功）。
+- 没有 grants.create / grant.issue 等方法。
+
+#### audit.list
+
+Request: {"protocol":1,"id":"a-1","method":"audit.list","params":{"limit":50,"offset":0}}（params 可省）
+limit 缺省 50，范围 1..=200（大于 200 为 protocol.error）；offset 缺省 0。
+ControlResult.result:
+    {"records":[
+      {"atMs":1790000000000,
+       "principal":{"kind":"local_user","id":"u-test","onBehalfOf":[]},
+       "capability":"kitx.tmpfs.read","major":1,"grantId":"grant-x","capabilityPattern":"kitx.tmpfs.read@1",
+       "matchedResources":["resource:acct-photo"],"requestedResources":["resource:acct-photo"],
+       "decision":"deny","errorCode":"permission.denied","reason":"quota_exceeded","missing":[],
+       "approvalId":null,"inputDigest":"sha256:...","binding":"kitx.tmpfs.read",
+       "traceId":"trace-1","runId":null,"nodeId":"node-test"}
+    ],"total":2,"limit":50,"offset":0,"hasMore":false,"newestFirst":true}
+
+- 来源是 Authorizer::audit_records() 的审计环形缓冲（最多 1024 条）；newestFirst=true 即新→旧。
+- 只返回 AuditRecord 摘要字段：不含 input/output 原文（inputDigest 仅为摘要），无密钥/资源字节。
+
+#### invocations.list
+
+Request: {"protocol":1,"id":"i-1","method":"invocations.list","params":{"limit":50,"offset":0,"status":"succeeded","capability":"kitx.system.info","major":1,"traceId":"trace-x"}}
+所有 params 可省；limit 缺省 50、范围 1..=200；status/capability/major/traceId 是可选过滤（全部 AND）。
+ControlResult.result:
+    {"available":true,"source":"in-memory",
+     "retention":"in-memory; newest MAX_RECENT_INVOCATIONS; cleared on node restart","maxRetained":200,
+     "invocations":[
+       {"invocationId":"inv-01J...","requestId":"q-1","capability":"kitx.system.info","major":1,
+        "status":"succeeded","traceId":"trace-x","principal":{"kind":"local_user","id":"u-local"},
+        "startedAtUnixMs":1790000000000,"timing":{"startedAt":"...","endedAt":"...","durationMs":5},
+        "replayed":false}
+     ],"total":1,"limit":50,"offset":0,"hasMore":false}
+
+- 数据源：Node 内存 VecDeque 保留最近 200 条摘要（201 条时丢最旧）；重启即清空，不持久化。无历史时 invocations=[]、total=0（真实空列表）。
+- 新→旧（按受理顺序）；offset/limit 分页，hasMore = offset+返回数 < total。
+- 每项是摘要（不含 output/error.message/binding；不是 status 的替代）；running 表示在途，终态后 status/timing/errorCode/replayed 来自 InvocationResult。
+- 若后续 Node 移除内存历史结构，必须以 available=false / 结构化 not_available 返回而非编造；当前实现 available 恒 true 且 source=in-memory。
 
 ## 4. 最小会话示例
 

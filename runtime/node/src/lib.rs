@@ -15,6 +15,7 @@ pub mod account;
 pub mod agent;
 pub mod approval;
 pub mod confirmation;
+pub mod console_api;
 pub mod convert;
 pub mod lap;
 pub mod listener;

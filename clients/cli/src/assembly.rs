@@ -384,6 +384,8 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
 
     let kernel = Arc::new(kernel);
     let node = Node::new(Arc::clone(&kernel), config);
+    // Console 本地只读 API / Grant 撤销（grants.list/revoke、audit.list）走同一 governance Authorizer。
+    node.set_governance_authorizer(Arc::clone(&governance));
     let store_root = options.resolved_store_root();
     let trusted_keys = options.trusted_keys.clone().unwrap_or_default();
     let revocation_list = options.revocation_list.clone();

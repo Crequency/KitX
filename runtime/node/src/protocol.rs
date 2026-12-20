@@ -64,6 +64,22 @@ pub struct StatusWire {
 }
 
 #[derive(Debug, Clone)]
+pub struct AuditListWire {
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct InvocationsListWire {
+    pub limit: usize,
+    pub offset: usize,
+    pub status: Option<String>,
+    pub capability: Option<String>,
+    pub major: Option<u32>,
+    pub trace_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Request {
     Invoke(InvokeWire),
     Cancel(CancelTarget),
@@ -73,6 +89,12 @@ pub enum Request {
     },
     Ping,
     Shutdown,
+    GrantsList,
+    GrantsRevoke {
+        grant_id: String,
+    },
+    AuditList(AuditListWire),
+    InvocationsList(InvocationsListWire),
     ResolveApproval {
         request_id: String,
         approved: bool,
@@ -201,6 +223,13 @@ pub fn parse_request(line: &str) -> Result<Envelope, Rejection> {
         "ping" => Request::Ping,
         "shutdown" => Request::Shutdown,
         "resolve_approval" => parse_resolve_approval(&id, params)?,
+        "grants.list" => {
+            let _ = optional_params_object(&id, params, "grants.list")?;
+            Request::GrantsList
+        }
+        "grants.revoke" => parse_grants_revoke(&id, params)?,
+        "audit.list" => Request::AuditList(parse_audit_list(&id, params)?),
+        "invocations.list" => Request::InvocationsList(parse_invocations_list(&id, params)?),
         "package.list" | "package.install" | "package.remove" => {
             if let Some(value) = params {
                 if value.as_object().is_none() {
@@ -518,6 +547,123 @@ fn parse_resolve_approval(id: &str, params: Option<&JsonValue>) -> Result<Reques
     })
 }
 
+fn optional_params_object<'a>(
+    id: &str,
+    params: Option<&'a JsonValue>,
+    method: &str,
+) -> Result<Option<&'a [(String, JsonValue)]>, Rejection> {
+    match params {
+        None => Ok(None),
+        Some(value) => match value.as_object() {
+            Some(object) => Ok(Some(object.as_slice())),
+            None => Err(protocol_error(
+                id,
+                &format!("method {method} params must be a JSON object when present"),
+            )),
+        },
+    }
+}
+
+fn parse_limit_offset(
+    id: &str,
+    params: Option<&JsonValue>,
+    method: &str,
+) -> Result<(usize, usize), Rejection> {
+    let object = optional_params_object(id, params, method)?;
+    let limit = match object.and_then(|object| lookup(object, "limit")) {
+        None => crate::console_api::DEFAULT_LIST_LIMIT,
+        Some(value) => match value.as_integer() {
+            Some(value) if value >= 1 && value <= crate::console_api::MAX_LIST_LIMIT as i128 => {
+                value as usize
+            }
+            _ => {
+                return Err(protocol_error(
+                    id,
+                    &format!(
+                        "{method}.params.limit must be an integer in 1..={}",
+                        crate::console_api::MAX_LIST_LIMIT
+                    ),
+                ))
+            }
+        },
+    };
+    let offset = match object.and_then(|object| lookup(object, "offset")) {
+        None => 0,
+        Some(value) => match value.as_integer() {
+            Some(value) if value >= 0 && value <= u32::MAX as i128 => value as usize,
+            _ => {
+                return Err(protocol_error(
+                    id,
+                    &format!("{method}.params.offset must be a non-negative integer"),
+                ))
+            }
+        },
+    };
+    Ok((limit, offset))
+}
+
+fn parse_audit_list(id: &str, params: Option<&JsonValue>) -> Result<AuditListWire, Rejection> {
+    let (limit, offset) = parse_limit_offset(id, params, "audit.list")?;
+    Ok(AuditListWire { limit, offset })
+}
+
+fn parse_grants_revoke(id: &str, params: Option<&JsonValue>) -> Result<Request, Rejection> {
+    let object = params_object(id, params, "grants.revoke")?;
+    let grant_id = match text(object, "grantId") {
+        Some(value) if !value.is_empty() && value.chars().count() <= 128 => value.to_string(),
+        _ => {
+            return Err(protocol_error(
+                id,
+                "grants.revoke.params.grantId must be a non-empty string (at most 128 chars)",
+            ))
+        }
+    };
+    Ok(Request::GrantsRevoke { grant_id })
+}
+
+fn parse_invocations_list(
+    id: &str,
+    params: Option<&JsonValue>,
+) -> Result<InvocationsListWire, Rejection> {
+    let (limit, offset) = parse_limit_offset(id, params, "invocations.list")?;
+    let object = optional_params_object(id, params, "invocations.list")?;
+    let mut read_optional_text = |key: &str| -> Result<Option<String>, Rejection> {
+        match object.and_then(|object| lookup(object, key)) {
+            None => Ok(None),
+            Some(value) => match value.as_str() {
+                Some(text) if !text.is_empty() => Ok(Some(text.to_string())),
+                _ => Err(protocol_error(
+                    id,
+                    &format!("invocations.list.params.{key} must be a non-empty string"),
+                )),
+            },
+        }
+    };
+    let status = read_optional_text("status")?;
+    let capability = read_optional_text("capability")?;
+    let trace_id = read_optional_text("traceId")?;
+    let major = match object.and_then(|object| lookup(object, "major")) {
+        None => None,
+        Some(value) => match value.as_integer() {
+            Some(value) if value >= 1 && value <= u32::MAX as i128 => Some(value as u32),
+            _ => {
+                return Err(protocol_error(
+                    id,
+                    "invocations.list.params.major must be a positive integer",
+                ))
+            }
+        },
+    };
+    Ok(InvocationsListWire {
+        limit,
+        offset,
+        status,
+        capability,
+        major,
+        trace_id,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,5 +715,65 @@ mod tests {
     fn duplicate_key_is_a_protocol_code() {
         let duplicate = parse(r#"{"protocol":1,"id":"r-1","method":"ping","id":"r-2"}"#);
         assert_eq!(duplicate.unwrap_err().error.code, "protocol.duplicate_key");
+    }
+
+    #[test]
+    fn parses_console_grants_and_audit_requests() {
+        let list = parse(r#"{"protocol":1,"id":"g-1","method":"grants.list"}"#).unwrap();
+        assert!(matches!(list.request, Request::GrantsList));
+        let revoke = parse(
+            r#"{"protocol":1,"id":"g-2","method":"grants.revoke","params":{"grantId":"grant-console-test"}}"#,
+        )
+        .unwrap();
+        match revoke.request {
+            Request::GrantsRevoke { grant_id } => assert_eq!(grant_id, "grant-console-test"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let audit = parse(
+            r#"{"protocol":1,"id":"a-1","method":"audit.list","params":{"limit":7,"offset":3}}"#,
+        )
+        .unwrap();
+        match audit.request {
+            Request::AuditList(query) => {
+                assert_eq!(query.limit, 7);
+                assert_eq!(query.offset, 3);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let default_audit = parse(r#"{"protocol":1,"id":"a-2","method":"audit.list"}"#).unwrap();
+        match default_audit.request {
+            Request::AuditList(query) => {
+                assert_eq!(query.limit, crate::console_api::DEFAULT_LIST_LIMIT);
+                assert_eq!(query.offset, 0);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_invocations_list_with_filters_and_enforces_limit() {
+        let parsed = parse(
+            r#"{"protocol":1,"id":"i-1","method":"invocations.list","params":{"limit":10,"offset":2,"status":"succeeded","capability":"kitx.system.info","major":1,"traceId":"trace-x"}}"#,
+        )
+        .unwrap();
+        match parsed.request {
+            Request::InvocationsList(query) => {
+                assert_eq!(query.limit, 10);
+                assert_eq!(query.offset, 2);
+                assert_eq!(query.status.as_deref(), Some("succeeded"));
+                assert_eq!(query.capability.as_deref(), Some("kitx.system.info"));
+                assert_eq!(query.major, Some(1));
+                assert_eq!(query.trace_id.as_deref(), Some("trace-x"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let too_large = parse(
+            r#"{"protocol":1,"id":"i-2","method":"invocations.list","params":{"limit":201}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(too_large.error.code, "protocol.error");
+        let revoked_missing =
+            parse(r#"{"protocol":1,"id":"g-3","method":"grants.revoke","params":{}}"#).unwrap_err();
+        assert_eq!(revoked_missing.error.code, "protocol.error");
     }
 }

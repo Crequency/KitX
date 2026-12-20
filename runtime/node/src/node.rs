@@ -3,7 +3,7 @@
 //! M2 起 Node 不再自己实现路由：它把归一的请求交给 `kitx_kernel::Kernel`，
 //! 自己在外面负责线程、计时器、映射表与 stdio 传输（见 `server.rs`）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -14,7 +14,7 @@ use kitx_standard::json::JsonValue;
 
 use crate::convert;
 use crate::package::PackageHost;
-use crate::protocol::{CancelTarget, InvokeWire, StatusWire};
+use crate::protocol::{AuditListWire, CancelTarget, InvocationsListWire, InvokeWire, StatusWire};
 use crate::ulid;
 use crate::wire::{self, WireError, PROTOCOL_VERSION, STANDARD_VERSION};
 
@@ -162,6 +162,23 @@ struct IdempotencyIndexEntry {
     major: u32,
 }
 
+/// Node 内存保留的最近一次 invocation 摘要（console invocations.list 数据源）。
+#[derive(Clone, Debug)]
+struct RecentInvocation {
+    invocation_id: String,
+    request_id: String,
+    capability: String,
+    major: u32,
+    trace_id: String,
+    parent_invocation_id: Option<String>,
+    principal: JsonValue,
+    status: String,
+    started_at_unix_ms: u64,
+    timing: Option<JsonValue>,
+    error_code: Option<String>,
+    replayed: bool,
+}
+
 struct NodeCore {
     kernel: Arc<Kernel>,
     config: NodeConfig,
@@ -171,6 +188,10 @@ struct NodeCore {
     inflight_changed: Condvar,
     idempotency_index: Mutex<HashMap<String, IdempotencyIndexEntry>>,
     package_host: Mutex<Option<Arc<dyn PackageHost>>>,
+    /// CLI 组合根注入的 governance Authorizer（grants.list/grants.revoke/audit.list）。
+    governance: Mutex<Option<Arc<kitx_governance::Authorizer>>>,
+    /// 最近 N 条 invocation 摘要（in-memory，重启清空；新→旧）。
+    recent_invocations: Mutex<VecDeque<RecentInvocation>>,
     started_at: Instant,
     next_spawn_sequence: AtomicU64,
 }
@@ -204,6 +225,8 @@ impl Node {
                 inflight_changed: Condvar::new(),
                 idempotency_index: Mutex::new(HashMap::new()),
                 package_host: Mutex::new(None),
+                governance: Mutex::new(None),
+                recent_invocations: Mutex::new(VecDeque::new()),
                 started_at: Instant::now(),
                 next_spawn_sequence: AtomicU64::new(1),
             }),
@@ -380,6 +403,35 @@ impl Node {
             &trace_id,
         )?;
 
+        let history_principal = invoke
+            .principal
+            .clone()
+            .unwrap_or_else(|| self.principal_json().clone());
+        {
+            let mut recent = self
+                .core
+                .recent_invocations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            recent.push_front(RecentInvocation {
+                invocation_id: invocation_id.clone(),
+                request_id: request_id.to_string(),
+                capability: invoke.capability.clone(),
+                major: invoke.major,
+                trace_id: trace_id.clone(),
+                parent_invocation_id: invoke.parent_invocation_id.clone(),
+                principal: history_principal,
+                status: "running".to_string(),
+                started_at_unix_ms: ulid::now_unix_ms(),
+                timing: None,
+                error_code: None,
+                replayed: false,
+            });
+            while recent.len() > crate::console_api::MAX_RECENT_INVOCATIONS {
+                recent.pop_back();
+            }
+        }
+
         let control = CallControl::new();
         {
             let mut table = self
@@ -426,6 +478,26 @@ impl Node {
                 let result = core.kernel.invoke(request, &thread_control);
                 let frame = result.to_wire_json();
                 {
+                    let mut recent = core
+                        .recent_invocations
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(entry) = recent
+                        .iter_mut()
+                        .find(|entry| entry.invocation_id == thread_invocation_id)
+                    {
+                        entry.status = result.status.as_str().to_string();
+                        entry.error_code = result
+                            .error
+                            .as_ref()
+                            .map(|error| error.code.as_str().to_string());
+                        entry.timing = Some(result.timing.to_json());
+                        entry.replayed = result.replayed;
+                        entry.trace_id = result.trace_id.clone();
+                        entry.parent_invocation_id = result.parent_invocation_id.clone();
+                    }
+                }
+                {
                     let mut table = core
                         .inflight
                         .lock()
@@ -444,6 +516,15 @@ impl Node {
             }),
             Err(_) => {
                 self.finish_inflight(&invocation_id);
+                if let Ok(mut recent) = self.core.recent_invocations.lock() {
+                    if let Some(entry) = recent
+                        .iter_mut()
+                        .find(|entry| entry.invocation_id == invocation_id)
+                    {
+                        entry.status = "failed".to_string();
+                        entry.error_code = Some("internal".to_string());
+                    }
+                }
                 Err(WireError::from_code(
                     "internal",
                     "failed to spawn the invocation worker thread",
@@ -716,6 +797,190 @@ impl Node {
             pending_invocations,
         }
     }
+}
+
+impl Node {
+    /// 注入 CLI 组合根的 governance Authorizer（与 Kernel 的 GovernanceAuthorizer 共享同一 GrantStore）。
+    /// 未注入时 grants.* / audit.list 返回 lifecycle.unsupported_operation（不伪造空列表）。
+    pub fn set_governance_authorizer(&self, authorizer: Arc<kitx_governance::Authorizer>) {
+        let mut slot = self
+            .core
+            .governance
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(authorizer);
+    }
+
+    fn governance_authorizer(&self) -> Result<Arc<kitx_governance::Authorizer>, WireError> {
+        self.core
+            .governance
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                WireError::lifecycle(
+                    "lifecycle.unsupported_operation",
+                    "grants and audit APIs are unavailable: no governance authorizer attached to this node",
+                )
+            })
+    }
+
+    /// grants.list：授权列表（GrantStore 的权威模型 + usage/remaining 快照）。
+    /// 只读；不提供 grant 签发接口（UI 不能自己造 Grant）。
+    pub fn grants_list(&self) -> Result<JsonValue, WireError> {
+        let authorizer = self.governance_authorizer()?;
+        let store = authorizer.store();
+        let mut grants: Vec<JsonValue> = Vec::new();
+        for grant in store.list() {
+            let Some(usage) = store.usage(&grant.grant_id) else {
+                continue;
+            };
+            grants.push(crate::console_api::grant_to_json(&grant, &usage));
+        }
+        let total = grants.len();
+        Ok(wire::object(vec![
+            ("grants", JsonValue::Array(grants)),
+            ("total", wire::number(total as i64)),
+            ("nowUnixMs", wire::number(ulid::now_unix_ms() as i64)),
+        ]))
+    }
+
+    /// grants.revoke {grantId}：调用 Authorizer::revoke → GrantStore 的立即撤销语义。
+    /// 不存在的 grant 是 invalid_argument（details.reason=grant_not_found），不是成功 no-op。
+    pub fn grants_revoke(&self, grant_id: &str) -> Result<JsonValue, WireError> {
+        let authorizer = self.governance_authorizer()?;
+        let store = authorizer.store();
+        let Some(before) = store.get(grant_id) else {
+            return Err(WireError::from_code(
+                "invalid_argument",
+                format!("grant not found: {grant_id}"),
+            )
+            .with_details(wire::object(vec![
+                ("reason", wire::string("grant_not_found")),
+                ("grantId", wire::string(grant_id)),
+            ])));
+        };
+        let already_revoked = before.revoked_at.is_some();
+        let now_ms = ulid::now_unix_ms() as i64;
+        let _ = authorizer.revoke(grant_id, now_ms);
+        let revoked_at = store
+            .get(grant_id)
+            .and_then(|grant| grant.revoked_at)
+            .unwrap_or(now_ms);
+        Ok(wire::object(vec![
+            ("grantId", wire::string(grant_id)),
+            ("revoked", wire::boolean(true)),
+            ("alreadyRevoked", wire::boolean(already_revoked)),
+            ("revokedAt", wire::number(revoked_at)),
+        ]))
+    }
+
+    /// audit.list：Authorizer::audit_records 的最近记录（newest first；limit 上限由协议层限制）。
+    /// AuditRecord 本就无输入原文；这里也只映射摘要字段（inputDigest 可追溯，不输出 input/output）。
+    pub fn audit_list(&self, query: &AuditListWire) -> Result<JsonValue, WireError> {
+        let authorizer = self.governance_authorizer()?;
+        let mut records = authorizer.audit_records();
+        records.reverse(); // audit_records 是插入序（oldest→newest）；console 要最近记录
+        let total = records.len();
+        let page: Vec<JsonValue> = records
+            .iter()
+            .skip(query.offset)
+            .take(query.limit)
+            .map(crate::console_api::audit_record_to_json)
+            .collect();
+        let returned = page.len();
+        let has_more = query.offset.saturating_add(returned) < total;
+        Ok(wire::object(vec![
+            ("records", JsonValue::Array(page)),
+            ("total", wire::number(total as i64)),
+            ("limit", wire::number(query.limit as i64)),
+            ("offset", wire::number(query.offset as i64)),
+            ("hasMore", wire::boolean(has_more)),
+            ("newestFirst", wire::boolean(true)),
+        ]))
+    }
+
+    /// invocations.list：Node 内存保留的最近 MAX_RECENT_INVOCATIONS 条 invocation 摘要。
+    /// 新→旧；支持 limit/offset 与 status/capability/major/traceId 过滤；重启即清空。
+    pub fn invocations_list(&self, query: &InvocationsListWire) -> JsonValue {
+        let recent = self
+            .core
+            .recent_invocations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let filtered: Vec<&RecentInvocation> = recent
+            .iter()
+            .filter(|entry| {
+                query
+                    .status
+                    .as_deref()
+                    .map_or(true, |status| entry.status.as_str() == status)
+                    && query
+                        .capability
+                        .as_deref()
+                        .map_or(true, |capability| entry.capability.as_str() == capability)
+                    && query.major.map_or(true, |major| entry.major == major)
+                    && query
+                        .trace_id
+                        .as_deref()
+                        .map_or(true, |trace_id| entry.trace_id.as_str() == trace_id)
+            })
+            .collect();
+        let total = filtered.len();
+        let page: Vec<JsonValue> = filtered
+            .iter()
+            .skip(query.offset)
+            .take(query.limit)
+            .map(|entry| recent_invocation_to_json(*entry))
+            .collect();
+        let returned = page.len();
+        let has_more = query.offset.saturating_add(returned) < total;
+        wire::object(vec![
+            ("available", wire::boolean(true)),
+            ("source", wire::string("in-memory")),
+            (
+                "retention",
+                wire::string("in-memory; newest MAX_RECENT_INVOCATIONS; cleared on node restart"),
+            ),
+            (
+                "maxRetained",
+                wire::number(crate::console_api::MAX_RECENT_INVOCATIONS as i64),
+            ),
+            ("invocations", JsonValue::Array(page)),
+            ("total", wire::number(total as i64)),
+            ("limit", wire::number(query.limit as i64)),
+            ("offset", wire::number(query.offset as i64)),
+            ("hasMore", wire::boolean(has_more)),
+        ])
+    }
+}
+
+/// RecentInvocation → invocations.list 摘要项（字段名与 status 的 wire 形状一致；无 output）。
+fn recent_invocation_to_json(entry: &RecentInvocation) -> JsonValue {
+    let mut pairs: Vec<(&str, JsonValue)> = vec![
+        ("invocationId", wire::string(&entry.invocation_id)),
+        ("requestId", wire::string(&entry.request_id)),
+        ("capability", wire::string(&entry.capability)),
+        ("major", wire::number(entry.major as i64)),
+        ("status", wire::string(&entry.status)),
+        ("traceId", wire::string(&entry.trace_id)),
+        ("principal", entry.principal.clone()),
+        (
+            "startedAtUnixMs",
+            wire::number(entry.started_at_unix_ms as i64),
+        ),
+        ("replayed", wire::boolean(entry.replayed)),
+    ];
+    if let Some(parent) = &entry.parent_invocation_id {
+        pairs.push(("parentInvocationId", wire::string(parent)));
+    }
+    if let Some(timing) = &entry.timing {
+        pairs.push(("timing", timing.clone()));
+    }
+    if let Some(error_code) = &entry.error_code {
+        pairs.push(("errorCode", wire::string(error_code)));
+    }
+    wire::object(pairs)
 }
 
 #[derive(Clone, Debug)]
