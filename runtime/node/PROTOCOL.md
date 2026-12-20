@@ -4,6 +4,14 @@
 > 能力调用的语义、错误码与结果信封以 `standard/spec/06-invocation.md`、`standard/spec/07-error-model.md` 为准。
 > 本文只补充「本地 stdio 传输怎么把那些帧装进去」。
 
+## 0. 信任边界（同 OS 用户可信的本地 stdio IPC）
+
+- Node 的 stdin/stdout 是与所属 Console 进程之间的私有管道；**stdin owner 是 authority**。
+- **无 caller 认证、无 token、不校验 uid/进程**：同一 OS 用户能写该 Node stdin 的任何本机进程都可以控制这个 Node（invoke、grants.revoke、grants.list、audit.list、invocations.list 等全部本地方法）。
+- **stdout 不应交给其他进程**（不要重定向/转发给别的程序，也不要让多个 Console 进程共享同一个 Node 的 stdio）。每个 Console 应启动并独占自己的 Node 子进程。
+- 未来若要多 client 共享一个 Node、跨用户本机服务或网络暴露：必须重新设计 caller 认证/授权、服务端会话与访问控制；当前实现不具备这些能力。
+- grants.revoke 无强认证，因此其审计记录的 actor 只是标签 `local_user/local-stdio` + binding=`local-stdio`，不构成身份证明。
+
 ## 1. 传输
 
 - 进程：`kitx-node --stdio`（或等价子命令 `kitx node`）。无 UI、无网络、无桌面会话依赖；只用标准输入输出。
@@ -202,7 +210,7 @@ ControlResult.result:
        "remaining":{"calls":4,"bytes":4096,"concurrency":null,"costUnits":0}}
     ],"total":1,"nowUnixMs":1790000000000}
 
-- 数据来自 Authorizer::store() 的 GrantStore::list() + usage()；字段与 Grant/Constraints 模型一致。
+- 数据来自 Authorizer::store() 的 GrantStore::list() + usage()；字段与 Grant/Constraints 模型一致。grants.list **不分页**：返回该 GrantStore 全部 Grant（本地 store 通常很小，当前无 limit/offset）。
 - revokedAt 是 Unix epoch 毫秒或 null（撤销后保留已撤销记录，不复活）。
 - remaining 仅对显式限值 saturating_sub(usage)；无该限值时为 null（表示无限）。usage 原样来自 GrantStore::usage。
 
@@ -232,6 +240,7 @@ ControlResult.result:
 
 - 来源是 Authorizer::audit_records() 的审计环形缓冲（最多 1024 条）；newestFirst=true 即新→旧。
 - 只返回 AuditRecord 摘要字段：不含 input/output 原文（inputDigest 仅为摘要），无密钥/资源字节。
+- decision 除 authorize 的 allow/deny/waiting_for_approval 外，还可能有 operator 撤销审计记录 revoked：此时 capability="grants.revoke"、major=0、principal=local_user/local-stdio、grantId=被撤销 grant、capability_pattern=原 grant capabilities 逗号拼接、matched_resources=原 grant resources、reason="operator_revoked"、binding="local-stdio"。它不是 authorize 判定结果；仅真实首次撤销成功时写一条（重复幂等调用不重复写）。
 
 #### invocations.list
 
@@ -250,6 +259,7 @@ ControlResult.result:
 - 数据源：Node 内存 VecDeque 保留最近 200 条摘要（201 条时丢最旧）；重启即清空，不持久化。无历史时 invocations=[]、total=0（真实空列表）。
 - 新→旧（按受理顺序）；offset/limit 分页，hasMore = offset+返回数 < total。
 - 每项是摘要（不含 output/error.message/binding；不是 status 的替代）；running 表示在途，终态后 status/timing/errorCode/replayed 来自 InvocationResult。
+- invocations.list 不依赖 governance Authorizer：即使未注入 governance，Node 内存历史仍返回 available=true/source=in-memory；只有 grants.*/audit.list 在该情形返回 lifecycle.unsupported_operation。
 - 若后续 Node 移除内存历史结构，必须以 available=false / 结构化 not_available 返回而非编造；当前实现 available 恒 true 且 source=in-memory。
 
 ## 4. 最小会话示例

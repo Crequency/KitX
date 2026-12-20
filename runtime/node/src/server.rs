@@ -4,6 +4,9 @@
 //! - stderr：启动/关闭日志与 `[kitx-record]` 调用记录（由 Kernel/Node 写）；
 //! - stdin EOF：取消在途调用、关闭 Node 后退出；
 //! - 并发：每个 invoke 在独立线程里跑，读取线程继续处理 cancel/ping/…；结果帧可乱序。
+//! - 信任边界：同 OS 用户可信的本地 stdio IPC；stdin owner 是 authority。无 caller 认证/授权，
+//!   同一 OS 用户能写 stdin 的任何本机进程都可控制该 Node；stdout 不应交给其他进程；
+//!   未来多 client 共享 Node 必须重新设计认证/授权。
 
 use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex};

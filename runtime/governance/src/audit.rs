@@ -5,6 +5,8 @@ pub enum AuditDecision {
     Allow,
     Deny,
     WaitingForApproval,
+    /// 操作者显式撤销 Grant 的审计事件（不是 authorize 判定结果）。
+    Revoked,
 }
 
 impl AuditDecision {
@@ -13,6 +15,7 @@ impl AuditDecision {
             AuditDecision::Allow => "allow",
             AuditDecision::Deny => "deny",
             AuditDecision::WaitingForApproval => "waiting_for_approval",
+            AuditDecision::Revoked => "revoked",
         }
     }
 }

@@ -847,6 +847,8 @@ impl Node {
 
     /// grants.revoke {grantId}：调用 Authorizer::revoke → GrantStore 的立即撤销语义。
     /// 不存在的 grant 是 invalid_argument（details.reason=grant_not_found），不是成功 no-op。
+    /// 本地 stdio 信任边界：同 OS 用户可信；没有 caller 认证，能写 Node stdin 的进程即 authority。
+    /// 首次实际撤销成功后在 governance audit ring 写一条 decision=revoked 的记录（重复幂等调用不重复写）。
     pub fn grants_revoke(&self, grant_id: &str) -> Result<JsonValue, WireError> {
         let authorizer = self.governance_authorizer()?;
         let store = authorizer.store();
@@ -867,6 +869,11 @@ impl Node {
             .get(grant_id)
             .and_then(|grant| grant.revoked_at)
             .unwrap_or(now_ms);
+        if !already_revoked {
+            // 审计事件（不是 authorize 判定）：actor 是本地 stdio 操作者（无强认证，明确标注）。
+            let actor = kitx_governance::Principal::local_user("local-stdio");
+            let _ = authorizer.record_revocation(&actor, &before, now_ms);
+        }
         Ok(wire::object(vec![
             ("grantId", wire::string(grant_id)),
             ("revoked", wire::boolean(true)),

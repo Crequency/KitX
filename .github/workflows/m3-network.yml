@@ -3,7 +3,7 @@ name: M3 · Network
 # M3 network-stack CI: workspace gate with --all-targets, FFI test-support (incl. lib, abi_v1, cap_revocation_e2e + network_listener),
 # fmt, loopback e2e suites, single-host live demos, CLI discover-invoke dialing with signed CAP revocations,
 # operator peer grant suite, FFI CAP revocation e2e (mock CAP over loopback HTTP), FFI ResourceBytes camera capture/download,
-# opt-in testOnly SimulatedCamera CLI coverage, kitx-remote suite, kitx-account LAP persistence/auth, kitx-cli LAP CLI, console Node API,
+# opt-in testOnly SimulatedCamera CLI coverage, kitx-remote suite, kitx-account LAP persistence/auth, kitx-cli LAP CLI, console Node API, governance revocation audit,
 # env-gated WP5 account offline e2e, WP4 legacy real CAP e2e and authenticated LAP e2e (default CI skip/pass; not proof of CAP e2e),
 # and an FFI release build. Tests are single-host loopback only; they do not establish roadmap M3 acceptance.
 # WP4 auth coordinator: signed votes, quorum term cert, signed lease, local high-water; closed only as authenticated coordinator scope,
@@ -274,6 +274,22 @@ jobs:
           cargo test -j 4 --locked -p kitx-node --test console_api -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/22-console-api.log
           $code = $LASTEXITCODE
           Write-Host "console_api exit=$code"
+          exit $code
+
+      - name: M3 governance revocation audit suite (kitx-governance)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-governance --test revocation_audit -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/23-governance-revocation-audit.log
+          $code = $LASTEXITCODE
+          Write-Host "revocation_audit exit=$code"
+          exit $code
+
+      - name: M3 governance kernel-adapter suite (kitx-governance)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-governance --features kernel-adapter --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/24-governance-kernel-adapter.log
+          $code = $LASTEXITCODE
+          Write-Host "governance kernel-adapter exit=$code"
           exit $code
 
       - name: Summarize and assert M3 gate logs

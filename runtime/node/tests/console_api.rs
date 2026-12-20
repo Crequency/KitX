@@ -217,6 +217,85 @@ fn grants_list_revoke_and_audit_list_use_real_authorizer() {
         again.lookup("revokedAt").and_then(JsonValue::as_integer),
         Some(revoked_at)
     );
+
+    // 撤销审计：首次真实 revoke 成功写一条 operator revocation record（不是 authorize 判定）；
+    // 重复幂等 revoke 不重复写（expect total 仍是 3 = 两条 deny + 一条 revoked）。
+    let after_audit = node
+        .audit_list(&AuditListWire {
+            limit: 10,
+            offset: 0,
+        })
+        .expect("audit.list after revoke");
+    assert_eq!(
+        after_audit.lookup("total").and_then(JsonValue::as_integer),
+        Some(3)
+    );
+    let after_records = after_audit
+        .lookup("records")
+        .and_then(JsonValue::as_array)
+        .expect("audit records after revoke");
+    assert_eq!(after_records.len(), 3);
+    let revoke_record = &after_records[0];
+    assert_eq!(
+        revoke_record.lookup("decision").and_then(JsonValue::as_str),
+        Some("revoked")
+    );
+    assert_eq!(
+        revoke_record
+            .lookup("capability")
+            .and_then(JsonValue::as_str),
+        Some("grants.revoke")
+    );
+    assert_eq!(
+        revoke_record
+            .lookup("major")
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(
+        revoke_record.lookup("grantId").and_then(JsonValue::as_str),
+        Some("grant-console-api-test")
+    );
+    assert_eq!(
+        revoke_record
+            .lookup("capabilityPattern")
+            .and_then(JsonValue::as_str),
+        Some("kitx.system.info@1")
+    );
+    assert_eq!(
+        revoke_record
+            .lookup("matchedResources")
+            .and_then(JsonValue::as_array)
+            .and_then(|values| values.first())
+            .and_then(JsonValue::as_str),
+        Some("device:camera")
+    );
+    assert_eq!(
+        revoke_record.lookup("reason").and_then(JsonValue::as_str),
+        Some("operator_revoked")
+    );
+    assert_eq!(
+        revoke_record.lookup("binding").and_then(JsonValue::as_str),
+        Some("local-stdio")
+    );
+    assert_eq!(
+        revoke_record
+            .lookup("principal")
+            .and_then(|v| v.lookup("kind"))
+            .and_then(JsonValue::as_str),
+        Some("local_user")
+    );
+    assert_eq!(
+        revoke_record
+            .lookup("principal")
+            .and_then(|v| v.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some("local-stdio")
+    );
+    assert!(revoke_record.lookup("inputDigest").is_some());
+    assert_eq!(revoke_record.lookup("inputDigest"), Some(&JsonValue::Null));
+    assert!(revoke_record.lookup("input").is_none() && revoke_record.lookup("output").is_none());
+
     // 未知 grant：结构化错误 invalid_argument，不伪装成功。
     let missing = node
         .grants_revoke("grant-does-not-exist")
@@ -247,6 +326,27 @@ fn grants_list_revoke_and_audit_list_use_real_authorizer() {
         })
         .expect_err("audit.list without governance");
     assert_eq!(error.code, "lifecycle.unsupported_operation");
+    // invocations.list 是 Node 内存历史，不依赖 governance：无 authorizer 时仍可用（真实空列表，不是 unsupported）。
+    let bare_invocations = bare.invocations_list(&invocation_query(50, 0, None, None, None));
+    assert_eq!(
+        bare_invocations
+            .lookup("available")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        bare_invocations
+            .lookup("total")
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(
+        bare_invocations
+            .lookup("invocations")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.len()),
+        Some(0)
+    );
 }
 
 fn invoke_wire(capability: &str, trace_id: &str) -> InvokeWire {
@@ -430,5 +530,63 @@ fn invocations_list_is_newest_first_filtered_and_paginated() {
     assert_eq!(
         none.lookup("total").and_then(JsonValue::as_integer),
         Some(0)
+    );
+}
+
+#[test]
+fn invocations_list_retains_at_most_200_newest_first() {
+    let kernel = Arc::new(Kernel::new("node-console-retention"));
+    let node = Node::new(kernel, NodeConfig::default());
+    node.start().expect("start node");
+    for index in 0..201u32 {
+        let request_id = format!("req-retention-{index:03}");
+        let trace_id = format!("trace-retention-{index:03}");
+        let _ = node
+            .invoke_blocking(
+                &request_id,
+                invoke_wire("kitx.console.missing.retention", &trace_id),
+            )
+            .expect("invoke accepted");
+    }
+    let all = node.invocations_list(&invocation_query(200, 0, None, None, None));
+    assert_eq!(
+        all.lookup("maxRetained").and_then(JsonValue::as_integer),
+        Some(200)
+    );
+    assert_eq!(
+        all.lookup("total").and_then(JsonValue::as_integer),
+        Some(200)
+    );
+    let items = all
+        .lookup("invocations")
+        .and_then(JsonValue::as_array)
+        .expect("invocations");
+    assert_eq!(items.len(), 200);
+    assert_eq!(
+        items[0].lookup("requestId").and_then(JsonValue::as_str),
+        Some("req-retention-200"),
+        "newest invocation must be first"
+    );
+    assert_eq!(
+        items[199].lookup("requestId").and_then(JsonValue::as_str),
+        Some("req-retention-001"),
+        "201st push must evict the oldest entry (req-retention-000)"
+    );
+    let evicted = node.invocations_list(&invocation_query(
+        50,
+        0,
+        None,
+        None,
+        Some("trace-retention-000"),
+    ));
+    assert_eq!(
+        evicted.lookup("total").and_then(JsonValue::as_integer),
+        Some(0),
+        "evicted oldest invocation must not be listed"
+    );
+    assert_eq!(
+        all.lookup("hasMore").and_then(JsonValue::as_bool),
+        Some(false),
+        "limit=200 returns the entire retained window"
     );
 }

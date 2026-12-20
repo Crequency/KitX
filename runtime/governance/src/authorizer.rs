@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::audit::{AuditDecision, AuditRecord};
 use crate::error::{ErrorCode, GovernanceError};
-use crate::grant::{expired_denial, Constraints, GrantStore, StoreInner, TimeWindow};
+use crate::grant::{expired_denial, Constraints, Grant, GrantStore, StoreInner, TimeWindow};
 use crate::pattern::{
     capability_pattern_matches, validate_capability_name, validate_resource_pattern,
     ResourcePattern,
@@ -963,6 +963,59 @@ impl Authorizer {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
+    }
+
+    /// 操作者撤销 Grant 的最小审计入口（不是 authorize 结果，不改变任何授权/用量状态）。
+    ///
+    /// 调用方应仅在 GrantStore::revoke 实际成功（grant 原先未撤销）后调用。写入同一条
+    /// Authorizer::audit_records 环形缓冲，返回刚写入的记录。
+    /// 约定字段：decision=Revoked；capability="grants.revoke"（操作名，major=0，不是可调用能力）；
+    /// capability_pattern=被撤销 grant 的 capabilities 逗号拼接；matched_resources=该 grant 的
+    /// resources（kind:pattern）；grant_id=被撤销 grantId；reason="operator_revoked"；
+    /// binding="local-stdio"；principal 来自 actor（Node 传 local_user/local-stdio；stdio 无强认证）。
+    pub fn record_revocation(&self, actor: &Principal, grant: &Grant, now_ms: i64) -> AuditRecord {
+        let record = AuditRecord {
+            at_ms: now_ms,
+            principal_kind: actor.kind.as_str(),
+            principal_id: actor.id.clone(),
+            on_behalf_of: actor
+                .chain()
+                .iter()
+                .skip(1)
+                .map(|item| format!("{}:{}", item.kind.as_str(), item.id))
+                .collect(),
+            capability: "grants.revoke".to_string(),
+            major: 0,
+            grant_id: Some(grant.grant_id.clone()),
+            capability_pattern: if grant.capabilities.is_empty() {
+                None
+            } else {
+                Some(grant.capabilities.join(","))
+            },
+            matched_resources: grant.resources.iter().map(|item| item.as_spec()).collect(),
+            requested_resources: Vec::new(),
+            decision: AuditDecision::Revoked,
+            error_code: None,
+            reason: Some("operator_revoked"),
+            missing: Vec::new(),
+            approval_id: None,
+            input_digest: None,
+            binding: Some("local-stdio".to_string()),
+            trace_id: None,
+            run_id: None,
+            node_id: None,
+        };
+        {
+            let mut audit = self
+                .audit
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if audit.len() >= self.audit_capacity {
+                audit.pop_front();
+            }
+            audit.push_back(record.clone());
+        }
+        record
     }
 
     fn push_audit(
