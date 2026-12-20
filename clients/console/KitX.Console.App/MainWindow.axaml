@@ -1,0 +1,169 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="KitX.Console.App.MainWindow"
+        Title="KitX Console · 启动"
+        Width="1200" Height="820"
+        MinWidth="980" MinHeight="660"
+        Background="#0E1217">
+    <Window.Resources>
+        <SolidColorBrush x:Key="KitXPanel">#151B23</SolidColorBrush>
+        <SolidColorBrush x:Key="KitXStroke">#243040</SolidColorBrush>
+        <SolidColorBrush x:Key="KitXTextMuted">#8FA0B5</SolidColorBrush>
+        <SolidColorBrush x:Key="KitXTextFaint">#62748A</SolidColorBrush>
+        <SolidColorBrush x:Key="KitXTextStrong">#EAF1F9</SolidColorBrush>
+        <SolidColorBrush x:Key="KitXAccent">#3873D9</SolidColorBrush>
+    </Window.Resources>
+    <Window.Styles>
+        <Style Selector="Border.card">
+            <Setter Property="Background" Value="{DynamicResource KitXPanel}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource KitXStroke}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="10"/>
+            <Setter Property="Padding" Value="16"/>
+        </Style>
+        <Style Selector="Border.navItem">
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="Padding" Value="10,8"/>
+            <Setter Property="Margin" Value="0,1"/>
+        </Style>
+        <Style Selector="Border.navItemActive">
+            <Setter Property="Background" Value="#1B2839"/>
+        </Style>
+        <Style Selector="TextBlock.sectionLabel">
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="{DynamicResource KitXTextMuted}"/>
+        </Style>
+        <Style Selector="Button.primary">
+            <Setter Property="Background" Value="{DynamicResource KitXAccent}"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+        </Style>
+    </Window.Styles>
+
+    <Grid ColumnDefinitions="216,*">
+        <!-- Sidebar: same mental model as the old Dashboard nav (Home / Device / ...), only the startup page is live now. -->
+        <Border Grid.Column="0" Background="#11161D" BorderBrush="{DynamicResource KitXStroke}" BorderThickness="0,0,1,0">
+            <DockPanel Margin="16,20,12,18">
+                <StackPanel DockPanel.Dock="Top" Spacing="2" Margin="4,0,0,18">
+                    <TextBlock Text="KitX" FontSize="24" FontWeight="Bold" Foreground="{DynamicResource KitXTextStrong}"/>
+                    <TextBlock Text="Console" FontSize="12" Foreground="{DynamicResource KitXTextMuted}"/>
+                </StackPanel>
+                <StackPanel DockPanel.Dock="Top" Spacing="2">
+                    <Border Classes="navItem navItemActive">
+                        <TextBlock Text="启动" FontSize="13" Foreground="{DynamicResource KitXTextStrong}"/>
+                    </Border>
+                    <Border Classes="navItem">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <TextBlock Text="设备" FontSize="13" Foreground="#7D8EA3"/>
+                            <TextBlock Text="待 Node API" FontSize="10" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Classes="navItem">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <TextBlock Text="授权 / 审批" FontSize="13" Foreground="#7D8EA3"/>
+                            <TextBlock Text="待 Node API" FontSize="10" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Classes="navItem">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <TextBlock Text="运行历史" FontSize="13" Foreground="#7D8EA3"/>
+                            <TextBlock Text="待 Node API" FontSize="10" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+                <TextBlock DockPanel.Dock="Bottom" Text="启动阶段 · protocol 1 stdio" FontSize="10" Foreground="{DynamicResource KitXTextFaint}" Margin="4,0,0,0"/>
+            </DockPanel>
+        </Border>
+
+        <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Margin="22,18,22,18">
+            <!-- Header -->
+            <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                <StackPanel Spacing="3">
+                    <TextBlock Text="启动" FontSize="23" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
+                    <TextBlock Text="连接本地 KitX Node（stdio · protocol 1），查看身份、状态与能力" FontSize="12" Foreground="{DynamicResource KitXTextMuted}"/>
+                </StackPanel>
+                <Border x:Name="HeaderStateBadge" Grid.Column="1" CornerRadius="7" Padding="12,6" VerticalAlignment="Center" Background="#222A35">
+                    <TextBlock x:Name="HeaderStateText" Text="未连接" FontSize="12" FontWeight="SemiBold" Foreground="#9FB0C3"/>
+                </Border>
+            </Grid>
+
+            <!-- Node path + config -->
+            <Border Grid.Row="1" Classes="card" Margin="0,14,0,12">
+                <StackPanel Spacing="8">
+                    <TextBlock Classes="sectionLabel" Text="NODE 路径 · --node 或 KITX_NODE_PATH"/>
+                    <Grid ColumnDefinitions="*,Auto,Auto,Auto">
+                        <TextBox x:Name="NodePathBox" Grid.Column="0" Watermark="path/to/kitx-node(.exe)" FontSize="12"/>
+                        <Button x:Name="ConnectButton" Grid.Column="1" Content="连接" Margin="8,0,0,0" Classes="primary"/>
+                        <Button x:Name="DisconnectButton" Grid.Column="2" Content="断开" Margin="8,0,0,0"/>
+                        <Button x:Name="RefreshButton" Grid.Column="3" Content="刷新" Margin="8,0,0,0"/>
+                    </Grid>
+                    <TextBlock x:Name="ConfigHintText" FontSize="11" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                    <Border x:Name="TestIdentityBanner" IsVisible="False" Background="#3A2318" BorderBrush="#C9823B" BorderThickness="1" CornerRadius="6" Padding="10,7" Margin="0,2,0,0">
+                        <TextBlock x:Name="TestIdentityBannerText" TextWrapping="Wrap" FontSize="12" Foreground="#FFD19A"/>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- Content: status + invoke on the left, capabilities on the right -->
+            <Grid Grid.Row="2" ColumnDefinitions="360,*">
+                <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" Margin="0,0,12,0">
+                    <StackPanel Spacing="12">
+                        <Border Classes="card">
+                            <StackPanel Spacing="6">
+                                <TextBlock Classes="sectionLabel" Text="NODE 状态"/>
+                                <TextBlock x:Name="StateValueText" Text="未连接" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
+                                <TextBlock x:Name="PingText" Text="ping: —" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                                <Border Height="1" Background="{DynamicResource KitXStroke}" Margin="0,4"/>
+                                <TextBlock x:Name="ReadyText" Text="尚未取得 ready 帧。" FontSize="12" Foreground="#B8C6D7" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="SessionErrorText" FontSize="12" Foreground="#FF9AA2" TextWrapping="Wrap" IsVisible="False"/>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Classes="card">
+                            <StackPanel Spacing="8">
+                                <TextBlock Classes="sectionLabel" Text="调用 · kitx.system.info@1"/>
+                                <Button x:Name="InvokeButton" Content="查看本机信息（invoke kitx.system.info@1）" HorizontalAlignment="Stretch" Classes="primary"/>
+                                <TextBlock x:Name="InvokeMetaText" Text="尚未调用。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                                <Border x:Name="InvokeOutputPanel" IsVisible="False" Background="#101820" CornerRadius="6" Padding="10" Margin="0,2,0,0">
+                                    <TextBlock x:Name="InvokeOutputText" FontSize="12" Foreground="#BFE3C9" TextWrapping="Wrap"/>
+                                </Border>
+                                <Border x:Name="InvokeErrorPanel" IsVisible="False" Background="#2A171B" CornerRadius="6" Padding="10" Margin="0,2,0,0">
+                                    <TextBlock x:Name="InvokeErrorText" FontSize="12" Foreground="#FFB3B3" TextWrapping="Wrap"/>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <Border Grid.Column="1" Classes="card">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Top" Spacing="3">
+                            <TextBlock Classes="sectionLabel" Text="能力 · capabilities"/>
+                            <TextBlock x:Name="CapabilitiesSummaryText" Text="尚未连接。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <ScrollViewer Margin="0,10,0,0" VerticalScrollBarVisibility="Auto">
+                            <ItemsControl x:Name="CapabilityList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border BorderBrush="#1E2835" BorderThickness="0,0,0,1" Padding="2,10">
+                                            <Grid ColumnDefinitions="*,Auto">
+                                                <StackPanel Grid.Column="0" Spacing="3">
+                                                    <TextBlock Text="{Binding Id}" FontSize="13" FontWeight="SemiBold" Foreground="#E6EDF6"/>
+                                                    <TextBlock Text="{Binding SummaryText}" FontSize="12" Foreground="#8FA0B5" TextWrapping="Wrap"/>
+                                                    <TextBlock Text="{Binding DetailText}" FontSize="11" Foreground="#62748A" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                                <Border Grid.Column="1" Background="{Binding BadgeBackground}" CornerRadius="5" Padding="8,3" VerticalAlignment="Top" Margin="12,0,0,0">
+                                                    <TextBlock Text="{Binding BadgeText}" Foreground="{Binding BadgeForeground}" FontSize="11" FontWeight="SemiBold"/>
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </DockPanel>
+                </Border>
+            </Grid>
+        </Grid>
+    </Grid>
+</Window>

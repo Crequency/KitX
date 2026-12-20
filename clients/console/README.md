@@ -9,8 +9,9 @@
 |---|---|
 | `KitX.Console.Node/` | 纯 BCL（net10.0）的本地 Node IPC 适配层：`NodeIpcClient`、协议 1 DTO、`NodeIpcOptions`、`NodeIpcException` |
 | `KitX.Console.Smoke/` | 无头（headless）vertical slice：连接 Node → ready/ping → capabilities → invoke `kitx.system.info@1` → 错误 / permission 拒绝 |
+| `KitX.Console.App/` | 最小 Avalonia 启动页（11.3.22）：连接 Node、显示 ready/state/capabilities、可触发 `kitx.system.info@1` 并显示结果/错误。`--probe` 为同一会话逻辑的无头模式 |
 
-Avalonia 应用工程（`KitX.Console.App`）尚未建立；设计评估与后续页面依赖见
+Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见下）；设计评估与后续页面依赖见
 `.meta/crequency/kitx/relaunch/records/2026-12-21-console-startup-design.md`。
 
 ## 本地 IPC：协议 1（stdio NDJSON）
@@ -30,12 +31,49 @@ Avalonia 应用工程（`KitX.Console.App`）尚未建立；设计评估与后�
 - `--identity console-ui`（仅 dev/test）：隔离测试身份 `u-kitx-test-console-ui` + 1 个 wildcard 测试 Grant，`isolatedTestIdentity:true`；**不是生产身份**。
 - 真实用户身份 / Grant 列表 / 撤销 / 审批的 Node API 尚缺（见设计记录 §4）。
 
+## Avalonia 启动页：KitX.Console.App
+
+最小可运行启动页（只做启动阶段；设备/授权/运行历史在侧栏标「待 Node API」，没有功能）。
+
+- 绑定现有 `KitX.Console.Node` 的 `NodeIpcClient`（protocol 1 stdio）；没有引用旧 Dashboard 工程，也没有 ReactiveUI/FluentAvalonia 依赖（用 Avalonia 自带 FluentTheme + code-behind，参考旧 Dashboard 的配色/圆角/侧栏心智：启动、设备、授权/审批、运行历史）。
+- 界面：Node 路径输入框 + 连接/断开/刷新；顶部与状态卡显示连接状态（未连接/连接中/已连接·ready/连接失败）、ready 字段（nodeVersion、standardVersion、instanceId、principal、grants、isolatedTestIdentity）与 ping 结果；右侧 capabilities 列表（id/summary/effects/approval/permissions/可用徽标/unavailableReason）；左侧「查看本机信息」按钮调用 `kitx.system.info@1`（includeProcess=true），成功显示 output JSON + invocationId/traceId/binding，失败显示 error.code/layer/message/details。
+- **默认身份**：子进程用 `NodeIpcOptions.ForKitxNode`（无 `--identity`）→ `local_user/u-local`、grants=0；invoke 会得到 `permission.denied`，页面以中文说明这是 Node 的安全默认，不当作 UI 崩溃。**只有显式 `--dev-test-identity <label>` 才会给子进程加 `--identity <label>`**（隔离测试身份 + wildcard 测试 Grant，isolatedTestIdentity=true），此时页面顶部有常驻橙色的 **DEV/TEST** 横幅，明确「仅用于开发验证，不是生产身份」。若 ready.isolatedTestIdentity=true 也会显示横幅。
+- **Node 路径**：`--node <path>`（相对路径按当前目录解析）优先；否则读 `KITX_NODE_PATH`；都没有时启动后状态「未连接」，可在输入框填路径再点连接。没有硬编码机器绝对路径。
+- 包版本：`Avalonia` / `Avalonia.Desktop` / `Avalonia.Themes.Fluent` / `Avalonia.Fonts.Inter` 都是 **11.3.22**，取自本机 global NuGet cache（旧 Dashboard 的 11.3.13 / FluentAvalonia 2.5.1 / ReactiveUI.Avalonia 11.3.8 **不在**缓存里）。没有改 `nuget.config`，没有加新 source；restore 后没有新包目录写入（未新增缓存包）。
+- 命令行（全部在 `AppCli`）：
+
+  | 参数 | 作用 |
+  |---|---|
+  | `--node <path>` | 指定 kitx-node(.exe) 路径（相对当前目录） |
+  | `--dev-test-identity <label>` | **仅 dev/test**：给子进程加 `--identity <label>`；UI 显示 DEV/TEST 横幅 |
+  | `--probe` | 不弹窗；用同一个 `ConsoleStartupSession` 连接 → ping/capabilities → invoke system.info，打印并退出（0 = 流程跑通） |
+  | `--auto-close-ms <ms>` | 短 UI smoke：窗口到点自动关闭（会走 session Dispose / graceful shutdown） |
+  | `--auto-invoke` | 短 UI smoke：连接成功后自动调用一次 `kitx.system.info@1` |
+  | `--help` | 用法 |
+
+  示例（仓库根；先构建）：
+
+  ```powershell
+  $app = 'clients/console/KitX.Console.App/bin/Debug/net10.0/KitX.Console.App.exe'
+  # 默认身份（无 --identity）：grant0 → invoke 会显示 permission.denied
+  & $app --node 'target/debug/kitx-node.exe'
+  # 仅 dev/test：显式测试身份（UI 有 DEV/TEST 横幅）
+  & $app --node 'target/debug/kitx-node.exe' --dev-test-identity console-ui
+  # 无头流程（同一套 ConsoleStartupSession）
+  & $app --probe --node 'target/debug/kitx-node.exe'
+  # 短 UI smoke：自动 invoke，3.5s 自动关闭
+  & $app --node 'target/debug/kitx-node.exe' --dev-test-identity console-ui --auto-invoke --auto-close-ms 3500
+  ```
+
+  源码：`KitX.Console.App/` = csproj、Program.cs、App.axaml(.cs)、MainWindow.axaml(.cs)、ConsoleStartupSession.cs、AppCli.cs、CapabilityRow.cs、ProbeRunner.cs。
+
 ## 构建与运行（轻量；由 Lead 调度）
 
 ```powershell
 # 从仓库根执行；只需 .NET SDK（net10.0），无 NuGet 包引用。
 (Get-Process -Id $PID).PriorityClass = 'BelowNormal'
 dotnet build 'clients/console/KitX.Console.Smoke/KitX.Console.Smoke.csproj' -m:4 -nodeReuse:false
+dotnet build 'clients/console/KitX.Console.App/KitX.Console.App.csproj' -m:4 -nodeReuse:false
 
 # 需要先有 target/debug/kitx-node.exe（Rust workspace 已构建）
 dotnet run --project 'clients/console/KitX.Console.Smoke/KitX.Console.Smoke.csproj' --no-build -- --node 'target/debug/kitx-node.exe'
