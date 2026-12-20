@@ -66,7 +66,9 @@
                 </StackPanel>
                 <StackPanel DockPanel.Dock="Top" Spacing="2">
                     <Button x:Name="NavStartupButton" Classes="nav active" Content="启动" Tag="startup" Click="OnNavClick"/>
-                    <Button x:Name="NavGrantsButton" Classes="nav" Content="授权 · 审批" Tag="grants" Click="OnNavClick"/>
+                    <Button x:Name="NavGrantsButton" Classes="nav" Content="授权" Tag="grants" Click="OnNavClick"/>
+                    <Button x:Name="NavApprovalsButton" Classes="nav" Content="审批" Tag="approvals" Click="OnNavClick"/>
+                    <Button x:Name="NavAgentRunButton" Classes="nav" Content="Agent 运行" Tag="agentrun" Click="OnNavClick"/>
                     <Button x:Name="NavInvocationsButton" Classes="nav" Content="运行历史" Tag="invocations" Click="OnNavClick"/>
                     <Button x:Name="NavAuditButton" Classes="nav" Content="审计" Tag="audit" Click="OnNavClick"/>
                     <Border Classes="navItem">
@@ -174,8 +176,8 @@
             <Grid x:Name="GrantsPanel" Grid.Column="1" IsVisible="False" RowDefinitions="Auto,Auto,*" Margin="22,18,22,18">
                 <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
                     <StackPanel Spacing="3">
-                        <TextBlock Text="授权 · 审批（grants）" FontSize="23" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
-                        <TextBlock Text="grants.list — GrantStore 的只读快照（usage / remaining / revoked）。只有撤销接口，没有签发 Grant 的 API；审批（resolve_approval）尚未实现，本页只展示 grants。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                        <TextBlock Text="授权（grants）" FontSize="23" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
+                        <TextBlock Text="grants.list — GrantStore 的只读快照（usage / remaining / revoked）。只有撤销接口，没有签发 Grant 的 API。审批卡与 approve / deny 已移至「审批」页（approvals.*）。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
                     </StackPanel>
                     <Button x:Name="GrantsRefreshButton" Grid.Column="1" Content="刷新 grants" Margin="12,0,0,0" Classes="primary" VerticalAlignment="Center"/>
                 </Grid>
@@ -311,5 +313,94 @@
                     </ListBox>
                 </ScrollViewer>
             </Grid>
+            <Grid x:Name="ApprovalsPanel" Grid.Column="1" IsVisible="False" RowDefinitions="Auto,Auto,*" Margin="22,18,22,18">
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                    <StackPanel Spacing="3">
+                        <TextBlock Text="审批（approvals）" FontSize="23" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
+                        <TextBlock Text="approvals.list — 默认 pending；勾选「包含已处理」看 all。卡片是脱敏投影：无 input 原文，只有摘要 / permissions / effects / inputDigest 等。approve / deny 为一次性（scope=once），resolve 带 expectedCardDigest。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                    </StackPanel>
+                    <Button x:Name="ApprovalsRefreshButton" Grid.Column="1" Content="刷新 approvals" Margin="12,0,0,0" Classes="primary" VerticalAlignment="Center"/>
+                </Grid>
+
+                <StackPanel Grid.Row="1" Spacing="8" Margin="0,12,0,8">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <CheckBox x:Name="ApprovalsIncludeResolvedCheckBox" Content="包含已处理（all）" FontSize="12"/>
+                        <TextBlock Text="未勾选＝仅 pending（Node 默认）；勾选后 status=all，包含已终结的审批。" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <TextBlock x:Name="ApprovalsSummaryText" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="ApprovalsErrorText" FontSize="12" Foreground="#FF9AA2" TextWrapping="Wrap" IsVisible="False"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="ApprovalApproveSelectedButton" Content="Approve…" IsEnabled="False"/>
+                        <Button x:Name="ApprovalDenySelectedButton" Content="Deny…" IsEnabled="False"/>
+                        <TextBlock Text="选中 pending 的审批卡后，Approve / Deny 都还要在下方二次确认。" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <TextBox x:Name="ApprovalReasonBox" FontSize="12" Watermark="reason（可选，≤512；仅审计/展示）" MaxLength="512"/>
+                    <Border x:Name="ApprovalConfirmPanel" IsVisible="False" Background="#3A2318" BorderBrush="#C9823B" BorderThickness="1" CornerRadius="6" Padding="12,10">
+                        <StackPanel Spacing="8">
+                            <TextBlock x:Name="ApprovalConfirmText" FontSize="12" Foreground="#FFD19A" TextWrapping="Wrap"/>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="ConfirmApprovalButton" Content="确认（一次性）"/>
+                                <Button x:Name="CancelApprovalButton" Content="取消"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                    <TextBlock x:Name="ApprovalsFeedbackText" FontSize="12" Foreground="#BFE3C9" TextWrapping="Wrap" IsVisible="False"/>
+                </StackPanel>
+
+                <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
+                    <ListBox x:Name="ApprovalsListBox" Background="Transparent" BorderThickness="0" SelectionMode="Single">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border Classes="card" Margin="0,0,0,8" Padding="14">
+                                    <StackPanel Spacing="5">
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <TextBlock Text="{Binding TitleText}" FontSize="13" FontWeight="SemiBold" Foreground="#E6EDF6"/>
+                                            <Border Background="{Binding StatusBackground}" CornerRadius="4" Padding="6,1" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding StatusText}" Foreground="{Binding StatusForeground}" FontSize="10" FontWeight="SemiBold"/>
+                                            </Border>
+                                        </StackPanel>
+                                        <TextBlock Text="{Binding Details}" FontSize="12" Foreground="#A9B8C9" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </ScrollViewer>
+            </Grid>
+
+            <Grid x:Name="AgentRunPanel" Grid.Column="1" IsVisible="False" RowDefinitions="Auto,Auto,Auto,*" Margin="22,18,22,18">
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                    <StackPanel Spacing="3">
+                        <TextBlock Text="Agent 运行（run.start / run.status / run.cancel）" FontSize="23" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
+                        <TextBlock Text="只发送 kind=agent；goal + script JSON（Console 显式给出）。不发送 principal / policy / grant 覆盖。只显示 run 状态摘要与错误，不回显 input / output 原文。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </Grid>
+
+                <Border Grid.Row="1" Classes="card" Margin="0,12,0,10">
+                    <StackPanel Spacing="8">
+                        <TextBlock Classes="sectionLabel" Text="GOAL（非空，≤4096 字符）"/>
+                        <TextBox x:Name="AgentGoalBox" FontSize="12" Watermark="goal…"/>
+                        <TextBlock Classes="sectionLabel" Text="SCRIPT JSON（非空数组，≤128 条；每条必须含 kind）"/>
+                        <TextBox x:Name="AgentScriptBox" FontSize="11" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="110" MaxHeight="170"/>
+                        <TextBlock Text="示例是 finish-only。可用 kind：search_capabilities / call_tool / finish；call_tool 决策带 capability、major、input 等（这些文本只在本机输入框内，不会被本页回显为日志）。" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" TextWrapping="Wrap"/>
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="AgentStartButton" Content="启动 Agent run（kind=agent）" Classes="primary"/>
+                            <Button x:Name="AgentRefreshStatusButton" Content="刷新状态"/>
+                            <Button x:Name="AgentCancelButton" Content="取消 run"/>
+                        </StackPanel>
+                        <TextBlock x:Name="AgentRunErrorText" FontSize="12" Foreground="#FF9AA2" TextWrapping="Wrap" IsVisible="False"/>
+                        <TextBlock x:Name="AgentRunFeedbackText" FontSize="12" Foreground="#BFE3C9" TextWrapping="Wrap" IsVisible="False"/>
+                    </StackPanel>
+                </Border>
+
+                <StackPanel Grid.Row="2" Spacing="4" Margin="0,0,0,8">
+                    <TextBlock x:Name="AgentRunSummaryText" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                </StackPanel>
+
+                <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto">
+                    <TextBlock x:Name="AgentRunStatusDetailsText" FontSize="12" Foreground="#A9B8C9" TextWrapping="Wrap"/>
+                </ScrollViewer>
+            </Grid>
+
     </Grid>
 </Window>

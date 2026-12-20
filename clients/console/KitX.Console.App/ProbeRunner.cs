@@ -154,7 +154,7 @@ internal static class ProbeRunner
         }
 
         // --- grants.revoke: only ever against a throwaway Node's own isolated test grant -------------
-        async Task<int> FailRevokeAsync(string message)
+        async Task<int> FailProbeAsync(string message)
         {
             System.Console.WriteLine("[probe][FAIL] " + message);
             await session.DisconnectAsync(timeout.Token);
@@ -171,20 +171,20 @@ internal static class ProbeRunner
                 System.Console.WriteLine("[probe] grants.revoke grantId=" + revoked.GrantId + " revoked=" + revoked.Revoked
                     + " alreadyRevoked=" + revoked.AlreadyRevoked + " revokedAt=" + revoked.RevokedAtUnixMs);
                 if (!revoked.Revoked || revoked.AlreadyRevoked)
-                    return await FailRevokeAsync("first grants.revoke must return revoked=true, alreadyRevoked=false");
+                    return await FailProbeAsync("first grants.revoke must return revoked=true, alreadyRevoked=false");
 
                 await session.RefreshGrantsAsync(timeout.Token);
                 var after = session.Grants?.Grants.FirstOrDefault(grant => grant.GrantId == revoked.GrantId);
                 System.Console.WriteLine("[probe] grants.list after revoke: revokedAt="
                     + (after?.RevokedAtUnixMs?.ToString() ?? "null") + " total=" + (session.Grants?.Total.ToString() ?? "?"));
                 if (after?.RevokedAtUnixMs != revoked.RevokedAtUnixMs)
-                    return await FailRevokeAsync("grants.list did not retain the revoke timestamp");
+                    return await FailProbeAsync("grants.list did not retain the revoke timestamp");
 
                 // da8de74a: the first successful revoke also writes an operator audit row with decision=revoked.
                 await session.RefreshAuditAsync(200, 0, timeout.Token);
                 var revokedRecord = session.Audit?.Records.FirstOrDefault(record => record.Decision == "revoked");
                 if (revokedRecord is null)
-                    return await FailRevokeAsync("no audit record with decision=revoked after grants.revoke");
+                    return await FailProbeAsync("no audit record with decision=revoked after grants.revoke");
 
                 var revokedRow = AuditRow.From(revokedRecord);
                 var labelHasChinese = revokedRow.DecisionText.Contains("Grant 已撤销", StringComparison.Ordinal);
@@ -196,29 +196,29 @@ internal static class ProbeRunner
                     + " grantId=" + (revokedRecord.GrantId ?? "-")
                     + " reason=" + (revokedRecord.Reason ?? "-"));
                 if (!labelHasChinese || !labelHasEnglish)
-                    return await FailRevokeAsync("AuditRow.DecisionText must contain both Grant 已撤销 and revoked");
+                    return await FailProbeAsync("AuditRow.DecisionText must contain both Grant 已撤销 and revoked");
                 if (revokedRecord.GrantId != revoked.GrantId)
-                    return await FailRevokeAsync("revoked audit record grantId mismatch");
+                    return await FailProbeAsync("revoked audit record grantId mismatch");
 
                 var revokedCountBeforeRepeat = session.Audit?.Records.Count(record => record.Decision == "revoked") ?? 0;
                 System.Console.WriteLine("[probe] audit revoked rows after first revoke=" + revokedCountBeforeRepeat);
                 if (revokedCountBeforeRepeat != 1)
-                    return await FailRevokeAsync("expected exactly one revoked audit record after the first revoke");
+                    return await FailProbeAsync("expected exactly one revoked audit record after the first revoke");
 
                 // da8de74a: repeating grants.revoke is idempotent and must not append another revoked audit row.
                 var repeat = await session.RevokeGrantAsync(revocable.GrantId, timeout.Token);
                 System.Console.WriteLine("[probe] grants.revoke repeat grantId=" + repeat.GrantId + " revoked=" + repeat.Revoked
                     + " alreadyRevoked=" + repeat.AlreadyRevoked + " revokedAt=" + repeat.RevokedAtUnixMs);
                 if (!repeat.Revoked || !repeat.AlreadyRevoked)
-                    return await FailRevokeAsync("second grants.revoke must return alreadyRevoked=true (and revoked=true)");
+                    return await FailProbeAsync("second grants.revoke must return alreadyRevoked=true (and revoked=true)");
                 if (repeat.RevokedAtUnixMs != revoked.RevokedAtUnixMs)
-                    return await FailRevokeAsync("second grants.revoke changed revokedAt");
+                    return await FailProbeAsync("second grants.revoke changed revokedAt");
 
                 await session.RefreshAuditAsync(200, 0, timeout.Token);
                 var revokedCountAfterRepeat = session.Audit?.Records.Count(record => record.Decision == "revoked") ?? 0;
                 System.Console.WriteLine("[probe] audit revoked rows after repeat revoke=" + revokedCountAfterRepeat);
                 if (revokedCountAfterRepeat != 1)
-                    return await FailRevokeAsync("idempotent repeat revoke must not add another revoked audit record");
+                    return await FailProbeAsync("idempotent repeat revoke must not add another revoked audit record");
 
                 // The grant was revoked, so the next invoke must be refused with permission.revoked.
                 var deniedAfterRevoke = await session.InvokeSystemInfoAsync(timeout.Token);
@@ -226,7 +226,7 @@ internal static class ProbeRunner
                     + " error.code=" + (deniedAfterRevoke?.Error?.Code ?? "-"));
                 if (deniedAfterRevoke is null || deniedAfterRevoke.IsSuccess
                     || deniedAfterRevoke.Error?.Code != "permission.revoked")
-                    return await FailRevokeAsync("invoke after revoke must fail with error.code=permission.revoked");
+                    return await FailProbeAsync("invoke after revoke must fail with error.code=permission.revoked");
 
                 revokeAssertionState = "PASS (revoked audit label + idempotent revoke + permission.revoked)";
                 System.Console.WriteLine("[probe] revoke assertions: PASS");
@@ -261,7 +261,97 @@ internal static class ProbeRunner
             }
         }
 
-        var allListsLoaded = session.Grants is not null && session.Audit is not null && session.Invocations is not null;
+        // --- approvals.list + Agent run (finish-only) — real Node smoke -----------------------------
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Limit: 20), timeout.Token);
+        if (session.Approvals is { } approvals)
+        {
+            System.Console.WriteLine("[probe] approvals.list total=" + approvals.Total + " pending=" + approvals.Pending
+                + " shown=" + approvals.Approvals.Count + " hasMore=" + approvals.HasMore
+                + " retention=" + approvals.Retention.Terminal + "/" + approvals.Retention.MaxPending);
+        }
+        else
+        {
+            return await FailProbeAsync("approvals.list failed: " + (session.ApprovalsErrorText ?? "unknown"));
+        }
+
+        using var scriptDocument = JsonDocument.Parse(
+            "[{\"kind\":\"finish\",\"summary\":\"console probe finish only\",\"result\":{\"ok\":true}}]");
+        var runStarted = await session.StartAgentRunAsync(
+            new NodeAgentRunStartRequest("console probe finish only", scriptDocument.RootElement.Clone()),
+            timeout.Token);
+        if (runStarted is null)
+        {
+            System.Console.WriteLine("[probe] run.start error: " + (session.AgentRunErrorText ?? "unknown"));
+            return await FailProbeAsync("run.start finish-only was rejected");
+        }
+        System.Console.WriteLine("[probe] run.start runId=" + runStarted.RunId + " traceId=" + runStarted.TraceId
+            + " status=" + runStarted.Status);
+
+        NodeAgentRunStatus? terminalStatus = null;
+        for (var attempt = 0; attempt < 80; attempt++)
+        {
+            await Task.Delay(100, timeout.Token);
+            if (!await session.RefreshAgentRunStatusAsync(timeout.Token))
+            {
+                System.Console.WriteLine("[probe] run.status error: " + (session.AgentRunErrorText ?? "unknown"));
+                return await FailProbeAsync("run.status failed");
+            }
+            var status = session.AgentRunStatus;
+            if (status is null)
+                continue;
+            if (status.Status is "completed" or "failed" or "cancelled" or "blocked")
+            {
+                terminalStatus = status;
+                break;
+            }
+        }
+        if (terminalStatus is null)
+            return await FailProbeAsync("run.status did not reach a terminal state within 8s");
+
+        System.Console.WriteLine("[probe] run.status status=" + terminalStatus.Status
+            + " exitCode=" + (terminalStatus.ExitCode?.ToString() ?? "-")
+            + " pendingApprovals=" + terminalStatus.PendingApprovals
+            + " cancelRequested=" + (terminalStatus.CancelRequested ? "true" : "false")
+            + " error=" + (terminalStatus.Error ?? "-")
+            + " startedAtMs=" + terminalStatus.StartedAtMs
+            + " endedAtMs=" + (terminalStatus.EndedAtMs?.ToString() ?? "-"));
+        if (terminalStatus.Status != "completed" || terminalStatus.ExitCode != 0 || terminalStatus.Error is not null)
+            return await FailProbeAsync("run.start finish-only must reach completed/exitCode=0");
+        if (terminalStatus.RunId != runStarted.RunId || terminalStatus.TraceId != runStarted.TraceId)
+            return await FailProbeAsync("run.status ids do not match run.start");
+
+        var cancelled = await session.CancelAgentRunAsync(timeout.Token);
+        if (cancelled is null)
+        {
+            System.Console.WriteLine("[probe] run.cancel error: " + (session.AgentRunErrorText ?? "unknown"));
+            return await FailProbeAsync("run.cancel failed");
+        }
+        System.Console.WriteLine("[probe] run.cancel cancelled=" + (cancelled.Cancelled ? "true" : "false")
+            + " cancelRequested=" + (cancelled.CancelRequested ? "true" : "false")
+            + " pendingApprovalsCancelled=" + cancelled.PendingApprovalsCancelled
+            + " status=" + cancelled.Status
+            + " note=" + JsonSerializer.Serialize(cancelled.Note));
+        if (!cancelled.CancelRequested || cancelled.RunId != runStarted.RunId)
+            return await FailProbeAsync("run.cancel response did not match the started run");
+        if (cancelled.Cancelled)
+            return await FailProbeAsync("completed run should not report cancelled=true");
+        if (!cancelled.Note.Contains("no pending approval", StringComparison.Ordinal))
+            return await FailProbeAsync("run.cancel note mismatch: " + cancelled.Note);
+
+        await session.RefreshAgentRunStatusAsync(timeout.Token);
+        var afterCancel = session.AgentRunStatus;
+        if (afterCancel is null || !afterCancel.CancelRequested || afterCancel.Status != "completed")
+            return await FailProbeAsync("run.status after cancel must keep completed + cancelRequested=true");
+        System.Console.WriteLine("[probe] run.status after cancel: status=" + afterCancel.Status
+            + " cancelRequested=" + (afterCancel.CancelRequested ? "true" : "false"));
+
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Limit: 20), timeout.Token);
+        System.Console.WriteLine("[probe] approvals.list after run: total=" + (session.Approvals?.Total.ToString() ?? "null")
+            + " pending=" + (session.Approvals?.Pending.ToString() ?? "null"));
+        System.Console.WriteLine("[probe] approvals/run assertions: PASS");
+
+        var allListsLoaded = session.Grants is not null && session.Audit is not null && session.Invocations is not null
+            && session.Approvals is not null;
         System.Console.WriteLine("[probe] console-api lists loaded=" + (allListsLoaded ? "true" : "false"));
         System.Console.WriteLine("[probe] revoke assertions: " + revokeAssertionState);
 

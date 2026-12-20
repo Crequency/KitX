@@ -279,3 +279,92 @@ public sealed class AuditRow
         };
     }
 }
+
+/// <summary>
+/// Approval card row view data. Built only from the sanitized NodeApprovalView whitelist:
+/// this type and its source contain no raw input field.
+/// </summary>
+public sealed class ApprovalRow
+{
+    private static readonly IBrush PendingBackground = new SolidColorBrush(Color.Parse("#3A3016"));
+    private static readonly IBrush PendingForeground = new SolidColorBrush(Color.Parse("#F1C56A"));
+    private static readonly IBrush ApprovedBackground = new SolidColorBrush(Color.Parse("#163A2B"));
+    private static readonly IBrush ApprovedForeground = new SolidColorBrush(Color.Parse("#7BE3A8"));
+    private static readonly IBrush DeniedBackground = new SolidColorBrush(Color.Parse("#3A1E22"));
+    private static readonly IBrush DeniedForeground = new SolidColorBrush(Color.Parse("#FF9AA2"));
+    private static readonly IBrush OtherBackground = new SolidColorBrush(Color.Parse("#2A3340"));
+    private static readonly IBrush OtherForeground = new SolidColorBrush(Color.Parse("#9FB0C3"));
+
+    public required string ApprovalId { get; init; }
+
+    public required string CardDigest { get; init; }
+
+    public required string Status { get; init; }
+
+    public required bool CanResolve { get; init; }
+
+    public required string StatusText { get; init; }
+
+    public required IBrush StatusBackground { get; init; }
+
+    public required IBrush StatusForeground { get; init; }
+
+    public required string TitleText { get; init; }
+
+    public required string Details { get; init; }
+
+    public static ApprovalRow From(NodeApprovalView item)
+    {
+        var (background, foreground) = item.Status switch
+        {
+            "pending" => (PendingBackground, PendingForeground),
+            "approved" => (ApprovedBackground, ApprovedForeground),
+            "denied" => (DeniedBackground, DeniedForeground),
+            _ => (OtherBackground, OtherForeground),
+        };
+
+        var builder = new StringBuilder();
+        builder.Append("approvalId: ").Append(ConsoleText.Optional(item.ApprovalId)).Append('\n');
+        builder.Append("kind: ").Append(ConsoleText.Optional(item.Kind))
+            .Append(" · capability: ").Append(ConsoleText.Optional(item.Capability)).Append('\n');
+        builder.Append("summary: ").Append(ConsoleText.Optional(item.Summary)).Append('\n');
+        builder.Append("effects: ").Append(ConsoleText.Optional(item.Effects))
+            .Append(" · permissions: ").Append(ConsoleText.Join(item.Permissions)).Append('\n');
+        builder.Append("createdAt: ").Append(ConsoleText.Time(item.CreatedAtMs))
+            .Append(" · expiresAt: ").Append(ConsoleText.Time(item.ExpiresAtMs)).Append('\n');
+        builder.Append("runId: ").Append(ConsoleText.Optional(item.RunId))
+            .Append(" · traceId: ").Append(ConsoleText.Optional(item.TraceId)).Append('\n');
+        builder.Append("status: ").Append(ConsoleText.Optional(item.Status))
+            .Append(" · requiresApproval: ").Append(item.RequiresApproval ? "true" : "false").Append('\n');
+        builder.Append("cardDigest: ").Append(ConsoleText.Optional(item.CardDigest)).Append('\n');
+
+        if (item.Resolution is { } resolution)
+        {
+            builder.Append("resolvedBy: ").Append(ConsoleText.Optional(resolution.ResolvedBy))
+                .Append(" · resolvedAt: ").Append(ConsoleText.Time(resolution.ResolvedAtMs)).Append('\n');
+            builder.Append("resolution: status=").Append(resolution.Status)
+                .Append(" · decision=").Append(resolution.Decision ?? "—")
+                .Append(" · scope=").Append(ConsoleText.Optional(resolution.Scope))
+                .Append(" · alreadyResolved=").Append(resolution.AlreadyResolved ? "true" : "false");
+            if (!string.IsNullOrEmpty(resolution.Reason))
+                builder.Append(" · reason=").Append(resolution.Reason);
+        }
+        else
+        {
+            builder.Append("resolvedBy: — · resolvedAt: — · resolution: —");
+        }
+
+        return new ApprovalRow
+        {
+            ApprovalId = item.ApprovalId,
+            CardDigest = item.CardDigest,
+            Status = item.Status,
+            CanResolve = item.Status == "pending",
+            StatusText = item.Status,
+            StatusBackground = background,
+            StatusForeground = foreground,
+            TitleText = item.Capability ?? item.Kind,
+            Details = builder.ToString(),
+        };
+    }
+}

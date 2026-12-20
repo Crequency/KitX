@@ -34,6 +34,21 @@ public sealed class ConsoleStartupSession : IAsyncDisposable
 
     public string? InvocationsErrorText { get; private set; }
 
+    // Console approvals + Agent run (PROTOCOL.md §3.7).
+    public NodeApprovalsListResult? Approvals { get; private set; }
+
+    public string? ApprovalsErrorText { get; private set; }
+
+    public NodeApprovalResolution? LastApprovalResolution { get; private set; }
+
+    public NodeAgentRunStartResult? AgentRunStarted { get; private set; }
+
+    public NodeAgentRunStatus? AgentRunStatus { get; private set; }
+
+    public NodeAgentRunCancelResult? AgentRunCancel { get; private set; }
+
+    public string? AgentRunErrorText { get; private set; }
+
     /// <summary>Last transport/protocol exception text (not a contract error returned by invoke).</summary>
     public string? LastErrorText { get; private set; }
 
@@ -58,6 +73,13 @@ public sealed class ConsoleStartupSession : IAsyncDisposable
         GrantsErrorText = null;
         AuditErrorText = null;
         InvocationsErrorText = null;
+        Approvals = null;
+        ApprovalsErrorText = null;
+        LastApprovalResolution = null;
+        AgentRunStarted = null;
+        AgentRunStatus = null;
+        AgentRunCancel = null;
+        AgentRunErrorText = null;
         ClearError();
         RaiseChanged();
 
@@ -223,6 +245,142 @@ public sealed class ConsoleStartupSession : IAsyncDisposable
         return result;
     }
 
+    // ------------------------------------------------------------------ console approvals + Agent run
+
+    public async Task<bool> RefreshApprovalsAsync(NodeApprovalsListQuery? query = null, CancellationToken cancellationToken = default)
+    {
+        var client = _client;
+        if (client is null || State != NodeConnectionState.Connected)
+        {
+            ApprovalsErrorText = "尚未连接 Node。";
+            RaiseChanged();
+            return false;
+        }
+
+        try
+        {
+            Approvals = await client.GetApprovalsAsync(query, cancellationToken).ConfigureAwait(false);
+            ApprovalsErrorText = null;
+            RaiseChanged();
+            return true;
+        }
+        catch (Exception exception)
+        {
+            Approvals = null;
+            ApprovalsErrorText = DescribeError(exception);
+            RaiseChanged();
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// approvals.resolve — throws NodeIpcException for Node ErrorFrames (approval.* codes) so the
+    /// Approval page can show the structured error; repeated same-decision may come back
+    /// AlreadyResolved=true; a different decision is the approval.already_resolved conflict.
+    /// </summary>
+    public async Task<NodeApprovalResolution> ResolveApprovalAsync(
+        string approvalId,
+        string decision,
+        string? reason = null,
+        string? expectedCardDigest = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var client = _client;
+        if (client is null || State != NodeConnectionState.Connected)
+            throw new NodeIpcException("transport.closed", "尚未连接 Node，无法处理审批。");
+
+        var result = await client
+            .ResolveApprovalAsync(approvalId, decision, reason, expectedCardDigest, cancellationToken)
+            .ConfigureAwait(false);
+        LastApprovalResolution = result;
+        RaiseChanged();
+        return result;
+    }
+
+    public async Task<NodeAgentRunStartResult?> StartAgentRunAsync(
+        NodeAgentRunStartRequest request,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var client = _client;
+        if (client is null || State != NodeConnectionState.Connected)
+        {
+            AgentRunErrorText = "尚未连接 Node，无法启动 Agent run。";
+            RaiseChanged();
+            return null;
+        }
+
+        try
+        {
+            var started = await client.StartAgentRunAsync(request, cancellationToken).ConfigureAwait(false);
+            AgentRunStarted = started;
+            AgentRunStatus = null;
+            AgentRunCancel = null;
+            AgentRunErrorText = null;
+            RaiseChanged();
+            return started;
+        }
+        catch (Exception exception)
+        {
+            AgentRunErrorText = DescribeError(exception);
+            RaiseChanged();
+            return null;
+        }
+    }
+
+    public async Task<bool> RefreshAgentRunStatusAsync(CancellationToken cancellationToken = default)
+    {
+        var client = _client;
+        var runId = AgentRunStarted?.RunId;
+        if (client is null || State != NodeConnectionState.Connected || string.IsNullOrEmpty(runId))
+        {
+            AgentRunErrorText = "尚未启动 Agent run（或尚未连接 Node）。";
+            RaiseChanged();
+            return false;
+        }
+
+        try
+        {
+            AgentRunStatus = await client.GetRunStatusAsync(runId, cancellationToken).ConfigureAwait(false);
+            AgentRunErrorText = null;
+            RaiseChanged();
+            return true;
+        }
+        catch (Exception exception)
+        {
+            AgentRunErrorText = DescribeError(exception);
+            RaiseChanged();
+            return false;
+        }
+    }
+
+    public async Task<NodeAgentRunCancelResult?> CancelAgentRunAsync(CancellationToken cancellationToken = default)
+    {
+        var client = _client;
+        var runId = AgentRunStarted?.RunId;
+        if (client is null || State != NodeConnectionState.Connected || string.IsNullOrEmpty(runId))
+        {
+            AgentRunErrorText = "尚未启动 Agent run（或尚未连接 Node）。";
+            RaiseChanged();
+            return null;
+        }
+
+        try
+        {
+            AgentRunCancel = await client.CancelAgentRunAsync(runId, cancellationToken).ConfigureAwait(false);
+            AgentRunErrorText = null;
+            RaiseChanged();
+            return AgentRunCancel;
+        }
+        catch (Exception exception)
+        {
+            AgentRunErrorText = DescribeError(exception);
+            RaiseChanged();
+            return null;
+        }
+    }
+
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
         var client = _client;
@@ -248,6 +406,13 @@ public sealed class ConsoleStartupSession : IAsyncDisposable
         GrantsErrorText = null;
         AuditErrorText = null;
         InvocationsErrorText = null;
+        Approvals = null;
+        ApprovalsErrorText = null;
+        LastApprovalResolution = null;
+        AgentRunStarted = null;
+        AgentRunStatus = null;
+        AgentRunCancel = null;
+        AgentRunErrorText = null;
         ClearErrorAfterDisconnect();
         RaiseChanged();
     }

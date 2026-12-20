@@ -38,6 +38,13 @@ internal static class FakeNode
         var releasedIds = new HashSet<string>(StringComparer.Ordinal);
         var invocationSequence = 0;
 
+        // scenario "approvals-run": a tiny stateful approvals + agent-run peer (test only).
+        var approvalResolved = false;
+        var approvalDecision = "";
+        var approvalReason = (string?)null;
+        long approvalResolvedAt = 1700000100000L;
+        var runCancelRequested = false;
+
         string? line;
         while ((line = System.Console.In.ReadLine()) is not null)
         {
@@ -167,6 +174,294 @@ internal static class FakeNode
                     }
                     return 0;
 
+                case "approvals.list":
+                {
+                    if (scenario != "approvals-run")
+                    {
+                        WriteUnsupported(output, id, method);
+                        break;
+                    }
+
+                    var statusFilter = "pending";
+                    var includeResolved = false;
+                    if (hasParams)
+                    {
+                        if (paramsProperty.TryGetProperty("status", out var statusProperty) && statusProperty.ValueKind == JsonValueKind.String)
+                            statusFilter = statusProperty.GetString() ?? "pending";
+                        if (paramsProperty.TryGetProperty("includeResolved", out var includeResolvedProperty) && includeResolvedProperty.ValueKind == JsonValueKind.True)
+                            includeResolved = true;
+                    }
+
+                    var cardStatus = approvalResolved ? (approvalDecision == "approve" ? "approved" : "denied") : "pending";
+                    var includeCard = includeResolved || statusFilter == "all" || statusFilter == cardStatus;
+                    var cards = new List<object>();
+                    if (includeCard)
+                    {
+                        var card = new Dictionary<string, object?>
+                        {
+                            ["approvalId"] = "apr-fake-0001",
+                            ["requestId"] = "apr-fake-0001",
+                            ["source"] = "agent",
+                            ["kind"] = "tool",
+                            ["status"] = cardStatus,
+                            ["runId"] = "run-fake-0001",
+                            ["traceId"] = "tr-fake-approval-1",
+                            ["nodeId"] = null,
+                            ["capability"] = "kitx.desktop.setWallpaper@1",
+                            ["provider"] = "kitx.fake",
+                            ["summary"] = "fake approval summary",
+                            ["reason"] = "fake approval reason",
+                            ["permissions"] = new List<string> { "desktop.wallpaper.write" },
+                            ["effects"] = "writes",
+                            ["requiresApproval"] = true,
+                            ["createdAtMs"] = 1700000000000L,
+                            ["expiresAtMs"] = 1700000300000L,
+                            ["resolvedAtMs"] = approvalResolved ? approvalResolvedAt : null,
+                            ["resolution"] = approvalResolved
+                                ? new Dictionary<string, object?>
+                                {
+                                    ["approvalId"] = "apr-fake-0001",
+                                    ["status"] = cardStatus,
+                                    ["decision"] = approvalDecision,
+                                    ["scope"] = "once",
+                                    ["resolvedAtMs"] = approvalResolvedAt,
+                                    ["resolvedBy"] = "local-stdio",
+                                    ["reason"] = approvalReason,
+                                    ["alreadyResolved"] = false,
+                                }
+                                : null,
+                            ["cardDigest"] = "sha256:fake-digest-0001",
+                            ["action"] = new Dictionary<string, object?>
+                            {
+                                ["inputDigest"] = "sha256:fake-input-digest",
+                                ["summary"] = "fake approval summary",
+                            },
+                            ["workflow"] = null,
+                            ["extraCardNoise"] = "ignored-by-dto",
+                        };
+                        cards.Add(card);
+                    }
+
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = new Dictionary<string, object?>
+                        {
+                            ["approvals"] = cards,
+                            ["total"] = cards.Count,
+                            ["pending"] = approvalResolved ? 0 : 1,
+                            ["nowUnixMs"] = 1700000200000L,
+                            ["hasMore"] = false,
+                            ["retention"] = new Dictionary<string, object?>
+                            {
+                                ["terminal"] = 256,
+                                ["maxPending"] = 64,
+                            },
+                        },
+                    });
+                    break;
+                }
+
+                case "approvals.resolve":
+                {
+                    if (scenario != "approvals-run")
+                    {
+                        WriteUnsupported(output, id, method);
+                        break;
+                    }
+
+                    var approvalId = hasParams && paramsProperty.TryGetProperty("approvalId", out var approvalIdProperty)
+                        && approvalIdProperty.ValueKind == JsonValueKind.String
+                        ? approvalIdProperty.GetString() ?? string.Empty
+                        : string.Empty;
+                    var decision = hasParams && paramsProperty.TryGetProperty("decision", out var decisionProperty)
+                        && decisionProperty.ValueKind == JsonValueKind.String
+                        ? decisionProperty.GetString() ?? string.Empty
+                        : string.Empty;
+                    var reason = hasParams && paramsProperty.TryGetProperty("reason", out var reasonProperty)
+                        && reasonProperty.ValueKind == JsonValueKind.String
+                        ? reasonProperty.GetString()
+                        : null;
+                    var digest = hasParams && paramsProperty.TryGetProperty("expectedCardDigest", out var digestProperty)
+                        && digestProperty.ValueKind == JsonValueKind.String
+                        ? digestProperty.GetString()
+                        : null;
+
+                    if (approvalId != "apr-fake-0001")
+                    {
+                        WriteError(output, id, "approval.not_found", "permission", "approval not found: " + approvalId,
+                            new Dictionary<string, object?> { ["reason"] = "approval.not_found" });
+                        break;
+                    }
+                    if (decision is not ("approve" or "deny"))
+                    {
+                        WriteError(output, id, "invalid_argument", "protocol", "approvals.resolve params.decision must be approve or deny",
+                            new Dictionary<string, object?> { ["reason"] = "approvals.resolve.invalid_decision" });
+                        break;
+                    }
+                    if (!string.IsNullOrEmpty(digest) && digest != "sha256:fake-digest-0001")
+                    {
+                        WriteError(output, id, "approval.stale", "permission", "approval card digest mismatch",
+                            new Dictionary<string, object?> { ["reason"] = "approval.stale" });
+                        break;
+                    }
+
+                    if (approvalResolved && decision != approvalDecision)
+                    {
+                        WriteError(output, id, "approval.already_resolved", "permission",
+                            "approval already resolved with the other decision",
+                            new Dictionary<string, object?>
+                            {
+                                ["reason"] = "approval.already_resolved",
+                                ["status"] = approvalDecision == "approve" ? "approved" : "denied",
+                            });
+                        break;
+                    }
+
+                    var already = approvalResolved;
+                    if (!approvalResolved)
+                    {
+                        approvalResolved = true;
+                        approvalDecision = decision;
+                        approvalReason = reason;
+                    }
+                    var resolvedStatus = approvalDecision == "approve" ? "approved" : "denied";
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = new Dictionary<string, object?>
+                        {
+                            ["approvalId"] = "apr-fake-0001",
+                            ["status"] = resolvedStatus,
+                            ["decision"] = approvalDecision,
+                            ["scope"] = "once",
+                            ["resolvedAtMs"] = approvalResolvedAt,
+                            ["resolvedBy"] = "local-stdio",
+                            ["reason"] = approvalReason,
+                            ["alreadyResolved"] = already,
+                        },
+                    });
+                    break;
+                }
+
+                case "run.start":
+                {
+                    if (scenario != "approvals-run")
+                    {
+                        WriteUnsupported(output, id, method);
+                        break;
+                    }
+                    var kind = hasParams && paramsProperty.TryGetProperty("kind", out var kindProperty)
+                        && kindProperty.ValueKind == JsonValueKind.String
+                        ? kindProperty.GetString() ?? string.Empty
+                        : string.Empty;
+                    var goal = hasParams && paramsProperty.TryGetProperty("goal", out var goalProperty)
+                        && goalProperty.ValueKind == JsonValueKind.String
+                        ? goalProperty.GetString() ?? string.Empty
+                        : string.Empty;
+                    var scriptOk = hasParams && paramsProperty.TryGetProperty("script", out var scriptProperty)
+                        && scriptProperty.ValueKind == JsonValueKind.Array && scriptProperty.GetArrayLength() > 0;
+                    if (kind != "agent")
+                    {
+                        WriteError(output, id, "lifecycle.unsupported_operation", "lifecycle",
+                            "run.start only accepts kind=agent", new Dictionary<string, object?> { ["reason"] = "lifecycle.unsupported_operation" });
+                        break;
+                    }
+                    if (goal.Length == 0 || !scriptOk)
+                    {
+                        WriteError(output, id, "agent.script_invalid", "lifecycle",
+                            "script 不能为空，goal 不能为空", new Dictionary<string, object?> { ["reason"] = "agent.script_invalid" });
+                        break;
+                    }
+                    runCancelRequested = false;
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = new Dictionary<string, object?>
+                        {
+                            ["runId"] = "run-fake-0001",
+                            ["traceId"] = "tr-fake-run-1",
+                            ["status"] = "running",
+                        },
+                    });
+                    break;
+                }
+
+                case "run.status":
+                {
+                    if (scenario != "approvals-run")
+                    {
+                        WriteUnsupported(output, id, method);
+                        break;
+                    }
+                    var runId = hasParams && paramsProperty.TryGetProperty("runId", out var runIdProperty)
+                        && runIdProperty.ValueKind == JsonValueKind.String
+                        ? runIdProperty.GetString() ?? string.Empty
+                        : string.Empty;
+                    if (runId != "run-fake-0001")
+                    {
+                        WriteError(output, id, "run.not_found", "lifecycle", "run not found: " + runId,
+                            new Dictionary<string, object?> { ["reason"] = "run.not_found", ["runId"] = runId });
+                        break;
+                    }
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = new Dictionary<string, object?>
+                        {
+                            ["runId"] = "run-fake-0001",
+                            ["traceId"] = "tr-fake-run-1",
+                            ["status"] = runCancelRequested ? "cancelled" : "running",
+                            ["startedAtMs"] = 1700000000100L,
+                            ["endedAtMs"] = runCancelRequested ? 1700000000900L : null,
+                            ["exitCode"] = null,
+                            ["error"] = runCancelRequested ? "run_cancelled" : null,
+                            ["pendingApprovals"] = approvalResolved ? 0 : 1,
+                            ["cancelRequested"] = runCancelRequested,
+                        },
+                    });
+                    break;
+                }
+
+                case "run.cancel":
+                {
+                    if (scenario != "approvals-run")
+                    {
+                        WriteUnsupported(output, id, method);
+                        break;
+                    }
+                    var runId = hasParams && paramsProperty.TryGetProperty("runId", out var runIdProperty)
+                        && runIdProperty.ValueKind == JsonValueKind.String
+                        ? runIdProperty.GetString() ?? string.Empty
+                        : string.Empty;
+                    if (runId != "run-fake-0001")
+                    {
+                        WriteError(output, id, "run.not_found", "lifecycle", "run not found: " + runId,
+                            new Dictionary<string, object?> { ["reason"] = "run.not_found", ["runId"] = runId });
+                        break;
+                    }
+                    runCancelRequested = true;
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = new Dictionary<string, object?>
+                        {
+                            ["runId"] = "run-fake-0001",
+                            ["cancelled"] = true,
+                            ["cancelRequested"] = true,
+                            ["pendingApprovalsCancelled"] = 1,
+                            ["status"] = "running",
+                            ["note"] = "fake cancel note: pending approvals cancelled; in-flight work is not forcibly interrupted",
+                        },
+                    });
+                    break;
+                }
+
                 default:
                     Write(output, new Dictionary<string, object?>
                     {
@@ -189,6 +484,26 @@ internal static class FakeNode
 
     private static void Write(StreamWriter output, Dictionary<string, object?> frame) =>
         output.WriteLine(JsonSerializer.Serialize(frame));
+
+    private static void WriteError(StreamWriter output, string id, string code, string layer, string message,
+        Dictionary<string, object?> details) =>
+        Write(output, new Dictionary<string, object?>
+        {
+            ["protocol"] = 1,
+            ["id"] = id,
+            ["error"] = new Dictionary<string, object?>
+            {
+                ["code"] = code,
+                ["layer"] = layer,
+                ["retryable"] = false,
+                ["message"] = message,
+                ["details"] = details,
+            },
+        });
+
+    private static void WriteUnsupported(StreamWriter output, string id, string method) =>
+        WriteError(output, id, "protocol.error", "protocol", "fake node: unsupported method " + method,
+            new Dictionary<string, object?> { ["reason"] = "unsupported_method" });
 
     private static void WriteInvokeResult(StreamWriter output, JsonElement invokeRoot, ref int sequence)
     {

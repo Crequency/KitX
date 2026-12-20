@@ -238,3 +238,97 @@ public sealed record NodeInvocationSummary(
     string? ParentInvocationId,
     string? ErrorCode
 );
+
+// ---------------------------------------------------------------------------
+// Console approvals + Agent run (protocol 1 additive; PROTOCOL.md §3.7)
+// All ControlResult + ErrorFrame. Approval cards are sanitized projections:
+// there is deliberately no action.input / raw input field in these DTOs.
+// ---------------------------------------------------------------------------
+
+/// <summary>approvals.list query. status: pending|all|approved|denied|expired|cancelled (null == Node default pending).</summary>
+public sealed record NodeApprovalsListQuery(
+    string? Status = null,
+    string? RunId = null,
+    string? Source = null,
+    bool? IncludeResolved = null,
+    int Limit = 50,
+    int Offset = 0
+);
+
+public sealed record NodeApprovalRetention(int Terminal, int MaxPending);
+
+/// <summary>A sanitized approval card projection. No input plaintext is modeled or exposed.</summary>
+public sealed record NodeApprovalView(
+    string ApprovalId,
+    string RequestId,
+    string Source,
+    string Kind,
+    string Status,
+    string RunId,
+    string TraceId,
+    string? NodeId,
+    string? Capability,
+    string? Provider,
+    string Summary,
+    string Reason,
+    IReadOnlyList<string> Permissions,
+    string? Effects,
+    bool RequiresApproval,
+    long CreatedAtMs,
+    long ExpiresAtMs,
+    long? ResolvedAtMs,
+    NodeApprovalResolution? Resolution,
+    string CardDigest
+);
+
+/// <summary>approvals.resolve result (also embedded as a resolved card's Resolution).</summary>
+public sealed record NodeApprovalResolution(
+    string ApprovalId,
+    string Status,
+    string? Decision,
+    string Scope,
+    long ResolvedAtMs,
+    string ResolvedBy,
+    string? Reason,
+    bool AlreadyResolved
+);
+
+public sealed record NodeApprovalsListResult(
+    IReadOnlyList<NodeApprovalView> Approvals,
+    int Total,
+    int Pending,
+    long NowUnixMs,
+    bool HasMore,
+    NodeApprovalRetention Retention
+);
+
+/// <summary>Explicit Console run.start request; only kind=agent is ever sent (no principal/policy/grant overrides).</summary>
+public sealed record NodeAgentRunStartRequest(
+    string Goal,
+    JsonElement Script,
+    string? GoalId = null,
+    string? TraceId = null
+);
+
+public sealed record NodeAgentRunStartResult(string RunId, string TraceId, string Status);
+
+public sealed record NodeAgentRunStatus(
+    string RunId,
+    string TraceId,
+    string Status,
+    long StartedAtMs,
+    long? EndedAtMs,
+    int? ExitCode,
+    string? Error,
+    int PendingApprovals,
+    bool CancelRequested
+);
+
+public sealed record NodeAgentRunCancelResult(
+    string RunId,
+    bool Cancelled,
+    bool CancelRequested,
+    int PendingApprovalsCancelled,
+    string Status,
+    string Note
+);

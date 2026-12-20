@@ -492,6 +492,184 @@ public sealed class NodeIpcClient : IAsyncDisposable
         );
     }
 
+    // ------------------------------------------------------------------ Console approvals + Agent run (PROTOCOL.md §3.7)
+
+    /// <summary>approvals.list — sanitized approval cards (never action.input plaintext).</summary>
+    public async Task<NodeApprovalsListResult> GetApprovalsAsync(
+        NodeApprovalsListQuery? query = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        query ??= new NodeApprovalsListQuery();
+        var parameters = new Dictionary<string, object?>
+        {
+            ["limit"] = query.Limit,
+            ["offset"] = query.Offset,
+        };
+        if (!string.IsNullOrWhiteSpace(query.Status))
+            parameters["status"] = query.Status;
+        if (!string.IsNullOrWhiteSpace(query.RunId))
+            parameters["runId"] = query.RunId;
+        if (!string.IsNullOrWhiteSpace(query.Source))
+            parameters["source"] = query.Source;
+        if (query.IncludeResolved is not null)
+            parameters["includeResolved"] = query.IncludeResolved.Value;
+
+        var frame = await SendRequestAsync(
+                NewRequestId("console-approvals"),
+                "approvals.list",
+                JsonSerializer.SerializeToElement(parameters),
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "approvals.list");
+
+        var approvals = new List<NodeApprovalView>();
+        if (result.TryGetProperty("approvals", out var array) && array.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in array.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object)
+                    approvals.Add(ParseApprovalView(item));
+            }
+        }
+
+        var retention = new NodeApprovalRetention(0, 0);
+        if (result.TryGetProperty("retention", out var retentionProperty) && retentionProperty.ValueKind == JsonValueKind.Object)
+        {
+            retention = new NodeApprovalRetention(
+                GetInt(retentionProperty, "terminal") ?? 0,
+                GetInt(retentionProperty, "maxPending") ?? 0
+            );
+        }
+
+        return new NodeApprovalsListResult(
+            approvals,
+            GetInt(result, "total") ?? approvals.Count,
+            GetInt(result, "pending") ?? 0,
+            GetLong(result, "nowUnixMs") ?? 0,
+            GetBool(result, "hasMore"),
+            retention
+        );
+    }
+
+    /// <summary>
+    /// approvals.resolve — one-shot approve/deny carrying the selected card's digest. Node errors
+    /// (approval.not_found / approval.not_pending / approval.expired / approval.already_resolved /
+    /// approval.stale / ...) are ErrorFrames surfaced as NodeIpcException.
+    /// </summary>
+    public async Task<NodeApprovalResolution> ResolveApprovalAsync(
+        string approvalId,
+        string decision,
+        string? reason = null,
+        string? expectedCardDigest = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (string.IsNullOrWhiteSpace(approvalId))
+            throw new ArgumentException("approvalId must be non-empty.", nameof(approvalId));
+        if (decision is not ("approve" or "deny"))
+            throw new ArgumentException("decision must be approve or deny.", nameof(decision));
+
+        var parameters = new Dictionary<string, object?>
+        {
+            ["approvalId"] = approvalId,
+            ["decision"] = decision,
+        };
+        if (!string.IsNullOrWhiteSpace(reason))
+            parameters["reason"] = reason;
+        if (!string.IsNullOrWhiteSpace(expectedCardDigest))
+            parameters["expectedCardDigest"] = expectedCardDigest;
+
+        var frame = await SendRequestAsync(
+                NewRequestId("console-approval-resolve"),
+                "approvals.resolve",
+                JsonSerializer.SerializeToElement(parameters),
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "approvals.resolve");
+        return ParseApprovalResolution(result);
+    }
+
+    /// <summary>run.start — always kind=agent; no principal/policy/grant overrides are sent.</summary>
+    public async Task<NodeAgentRunStartResult> StartAgentRunAsync(
+        NodeAgentRunStartRequest request,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        var parameters = new Dictionary<string, object?>
+        {
+            ["kind"] = "agent",
+            ["goal"] = request.Goal,
+            ["script"] = request.Script,
+        };
+        if (!string.IsNullOrWhiteSpace(request.GoalId))
+            parameters["goalId"] = request.GoalId;
+        if (!string.IsNullOrWhiteSpace(request.TraceId))
+            parameters["traceId"] = request.TraceId;
+
+        var frame = await SendRequestAsync(
+                NewRequestId("console-run-start"),
+                "run.start",
+                JsonSerializer.SerializeToElement(parameters),
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "run.start");
+
+        return new NodeAgentRunStartResult(
+            ReadString(result, "runId") ?? string.Empty,
+            ReadString(result, "traceId") ?? string.Empty,
+            ReadString(result, "status") ?? "unknown"
+        );
+    }
+
+    public async Task<NodeAgentRunStatus> GetRunStatusAsync(string runId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+            throw new ArgumentException("runId must be non-empty.", nameof(runId));
+
+        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?> { ["runId"] = runId });
+        var frame = await SendRequestAsync(NewRequestId("console-run-status"), "run.status", parameters, cancellationToken)
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "run.status");
+
+        return new NodeAgentRunStatus(
+            ReadString(result, "runId") ?? runId,
+            ReadString(result, "traceId") ?? string.Empty,
+            ReadString(result, "status") ?? "unknown",
+            GetLong(result, "startedAtMs") ?? 0,
+            GetLong(result, "endedAtMs"),
+            GetInt(result, "exitCode"),
+            ReadString(result, "error"),
+            GetInt(result, "pendingApprovals") ?? 0,
+            GetBool(result, "cancelRequested")
+        );
+    }
+
+    public async Task<NodeAgentRunCancelResult> CancelAgentRunAsync(string runId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+            throw new ArgumentException("runId must be non-empty.", nameof(runId));
+
+        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?> { ["runId"] = runId });
+        var frame = await SendRequestAsync(NewRequestId("console-run-cancel"), "run.cancel", parameters, cancellationToken)
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "run.cancel");
+
+        return new NodeAgentRunCancelResult(
+            ReadString(result, "runId") ?? runId,
+            GetBool(result, "cancelled"),
+            GetBool(result, "cancelRequested"),
+            GetInt(result, "pendingApprovalsCancelled") ?? 0,
+            ReadString(result, "status") ?? "unknown",
+            ReadString(result, "note") ?? string.Empty
+        );
+    }
+
     // ------------------------------------------------------------------ transport internals
 
     private async Task<JsonElement> SendRequestAsync(
@@ -1277,4 +1455,47 @@ public sealed class NodeIpcClient : IAsyncDisposable
             ReadString(item, "parentInvocationId"),
             ReadString(item, "errorCode")
         );
+
+
+    private static NodeApprovalResolution ParseApprovalResolution(JsonElement item) =>
+        new(
+            ReadString(item, "approvalId") ?? string.Empty,
+            ReadString(item, "status") ?? string.Empty,
+            ReadString(item, "decision"),
+            ReadString(item, "scope") ?? string.Empty,
+            GetLong(item, "resolvedAtMs") ?? 0,
+            ReadString(item, "resolvedBy") ?? string.Empty,
+            ReadString(item, "reason"),
+            GetBool(item, "alreadyResolved")
+        );
+
+    private static NodeApprovalView ParseApprovalView(JsonElement item)
+    {
+        NodeApprovalResolution? resolution = null;
+        if (item.TryGetProperty("resolution", out var resolutionProperty) && resolutionProperty.ValueKind == JsonValueKind.Object)
+            resolution = ParseApprovalResolution(resolutionProperty);
+
+        return new NodeApprovalView(
+            ReadString(item, "approvalId") ?? string.Empty,
+            ReadString(item, "requestId") ?? string.Empty,
+            ReadString(item, "source") ?? string.Empty,
+            ReadString(item, "kind") ?? string.Empty,
+            ReadString(item, "status") ?? "unknown",
+            ReadString(item, "runId") ?? string.Empty,
+            ReadString(item, "traceId") ?? string.Empty,
+            ReadString(item, "nodeId"),
+            ReadString(item, "capability"),
+            ReadString(item, "provider"),
+            ReadString(item, "summary") ?? string.Empty,
+            ReadString(item, "reason") ?? string.Empty,
+            ReadStringArray(item, "permissions"),
+            ReadString(item, "effects"),
+            GetBool(item, "requiresApproval"),
+            GetLong(item, "createdAtMs") ?? 0,
+            GetLong(item, "expiresAtMs") ?? 0,
+            GetLong(item, "resolvedAtMs"),
+            resolution,
+            ReadString(item, "cardDigest") ?? string.Empty
+        );
+    }
 }

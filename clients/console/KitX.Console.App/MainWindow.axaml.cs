@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Text;
 using System.Text.Json;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
@@ -79,6 +80,50 @@ public partial class MainWindow : Window
     private TextBlock _auditSummaryText = null!;
     private TextBlock _auditErrorText = null!;
     private ListBox _auditListBox = null!;
+
+    // --- approvals（PROTOCOL §3.7）：卡片是脱敏投影，UI 不展示任何 raw input 字段 ---
+    private readonly ObservableCollection<ApprovalRow> _approvalRows = new();
+    private Grid _approvalsPanel = null!;
+    private Button _navApprovalsButton = null!;
+    private Button _approvalsRefreshButton = null!;
+    private CheckBox _approvalsIncludeResolvedCheckBox = null!;
+    private ListBox _approvalsListBox = null!;
+    private TextBlock _approvalsSummaryText = null!;
+    private TextBlock _approvalsErrorText = null!;
+    private Button _approvalApproveSelectedButton = null!;
+    private Button _approvalDenySelectedButton = null!;
+    private TextBox _approvalReasonBox = null!;
+    private Border _approvalConfirmPanel = null!;
+    private TextBlock _approvalConfirmText = null!;
+    private Button _confirmApprovalButton = null!;
+    private Button _cancelApprovalButton = null!;
+    private TextBlock _approvalsFeedbackText = null!;
+    private NodeApprovalsListResult? _renderedApprovals;
+    private string? _pendingApprovalId;
+    private string? _pendingApprovalDecision;
+    private string? _pendingApprovalCardDigest;
+    private bool _approvalBusy;
+
+    // --- Agent 运行（run.start / run.status / run.cancel）：只存最近一次 start 的 run ---
+    private Grid _agentRunPanel = null!;
+    private Button _navAgentRunButton = null!;
+    private TextBox _agentGoalBox = null!;
+    private TextBox _agentScriptBox = null!;
+    private Button _agentStartButton = null!;
+    private Button _agentRefreshStatusButton = null!;
+    private Button _agentCancelButton = null!;
+    private TextBlock _agentRunErrorText = null!;
+    private TextBlock _agentRunFeedbackText = null!;
+    private TextBlock _agentRunSummaryText = null!;
+    private TextBlock _agentRunStatusDetailsText = null!;
+    private bool _agentBusy;
+
+    private static readonly string DefaultAgentScript = string.Join("\n", new[]
+    {
+        "[",
+        "  {\"kind\":\"finish\",\"summary\":\"console agent run finished\",\"result\":{\"ok\":true}}",
+        "]",
+    });
 
     private NodeGrantsResult? _renderedGrants;
     private NodeInvocationsListResult? _renderedInvocations;
@@ -166,9 +211,38 @@ public partial class MainWindow : Window
         _auditErrorText = FindRequired<TextBlock>("AuditErrorText");
         _auditListBox = FindRequired<ListBox>("AuditListBox");
 
+        _approvalsPanel = FindRequired<Grid>("ApprovalsPanel");
+        _navApprovalsButton = FindRequired<Button>("NavApprovalsButton");
+        _approvalsRefreshButton = FindRequired<Button>("ApprovalsRefreshButton");
+        _approvalsIncludeResolvedCheckBox = FindRequired<CheckBox>("ApprovalsIncludeResolvedCheckBox");
+        _approvalsListBox = FindRequired<ListBox>("ApprovalsListBox");
+        _approvalsSummaryText = FindRequired<TextBlock>("ApprovalsSummaryText");
+        _approvalsErrorText = FindRequired<TextBlock>("ApprovalsErrorText");
+        _approvalApproveSelectedButton = FindRequired<Button>("ApprovalApproveSelectedButton");
+        _approvalDenySelectedButton = FindRequired<Button>("ApprovalDenySelectedButton");
+        _approvalReasonBox = FindRequired<TextBox>("ApprovalReasonBox");
+        _approvalConfirmPanel = FindRequired<Border>("ApprovalConfirmPanel");
+        _approvalConfirmText = FindRequired<TextBlock>("ApprovalConfirmText");
+        _confirmApprovalButton = FindRequired<Button>("ConfirmApprovalButton");
+        _cancelApprovalButton = FindRequired<Button>("CancelApprovalButton");
+        _approvalsFeedbackText = FindRequired<TextBlock>("ApprovalsFeedbackText");
+
+        _agentRunPanel = FindRequired<Grid>("AgentRunPanel");
+        _navAgentRunButton = FindRequired<Button>("NavAgentRunButton");
+        _agentGoalBox = FindRequired<TextBox>("AgentGoalBox");
+        _agentScriptBox = FindRequired<TextBox>("AgentScriptBox");
+        _agentStartButton = FindRequired<Button>("AgentStartButton");
+        _agentRefreshStatusButton = FindRequired<Button>("AgentRefreshStatusButton");
+        _agentCancelButton = FindRequired<Button>("AgentCancelButton");
+        _agentRunErrorText = FindRequired<TextBlock>("AgentRunErrorText");
+        _agentRunFeedbackText = FindRequired<TextBlock>("AgentRunFeedbackText");
+        _agentRunSummaryText = FindRequired<TextBlock>("AgentRunSummaryText");
+        _agentRunStatusDetailsText = FindRequired<TextBlock>("AgentRunStatusDetailsText");
+
         _grantsListBox.ItemsSource = _grantRows;
         _invocationsListBox.ItemsSource = _invocationRows;
         _auditListBox.ItemsSource = _auditRows;
+        _approvalsListBox.ItemsSource = _approvalRows;
 
         _navStartupButton.Click += OnNavClick;
         _navGrantsButton.Click += OnNavClick;
@@ -185,6 +259,18 @@ public partial class MainWindow : Window
         _invocationsPrevButton.Click += OnInvocationsPrevClick;
         _invocationsNextButton.Click += OnInvocationsNextClick;
         _auditRefreshButton.Click += OnAuditRefreshClick;
+        _navApprovalsButton.Click += OnNavClick;
+        _navAgentRunButton.Click += OnNavClick;
+        _approvalsRefreshButton.Click += OnApprovalsRefreshClick;
+        _approvalsIncludeResolvedCheckBox.IsCheckedChanged += OnApprovalsIncludeResolvedChanged;
+        _approvalsListBox.SelectionChanged += OnApprovalSelectionChanged;
+        _approvalApproveSelectedButton.Click += OnApprovalApproveSelectedClick;
+        _approvalDenySelectedButton.Click += OnApprovalDenySelectedClick;
+        _confirmApprovalButton.Click += OnConfirmApprovalClick;
+        _cancelApprovalButton.Click += OnCancelApprovalClick;
+        _agentStartButton.Click += OnAgentStartClick;
+        _agentRefreshStatusButton.Click += OnAgentRefreshStatusClick;
+        _agentCancelButton.Click += OnAgentCancelClick;
 
         _connectButton.Click += OnConnectClick;
         _disconnectButton.Click += OnDisconnectClick;
@@ -193,6 +279,8 @@ public partial class MainWindow : Window
         _session.Changed += OnSessionChanged;
 
         _nodePathBox.Text = cli.ResolveNodePath() ?? string.Empty;
+        _agentGoalBox.Text = "console agent run: finish only";
+        _agentScriptBox.Text = DefaultAgentScript;
         _configHintText.Text = cli.UsesDevTestIdentity
             ? "当前以显式 --dev-test-identity 启动：隔离测试身份 + wildcard 测试 Grant，仅用于开发/验证。"
             : "默认身份：local_user u-local（无 --identity，grants=0）→ 发生调用时 Node 会以 permission.denied 拒绝。这是 Node 的安全默认。";
@@ -352,7 +440,7 @@ public partial class MainWindow : Window
     /// <summary>--auto-pages (short UI smoke): drive the same page handlers the nav buttons call.</summary>
     private async Task RunAutoPagesSmokeAsync()
     {
-        foreach (var page in new[] { "grants", "audit", "invocations", "startup" })
+        foreach (var page in new[] { "grants", "approvals", "agentrun", "audit", "invocations", "startup" })
         {
             await ShowPageAsync(page);
             switch (page)
@@ -360,6 +448,15 @@ public partial class MainWindow : Window
                 case "grants":
                     System.Console.WriteLine("[app] auto-page grants: total="
                         + (_session.Grants?.Total.ToString() ?? "null") + " error=" + (_session.GrantsErrorText ?? "-"));
+                    break;
+                case "approvals":
+                    System.Console.WriteLine("[app] auto-page approvals: total="
+                        + (_session.Approvals?.Total.ToString() ?? "null") + " pending="
+                        + (_session.Approvals?.Pending.ToString() ?? "null") + " error=" + (_session.ApprovalsErrorText ?? "-"));
+                    break;
+                case "agentrun":
+                    System.Console.WriteLine("[app] auto-page agentrun: started=" + (_session.AgentRunStarted?.RunId ?? "null")
+                        + " error=" + (_session.AgentRunErrorText ?? "-"));
                     break;
                 case "audit":
                     System.Console.WriteLine("[app] auto-page audit: total="
@@ -536,6 +633,8 @@ public partial class MainWindow : Window
         RenderGrants();
         RenderInvocations();
         RenderAudit();
+        RenderApprovals();
+        RenderAgentRun();
     }
 
     private void RenderInvoke()
@@ -627,11 +726,15 @@ public partial class MainWindow : Window
     {
         _startupPanel.IsVisible = page == "startup";
         _grantsPanel.IsVisible = page == "grants";
+        _approvalsPanel.IsVisible = page == "approvals";
+        _agentRunPanel.IsVisible = page == "agentrun";
         _invocationsPanel.IsVisible = page == "invocations";
         _auditPanel.IsVisible = page == "audit";
 
         SetNavActive(_navStartupButton, page == "startup");
         SetNavActive(_navGrantsButton, page == "grants");
+        SetNavActive(_navApprovalsButton, page == "approvals");
+        SetNavActive(_navAgentRunButton, page == "agentrun");
         SetNavActive(_navInvocationsButton, page == "invocations");
         SetNavActive(_navAuditButton, page == "audit");
 
@@ -644,6 +747,13 @@ public partial class MainWindow : Window
         {
             case "grants":
                 await RefreshGrantsAsync();
+                break;
+            case "approvals":
+                await RefreshApprovalsAsync();
+                break;
+            case "agentrun":
+                if (_session.AgentRunStarted is not null)
+                    await RefreshAgentRunStatusAsync();
                 break;
             case "invocations":
                 await RefreshInvocationsAsync(resetOffset: false);
@@ -978,6 +1088,441 @@ public partial class MainWindow : Window
             + " · newestFirst=" + (result.NewestFirst ? "true" : "false")
             + "\n只显示摘要：无 input / output 原文（inputDigest 仅为摘要）。"
             + (result.Records.Count == 0 ? " 当前没有审计记录。" : "");
+    }
+
+    // ------------------------------------------------------------------ approvals page
+
+    private NodeApprovalsListQuery BuildApprovalsQuery()
+    {
+        var includeResolved = _approvalsIncludeResolvedCheckBox.IsChecked == true;
+        return new NodeApprovalsListQuery(
+            Status: includeResolved ? "all" : "pending",
+            IncludeResolved: includeResolved ? true : null,
+            Limit: 200,
+            Offset: 0
+        );
+    }
+
+    private async Task RefreshApprovalsAsync()
+    {
+        if (_session.State != NodeConnectionState.Connected)
+        {
+            Render();
+            return;
+        }
+
+        await _session.RefreshApprovalsAsync(BuildApprovalsQuery());
+        Render();
+    }
+
+    private async void OnApprovalsRefreshClick(object? sender, RoutedEventArgs e) => await RefreshApprovalsAsync();
+
+    private async void OnApprovalsIncludeResolvedChanged(object? sender, RoutedEventArgs e)
+    {
+        if (_session.State == NodeConnectionState.Connected)
+            await RefreshApprovalsAsync();
+        else
+            Render();
+    }
+
+    private void OnApprovalSelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_pendingApprovalId is not null)
+        {
+            var selected = _approvalsListBox.SelectedItem as ApprovalRow;
+            if (selected is null || selected.ApprovalId != _pendingApprovalId)
+            {
+                _pendingApprovalId = null;
+                _pendingApprovalDecision = null;
+                _pendingApprovalCardDigest = null;
+                _approvalConfirmPanel.IsVisible = false;
+            }
+        }
+
+        RenderApprovalsSelection();
+    }
+
+    private void OnApprovalApproveSelectedClick(object? sender, RoutedEventArgs e) => BeginApprovalConfirmation("approve");
+
+    private void OnApprovalDenySelectedClick(object? sender, RoutedEventArgs e) => BeginApprovalConfirmation("deny");
+
+    private void BeginApprovalConfirmation(string decision)
+    {
+        if (_approvalsListBox.SelectedItem is not ApprovalRow row || !row.CanResolve)
+            return;
+
+        _pendingApprovalId = row.ApprovalId;
+        _pendingApprovalDecision = decision;
+        _pendingApprovalCardDigest = row.CardDigest;
+
+        var verb = decision == "approve" ? "Approve（批准，一次性）" : "Deny（拒绝，一次性）";
+        _approvalConfirmText.Text =
+            "确认 " + verb + " 审批卡 " + row.ApprovalId + " 吗？\n"
+            + "kind: " + row.TitleText + "\n"
+            + "expectedCardDigest: " + row.CardDigest + "\n"
+            + "点击「确认」后才会调用 approvals.resolve（携带 expectedCardDigest 与上面的 reason）；"
+            + "scope=once，决定不可更改；只落定审批状态，不代表工具/run 已执行完成。";
+        _approvalConfirmPanel.IsVisible = true;
+        _approvalsFeedbackText.IsVisible = false;
+        RenderApprovalsSelection();
+    }
+
+    private void OnCancelApprovalClick(object? sender, RoutedEventArgs e)
+    {
+        _pendingApprovalId = null;
+        _pendingApprovalDecision = null;
+        _pendingApprovalCardDigest = null;
+        _approvalConfirmPanel.IsVisible = false;
+        _approvalsFeedbackText.IsVisible = true;
+        _approvalsFeedbackText.Foreground = new SolidColorBrush(Color.Parse("#9FB0C3"));
+        _approvalsFeedbackText.Text = "已取消：未发送 approvals.resolve。";
+        RenderApprovalsSelection();
+    }
+
+    private async void OnConfirmApprovalClick(object? sender, RoutedEventArgs e)
+    {
+        var approvalId = _pendingApprovalId;
+        var decision = _pendingApprovalDecision;
+        var digest = _pendingApprovalCardDigest;
+        if (approvalId is null || decision is null)
+            return;
+
+        _approvalBusy = true;
+        _confirmApprovalButton.IsEnabled = false;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var reason = BlankToNull(_approvalReasonBox.Text);
+            var result = await _session.ResolveApprovalAsync(approvalId, decision, reason, digest, timeout.Token);
+            System.Console.WriteLine(
+                "[app] approvals.resolve approvalId=" + result.ApprovalId + " decision=" + decision
+                + " status=" + result.Status + " alreadyResolved=" + result.AlreadyResolved
+                + " resolvedBy=" + result.ResolvedBy
+            );
+
+            _pendingApprovalId = null;
+            _pendingApprovalDecision = null;
+            _pendingApprovalCardDigest = null;
+            _approvalConfirmPanel.IsVisible = false;
+            _approvalsFeedbackText.IsVisible = true;
+            _approvalsFeedbackText.Foreground = new SolidColorBrush(Color.Parse(result.AlreadyResolved ? "#F1C56A" : "#BFE3C9"));
+            var prefix = result.AlreadyResolved ? "该审批此前已处理（幂等重复）：" : "已落定：";
+            _approvalsFeedbackText.Text = prefix
+                + result.ApprovalId + " · status=" + result.Status
+                + " · decision=" + (result.Decision ?? "—")
+                + " · scope=" + result.Scope
+                + " · resolvedBy=" + ConsoleText.Optional(result.ResolvedBy)
+                + " · alreadyResolved=" + (result.AlreadyResolved ? "true" : "false")
+                + " · resolvedAt=" + ConsoleText.Time(result.ResolvedAtMs)
+                + (string.IsNullOrEmpty(result.Reason) ? "" : " · reason=" + result.Reason);
+
+            await _session.RefreshApprovalsAsync(BuildApprovalsQuery(), timeout.Token);
+            if (_session.AgentRunStarted is not null)
+                await _session.RefreshAgentRunStatusAsync(timeout.Token);
+        }
+        catch (Exception exception)
+        {
+            _pendingApprovalId = null;
+            _pendingApprovalDecision = null;
+            _pendingApprovalCardDigest = null;
+            _approvalConfirmPanel.IsVisible = false;
+            _approvalsFeedbackText.IsVisible = true;
+            _approvalsFeedbackText.Foreground = new SolidColorBrush(Color.Parse("#FF9AA2"));
+            _approvalsFeedbackText.Text = "approvals.resolve 失败：" + DescribeApprovalError(exception);
+            System.Console.WriteLine("[app] approvals.resolve failed: " + ConsoleStartupSession.DescribeError(exception));
+
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                await _session.RefreshApprovalsAsync(BuildApprovalsQuery(), timeout.Token);
+            }
+            catch
+            {
+                // Refresh errors are captured by the session's ApprovalsErrorText.
+            }
+        }
+        finally
+        {
+            _approvalBusy = false;
+            _confirmApprovalButton.IsEnabled = true;
+            Render();
+        }
+    }
+
+    private static string DescribeApprovalError(Exception exception)
+    {
+        var text = ConsoleStartupSession.DescribeError(exception);
+        if (exception is not NodeIpcException { Error: { } error })
+            return text;
+
+        text += " · error.code=" + error.Code + " · layer=" + error.Layer
+            + " · retryable=" + (error.Retryable ? "true" : "false");
+        if (error.Details is { } details)
+            text += " · details=" + details.GetRawText();
+
+        string? status = null;
+        if (error.Details is { ValueKind: JsonValueKind.Object } detailsObject
+            && detailsObject.TryGetProperty("status", out var statusProperty)
+            && statusProperty.ValueKind == JsonValueKind.String)
+            status = statusProperty.GetString();
+
+        switch (error.Code)
+        {
+            case "approval.already_resolved":
+                text += "\n说明：该审批已经有结论（可能已批准 / 已拒绝 / 已过期 / 已取消）；不同决定会 conflict。"
+                    + (status is null ? "" : " details.status=" + status) + " 已刷新列表。";
+                break;
+            case "approval.not_pending":
+                text += "\n说明：该审批已不在 pending 状态（可能刚被另一处处理、过期或取消）。"
+                    + (status is null ? "" : " details.status=" + status) + " 已刷新列表。";
+                break;
+            case "approval.stale":
+                text += "\n说明：卡片已变化，expectedCardDigest 与当前卡片不一致；请刷新后重新选择，不要用旧摘要重试。";
+                break;
+            case "approval.expired":
+                text += "\n说明：审批已过期（expired），不能再 approve / deny。";
+                break;
+            case "approval.not_found":
+                text += "\n说明：找不到该审批卡（可能已被清理或 id 不对）。";
+                break;
+            case "approval.ambiguous_request_id":
+                text += "\n说明：requestId 匹配到多个审批；请用唯一 approvalId。";
+                break;
+            case "approval.limit_exceeded":
+                text += "\n说明：Node 审批 pending 限额已满。";
+                break;
+            case "approval.invalid":
+                text += "\n说明：审批请求参数无效。";
+                break;
+        }
+
+        return text;
+    }
+
+    private void RenderApprovalsSelection()
+    {
+        var connected = _session.State == NodeConnectionState.Connected;
+        var selected = _approvalsListBox.SelectedItem as ApprovalRow;
+        var canAct = connected && !_approvalBusy && _pendingApprovalId is null && selected is { CanResolve: true };
+        _approvalApproveSelectedButton.IsEnabled = canAct;
+        _approvalDenySelectedButton.IsEnabled = canAct;
+    }
+
+    private void RenderApprovals()
+    {
+        var result = _session.Approvals;
+        if (!ReferenceEquals(_renderedApprovals, result))
+        {
+            _renderedApprovals = result;
+            _approvalRows.Clear();
+            if (result is not null)
+            {
+                foreach (var item in result.Approvals)
+                    _approvalRows.Add(ApprovalRow.From(item));
+            }
+
+            _pendingApprovalId = null;
+            _pendingApprovalDecision = null;
+            _pendingApprovalCardDigest = null;
+            _approvalConfirmPanel.IsVisible = false;
+        }
+
+        _approvalsErrorText.IsVisible = !string.IsNullOrEmpty(_session.ApprovalsErrorText);
+        _approvalsErrorText.Text = _session.ApprovalsErrorText ?? string.Empty;
+        var connected = _session.State == NodeConnectionState.Connected;
+        _approvalsRefreshButton.IsEnabled = connected;
+        _approvalsIncludeResolvedCheckBox.IsEnabled = connected;
+
+        if (result is null)
+        {
+            _approvalsSummaryText.Text = connected
+                ? "尚未加载 approvals：点击「刷新 approvals」。"
+                : "尚未连接 Node：请先在「启动」页连接。";
+            RenderApprovalsSelection();
+            return;
+        }
+
+        _approvalsSummaryText.Text = "共 " + result.Total + " 条（过滤后） · pending " + result.Pending
+            + " · 本页 " + result.Approvals.Count + " 条"
+            + " · hasMore=" + (result.HasMore ? "true" : "false")
+            + " · nowUnixMs=" + result.NowUnixMs
+            + " · retention: terminal=" + result.Retention.Terminal + " / maxPending=" + result.Retention.MaxPending
+            + "\n当前列表：" + (_approvalsIncludeResolvedCheckBox.IsChecked == true ? "all（含已处理）" : "pending only")
+            + " · 卡片不含 input 原文"
+            + (result.Approvals.Count == 0 ? " · 当前没有符合条件的审批卡。" : "");
+
+        RenderApprovalsSelection();
+    }
+
+    // ------------------------------------------------------------------ Agent run page
+
+    private async Task RefreshAgentRunStatusAsync()
+    {
+        if (_session.State != NodeConnectionState.Connected || _session.AgentRunStarted is null)
+        {
+            Render();
+            return;
+        }
+
+        await _session.RefreshAgentRunStatusAsync();
+        Render();
+    }
+
+    private void SetAgentRunFeedback(string text, string color)
+    {
+        _agentRunFeedbackText.IsVisible = true;
+        _agentRunFeedbackText.Foreground = new SolidColorBrush(Color.Parse(color));
+        _agentRunFeedbackText.Text = text;
+    }
+
+    private async void OnAgentStartClick(object? sender, RoutedEventArgs e)
+    {
+        if (_session.State != NodeConnectionState.Connected)
+            return;
+
+        var goal = (_agentGoalBox.Text ?? string.Empty).Trim();
+        if (goal.Length == 0)
+        {
+            SetAgentRunFeedback("本地校验失败：goal 不能为空。", "#FF9AA2");
+            return;
+        }
+
+        JsonElement script;
+        try
+        {
+            using var document = JsonDocument.Parse(_agentScriptBox.Text ?? string.Empty);
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                SetAgentRunFeedback("本地校验失败：script 必须是 JSON 数组（例如 [{\"kind\":\"finish\", ...}]）。", "#FF9AA2");
+                return;
+            }
+            script = document.RootElement.Clone();
+        }
+        catch (JsonException exception)
+        {
+            SetAgentRunFeedback("本地校验失败：script 不是合法 JSON —— " + exception.Message, "#FF9AA2");
+            return;
+        }
+
+        _agentBusy = true;
+        _agentRunFeedbackText.IsVisible = false;
+        Render();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var started = await _session.StartAgentRunAsync(new NodeAgentRunStartRequest(goal, script), timeout.Token);
+            if (started is null)
+                return;
+
+            System.Console.WriteLine("[app] run.start runId=" + started.RunId + " traceId=" + started.TraceId + " status=" + started.Status);
+            SetAgentRunFeedback("run.start 已受理：runId=" + started.RunId + " · traceId=" + started.TraceId
+                + " · status=" + started.Status + "（worker 异步推进；请手动「刷新状态」）。", "#BFE3C9");
+            await _session.RefreshAgentRunStatusAsync(timeout.Token);
+        }
+        finally
+        {
+            _agentBusy = false;
+            Render();
+        }
+    }
+
+    private async void OnAgentRefreshStatusClick(object? sender, RoutedEventArgs e) => await RefreshAgentRunStatusAsync();
+
+    private async void OnAgentCancelClick(object? sender, RoutedEventArgs e)
+    {
+        if (_session.State != NodeConnectionState.Connected || _session.AgentRunStarted is null)
+            return;
+
+        _agentBusy = true;
+        Render();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var result = await _session.CancelAgentRunAsync(timeout.Token);
+            if (result is null)
+                return;
+
+            System.Console.WriteLine("[app] run.cancel runId=" + result.RunId + " cancelled=" + result.Cancelled
+                + " cancelRequested=" + result.CancelRequested + " pendingApprovalsCancelled=" + result.PendingApprovalsCancelled
+                + " status=" + result.Status);
+            SetAgentRunFeedback("run.cancel：runId=" + result.RunId
+                + " · cancelled=" + (result.Cancelled ? "true" : "false")
+                + " · cancelRequested=" + (result.CancelRequested ? "true" : "false")
+                + " · pendingApprovalsCancelled=" + result.PendingApprovalsCancelled
+                + " · status=" + result.Status
+                + (string.IsNullOrEmpty(result.Note) ? "" : " · note=" + result.Note)
+                + "。只取消该 run 的 pending approval 并置 cancelRequested，不保证正在执行的模型/工具被强制中断。", "#BFE3C9");
+            await _session.RefreshAgentRunStatusAsync(timeout.Token);
+        }
+        finally
+        {
+            _agentBusy = false;
+            Render();
+        }
+    }
+
+    private void RenderAgentRun()
+    {
+        var connected = _session.State == NodeConnectionState.Connected;
+        _agentRunErrorText.IsVisible = !string.IsNullOrEmpty(_session.AgentRunErrorText);
+        _agentRunErrorText.Text = _session.AgentRunErrorText ?? string.Empty;
+
+        _agentStartButton.IsEnabled = connected && !_agentBusy;
+        _agentRefreshStatusButton.IsEnabled = connected && !_agentBusy && _session.AgentRunStarted is not null;
+        _agentCancelButton.IsEnabled = connected && !_agentBusy && _session.AgentRunStarted is not null;
+
+        if (_session.AgentRunStarted is not { } started)
+        {
+            _agentRunSummaryText.Text = connected
+                ? "尚未启动任何 Agent run。填 goal + script，点「启动 Agent run」；runId 会在本 Console 会话内存中保留（重启清空）。"
+                : "尚未连接 Node：请先在「启动」页连接。";
+            _agentRunStatusDetailsText.Text = _session.State == NodeConnectionState.Connected
+                ? "run.start 只接受 kind=agent；Console 不提供 principal / policy / grant 覆盖。默认无 Grant 时部分调用会被 governance 拒绝（run 可能 failed），本页只显示真实状态，不伪造成功。"
+                : string.Empty;
+            return;
+        }
+
+        var status = _session.AgentRunStatus;
+        var state = status?.Status ?? started.Status;
+        _agentRunSummaryText.Text = "最近 start 的 run: " + started.RunId + " · state=" + state
+            + (status is null ? "（尚未取得 run.status — 点击「刷新状态」）"
+                : " · exitCode=" + (status.ExitCode?.ToString() ?? "—")
+                    + " · pendingApprovals=" + status.PendingApprovals
+                    + " · cancelRequested=" + (status.CancelRequested ? "true" : "false")
+                    + " · error=" + (string.IsNullOrEmpty(status.Error) ? "—" : status.Error));
+
+        var builder = new StringBuilder();
+        builder.Append("runId: ").Append(started.RunId).Append('\n');
+        builder.Append("traceId: ").Append(started.TraceId).Append('\n');
+        builder.Append("run.start 响应 status: ").Append(started.Status).Append('\n');
+        if (status is null)
+        {
+            builder.Append("run.status: 尚未刷新。点击「刷新状态」调用 run.status（摘要，无 input/output 原文）。");
+        }
+        else
+        {
+            builder.Append("runId: ").Append(status.RunId).Append('\n');
+            builder.Append("traceId: ").Append(status.TraceId).Append('\n');
+            builder.Append("status: ").Append(status.Status).Append('\n');
+            builder.Append("startedAt: ").Append(ConsoleText.Time(status.StartedAtMs))
+                .Append(" · endedAt: ").Append(status.EndedAtMs is { } ended ? ConsoleText.Time(ended) : "—").Append('\n');
+            builder.Append("exitCode: ").Append(status.ExitCode?.ToString() ?? "—").Append('\n');
+            builder.Append("pendingApprovals: ").Append(status.PendingApprovals)
+                .Append(" · cancelRequested: ").Append(status.CancelRequested ? "true" : "false").Append('\n');
+            builder.Append("error: ").Append(string.IsNullOrEmpty(status.Error) ? "—" : status.Error).Append('\n');
+            builder.Append("（run.status 只是摘要：无 input / output 原文。）");
+        }
+
+        if (_session.AgentRunCancel is { } cancel)
+        {
+            builder.Append("\nrun.cancel 响应: cancelled=").Append(cancel.Cancelled ? "true" : "false")
+                .Append(" · cancelRequested=").Append(cancel.CancelRequested ? "true" : "false")
+                .Append(" · pendingApprovalsCancelled=").Append(cancel.PendingApprovalsCancelled)
+                .Append(" · status=").Append(cancel.Status)
+                .Append(" · note=").Append(string.IsNullOrEmpty(cancel.Note) ? "—" : cancel.Note);
+        }
+
+        _agentRunStatusDetailsText.Text = builder.ToString();
     }
 
     private static string? ReadString(JsonElement element, string propertyName) =>

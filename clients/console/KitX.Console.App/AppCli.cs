@@ -24,7 +24,7 @@ public sealed record AppCli
     /// <summary>After a successful connect, invoke kitx.system.info@1 once (UI smoke convenience).</summary>
     public bool AutoInvoke { get; init; }
 
-    /// <summary>Short UI smoke: after connect, visit grants / audit / invocations pages via the UI path.</summary>
+    /// <summary>Short UI smoke: after connect, visit grants / approvals / agentrun / audit / invocations pages via the UI path.</summary>
     public bool AutoPages { get; init; }
 
     public bool ShowHelp { get; init; }
@@ -144,11 +144,12 @@ public sealed record AppCli
         TEST / SMOKE-ONLY flags (automation convenience, not needed for normal use):
           --auto-close-ms <ms>      Short UI smoke: close the window after <ms> milliseconds.
           --auto-invoke             Short UI smoke: after connect, invoke kitx.system.info@1 once.
-          --auto-pages              Short UI smoke: after connect, visit the grants / audit /
-                                    invocations pages (same handlers as the nav buttons) and
-                                    print their totals. Combine with --auto-close-ms.
+          --auto-pages              Short UI smoke: after connect, visit the grants / approvals /
+                                    agentrun / audit / invocations pages (same handlers as the
+                                    nav buttons) and print their totals. Combine with --auto-close-ms.
           --probe                   Headless flow; with --dev-test-identity it also revokes the
-                                    isolated test grant of the throwaway Node it spawned.
+                                    isolated test grant of the throwaway Node it spawned. Also
+                                    checks approvals.list and a finish-only run.start/status/cancel.
         These flags stay available (no gate); they are documented as test/smoke only.
 
         Default identity is the plain u-local principal (grants:0): every invoke is expected to

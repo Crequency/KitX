@@ -60,6 +60,7 @@ internal static class Program
             await RunStartupFlowAsync(nodePath, identity);
             await RunPermissionDeniedFlowAsync(nodePath);
             await RunConsoleApiFlowAsync(nodePath);
+            await RunApprovalsRunFlowAsync();
             await RunPendingRegressionFlowAsync();
         }
         catch (Exception exception)
@@ -467,6 +468,143 @@ internal static class Program
             {
                 await client.DisconnectAsync(Seconds(20));
                 Require(client.State == NodeConnectionState.Disconnected, "State == Disconnected after DisconnectAsync");
+            }
+        );
+    }
+
+    private static async Task RunApprovalsRunFlowAsync()
+    {
+        var options = FakeNodeOptions("approvals-run");
+        await using var client = new NodeIpcClient(options);
+        client.StateChanged += (_, e) => System.Console.WriteLine("[state:fake-approvals] " + e.State);
+
+        await Case(
+            "approvals.list (fake): pending DTO parse, sanitized card (no input field), status filter",
+            async () =>
+            {
+                await client.ConnectAsync(Seconds(20));
+                var page = await client.GetApprovalsAsync(new NodeApprovalsListQuery(), Seconds(20));
+                System.Console.WriteLine("[approvals.list] total=" + page.Total + " pending=" + page.Pending
+                    + " shown=" + page.Approvals.Count + " hasMore=" + page.HasMore);
+                Require(page.Total == 1 && page.Pending == 1 && page.Approvals.Count == 1, "one pending approval expected");
+                Require(!page.HasMore && page.Retention.Terminal == 256 && page.Retention.MaxPending == 64, "retention/page metadata");
+
+                var card = page.Approvals[0];
+                Require(card.ApprovalId == "apr-fake-0001" && card.RequestId == "apr-fake-0001", "approvalId/requestId");
+                Require(card.Source == "agent" && card.Kind == "tool" && card.Status == "pending", "source/kind/status");
+                Require(card.RunId == "run-fake-0001" && card.TraceId == "tr-fake-approval-1", "runId/traceId");
+                Require(card.NodeId is null && card.Provider == "kitx.fake", "nodeId/provider");
+                Require(card.Capability == "kitx.desktop.setWallpaper@1", "capability");
+                Require(card.Summary == "fake approval summary" && card.Reason == "fake approval reason", "summary/reason");
+                Require(card.Effects == "writes" && card.Permissions.Count == 1 && card.Permissions[0] == "desktop.wallpaper.write", "effects/permissions");
+                Require(card.RequiresApproval && card.CreatedAtMs == 1700000000000 && card.ExpiresAtMs == 1700000300000, "requiresApproval/createdAt/expiresAt");
+                Require(card.ResolvedAtMs is null && card.Resolution is null, "pending card has no resolution");
+                Require(card.CardDigest == "sha256:fake-digest-0001", "cardDigest");
+
+                var serialized = JsonSerializer.Serialize(card);
+                Require(!serialized.Contains("input", StringComparison.OrdinalIgnoreCase),
+                    "sanitized approval DTO exposes no input field");
+                Require(!serialized.Contains("extraCardNoise", StringComparison.Ordinal),
+                    "unknown extra fields from the wire are ignored by the DTO whitelist");
+
+                var approvedEmpty = await client.GetApprovalsAsync(new NodeApprovalsListQuery(Status: "approved"), Seconds(20));
+                Require(approvedEmpty.Total == 0 && approvedEmpty.Approvals.Count == 0, "status filter approved -> empty page before resolve");
+                var allPage = await client.GetApprovalsAsync(new NodeApprovalsListQuery(Status: "all"), Seconds(20));
+                Require(allPage.Total == 1 && allPage.Approvals.Count == 1, "status=all includes pending card");
+            }
+        );
+
+        await Case(
+            "approvals.resolve (fake): stale → approve → repeat alreadyResolved → conflict → resolved list",
+            async () =>
+            {
+                var stale = await RequireThrowsAsync<NodeIpcException>(() =>
+                    client.ResolveApprovalAsync("apr-fake-0001", "approve", null, "sha256:wrong-digest", Seconds(20)));
+                Require(stale.Code == "approval.stale" && stale.Error?.Layer == "permission", "wrong digest -> approval.stale (layer permission)");
+
+                var first = await client.ResolveApprovalAsync(
+                    "apr-fake-0001", "approve", "smoke says yes", "sha256:fake-digest-0001", Seconds(20));
+                System.Console.WriteLine("[approval.resolve] status=" + first.Status + " decision=" + first.Decision
+                    + " alreadyResolved=" + first.AlreadyResolved + " resolvedBy=" + first.ResolvedBy);
+                Require(first.ApprovalId == "apr-fake-0001" && first.Status == "approved" && first.Decision == "approve", "first approve result");
+                Require(first.Scope == "once" && first.ResolvedBy == "local-stdio" && !first.AlreadyResolved, "scope/resolvedBy/alreadyResolved=false");
+                Require(first.Reason == "smoke says yes" && first.ResolvedAtMs == 1700000100000, "reason/resolvedAtMs");
+
+                var repeat = await client.ResolveApprovalAsync(
+                    "apr-fake-0001", "approve", null, "sha256:fake-digest-0001", Seconds(20));
+                Require(repeat.AlreadyResolved && repeat.Status == "approved" && repeat.Decision == "approve", "same decision -> alreadyResolved=true");
+                Require(repeat.ResolvedAtMs == first.ResolvedAtMs, "repeat keeps resolvedAtMs");
+
+                var conflict = await RequireThrowsAsync<NodeIpcException>(() =>
+                    client.ResolveApprovalAsync("apr-fake-0001", "deny", null, "sha256:fake-digest-0001", Seconds(20)));
+                System.Console.WriteLine("[approval.conflict] code=" + conflict.Code
+                    + " details=" + (conflict.Error?.Details?.GetRawText() ?? "-"));
+                Require(conflict.Code == "approval.already_resolved" && conflict.Error?.Layer == "permission", "other decision -> approval.already_resolved");
+                Require(conflict.Error?.Details is { } conflictDetails
+                    && conflictDetails.TryGetProperty("status", out var conflictStatus)
+                    && conflictStatus.ValueKind == JsonValueKind.String
+                    && conflictStatus.GetString() == "approved", "conflict details.status=approved");
+
+                var notFound = await RequireThrowsAsync<NodeIpcException>(() =>
+                    client.ResolveApprovalAsync("apr-missing", "approve", null, null, Seconds(20)));
+                Require(notFound.Code == "approval.not_found", "unknown approval -> approval.not_found");
+
+                var pendingAfter = await client.GetApprovalsAsync(new NodeApprovalsListQuery(Status: "pending"), Seconds(20));
+                Require(pendingAfter.Total == 0 && pendingAfter.Approvals.Count == 0 && pendingAfter.Pending == 0, "pending list is empty after resolve");
+                var approvedPage = await client.GetApprovalsAsync(new NodeApprovalsListQuery(Status: "approved"), Seconds(20));
+                Require(approvedPage.Total == 1 && approvedPage.Approvals.Count == 1, "approved list has the resolved card");
+                var resolved = approvedPage.Approvals[0];
+                var resolution = resolved.Resolution
+                    ?? throw new InvalidOperationException("resolved card carries resolution");
+                Require(resolved.Status == "approved", "resolved card status approved");
+                Require(resolution.ResolvedBy == "local-stdio" && resolution.Decision == "approve"
+                    && resolution.Scope == "once" && !resolution.AlreadyResolved, "resolution fields");
+                Require(resolved.ResolvedAtMs == first.ResolvedAtMs, "resolvedAtMs on resolved card");
+                Require(resolved.CardDigest == "sha256:fake-digest-0001", "resolved card keeps cardDigest");
+            }
+        );
+
+        await Case(
+            "agent run (fake): run.start → run.status → run.cancel → cancelled status, run.not_found, script_invalid",
+            async () =>
+            {
+                using var scriptDocument = JsonDocument.Parse("[{\"kind\":\"finish\",\"summary\":\"smoke fake\"}]");
+                var started = await client.StartAgentRunAsync(
+                    new NodeAgentRunStartRequest("smoke fake goal", scriptDocument.RootElement.Clone()), Seconds(20));
+                System.Console.WriteLine("[run.start] runId=" + started.RunId + " traceId=" + started.TraceId + " status=" + started.Status);
+                Require(started.RunId == "run-fake-0001" && started.TraceId == "tr-fake-run-1" && started.Status == "running", "run.start result");
+
+                var running = await client.GetRunStatusAsync(started.RunId, Seconds(20));
+                System.Console.WriteLine("[run.status] status=" + running.Status + " exitCode=" + (running.ExitCode?.ToString() ?? "-")
+                    + " pendingApprovals=" + running.PendingApprovals + " cancelRequested=" + running.CancelRequested);
+                Require(running.RunId == started.RunId && running.TraceId == started.TraceId && running.Status == "running", "running status");
+                Require(running.ExitCode is null && running.EndedAtMs is null && running.Error is null && !running.CancelRequested, "running nulls");
+                Require(running.StartedAtMs == 1700000000100, "startedAtMs");
+                Require(running.PendingApprovals == 0, "pendingApprovals parsed (0 after approval was resolved)");
+
+                var cancel = await client.CancelAgentRunAsync(started.RunId, Seconds(20));
+                System.Console.WriteLine("[run.cancel] cancelled=" + cancel.Cancelled + " cancelRequested=" + cancel.CancelRequested
+                    + " pendingApprovalsCancelled=" + cancel.PendingApprovalsCancelled + " status=" + cancel.Status);
+                Require(cancel.RunId == started.RunId && cancel.Cancelled && cancel.CancelRequested, "cancel response booleans");
+                Require(cancel.PendingApprovalsCancelled == 1 && cancel.Status == "running", "pendingApprovalsCancelled/status");
+                Require(cancel.Note.Contains("fake cancel note", StringComparison.Ordinal), "cancel note");
+
+                var cancelledStatus = await client.GetRunStatusAsync(started.RunId, Seconds(20));
+                Require(cancelledStatus.Status == "cancelled" && cancelledStatus.CancelRequested, "status after cancel");
+                Require(cancelledStatus.Error == "run_cancelled" && cancelledStatus.EndedAtMs == 1700000000900, "cancelled error/endedAtMs");
+
+                var missingStatus = await RequireThrowsAsync<NodeIpcException>(() => client.GetRunStatusAsync("run-missing", Seconds(20)));
+                Require(missingStatus.Code == "run.not_found", "unknown run.status -> run.not_found");
+                var missingCancel = await RequireThrowsAsync<NodeIpcException>(() => client.CancelAgentRunAsync("run-missing", Seconds(20)));
+                Require(missingCancel.Code == "run.not_found", "unknown run.cancel -> run.not_found");
+
+                using var invalidScript = JsonDocument.Parse("[]");
+                var invalidStart = await RequireThrowsAsync<NodeIpcException>(() =>
+                    client.StartAgentRunAsync(new NodeAgentRunStartRequest("", invalidScript.RootElement.Clone()), Seconds(20)));
+                Require(invalidStart.Code == "agent.script_invalid" && invalidStart.Error?.Layer == "lifecycle", "invalid goal/script -> agent.script_invalid");
+
+                await client.DisconnectAsync(Seconds(20));
+                Require(client.State == NodeConnectionState.Disconnected, "disconnected after fake approvals-run flow");
             }
         );
     }

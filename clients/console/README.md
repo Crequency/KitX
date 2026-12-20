@@ -29,11 +29,11 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
 
 - 不带 `--identity`：默认主体 `local_user u-local`，`grants:0` → 任何调用都被 `permission.denied` 拒绝（即使契约 `permissions: []`，因为授权器默认拒绝一切）。
 - `--identity console-ui`（仅 dev/test）：隔离测试身份 `u-kitx-test-console-ui` + 1 个 wildcard 测试 Grant，`isolatedTestIdentity:true`；**不是生产身份**。
-- `grants.list` / `grants.revoke` / `audit.list` / `invocations.list` 自 HEAD 1ddd3a1a 起可用（protocol 1 additive，见下）。**没有 grants.create / 签发接口**，也没有审批 resolve 的实现；生产身份/Grant 配置路径仍未解决。
+- `grants.list` / `grants.revoke` / `audit.list` / `invocations.list` 自 HEAD 1ddd3a1a 起可用；`approvals.list` / `approvals.resolve` / `run.start` / `run.status` / `run.cancel` 自 HEAD 30ff19a3 起可用（protocol 1 additive，见下与 §3.7）。**没有 grants.create / 签发接口**；生产身份/Grant 配置路径仍未解决。
 
-## Console 本地 API：grants / audit / invocations（protocol 1 additive）
+## Console 本地 API：grants / audit / invocations / approvals / run（protocol 1 additive）
 
-权威：`runtime/node/PROTOCOL.md` §3.6、`runtime/node/src/console_api.rs`。均为 **ControlResult**（`{protocol,id,result}`）+ ErrorFrame；不是能力调用，不产生 invocationId。
+权威：`runtime/node/PROTOCOL.md` §3.6–§3.7（§3.7 为 approvals / Agent run）。均为 **ControlResult**（`{protocol,id,result}`）+ ErrorFrame；不是能力调用，不产生 invocationId。
 
 | NodeIpcClient 方法 | Result / 备注 |
 |---|---|
@@ -42,17 +42,29 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
 | `GetAuditAsync(limit=50, offset=0, ct)` | `NodeAuditListResult`：records[]（atMs, principal{kind,id,onBehalfOf[]}, capability, major, grantId, capabilityPattern, matchedResources, requestedResources, decision, errorCode, reason, missing, approvalId, inputDigest, binding, traceId, runId, nodeId）, total, limit, offset, hasMore, newestFirst。 |
 | `GetInvocationsAsync(query, ct)` | `NodeInvocationListQuery(Limit=50, Offset=0, Status?, Capability?, Major?, TraceId?)`；`NodeInvocationsListResult`（available, source, retention, maxRetained, invocations[], total, limit, offset, hasMore）。摘要字段：invocationId, requestId, capability, major, status, traceId, principal(JsonElement), startedAtUnixMs, timing(JsonElement?), replayed, parentInvocationId?, errorCode?。 |
 
+
+| `GetApprovalsAsync(query, ct)` | `NodeApprovalsListQuery(Status?=null, RunId?=null, Source?=null, IncludeResolved?=null, Limit=50, Offset=0)` → `NodeApprovalsListResult(Approvals, Total, Pending, NowUnixMs, HasMore, Retention{Terminal,MaxPending})`。`NodeApprovalView`：approvalId, requestId, source, kind, status, runId, traceId, nodeId?, capability?, provider?, summary, reason, permissions[], effects?, requiresApproval, createdAtMs, expiresAtMs, resolvedAtMs?, resolution?, cardDigest。**DTO 不建模 action / input，更无 input 原文**（未知字段忽略）。 |
+| `ResolveApprovalAsync(approvalId, decision, reason?, expectedCardDigest?, ct)` | 一次性 approve / deny（decision 只允许 "approve" 或 "deny"）→ `NodeApprovalResolution(approvalId, status, decision?, scope, resolvedAtMs, resolvedBy, reason?, alreadyResolved)`。错误是 ErrorFrame（`approval.not_found` / `approval.not_pending` / `approval.expired` / `approval.already_resolved` / `approval.stale` / `approval.ambiguous_request_id` / `approval.limit_exceeded` / `approval.invalid`；layer=permission，details.status / details.reason）。 |
+| `StartAgentRunAsync(NodeAgentRunStartRequest, ct)` | 请求只有 goal、script（JsonElement array）、goalId?、traceId?；**kind 固定 "agent"**，不发送 principal / policy / grant 覆盖 → `NodeAgentRunStartResult(runId, traceId, status)`。 |
+| `GetRunStatusAsync(runId, ct)` | `NodeAgentRunStatus(runId, traceId, status, startedAtMs, endedAtMs?, exitCode?, error?, pendingApprovals, cancelRequested)`；未知 runId → `run.not_found`。 |
+| `CancelAgentRunAsync(runId, ct)` | `NodeAgentRunCancelResult(runId, cancelled, cancelRequested, pendingApprovalsCancelled, status, note)`；只取消该 run 的 pending approval 并置 cancelRequested，不强制中断在途模型 / 工具。 |
 - Node 侧限制：limit 1..=200、offset >= 0；status/capability/traceId 需非空字符串；非法参数/越界由 Node 回 `protocol.error`（客户端抛 `NodeIpcException`）。
 - 语义 / 边界：grants 与 audit 来自 governance Authorizer；未注入 governance 时 Node 回 `lifecycle.unsupported_operation`（**不伪造空列表**）。audit 是摘要，不含 input/output 原文（inputDigest 仅摘要）。invocations 是 Node **内存**最近 200 条、新→旧、重启清空，不持久化。stdio 控制面没有调用方认证（同用户本机可信边界）。**grants.revoke 会写审计**：da8de74a 起，首次成功（NewlyRevoked）写一条 operator audit —— decision=revoked、capability=grants.revoke（major=0）、grantId=被撤销 Grant、reason=operator_revoked、actor=local_user/local-stdio（仅标签，不是强认证）；这是审计事件、不是 authorize 判定；重复撤销（alreadyRevoked=true）不再写，audit.list 里 revoked 仍只有一条。invocations.principal 取自 invoke.principal，仅显示用、不是独立强认证。**UI 不能签发 Grant。**
+- approvals.list：默认 pending；status ∈ pending|all|approved|denied|expired|cancelled，status=all 等同 includeResolved=true；limit 1..=200、offset>=0；total/pending 是过滤后总数；retention=terminal 256 / maxPending 64。卡片来自 ApprovalRegistry 的脱敏投影（只有 inputDigest / 摘要 / 权限 / effects / baseline 等白名单字段），**绝无 action.input 原文**。审批记录不是 governance audit 的 allow/deny 判定。
+- approvals.resolve：返回只落定审批状态（scope=once，resolvedBy 是固定 "local-stdio" 标签，不是强认证），不代表工具 / run 已执行完成。同 decision 重复 resolve → 成功但 alreadyResolved=true；不同 decision → `approval.already_resolved` + details.status；expectedCardDigest 不匹配 → `approval.stale`；过期 → `approval.expired`；已不在 pending → `approval.not_pending`。
+- run.start 只接受 kind=agent（其它 kind → lifecycle.unsupported_operation）；goal 非空 ≤4096，script 非空数组 ≤128 条且每条有非空 kind。缺真实 ProviderRuntime manifests → agent.provider_runtime_missing；缺 governance → agent.governance_missing（fail closed，不造假 run）。run.status 只返回摘要（无 input/output 原文）：running|completed|failed|blocked|cancelled + exitCode/error/pendingApprovals/cancelRequested。run.cancel 只取消该 run 的 pending approval 并置 cancelRequested（不保证 in-flight 模型 / 工具被打断）。Node 未注入 Agent run host → lifecycle.unsupported_operation。
+- 默认 u-local（无 identity）并不代表 run.start 一定失败：finish-only script 不发工具调用，实测也 completed / exitCode=0；需要 governance 的动作则可能被拒 → run failed。UI 纯显示实际 status / error，不伪造成功。审批 / 运行同属 stdio 控制面（同 OS 用户可信边界，无 caller auth）。
 
 ## Avalonia 启动页：KitX.Console.App
 
-最小可运行 Avalonia 应用：启动页 + 授权·审批 / 运行历史 / 审计三页（设备仍在侧栏标「待 Node API」，只占位）。
+最小可运行 Avalonia 应用：启动页 + 授权 / 审批 / Agent 运行 / 运行历史 / 审计页（设备仍在侧栏标「待 Node API」，只占位）。
 
 - 绑定现有 `KitX.Console.Node` 的 `NodeIpcClient`（protocol 1 stdio）；没有引用旧 Dashboard 工程，也没有 ReactiveUI/FluentAvalonia 依赖（用 Avalonia 自带 FluentTheme + code-behind，参考旧 Dashboard 的配色/圆角/侧栏心智：启动、设备、授权/审批、运行历史）。
 - 界面：Node 路径输入框 + 连接/断开/刷新；顶部与状态卡显示连接状态（未连接/连接中/已连接·ready/连接失败）、ready 字段（nodeVersion、standardVersion、instanceId、principal、grants、isolatedTestIdentity）与 ping 结果；右侧 capabilities 列表（id/summary/effects/approval/permissions/可用徽标/unavailableReason）；左侧「查看本机信息」按钮调用 `kitx.system.info@1`（includeProcess=true），成功显示 output JSON + invocationId/traceId/binding，失败显示 error.code/layer/message/details。
 - **新页面**（侧栏按钮切换；未连接时显示「尚未连接 Node」）：
-  - **授权 · 审批**：`grants.list` 列表（grantId + 生效中/已撤销徽标 + subject/issuer/capabilities/resources/constraints/usage/remaining/delegable/revokedAt）。选中一条生效中的 Grant → 点「撤销所选的 Grant…」→ 展开橙色二次确认面板 → **只有再点「确认撤销（不可恢复）」才调用 `grants.revoke`**（取消/改选会清掉 pending）；成功后刷新列表并显示 revokedAt/alreadyRevoked，失败显示 error code/message/details。不能签发 Grant。
+  - **授权**：`grants.list` 列表（grantId + 生效中/已撤销徽标 + subject/issuer/capabilities/resources/constraints/usage/remaining/delegable/revokedAt）。选中一条生效中的 Grant → 点「撤销所选的 Grant…」→ 展开橙色二次确认面板 → **只有再点「确认撤销（不可恢复）」才调用 `grants.revoke`**（取消/改选会清掉 pending）；成功后刷新列表并显示 revokedAt/alreadyRevoked，失败显示 error code/message/details。不能签发 Grant。
+  - **审批**：`approvals.list`（默认 pending；勾选「包含已处理（all）」切到 status=all）列表显示 approvalId/runId/traceId/kind/capability/summary/effects/permissions/createdAt/expiresAt/status/cardDigest/requiresApproval/provider/reason/resolvedBy/resolution（含 alreadyResolved）——全部来自上面的脱敏 DTO，**不含也不展示任何 input 原文**。选中 pending 卡 → Approve… 或 Deny… → 橙色二次确认面板（显示 approvalId / cardDigest，并有可选 reason 输入）→ 只有点「确认（一次性）」才调 `approvals.resolve`（携带 expectedCardDigest）；取消 / 改选 / 刷新会清 pending。成功后显示 status/decision/scope/resolvedBy/alreadyResolved 等并刷新（若有 run 也刷新 run.status）；失败显示 error.code/layer/details，并针对 approval.already_resolved（conflict）/ approval.stale / approval.not_pending / approval.expired / approval.not_found 给中文解释。
+  - **Agent 运行**：goal 输入 + script JSON 文本框（默认内置 finish-only 示例，可改；本地先检查 JSON 数组）。「启动 Agent run（kind=agent）」→ `run.start` → 显示 runId / traceId（内存保留最近一次 start）；「刷新状态」→ `run.status` 显示 state / exitCode / pendingApprovals / cancelRequested / endedAt / error；「取消 run」→ `run.cancel` 显示 cancelled / cancelRequested / pendingApprovalsCancelled / status / note。只显示状态摘要与错误，不回显 input/output 原文；不提供 principal / policy / grant 覆盖。失败（agent.script_invalid / agent.governance_missing / agent.provider_runtime_missing / lifecycle.unsupported_operation）显示结构化 error code。
   - **运行历史**：`invocations.list` 列表：status 徽标 + capability@major + principal + startedAt + traceId + invocationId + requestId + duration + replayed + errorCode；有 status / capability / traceId 三个可选过滤框与「应用筛选 / 清空筛选」；上一页/下一页（limit 50 / offset）；显示 total、hasMore、source、retention、maxRetained。
   - **审计**：`audit.list`（limit 200, offset 0, newestFirst）列表：decision 徽标（**allow 绿 / deny 红 / revoked 紫 + 「Grant 已撤销 · revoked」**，revoked 不与 allow 混淆）+ at + principal/onBehalfOf + capability@major + grantId + capabilityPattern + errorCode/reason + matched/requested resources + missing + approvalId + inputDigest + binding + traceId/runId/nodeId；明确标注「只有摘要，无 input/output 原文」。
   - 默认 u-local 无 grant 时：grants 列表正常显示 total=0 的空列表；若已触发过一次被拒绝的 invoke，audit/invocations 各自出现 deny / failed(permission.denied) 的记录——不需要 dev-test 身份。
@@ -65,10 +77,10 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
   |---|---|
   | `--node <path>` | 指定 kitx-node(.exe) 路径（相对当前目录） |
   | `--dev-test-identity <label>` | **仅 dev/test**：给子进程加 `--identity <label>`；UI 显示 DEV/TEST 横幅 |
-  | `--probe` | 不弹窗；用同一个 `ConsoleStartupSession` 连接 → ping/capabilities → invoke system.info，并验证 grants.list/audit.list/invocations.list；带 `--dev-test-identity` 时还会撤销该临时 Node 的隔离 test grant（其内存态随进程丢弃）并验证/断言 permission.revoked；probe 同时真正断言 revoke 返回值（首次 revoked=true/alreadyRevoked=false、重复 alreadyRevoked=true）、AuditRow.DecisionText 含「Grant 已撤销」+ revoked、重复 revoke 后 revoked 审计仍只有 1 条；任何断言失败 exit 1 |
+  | `--probe` | 不弹窗；用同一个 `ConsoleStartupSession` 连接 → ping/capabilities → invoke system.info，并验证 grants.list/audit.list/invocations.list；带 `--dev-test-identity` 时还会撤销该临时 Node 的隔离 test grant（其内存态随进程丢弃）并验证/断言 permission.revoked；probe 同时真正断言 revoke 返回值（首次 revoked=true/alreadyRevoked=false、重复 alreadyRevoked=true）、AuditRow.DecisionText 含「Grant 已撤销」+ revoked、重复 revoke 后 revoked 审计仍只有 1 条；任何断言失败 exit 1；另含真实 Node 的 approvals.list 与 finish-only run.start→run.status→run.cancel 断言 |
   | `--auto-close-ms <ms>` | 短 UI smoke：窗口到点自动关闭（会走 session Dispose / graceful shutdown） |
   | `--auto-invoke` | 短 UI smoke：连接成功后自动调用一次 `kitx.system.info@1` |
-| `--auto-pages` | 短 UI smoke：连接后按导航 handler 依次打开 grants → audit → invocations → 返回启动页并打印各列表 total |
+| `--auto-pages` | 短 UI smoke：连接后按导航 handler 依次打开 grants → approvals → agentrun → audit → invocations → 返回启动页并打印各列表 total |
   | `--help` | 用法 |
 
   注：`--probe`、`--auto-close-ms`、`--auto-invoke`、`--auto-pages` 是 **测试 / 冒烟用 flags**（仅自动化或开发验证；保留可用、未加 gate）。
@@ -87,7 +99,7 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
   & $app --node 'target/debug/kitx-node.exe' --dev-test-identity console-ui --auto-invoke --auto-close-ms 3500
   ```
 
-  源码：`KitX.Console.App/` = csproj、Program.cs、App.axaml(.cs)、MainWindow.axaml(.cs)、ConsoleStartupSession.cs、AppCli.cs、CapabilityRow.cs、ConsoleRows.cs（GrantRow/InvocationRow/AuditRow）、ProbeRunner.cs。
+  源码：`KitX.Console.App/` = csproj、Program.cs、App.axaml(.cs)、MainWindow.axaml(.cs)、ConsoleStartupSession.cs、AppCli.cs、CapabilityRow.cs、ConsoleRows.cs（GrantRow/InvocationRow/AuditRow/ApprovalRow）、ProbeRunner.cs。
 
 ## 构建与运行（轻量；由 Lead 调度）
 
@@ -101,12 +113,13 @@ dotnet build 'clients/console/KitX.Console.App/KitX.Console.App.csproj' -m:4 -no
 dotnet run --project 'clients/console/KitX.Console.Smoke/KitX.Console.Smoke.csproj' --no-build -- --node 'target/debug/kitx-node.exe'
 ```
 
-冒烟会跑四段（当前 21 例全过，退出码 0）：
+冒烟会跑五段（当前 24 例全过，退出码 0）：
 
 1. 带 `--identity console-ui` 的成功链路（ready/ping/capabilities/system.info/status/invalid_argument/unknown capability/cancel-unknown）；
 2. 默认无 Grant 的 `permission.denied` 拒绝链路（并验证 grants.list 返回空列表、invocations/audit 记录 failed/deny）；
 3. Console 本地 API（dev-test 隔离身份的一次性 Node）：grants.list 看到 grant-test-console-ui；audit/invocations 初始为空；invoke 后 invocations 摘要/filters/offset 分页 + audit 的 allow 记录；grants.revoke → revokedAt → 幂等重复 → 后续 invoke 得 permission.revoked；未知 grant → invalid_argument/grant_not_found。
-4. 脚本化 fake-node 的 pending 回归：重复 in-flight id 被拒且完成后同名 RequestId 可复用、响应乱序仍按 id 关联、shutdown ack 先于在途结果仍能交付、入站 >4 MiB 帧被拒（`KitX.Console.Smoke --fake-node duplicate|out-of-order|shutdown-race|oversized`，只用于测试，不是 Node 实现）。
+4. approvals / Agent run（fake `approvals-run` 场景，stateful wire peer）：approvals.list pending DTO parse（含脱敏断言：序列化后的卡片不含 input 字段、未知字段被忽略）；status filter（approved 空 / all 含 pending）；approvals.resolve：wrong digest→approval.stale、approve→approved/scope=once/resolvedBy=local-stdio、同 decision 重复→alreadyResolved=true、不同 decision→approval.already_resolved(details.status=approved)、未知 id→approval.not_found、resolved 列表含 resolution；run.start→running→run.status→run.cancel→cancelled status + cancelRequested，run.not_found 与 agent.script_invalid。
+5. 脚本化 fake-node 的 pending 回归：重复 in-flight id 被拒且完成后同名 RequestId 可复用、响应乱序仍按 id 关联、shutdown ack 先于在途结果仍能交付、入站 >4 MiB 帧被拒（`KitX.Console.Smoke --fake-node duplicate|out-of-order|shutdown-race|oversized`，只用于测试，不是 Node 实现）。
 
 pending 表在收到响应帧（DispatchLine）时立即移除；SendRequestAsync 的 finally 再做一次按引用比对的移除，成功/失败/取消都不会留下条目。
 入站 stdout 由适配器按字节读行并限制 4 MiB（不含换行；CRLF 容忍）：超限记 `protocol.frame_too_large`、中止连接并 Fail pending，永不无界缓存。
