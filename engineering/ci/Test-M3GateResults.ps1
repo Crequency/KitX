@@ -91,17 +91,19 @@ function Measure-TestLog {
 function Measure-TestTargets {
     param([string]$Text)
     $counts = @{}
-    $current = $null
-    foreach ($line in ($Text -split '\r?\n')) {
-        if ($line -match '^\s*Running tests\\([^\\]+)\.rs ') { $current = $Matches[1]; continue }
-        if ($null -ne $current -and $line -match '^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored;') {
-            $counts[$current] = [pscustomobject]@{ status = $Matches[1]; passed = [int]$Matches[2]; failed = [int]$Matches[3]; ignored = [int]$Matches[4] }
-            $current = $null
-        }
+    $headers = [regex]::Matches($Text, '(?m)^\s*Running (?:unittests src\\lib\.rs|tests\\([^\\\r\n]+)\.rs) \(')
+    $results = [regex]::Matches($Text, '(?m)^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored;')
+    # cargo writes Running headers to stderr and test results to stdout; PowerShell
+    # merges those streams with different buffering. Zip the two ordered sequences
+    # instead of pairing a header with the next result line.
+    $n = [Math]::Min($headers.Count, $results.Count)
+    for ($i = 0; $i -lt $n; $i++) {
+        if ($headers[$i].Groups[1].Success) { $name = $headers[$i].Groups[1].Value } else { $name = 'lib' }
+        $r = $results[$i]
+        $counts[$name] = [pscustomobject]@{ status = $r.Groups[1].Value; passed = [int]$r.Groups[2].Value; failed = [int]$r.Groups[3].Value; ignored = [int]$r.Groups[4].Value }
     }
     return $counts
 }
-
 
 function Measure-LibTestBlock {
     param([string]$Text, [string]$CratePrefix)
@@ -257,7 +259,7 @@ Add-Check 'FFI release build has cargo Finished line (no test-support)' $ffiRele
 
 $status = if ($script:failures.Count -eq 0) { 'pass' } else { 'fail' }
 $suites = @(
-    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 820; ok = $workspaceOk }
+    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 821; ok = $workspaceOk }
     [ordered]@{ name = 'ffi-test-support'; log = 'logs/04-ffi-test.log'; blocks = $ffi.blocks; passed = $ffi.passed; failed = $ffi.failed; ignored = $ffi.ignored; minimumPassed = 40; ok = $ffiOk }
     [ordered]@{ name = 'ffi-lib'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiLib.passed; failed = $ffiLib.failed; ignored = $ffiLib.ignored; minimumPassed = 18; ok = $ffiLibOk }
     [ordered]@{ name = 'ffi-abi-v1'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiAbi.passed; failed = $ffiAbi.failed; ignored = $ffiAbi.ignored; minimumPassed = 14; ok = $ffiAbiOk }
