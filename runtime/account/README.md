@@ -226,7 +226,7 @@ projected_snapshot() = confirmed + pending 乐观叠加
 `AccountSnapshot` 字段：`devices`（`display_name/name_revision/name_actor_node_id/name_operation_id/rename_conflicts/preference_revision/preferences`）、
 `account_preference_revision/account_preferences`、`favorites`、`grants`、`revoked_devices`。
 
-## LAP 与选举（提议，非安全共识）
+## LAP 与选举（旧 coordination-only 提议，非安全共识；见下节认证协调器）
 
 - `LapCache::new(scope, holder, term)` + `sync_with`（同副本）；`receive(&op, now)` → `LapReceipt{cached, duplicate}`，
   **只代表 LAP 已缓存，不代表云端确认**；设备在收到 CAP 回执前必须保留原始操作。
@@ -238,7 +238,9 @@ projected_snapshot() = confirmed + pending 乐观叠加
 - quorum：`QuorumRule::Majority` = `n/2+1`（缺省），或 `All`；得票 ≥ 阈值且排序最高的候选当选，否则 `winner=None`（各设备按副本能力降级）。
 - `LapLease{scope, holder, term, issued_at_ms, expires_at_ms}`；`LeaseMonitor::observe(now)` 过期 → `Expired` 并设置 `cooldown_until = now + cooldown_ms`；`may_start_election(now)` 仅在没有有效租约且冷却期结束时为 true；`heartbeat(holder, term, now)` 只有当前 holder + 当前 term + 租约有效才续。term 不能回退。
 
-### 明确未做（不是安全选举）
+### 明确未做（旧 coordination-only 路径，不是安全选举）
+
+> 本小节的「未做」只适用于旧 coordination-only 路径。方案 B 的 `securityModel=authenticated` 见下面「认证协调器」：它增加了证书成员、签名投票/租约、TermCertificate 与持久 high-water/replay 防护，但仍不是共识/BFT。
 
 - 不验签、不防女巫 / 拜占庭、不防重放：投票与候选结构体未经签名，成员身份由 session/identity 层负责；
 - **允许同时多个有效 LAP**（07 §3.3：网络分区 / 家庭与办公网长期并存正常）；租约是软状态，不是 fencing token，不保证唯一 Leader；
@@ -248,24 +250,24 @@ projected_snapshot() = confirmed + pending 乐观叠加
 
 ### LAP 产品化（WP4；Node/CLI state dir）
 
-- `runtime/account/src/lap_state.rs`：`LapState { node_id, lap_id, cache, election, monitor, config, saved_at_ms }`；
-  `lap_state_to_json` / `lap_state_from_json`（schema `kitx.lap-state/1`）roundtrip 持久化
+- `runtime/account/src/lap_state.rs`：`LapState { node_id, lap_id, cache, election, monitor, config, saved_at_ms, security_model, auth }`；
+  `lap_state_to_json` / `lap_state_from_json`（schema `kitx.lap-state/1`）roundtrip 持久化（旧 JSON 无 `securityModel` 时按 coordination-only 读；authenticated 必须有 `auth`）
   `LapCache`（含 `AccountReplica` 的 confirmed snapshot / position / pending / `localSequence` / `nextLogSeq`）、
   `Election`（members / candidates / votes）、`LeaseMonitor`（lease / cooldownUntilMs / config）。
 - `runtime/node/src/lap.rs`：`LapStore`（`<state-dir>/lap-state.json`，临时文件 + rename 原子写）。
   `init / load / save / status_json / install_election / observe_lease / heartbeat_lease / recover_from_sources / receive_operation / sync_with`。
   `AccountReplica` 重建只恢复 confirmed snapshot + position + pending（不恢复 change_log / notices / 已确认 records）；
   `restore_counters(localSequence, nextLogSeq)` 保证重启后 `submit_local` 不复用旧 `node:sequence` operationId。
-- CLI：`kitx lap init|status|elect|lease|recover|submit|sync`；`kitx lap --help` 列出全部选项。
-  典型本地 3 state dir 流程（LAN 选举传输后续替换；本轮 CLI 的 `--members` / `--vote` 是显式注入点）：
+- CLI：`kitx lap init|auth-vote|status|elect|lease|recover|submit|sync`；`kitx lap --help` 列出全部选项。
+  典型本地 3 state dir 旧 coordination-only 流程（legacy/test-only；缺 `--coordination-only` 会 exit 2；认证流程见下节）：
 
 ```powershell
 kitx lap init --state-dir state-a --issuer-id <issuer> --account-id <acct> --node-id node-a --from-account account-a.json
-kitx lap elect --state-dir state-a --term 1 --members node-a,node-b,node-c `
+kitx lap elect --coordination-only --state-dir state-a --term 1 --members node-a,node-b,node-c `
   --vote node-a=node-a --vote node-b=node-a --vote node-c=node-a --grant-lease
 kitx lap status --state-dir state-a              # JSON: term/lease/holder/role/pendingCount/pendingOperationIds/election.tally
 kitx lap lease --state-dir state-a --heartbeat    # 当前 holder+term 且有效才续租；--observe 过期→冷却
-kitx lap recover --state-dir state-b --from state-a --from state-c --term 2   # 接替：最新快照 + 全部 pending
+kitx lap recover --coordination-only --state-dir state-b --from state-a --from state-c --term 2   # 接替：最新快照 + 全部 pending
 kitx lap submit --state-dir state-b envelope.json  # 只缓存 pending（LapReceipt.cached ≠ CAP accepted）
 kitx lap sync --state-dir state-b --url https://<cap> --token <t> --tls-ca <pem>
 ```
@@ -277,12 +279,37 @@ kitx lap sync --state-dir state-b --url https://<cap> --token <t> --tls-ca <pem>
   若需安全选举，须另加签名投票 / 证书绑定 / 防重放与 quorum 证明（本轮未做，不声称已做）。
 - 初始写码轮只做 rustfmt（Lead 指示）；后续真实联调见下。
 
-#### WP4 真实验收（3 state dirs + 真实 CAP；2026-12-20）
+#### WP4 真实验收（coordination-only legacy；3 state dirs + 真实 CAP；2026-12-20）
 
 - `clients/cli/scripts/lap-wp4-real-cap-e2e.ps1` + `clients/cli/tests/lap_wp4_real_cap_e2e.rs`：测试自己 init/spawn 真实 `KitX-Cloud kitx-account.exe`（`--signer identity --self-signed`，TLS，文件存储），创建账户并注册 3 个 Ed25519 设备 A/B/C；
   三个 state dirs 分别 `account init+sync` → A `account rename --identity-file` 离线签名为 pending → 各自 `lap init --from-account` → 3 次 `lap elect --term 1 --grant-lease`（winner A）→ A `lap lease --heartbeat` → 时间推进到租约过期后三节点 `--observe`（lease 清空/冷却）→ B `lap recover --from A --from C --term 2`（pending 仍在）→ B 在 term 2 当选 → B `lap sync` 真 CAP `accepted=1, pendingBefore=1, pendingAfter=0, revision 6→7` → 再 sync `accepted=0, changesReceived=0, revision 7` → C `account sync` 后 `account devices` 看到 A 的 `WP4 Device A (offline rename)`。
 - 运行：`pwsh -NoProfile -File clients\cli\scripts\lap-wp4-real-cap-e2e.ps1`（BelowNormal / `cargo test -j 4 --locked ... --test-threads=1`）；工件/日志默认写 `.meta\crequency\kitx\relaunch\records\logs\m3-wp4\run-<time>`（`-ArtifactRoot` 可改；含测试密钥，禁止入库）。
 - **边界仍成立**：3 个 state dir 在同一台机器 + loopback TLS CAP，不是 3 VM/LAN；没有真实网络选票/租约传输（`--vote` 显式注入）；“失效”是租约到期 + `observe` 清空，不是真正常驻进程被 kill；无签名/MAC/fencing，仍不是安全选举。
+
+### 认证协调器（方案 B / securityModel=authenticated；2026-12-21 写码轮）
+
+> 这一节是 R18P1-02 方案 B 的认证 LAP。旧 coordination-only 仍保留作 legacy/test-only（见上）；两者都不是共识/BFT。
+
+- `runtime/account/src/lap_auth.rs`：
+  - `LapMemberBook`（schema `kitx.lap.members/1`）：pinned `issuerRootPublicKey` + scope + membershipRevision + 成员 DeviceCertificate；`validate(now, revoked)` 验 issuer root / account / scope / nodeId / certId / 有效期（复用 `verify_device_certificate`）；revoked 来自 CAP confirmed snapshot 的 `revoked_devices` 墓碑。
+  - `LapVote` / `SignedLapVote`：签名域 `kitx.lap.vote.v1`，payload 绑定 scope/electionId/term/voterNodeId/voterCertId/candidateNodeId/candidateRevision/membershipRevision/issuedAtMs/nonce；`verify_cryptographic` / `verify_fresh`（未来 >5s 或旧于 300s 拒绝；后者只在 receive 时）。
+  - `AuthElection` + `LapTermCertificate`：memberCount/quorum 来自成员簿与配置；quorum 后 `compute_certificate` 得 winner/quorum/voters/votesDigest（全部已验签 vote JSON 的 SHA-256）；`ensure_term_certificate` 重算比较；cert 固化后 `cast_vote` 拒再追加票（保持 digest 一致）。
+  - `SignedLapLease`（schema `kitx.lap.lease/1`，域 `kitx.lap.lease.v1`）：只能由 term certificate winner 的设备 key 签；绑定 leaseId/electionId/term/termCertificateDigest/holder/issuedAt/expiresAt/`fencingToken = "<term>:<leaseId>"`；`verify_against` 检查全部绑定与签名。
+  - `LapAuthState`：持久 `lastSeenTerm` / `lastSeenElectionId` / `lastSeenLeaseId` / `seenElectionIds` / `seenLeaseIds` / `seenVoteNonces` / `highWaterFencingToken`；拒绝低 term、同 term 冲突 electionId、旧 electionId/leaseId、重复 voter/改票/nonce replay、过期或未来票、过期 lease；`install_lease` 要求 term ≥ high-water；同 electionId/term `begin_or_resume_election` 幂等；recover 时 `merge_recovery_highwater` 合并 seen 集合。
+- `lap_state.rs`：`LapState.security_model` + `LapState.auth`；旧 JSON 无 `securityModel` 按 coordination-only 读；authenticated 缺 `auth` 在 `lap_state_from_json` 报错；旧 unsigned state 的 `require_authenticated()` 返回 `insecure_state`。
+- Node `runtime/node/src/lap.rs`：`init_authenticated` / `LapStore::load` 全量验证 auth state；`authenticated_begin_or_resume_election` / `authenticated_nominate` / `authenticated_cast_vote` / `authenticated_ensure_term_certificate` / `authenticated_issue_lease` / `authenticated_install_signed_lease` / `authenticated_renew_lease` / `recover_from_lap_states`。认证态拒绝旧 `install_election` / `heartbeat_lease` / `recover_from_sources`（insecure_state 语义）；`observe_lease` 过期清 `auth.lease`；`recover_from_lap_states` 只接受 authenticated 来源、要求新 term > max(lastSeenTerm)（含来源合并），并 merge seen 集合；latest snapshot+pending 逻辑同旧。
+  - status JSON：`securityModel`、`consensus:false`、`fencing`（`none` / `term+lease`）、`safeForAutomaticFailover:false`、`signedVotes`、`signedLeases`；auth 另有 `membershipRevision` / `lastSeenTerm` / `lastSeenElectionId` / `lastSeenLeaseId` / `highWaterFencingToken` / `termCertificateDigest` / `electionId` / `leaseId` / `fencingToken` / `fencingTokenTerm`。`role` 改 `coordinator` / `participant` / `candidate`（不再 leader/follower）。
+- CLI `clients/cli/src/lap_cli.rs`：
+  - `init` 新增 `--security-mode authenticated --members-file <kitx.lap.members/1>`（缺省仍 coordination-only）；新增 `auth-vote --state-dir --identity-file --election-id --term --candidate [--candidate-revision] [--out]`，用真实 identity key 签 `kitx.lap.vote/1`。
+  - `elect` 在 authenticated state 需要 `--identity-file`，接受 `--election-id` / `--vote-for` / `--signed-vote`（可多次）/ `--preference` / `--candidate-revision`；本机 vote 不存在时自动签；`--grant-lease` 只 winner 成功（SignedLapLease），其他节点仍可拿 TermCertificate。
+  - authenticated `lease --heartbeat` 必须 `--identity-file`，用新 leaseId 重签；`--observe` 清 auth.lease；`recover` 对 authenticated 来源用 `recover_from_lap_states`。
+  - 旧 coordination-only 的 `elect` / `recover` 必须显式 `--coordination-only`（缺 → exit 2；错误消息带 insecure_state/not a secure election）。authenticated state 拒绝 `--coordination-only` 与 raw `--members/--vote`。
+  - 任何成功的 `--grant-lease` 都在 stderr 打 `WARN [lap] ... 不是端到端 fencing token ...`（即使 `--json`）。
+- 验收测试（写码轮未编译/未运行，只 rustfmt）：
+  - `runtime/account/tests/lap_auth.rs`：签名绑定与篡改 candidate/term/voter/scope/membershipRevision、伪造签名、过期/未来、nonmember、证书过期/revoked/account mismatch、quorum/cert、重复/改票/nonce replay、cert 后拒加票、lease winner/绑定/旧 leaseId replay、term2 high-water/roundtrip、旧 lease/旧票/旧 electionId 拒、旧 unsigned state 的 `require_authenticated`。
+  - `clients/cli/tests/lap_wp4_auth_e2e.rs` + `clients/cli/scripts/lap-wp4-auth-e2e.ps1`：同拓扑 3 state dirs + 真实 CAP + 3 张真实设备证书与 identity 签出的 3 张 term1 vote → quorum cert + signed lease A → signed heartbeat 换 leaseId → 过期 observe → B recover term2 → 3 张 term2 vote → B signed elect + lease → 真实 CAP `lap sync` accepted=1 → 重复 accepted=0 → C account sync 看到改名。CLI 负例：raw members/vote 拒绝、篡改 candidate/term/voter、伪造签名、nonmember、重复/改票、低 term、旧 unsigned state insecure_state。
+  - `clients/cli/tests/lap_cli.rs` / `lap_wp4_real_cap_e2e.rs` / `lap-wp4-real-cap-e2e.ps1` 已改为旧 coordination-only legacy 回归（显式 `--coordination-only`、role coordinator/participant、security 字段），不作为认证验收主证据。
+- 残余边界（必须保留）：不是共识/BFT，没有网络选票/租约传输；本地 high-water/fencing token 只由本机 LAP 检查，**不约束 CAP/Resource/其他消费方**，不提供排他写入或自动安全 failover；成员簿/证书由调用方 pin 提供，不联网刷新吊销（只读 snapshot 已合并的 revoked）、不解决 key compromise/女巫（认证只把信任收到 1 个 issuer root + 成员设备 key，被攻陷 key 可任意签）；同一 device key 的投票/租约需要持久 state；quorum 依赖 static member book + membershipRevision；测试 3 个 state-dir 在同一台机器 + loopback TLS CAP，不是 3 VM/LAN。方案 B 增加了签名/绑定/replay/high-water，但仍非共识安全。
 
 ## Live CAP E2E（真实联调；m3-review 第二轮）
 

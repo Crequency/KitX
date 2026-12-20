@@ -5,8 +5,13 @@
 //! 读取时重建同一组对象；**不恢复** change_log / notices / 已确认 operation records（`AccountReplica`
 //! 的公共 API 只保留 pending；pending 与本地 sequence 计数必须不丢，见 `replica.rs`）。
 //!
-//! ⚠ 认证边界：这里持久化的选票 / 租约只是**本地协调提议**，不是签名投票或安全共识；
-//! 只有来自已验证会话 / 运维显式输入的同账户成员才可进入 `members`。
+//! 两种安全模型并存（schema 同为 kitx.lap-state/1）：
+//! - `securityModel: "coordination-only"`（缺省；旧状态无字段时按此读）：旧的无签名协调提议，
+//!   选票/租约无签名、无 MAC、无证书绑定、不是安全选举；仅 legacy/test，不得作为验收主证据。
+//! - `securityModel: "authenticated"`：认证协调器（签名投票 / TermCertificate / SignedLapLease /
+//!   high-water / replay 防护见 lap_auth.rs）；缺少 `auth` 字段的旧 unsigned state 在认证模式下必须
+//!   被拒（insecure_state），不能静默升级为认证态。
+//! - 两种模式都不是共识/BFT；租约不是端到端 fencing（本地 high-water 不约束 CAP/资源消费方）。
 
 use kitx_standard::json::{JsonValue, Number};
 
@@ -16,6 +21,7 @@ use crate::election::{
 };
 use crate::ids::AccountScope;
 use crate::lap::LapCache;
+use crate::lap_auth::{LapAuthState, LapSecurityModel};
 use crate::operation::OperationEnvelope;
 use crate::replica::AccountReplica;
 use crate::snapshot::{account_snapshot_from_json, account_snapshot_to_json};
@@ -37,10 +43,14 @@ pub struct LapState {
     /// 选举 / 租约参数（lease_ttl_ms、cooldown_ms 等；monitor 用同一份）。
     pub config: ElectionConfig,
     pub saved_at_ms: i64,
+    /// 安全模型：旧 coordination-only 或 authenticated 认证协调器。
+    pub security_model: LapSecurityModel,
+    /// 仅 authenticated 模式为 Some；旧 coordination-only 状态为 None。
+    pub auth: Option<LapAuthState>,
 }
 
 impl LapState {
-    /// 由 LapCache + 选举配置新建状态（无 election、无租约）。
+    /// 由 LapCache + 选举配置新建状态（coordination-only；无 election、无租约）。
     pub fn new(cache: LapCache, config: ElectionConfig, saved_at_ms: i64) -> Self {
         let node_id = cache.replica().node_id().to_string();
         let lap_id = cache.holder().to_string();
@@ -54,7 +64,17 @@ impl LapState {
             monitor,
             config,
             saved_at_ms,
+            security_model: LapSecurityModel::CoordinationOnly,
+            auth: None,
         }
+    }
+
+    /// 认证模式必须要有 `securityModel=authenticated` + `auth`；旧 unsigned state 明确拒绝（insecure_state）。
+    pub fn require_authenticated(&self) -> Result<&LapAuthState, String> {
+        if self.security_model != LapSecurityModel::Authenticated || self.auth.is_none() {
+            return Err("insecure_state: authenticated mode requires signed lap state (old unsigned kitx.lap-state/1 rejected; create a new authenticated state with --members-file)".to_string());
+        }
+        Ok(self.auth.as_ref().expect("checked auth above"))
     }
 }
 
@@ -332,8 +352,14 @@ pub fn lap_state_to_json(state: &LapState) -> JsonValue {
         Some(lease) => lease_json(lease),
         None => JsonValue::Null,
     };
+    let auth = match &state.auth {
+        Some(auth) => auth.to_json(),
+        None => JsonValue::Null,
+    };
     jobj(vec![
         ("schema", jstr(LAP_STATE_SCHEMA)),
+        ("securityModel", jstr(state.security_model.as_str())),
+        ("auth", auth),
         ("savedAtMs", jint(state.saved_at_ms)),
         ("nodeId", jstr(&state.node_id)),
         ("lapId", jstr(&state.lap_id)),
@@ -458,6 +484,29 @@ pub fn lap_state_from_json(value: &JsonValue) -> Result<LapState, String> {
         .and_then(JsonValue::as_integer)
         .and_then(|number| i64::try_from(number).ok())
         .unwrap_or(0);
+    let security_model = match value.lookup("securityModel") {
+        None | Some(JsonValue::Null) => LapSecurityModel::CoordinationOnly,
+        Some(found) => LapSecurityModel::parse(
+            found
+                .as_str()
+                .ok_or_else(|| "lap state securityModel must be a string".to_string())?,
+        )?,
+    };
+    let auth = match value.lookup("auth") {
+        None | Some(JsonValue::Null) => None,
+        Some(auth_value) => Some(LapAuthState::from_json(auth_value)?),
+    };
+    if security_model == LapSecurityModel::Authenticated && auth.is_none() {
+        return Err(
+            "insecure_state: authenticated lap state is missing auth fields; unsigned state rejected"
+                .to_string(),
+        );
+    }
+    if security_model == LapSecurityModel::CoordinationOnly && auth.is_some() {
+        return Err(
+            "invalid lap state: coordination-only securityModel with auth fields".to_string(),
+        );
+    }
     Ok(LapState {
         node_id,
         lap_id,
@@ -466,5 +515,7 @@ pub fn lap_state_from_json(value: &JsonValue) -> Result<LapState, String> {
         monitor,
         config,
         saved_at_ms,
+        security_model,
+        auth,
     })
 }

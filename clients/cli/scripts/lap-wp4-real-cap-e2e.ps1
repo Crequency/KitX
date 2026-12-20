@@ -1,19 +1,22 @@
 #requires -Version 7
 <#
 .SYNOPSIS
-  WP4 真实 CAP 三方 LAP 接替验收（3 state dirs A/B/C 共享同一个真实 Ed25519 TLS CAP）。
+  WP4 coordination-only legacy 真实 CAP 三方回归（3 state dirs A/B/C 共享同一个真实 Ed25519 TLS CAP）。
+  不是安全验收主证据；认证协调器 e2e 见 lap-wp4-auth-e2e.ps1。
 
 .DESCRIPTION
   运行 clients/cli/tests/lap_wp4_real_cap_e2e.rs。测试自己 init / spawn 真实
   KitX-Cloud kitx-account.exe（--signer identity --self-signed，文件存储，TLS），然后走：
     account init+sync A/B/C -> A 离线 rename(Ed25519 pending)
-    -> lap init(from-account) A/B/C -> lap elect term1 + grant lease(winner A)
+    -> lap init(from-account) A/B/C -> lap elect --coordination-only term1 + grant lease(A)
     -> lap lease heartbeat(A) -> 时间推进到租约过期 -> 三节点 observe 失效
-    -> B lap recover --from A C --term 2 (pending 不丢) -> B elect term2 + grant lease
+    -> B lap recover --coordination-only --from A C --term 2 (pending 不丢) -> B elect --coordination-only term2 + grant lease
+    (status 必须带 securityModel=coordination-only / signedVotes=false / signedLeases=false / fencing=none)
     -> B lap sync 真实 CAP (pendingBefore=1 accepted=1 pendingAfter=0 revision 前进)
     -> 再 sync 一次 (accepted=0 changesReceived=0 revision 不变)
     -> C 重新 account sync 后 devices 看到 A 的离线改名。
-  这不是安全选举：选票/租约无签名，只是协调提议与持久状态；--vote 是显式注入。
+  这是旧的无签名 coordination-only 协调提议（非安全、test-only），不是安全选举；--vote 是显式注入。
+  缺 --coordination-only 会 exit2；--grant-lease 会 stderr WARN。
 
   环境变量由本脚本设置：
     KITX_ACCOUNT_WP4_CAP_EXE  = 已构建的 kitx-account.exe
@@ -70,7 +73,14 @@ finally {
     Pop-Location
 }
 if ($exitCode -eq 0) {
-    Write-Host "== WP4 real CAP three-state-dir LAP takeover e2e PASS ==" -ForegroundColor Green
+    $skipHit = Select-String -Path $logPath -Pattern 'skip lap_wp4' -Quiet
+    if ($skipHit) {
+        Write-Host "== WP4 coordination-only legacy e2e FAILED: test skipped (CAP env not set); skip does NOT count as pass ==" -ForegroundColor Red
+        $exitCode = 3
+    }
+}
+if ($exitCode -eq 0) {
+    Write-Host "== WP4 coordination-only legacy three-state-dir real CAP takeover e2e PASS ==" -ForegroundColor Green
     Write-Host ("artifacts+log: " + $runDir)
 } else {
     Write-Host "== WP4 real CAP LAP e2e FAILED (see log) ==" -ForegroundColor Red

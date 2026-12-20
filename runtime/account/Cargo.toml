@@ -4,7 +4,7 @@ version = "0.1.0-m3"
 edition = "2021"
 rust-version = "1.99"
 publish = false
-description = "KitX M3 account replica, LAP election proposal and bidirectional sync (in-memory; no crypto, no consensus guarantees)."
+description = "KitX M3 account replica, LAP coordination-only legacy + authenticated signed coordinator, and bidirectional sync (no consensus/BFT guarantees)."
 
 [lib]
 name = "kitx_account"
@@ -12,13 +12,10 @@ path = "src/lib.rs"
 
 # 根 Cargo.toml 由 M3 集成 owner 统一纳管。
 # 依赖：kitx-standard（JsonValue / KCJ / SHA-256）；TLS 客户端用 rustls 0.23（ring provider，无 aws-lc）
-# + webpki-roots（Mozilla CA bundle）。本库不实现密码学原语（设备身份/证书验签归 kitx-identity / CAP）。
+# + webpki-roots（Mozilla CA bundle）。LAP 认证模式复用 kitx-identity：设备证书验签、
+# Ed25519 域分离签名（kitx.lap.vote.v1 / kitx.lap.lease.v1）与设备密钥。
 [dependencies]
 kitx-standard = { path = "../../sdk/rust" }
+kitx-identity = { path = "../identity" }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.12"
-
-# 仅 examples/live_cap_ed25519.rs（真实 Ed25519 CAP 联调）使用：设备持有证明、证书验签、
-# 操作签名与吊销列表验签都复用 kitx-identity；库本体仍保持零密码学（不依赖 identity）。
-[dev-dependencies]
-kitx-identity = { path = "../identity" }

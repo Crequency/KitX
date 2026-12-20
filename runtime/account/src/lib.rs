@@ -24,6 +24,7 @@ pub mod error;
 pub mod http;
 pub mod ids;
 pub mod lap;
+pub mod lap_auth;
 pub mod lap_state;
 pub mod memory;
 pub mod operation;
@@ -46,7 +47,16 @@ pub use http::{
     MAX_HTTP_RESPONSE_BYTES,
 };
 pub use ids::{validate_identifier, AccountScope, MAX_IDENTIFIER_CHARS};
+/// 供 Node 版 LAP 认证接口签名（复用 identity 的设备私钥类型，不复制密码学）。
+pub use kitx_identity::DeviceSecretKeys;
 pub use lap::{LapCache, LapReceipt};
+pub use lap_auth::{
+    fresh_election_id, fresh_lease_id, fresh_vote_nonce, AuthElection, LapAuthState, LapMember,
+    LapMemberBook, LapSecurityModel, LapTermCertificate, LapVote, SignedLapLease, SignedLapVote,
+    LAP_AUTH_STATE_SCHEMA, LAP_LEASE_DOMAIN, LAP_LEASE_SCHEMA, LAP_MEMBER_BOOK_SCHEMA,
+    LAP_SECURITY_AUTHENTICATED, LAP_SECURITY_COORDINATION_ONLY, LAP_VOTE_CLOCK_SKEW_MS,
+    LAP_VOTE_DOMAIN, LAP_VOTE_MAX_AGE_MS, LAP_VOTE_SCHEMA,
+};
 pub use lap_state::{lap_state_from_json, lap_state_to_json, LapState, LAP_STATE_SCHEMA};
 pub use memory::{CapConflictRecord, InMemoryCap};
 pub use operation::{

@@ -21,18 +21,20 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
 
-fn run_kitx(args: &[String]) -> JsonValue {
-    let output = Command::new(env!("CARGO_BIN_EXE_kitx"))
+fn kitx_output(args: &[String]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_kitx"))
         .args(args)
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .output()
-        .expect("run kitx");
+        .expect("run kitx")
+}
+
+fn ok_json(output: std::process::Output) -> JsonValue {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(
         output.status.success(),
-        "kitx {:?} failed (status {:?}): stderr={} stdout={}",
-        &args[..args.len().min(3)],
+        "kitx failed (status {:?}): stderr={} stdout={}",
         output.status.code(),
         stderr,
         stdout
@@ -40,6 +42,39 @@ fn run_kitx(args: &[String]) -> JsonValue {
     parse_json(stdout.trim()).unwrap_or_else(|error| {
         panic!("kitx lap output is not JSON: {error}: stdout={stdout:?} stderr={stderr:?}")
     })
+}
+
+fn run_kitx(args: &[String]) -> JsonValue {
+    ok_json(kitx_output(args))
+}
+
+fn assert_coordination_security(value: &JsonValue) {
+    assert_eq!(
+        value.lookup("securityModel").and_then(JsonValue::as_str),
+        Some("coordination-only")
+    );
+    assert_eq!(
+        value.lookup("consensus").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        value.lookup("fencing").and_then(JsonValue::as_str),
+        Some("none")
+    );
+    assert_eq!(
+        value
+            .lookup("safeForAutomaticFailover")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        value.lookup("signedVotes").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        value.lookup("signedLeases").and_then(JsonValue::as_bool),
+        Some(false)
+    );
 }
 
 fn signer(operation: &OperationEnvelope) -> String {
@@ -76,9 +111,12 @@ fn lap_cli_init_elect_submit_status_and_recover_keep_pending() {
         Some(0)
     );
 
-    let elected = run_kitx(&[
+    assert_coordination_security(&status_a);
+
+    let elected_output = kitx_output(&[
         "lap".to_string(),
         "elect".to_string(),
+        "--coordination-only".to_string(),
         "--state-dir".to_string(),
         path_text(&dir_a),
         "--term".to_string(),
@@ -95,13 +133,23 @@ fn lap_cli_init_elect_submit_status_and_recover_keep_pending() {
         "--now-ms".to_string(),
         "1000".to_string(),
     ]);
+    let elected_stderr = String::from_utf8_lossy(&elected_output.stderr).to_string();
+    assert!(
+        elected_stderr.contains("WARN"),
+        "--grant-lease must emit a stderr WARN: {elected_stderr}"
+    );
+    assert!(
+        elected_stderr.contains("fencing"),
+        "WARN must say lease is not fencing: {elected_stderr}"
+    );
+    let elected = ok_json(elected_output);
     assert_eq!(
         elected.lookup("term").and_then(JsonValue::as_integer),
         Some(1)
     );
     assert_eq!(
         elected.lookup("role").and_then(JsonValue::as_str),
-        Some("leader")
+        Some("coordinator")
     );
     assert_eq!(
         elected.lookup("leaseGranted").and_then(JsonValue::as_bool),
@@ -121,6 +169,7 @@ fn lap_cli_init_elect_submit_status_and_recover_keep_pending() {
             .and_then(JsonValue::as_str),
         Some("node-a")
     );
+    assert_coordination_security(&elected);
 
     // node-b 离线提交的 pending 操作（test signature；CAP 不参与这条本地流程）。
     let scope = AccountScope::new("issuer.lap.test", "acct-lap");
@@ -177,6 +226,7 @@ fn lap_cli_init_elect_submit_status_and_recover_keep_pending() {
     let recovered = run_kitx(&[
         "lap".to_string(),
         "recover".to_string(),
+        "--coordination-only".to_string(),
         "--state-dir".to_string(),
         path_text(&dir_b),
         "--from".to_string(),
@@ -206,6 +256,7 @@ fn lap_cli_init_elect_submit_status_and_recover_keep_pending() {
         recovered.lookup("leaseState").and_then(JsonValue::as_str),
         Some("none")
     );
+    assert_coordination_security(&recovered);
 
     // 重新加载 status（进程退出重启的等价）：term/pending 仍在。
     let after = run_kitx(&[
@@ -232,6 +283,90 @@ fn lap_cli_init_elect_submit_status_and_recover_keep_pending() {
             .map(|items| items.len()),
         Some(1)
     );
+    assert_coordination_security(&after);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn lap_elect_and_recover_require_explicit_coordination_only() {
+    let root = temp_state_root("flags");
+    let dir_a = root.join("a");
+    let dir_b = root.join("b");
+    let mk_init = |dir: &Path, node: &str| -> Vec<String> {
+        vec![
+            "lap".to_string(),
+            "init".to_string(),
+            "--state-dir".to_string(),
+            path_text(dir),
+            "--issuer-id".to_string(),
+            "issuer.lap.test".to_string(),
+            "--account-id".to_string(),
+            "acct-lap".to_string(),
+            "--node-id".to_string(),
+            node.to_string(),
+        ]
+    };
+    let status_a = run_kitx(&mk_init(&dir_a, "node-a"));
+    assert_coordination_security(&status_a);
+    let status_b = run_kitx(&mk_init(&dir_b, "node-b"));
+    assert_coordination_security(&status_b);
+
+    // elect 缺 --coordination-only：必须 exit2，并说明不是安全选举；state 不变（term 仍 0）。
+    let elect_args = vec![
+        "lap".to_string(),
+        "elect".to_string(),
+        "--state-dir".to_string(),
+        path_text(&dir_a),
+        "--term".to_string(),
+        "1".to_string(),
+        "--members".to_string(),
+        "node-a".to_string(),
+        "--vote".to_string(),
+        "node-a=node-a".to_string(),
+    ];
+    let elect_out = kitx_output(&elect_args);
+    assert_eq!(elect_out.status.code(), Some(2));
+    let elect_stderr = String::from_utf8_lossy(&elect_out.stderr).to_string();
+    assert!(
+        elect_stderr.contains("--coordination-only"),
+        "missing --coordination-only message: {elect_stderr}"
+    );
+    assert!(
+        elect_stderr.contains("secure election"),
+        "must say this is not a secure election: {elect_stderr}"
+    );
+    let unchanged = run_kitx(&[
+        "lap".to_string(),
+        "status".to_string(),
+        "--state-dir".to_string(),
+        path_text(&dir_a),
+    ]);
+    assert_eq!(
+        unchanged.lookup("term").and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_coordination_security(&unchanged);
+
+    // recover 缺 --coordination-only：同样 exit2 / 不当成安全选举。
+    let recover_args = vec![
+        "lap".to_string(),
+        "recover".to_string(),
+        "--state-dir".to_string(),
+        path_text(&dir_b),
+        "--from".to_string(),
+        path_text(&dir_a),
+        "--term".to_string(),
+        "2".to_string(),
+    ];
+    let recover_out = kitx_output(&recover_args);
+    assert_eq!(recover_out.status.code(), Some(2));
+    let recover_stderr = String::from_utf8_lossy(&recover_out.stderr).to_string();
+    assert!(
+        recover_stderr.contains("--coordination-only"),
+        "missing --coordination-only message: {recover_stderr}"
+    );
+    assert!(recover_stderr.contains("secure election"));
 
     let _ = std::fs::remove_dir_all(&root);
 }

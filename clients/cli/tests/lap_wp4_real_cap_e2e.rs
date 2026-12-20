@@ -1,6 +1,7 @@
-//! WP4 真实环境验收：3 个 state dirs（A/B/C）共享同一个真实 Ed25519 TLS CAP（KitX-Cloud
-//! kitx-account.exe），跑 init → 离线 rename(pending) → lap elect + grant lease → heartbeat →
-//! lease 过期失效 → 接替者 B recover(pending 不丢) → elect term2 → lap sync(accepted=1) →
+//! WP4 coordination-only legacy 真实环境回归（不是安全验收主证据；认证 e2e 另见 lap_wp4_auth_e2e.rs）：
+//! 3 个 state dirs（A/B/C）共享同一个真实 Ed25519 TLS CAP（KitX-Cloud kitx-account.exe），跑
+//! init → 离线 rename(pending) → lap elect --coordination-only + grant lease → heartbeat →
+//! lease 过期失效 → 接替者 B recover --coordination-only (pending 不丢) → elect term2 → lap sync(accepted=1) →
 //! 重复 sync(accepted=0/changesReceived=0) → C 的 account sync 看到被接替者提交的改名。
 //!
 //! 环境门：
@@ -8,7 +9,8 @@
 //!   KITX_ACCOUNT_WP4_E2E_ROOT = 可选，测试 state/identity/CAP 数据目录（必须指向 .meta 下以避免密钥外泄；
 //!                              未设置时用系统临时目录并在结束时删除）
 //!
-//! 选票/租约仍是无签名协调提议，不是共识安全；测试里 --vote 是显式注入。
+//! 选票/租约无签名、无 MAC、无证书绑定，不是共识安全；status 必须带
+//! securityModel=coordination-only / signedVotes=false / signedLeases=false / fencing=none。
 
 use std::fs::File;
 use std::net::TcpListener;
@@ -293,8 +295,38 @@ fn lease_fragment(value: &JsonValue) -> String {
         .unwrap_or_else(|| "null".to_string())
 }
 
+fn assert_coordination_security(value: &JsonValue) {
+    assert_eq!(
+        value.lookup("securityModel").and_then(JsonValue::as_str),
+        Some("coordination-only")
+    );
+    assert_eq!(
+        value.lookup("consensus").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        value.lookup("fencing").and_then(JsonValue::as_str),
+        Some("none")
+    );
+    assert_eq!(
+        value
+            .lookup("safeForAutomaticFailover")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        value.lookup("signedVotes").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        value.lookup("signedLeases").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+}
+
 #[test]
-fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempotent() {
+fn wp4_real_cap_three_state_dirs_coordination_only_takeover_recovers_pending_and_sync_is_idempotent(
+) {
     let Ok(exe) = std::env::var("KITX_ACCOUNT_WP4_CAP_EXE") else {
         eprintln!("skip lap_wp4_real_cap_e2e: KITX_ACCOUNT_WP4_CAP_EXE not set (use clients/cli/scripts/lap-wp4-real-cap-e2e.ps1)");
         return;
@@ -641,8 +673,11 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
         .and_then(JsonValue::as_str)
         .expect("A has one pending operation id")
         .to_string();
+    assert_coordination_security(&lap_init_a);
+    assert_coordination_security(&lap_init_b);
+    assert_coordination_security(&lap_init_c);
     eprintln!(
-        "[wp4] lap init: initialRevision={initial_revision} pendingIdA={pending_id_a} pendingCountA=1 B=0 C=0"
+        "[wp4] lap init (coordination-only): initialRevision={initial_revision} pendingIdA={pending_id_a} pendingCountA=1 B=0 C=0"
     );
 
     // 合成时间（ms）：不依赖墙钟，便于 heartbeat/expire/cooldown 断言。
@@ -657,6 +692,7 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
     let elect_a = ok_json(run_kitx(&[
         "lap",
         "elect",
+        "--coordination-only",
         "--state-dir",
         &state_a_text,
         "--term",
@@ -676,6 +712,7 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
     let elect_b = ok_json(run_kitx(&[
         "lap",
         "elect",
+        "--coordination-only",
         "--state-dir",
         &state_b_text,
         "--term",
@@ -695,6 +732,7 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
     let elect_c = ok_json(run_kitx(&[
         "lap",
         "elect",
+        "--coordination-only",
         "--state-dir",
         &state_c_text,
         "--term",
@@ -714,15 +752,15 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
     assert_eq!(json_u64(elect_a.lookup("term")), Some(1));
     assert_eq!(
         elect_a.lookup("role").and_then(JsonValue::as_str),
-        Some("leader")
+        Some("coordinator")
     );
     assert_eq!(
         elect_b.lookup("role").and_then(JsonValue::as_str),
-        Some("follower")
+        Some("participant")
     );
     assert_eq!(
         elect_c.lookup("role").and_then(JsonValue::as_str),
-        Some("follower")
+        Some("participant")
     );
     for elected in [&elect_a, &elect_b, &elect_c] {
         assert_eq!(
@@ -741,6 +779,9 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
         );
     }
     assert_eq!(json_u64(elect_a.lookup("pendingCount")), Some(1));
+    assert_coordination_security(&elect_a);
+    assert_coordination_security(&elect_b);
+    assert_coordination_security(&elect_c);
     let expires1 = json_u64(
         elect_a
             .lookup("lease")
@@ -748,7 +789,7 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
     )
     .expect("lease expiresAtMs");
     eprintln!(
-        "[wp4] term1 elect+grant: nodeId={node_a} term=1 lease={} holder={node_a} pendingCount=1 role=leader",
+        "[wp4] term1 elect+grant: nodeId={node_a} term=1 lease={} holder={node_a} pendingCount=1 role=coordinator",
         lease_fragment(&elect_a)
     );
 
@@ -818,7 +859,7 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
         );
     }
     eprintln!(
-        "[wp4] leader lease invalidated by expiry: nodeId={node_a} previousHolder={node_a} term=1 expireNow={expire_now} observedLeaseState=expired"
+        "[wp4] coordinator lease invalidated by expiry: nodeId={node_a} previousHolder={node_a} term=1 expireNow={expire_now} observedLeaseState=expired"
     );
 
     // ---- 接替者 B：recover --from A C -> 取最新 confirmed snapshot + pending 并集 ----
@@ -827,6 +868,7 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
     let recovered = ok_json(run_kitx(&[
         "lap",
         "recover",
+        "--coordination-only",
         "--state-dir",
         &state_b_text,
         "--from",
@@ -845,6 +887,7 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
         recovered.lookup("leaseState").and_then(JsonValue::as_str),
         Some("none")
     );
+    assert_coordination_security(&recovered);
     assert!(matches!(recovered.lookup("lease"), Some(JsonValue::Null)));
     let recovered_pending_id = recovered
         .lookup("pendingOperationIds")
@@ -869,6 +912,7 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
     let elect_b2 = ok_json(run_kitx(&[
         "lap",
         "elect",
+        "--coordination-only",
         "--state-dir",
         &state_b_text,
         "--term",
@@ -888,7 +932,7 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
     assert_eq!(json_u64(elect_b2.lookup("term")), Some(2));
     assert_eq!(
         elect_b2.lookup("role").and_then(JsonValue::as_str),
-        Some("leader")
+        Some("coordinator")
     );
     assert_eq!(
         elect_b2
@@ -992,6 +1036,7 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
     ]));
     assert_eq!(json_u64(status_b_after.lookup("pendingCount")), Some(0));
     assert_eq!(json_u64(status_b_after.lookup("revision")), Some(rev_after));
+    assert_coordination_security(&status_b_after);
     eprintln!(
         "[wp4] repeat sync idempotent: nodeId={node_b} term=2 holder={node_b} pendingAfter=0 accepted=0 changesReceived=0 revision={rev_after} status={}",
         to_json_string(&status_b_after)
@@ -1031,6 +1076,6 @@ fn wp4_real_cap_three_state_dirs_takeover_recovers_pending_and_sync_is_idempoten
 
     cap.kill();
     eprintln!(
-        "[wp4] PASS: 3 state dirs A/B/C + real CAP: term1 leader A -> heartbeat -> expiry -> B recover(pending=1) -> term2 leader B -> accepted=1 -> repeat accepted=0 changesReceived=0"
+        "[wp4] PASS: 3 state dirs A/B/C + real CAP: term1 coordinator A -> heartbeat -> expiry -> B recover(pending=1) -> term2 coordinator B -> accepted=1 -> repeat accepted=0 changesReceived=0"
     );
 }
