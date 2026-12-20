@@ -8,7 +8,7 @@
 //!   同一 OS 用户能写 stdin 的任何本机进程都可控制该 Node；stdout 不应交给其他进程；
 //!   未来多 client 共享 Node 必须重新设计认证/授权。
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -36,9 +36,21 @@ fn truncated_line(bytes: &mut Vec<u8>) {
     }
 }
 
-/// 在 stdin/stdout 上提供协议 1 的 NDJSON 服务，直到 stdin 关闭或收到 shutdown。
-/// 调用方必须先 `node.start()` 让 Node 进入 ready。
+/// 在进程 stdin/stdout 上提供协议 1 的 NDJSON 服务，直到 stdin 关闭或收到 shutdown。
+/// 调用方必须先 `node.start()` 让 Node 进入 ready。信任边界同 §0：stdio owner 是 authority。
 pub fn serve_stdio(node: Node) -> Result<(), NodeError> {
+    let stdin = io::stdin();
+    serve_stdio_io(node, stdin.lock(), io::stdout())
+}
+
+/// 与 serve_stdio 相同的 NDJSON 服务器循环，但把输入/输出流作为参数传入
+/// （进程管道 / 测试内存 pipe 均可）。调用方必须先 `node.start()`。
+/// 安全语义不变：没有 caller 认证；谁拥有 input 的所有权谁就是 authority。
+pub fn serve_stdio_io<R, W>(node: Node, input: R, output: W) -> Result<(), NodeError>
+where
+    R: Read,
+    W: Write + Send + 'static,
+{
     if !node.is_ready() {
         return Err(NodeError::InvalidState {
             expected: "ready",
@@ -46,12 +58,10 @@ pub fn serve_stdio(node: Node) -> Result<(), NodeError> {
         });
     }
     let node = Arc::new(node);
-    let writer: SharedWriter =
-        Arc::new(Mutex::new(Box::new(io::stdout()) as Box<dyn Write + Send>));
+    let writer: SharedWriter = Arc::new(Mutex::new(Box::new(output) as Box<dyn Write + Send>));
     write_frame(&writer, &node.ready_frame());
 
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
+    let mut reader = io::BufReader::new(input);
     let mut buffer: Vec<u8> = Vec::new();
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
 
