@@ -13,7 +13,9 @@
 
 pub mod account;
 pub mod agent;
+pub mod agent_run;
 pub mod approval;
+pub mod approvals;
 pub mod confirmation;
 pub mod console_api;
 pub mod convert;

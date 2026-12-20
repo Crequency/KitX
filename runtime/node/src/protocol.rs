@@ -80,6 +80,33 @@ pub struct InvocationsListWire {
 }
 
 #[derive(Debug, Clone)]
+pub struct ApprovalsListWire {
+    pub limit: usize,
+    pub offset: usize,
+    pub status: Option<String>,
+    pub include_resolved: bool,
+    pub run_id: Option<String>,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalsResolveWire {
+    pub approval_id: String,
+    pub decision: String,
+    pub reason: Option<String>,
+    pub expected_card_digest: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunStartWire {
+    pub kind: String,
+    pub goal: Option<String>,
+    pub goal_id: Option<String>,
+    pub trace_id: Option<String>,
+    pub script: Option<JsonValue>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Request {
     Invoke(InvokeWire),
     Cancel(CancelTarget),
@@ -95,6 +122,15 @@ pub enum Request {
     },
     AuditList(AuditListWire),
     InvocationsList(InvocationsListWire),
+    ApprovalsList(ApprovalsListWire),
+    ApprovalsResolve(ApprovalsResolveWire),
+    RunStart(RunStartWire),
+    RunStatus {
+        run_id: String,
+    },
+    RunCancel {
+        run_id: String,
+    },
     ResolveApproval {
         request_id: String,
         approved: bool,
@@ -222,6 +258,15 @@ pub fn parse_request(line: &str) -> Result<Envelope, Rejection> {
         "capabilities" => parse_capabilities(&id, params)?,
         "ping" => Request::Ping,
         "shutdown" => Request::Shutdown,
+        "approvals.list" => Request::ApprovalsList(parse_approvals_list(&id, params)?),
+        "approvals.resolve" => Request::ApprovalsResolve(parse_approvals_resolve(&id, params)?),
+        "run.start" => Request::RunStart(parse_run_start(&id, params)?),
+        "run.status" => Request::RunStatus {
+            run_id: parse_run_id(&id, params, "run.status")?,
+        },
+        "run.cancel" => Request::RunCancel {
+            run_id: parse_run_id(&id, params, "run.cancel")?,
+        },
         "resolve_approval" => parse_resolve_approval(&id, params)?,
         "grants.list" => {
             let _ = optional_params_object(&id, params, "grants.list")?;
@@ -664,6 +709,223 @@ fn parse_invocations_list(
     })
 }
 
+fn invalid_argument(id: &str, message: impl Into<String>) -> Rejection {
+    Rejection::new(
+        Some(id.to_string()),
+        WireError::from_code("invalid_argument", message.into()),
+    )
+}
+
+fn parse_approvals_list(
+    id: &str,
+    params: Option<&JsonValue>,
+) -> Result<ApprovalsListWire, Rejection> {
+    let (limit, offset) = parse_limit_offset(id, params, "approvals.list")?;
+    let object = optional_params_object(id, params, "approvals.list")?;
+    let read_optional_text = |key: &str| -> Result<Option<String>, Rejection> {
+        match object.and_then(|object| lookup(object, key)) {
+            None | Some(JsonValue::Null) => Ok(None),
+            Some(value) => match value.as_str() {
+                Some(text) if !text.is_empty() => Ok(Some(text.to_string())),
+                _ => Err(invalid_argument(
+                    id,
+                    format!("approvals.list.params.{key} must be a non-empty string"),
+                )),
+            },
+        }
+    };
+    let status = read_optional_text("status")?;
+    let run_id = read_optional_text("runId")?;
+    let source = read_optional_text("source")?;
+    if let Some(status) = status.as_deref() {
+        if !matches!(
+            status,
+            "pending" | "all" | "approved" | "denied" | "expired" | "cancelled"
+        ) {
+            return Err(invalid_argument(
+                id,
+                format!("approvals.list.params.status is unknown: {status}"),
+            ));
+        }
+    }
+    let include_resolved = match object.and_then(|object| lookup(object, "includeResolved")) {
+        None | Some(JsonValue::Null) => false,
+        Some(JsonValue::Bool(value)) => *value,
+        Some(_) => {
+            return Err(invalid_argument(
+                id,
+                "approvals.list.params.includeResolved must be a boolean",
+            ))
+        }
+    };
+    Ok(ApprovalsListWire {
+        limit,
+        offset,
+        status,
+        include_resolved,
+        run_id,
+        source,
+    })
+}
+
+fn parse_approvals_resolve(
+    id: &str,
+    params: Option<&JsonValue>,
+) -> Result<ApprovalsResolveWire, Rejection> {
+    let object = params_object(id, params, "approvals.resolve")?;
+    let approval_id = text(object, "approvalId").filter(|value| !value.is_empty());
+    let request_id = text(object, "requestId").filter(|value| !value.is_empty());
+    let chosen = match (approval_id, request_id) {
+        (Some(approval), Some(request)) if approval != request => {
+            return Err(invalid_argument(
+                id,
+                "approvals.resolve approvalId and requestId must be equal when both are given",
+            ))
+        }
+        (Some(approval), _) => approval,
+        (None, Some(request)) => request,
+        (None, None) => {
+            return Err(invalid_argument(
+                id,
+                "approvals.resolve requires approvalId (or requestId alias)",
+            ))
+        }
+    };
+    if chosen.chars().count() > 128 {
+        return Err(invalid_argument(
+            id,
+            "approvals.resolve approvalId must be at most 128 characters",
+        ));
+    }
+    let decision = match text(object, "decision") {
+        Some("approve") => "approve".to_string(),
+        Some("deny") => "deny".to_string(),
+        _ => {
+            return Err(invalid_argument(
+                id,
+                "approvals.resolve.params.decision must be approve or deny",
+            ))
+        }
+    };
+    let reason = match lookup(object, "reason") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) => match value.as_str() {
+            Some(value) => {
+                let sanitized: String = value.chars().filter(|ch| !ch.is_control()).collect();
+                if sanitized.chars().count() > 512 {
+                    return Err(invalid_argument(
+                        id,
+                        "approvals.resolve.params.reason must be at most 512 characters",
+                    ));
+                }
+                Some(sanitized)
+            }
+            None => {
+                return Err(protocol_error(
+                    id,
+                    "approvals.resolve.params.reason must be a string",
+                ))
+            }
+        },
+    };
+    let expected_card_digest = match lookup(object, "expectedCardDigest") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) => match value.as_str() {
+            Some(value) if !value.is_empty() && value.chars().count() <= 256 => {
+                Some(value.to_string())
+            }
+            _ => {
+                return Err(invalid_argument(
+                    id,
+                    "approvals.resolve.params.expectedCardDigest must be a non-empty string (<=256 chars)",
+                ))
+            }
+        },
+    };
+    Ok(ApprovalsResolveWire {
+        approval_id: chosen.to_string(),
+        decision,
+        reason,
+        expected_card_digest,
+    })
+}
+
+fn parse_run_start(id: &str, params: Option<&JsonValue>) -> Result<RunStartWire, Rejection> {
+    let object = params_object(id, params, "run.start")?;
+    for forbidden in [
+        "principal",
+        "policy",
+        "grant",
+        "grantStore",
+        "providerManifests",
+        "candidatePackage",
+        "candidatePackagePath",
+        "candidatePackages",
+        "providerRuntime",
+    ] {
+        if lookup(object, forbidden).is_some() {
+            return Err(invalid_argument(
+                id,
+                format!("run.start does not accept client field {forbidden}"),
+            ));
+        }
+    }
+    let kind = match text(object, "kind") {
+        Some(kind) if !kind.is_empty() && kind.chars().count() <= 32 => kind.to_string(),
+        _ => {
+            return Err(invalid_argument(
+                id,
+                "run.start.params.kind must be a non-empty string",
+            ))
+        }
+    };
+    let mut read_optional_text = |key: &str| -> Result<Option<String>, Rejection> {
+        match lookup(object, key) {
+            None | Some(JsonValue::Null) => Ok(None),
+            Some(value) => match value.as_str() {
+                Some(text) if !text.is_empty() => Ok(Some(text.to_string())),
+                _ => Err(invalid_argument(
+                    id,
+                    format!("run.start.params.{key} must be a non-empty string"),
+                )),
+            },
+        }
+    };
+    let goal = read_optional_text("goal")?;
+    let goal_id = read_optional_text("goalId")?;
+    let trace_id = read_optional_text("traceId")?;
+    let script = match lookup(object, "script") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::Array(items)) => Some(JsonValue::Array(items.clone())),
+        Some(_) => {
+            return Err(invalid_argument(
+                id,
+                "run.start.params.script must be a JSON array of model decisions",
+            ))
+        }
+    };
+    Ok(RunStartWire {
+        kind,
+        goal,
+        goal_id,
+        trace_id,
+        script,
+    })
+}
+
+fn parse_run_id(id: &str, params: Option<&JsonValue>, method: &str) -> Result<String, Rejection> {
+    let object = params_object(id, params, method)?;
+    match text(object, "runId") {
+        Some(run_id) if !run_id.is_empty() && run_id.chars().count() <= 128 => {
+            Ok(run_id.to_string())
+        }
+        _ => Err(invalid_argument(
+            id,
+            format!("{method}.params.runId must be a non-empty string (<=128 chars)"),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,5 +1037,117 @@ mod tests {
         let revoked_missing =
             parse(r#"{"protocol":1,"id":"g-3","method":"grants.revoke","params":{}}"#).unwrap_err();
         assert_eq!(revoked_missing.error.code, "protocol.error");
+    }
+
+    #[test]
+    fn parses_approvals_list_and_resolve_wire_shapes() {
+        let list = parse(
+            r#"{"protocol":1,"id":"a-1","method":"approvals.list","params":{"status":"pending","runId":"run-x","source":"agent","limit":10,"offset":2,"includeResolved":true}}"#,
+        )
+        .unwrap();
+        match list.request {
+            Request::ApprovalsList(query) => {
+                assert_eq!(query.limit, 10);
+                assert_eq!(query.offset, 2);
+                assert_eq!(query.status.as_deref(), Some("pending"));
+                assert_eq!(query.run_id.as_deref(), Some("run-x"));
+                assert_eq!(query.source.as_deref(), Some("agent"));
+                assert!(query.include_resolved);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let default_list = parse(r#"{"protocol":1,"id":"a-2","method":"approvals.list"}"#).unwrap();
+        match default_list.request {
+            Request::ApprovalsList(query) => {
+                assert_eq!(query.limit, crate::console_api::DEFAULT_LIST_LIMIT);
+                assert_eq!(query.offset, 0);
+                assert_eq!(query.status, None);
+                assert!(!query.include_resolved);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let resolve = parse(
+            r#"{"protocol":1,"id":"a-3","method":"approvals.resolve","params":{"approvalId":"apr-1","decision":"approve","reason":"ok","expectedCardDigest":"sha256:abc"}}"#,
+        )
+        .unwrap();
+        match resolve.request {
+            Request::ApprovalsResolve(query) => {
+                assert_eq!(query.approval_id, "apr-1");
+                assert_eq!(query.decision, "approve");
+                assert_eq!(query.reason.as_deref(), Some("ok"));
+                assert_eq!(query.expected_card_digest.as_deref(), Some("sha256:abc"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let alias = parse(
+            r#"{"protocol":1,"id":"a-4","method":"approvals.resolve","params":{"requestId":"apr-1","decision":"deny"}}"#,
+        )
+        .unwrap();
+        match alias.request {
+            Request::ApprovalsResolve(query) => assert_eq!(query.approval_id, "apr-1"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let both = parse(
+            r#"{"protocol":1,"id":"a-5","method":"approvals.resolve","params":{"approvalId":"apr-1","requestId":"apr-2","decision":"approve"}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(both.error.code, "invalid_argument");
+        let bad_decision = parse(
+            r#"{"protocol":1,"id":"a-6","method":"approvals.resolve","params":{"approvalId":"apr-1","decision":"always"}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(bad_decision.error.code, "invalid_argument");
+        let bad_status = parse(
+            r#"{"protocol":1,"id":"a-7","method":"approvals.list","params":{"status":"bogus"}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(bad_status.error.code, "invalid_argument");
+    }
+
+    #[test]
+    fn parses_run_start_status_cancel_and_rejects_client_authority_fields() {
+        let start = parse(
+            r#"{"protocol":1,"id":"r-1","method":"run.start","params":{"kind":"agent","goal":"do it","goalId":"g-1","traceId":"t-1","script":[{"kind":"call_tool"}]}}"#,
+        )
+        .unwrap();
+        match start.request {
+            Request::RunStart(query) => {
+                assert_eq!(query.kind, "agent");
+                assert_eq!(query.goal.as_deref(), Some("do it"));
+                assert_eq!(query.goal_id.as_deref(), Some("g-1"));
+                assert_eq!(query.trace_id.as_deref(), Some("t-1"));
+                assert!(matches!(query.script, Some(JsonValue::Array(_))));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let workflow =
+            parse(r#"{"protocol":1,"id":"r-2","method":"run.start","params":{"kind":"workflow"}}"#)
+                .unwrap();
+        match workflow.request {
+            Request::RunStart(query) => assert_eq!(query.kind, "workflow"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let forbidden = parse(
+            r#"{"protocol":1,"id":"r-3","method":"run.start","params":{"kind":"agent","goal":"x","principal":{"kind":"local_user","id":"other"}}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(forbidden.error.code, "invalid_argument");
+        let status =
+            parse(r#"{"protocol":1,"id":"r-4","method":"run.status","params":{"runId":"run-1"}}"#)
+                .unwrap();
+        match status.request {
+            Request::RunStatus { run_id } => assert_eq!(run_id, "run-1"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let cancel =
+            parse(r#"{"protocol":1,"id":"r-5","method":"run.cancel","params":{"runId":"run-1"}}"#)
+                .unwrap();
+        match cancel.request {
+            Request::RunCancel { run_id } => assert_eq!(run_id, "run-1"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let missing =
+            parse(r#"{"protocol":1,"id":"r-6","method":"run.status","params":{}}"#).unwrap_err();
+        assert_eq!(missing.error.code, "invalid_argument");
     }
 }

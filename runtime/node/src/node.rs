@@ -179,6 +179,13 @@ struct RecentInvocation {
     replayed: bool,
 }
 
+/// Console 审批 / Agent run 控制面（组合根注入）。
+#[derive(Clone)]
+struct ConsoleRunRuntime {
+    approvals: Arc<crate::approvals::ApprovalRegistry>,
+    runs: Arc<crate::agent_run::AgentRunHost>,
+}
+
 struct NodeCore {
     kernel: Arc<Kernel>,
     config: NodeConfig,
@@ -192,6 +199,8 @@ struct NodeCore {
     governance: Mutex<Option<Arc<kitx_governance::Authorizer>>>,
     /// 最近 N 条 invocation 摘要（in-memory，重启清空；新→旧）。
     recent_invocations: Mutex<VecDeque<RecentInvocation>>,
+    /// Console approvals / Agent run 控制面；未注入时对应方法回 lifecycle.unsupported_operation。
+    console_runs: Mutex<Option<ConsoleRunRuntime>>,
     started_at: Instant,
     next_spawn_sequence: AtomicU64,
 }
@@ -227,6 +236,7 @@ impl Node {
                 package_host: Mutex::new(None),
                 governance: Mutex::new(None),
                 recent_invocations: Mutex::new(VecDeque::new()),
+                console_runs: Mutex::new(None),
                 started_at: Instant::now(),
                 next_spawn_sequence: AtomicU64::new(1),
             }),
@@ -735,6 +745,15 @@ impl Node {
             }
         }
         eprintln!("[kitx-node] state=stopping");
+        // stdin EOF / shutdown：把 pending approvals 标 cancelled 并唤醒 worker（stdin 读循环已停）。
+        if let Ok(runtime) = self.console_run_runtime() {
+            let cancelled = runtime
+                .approvals
+                .cancel_all("node_shutdown", ulid::now_unix_ms());
+            if cancelled > 0 {
+                eprintln!("[kitx-node] approvals cancelled on shutdown: {cancelled}");
+            }
+        }
         let ids: Vec<String> = {
             let table = self
                 .core
@@ -821,6 +840,38 @@ impl Node {
                 WireError::lifecycle(
                     "lifecycle.unsupported_operation",
                     "grants and audit APIs are unavailable: no governance authorizer attached to this node",
+                )
+            })
+    }
+
+    /// 注入 Console 审批 / Agent run 控制面（stdin owner 同 OS 用户可信边界；不适用于远程 listener）。
+    /// 未注入时 approvals.* / run.* 返回 lifecycle.unsupported_operation，不伪造空列表或假 run。
+    pub fn set_agent_run_host(
+        &self,
+        host: Arc<crate::agent_run::AgentRunHost>,
+        approvals: Arc<crate::approvals::ApprovalRegistry>,
+    ) {
+        let mut slot = self
+            .core
+            .console_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(ConsoleRunRuntime {
+            approvals,
+            runs: host,
+        });
+    }
+
+    fn console_run_runtime(&self) -> Result<ConsoleRunRuntime, WireError> {
+        self.core
+            .console_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                WireError::lifecycle(
+                    "lifecycle.unsupported_operation",
+                    "agent run and approvals APIs are unavailable: no agent run host attached to this node",
                 )
             })
     }
@@ -912,6 +963,135 @@ impl Node {
         ]))
     }
 
+    /// approvals.list：ApprovalRegistry 脱敏卡片（不含 action.input）。
+    /// 默认 pending；status=all 或 includeResolved=true 才带终态。
+    pub fn approvals_list(
+        &self,
+        query: &crate::protocol::ApprovalsListWire,
+    ) -> Result<JsonValue, WireError> {
+        let runtime = self.console_run_runtime()?;
+        let (status, include_resolved) = match query.status.as_deref() {
+            Some("all") => (None, true),
+            Some(value) => match crate::approvals::ApprovalStatus::parse(value) {
+                Some(status) => (Some(status), query.include_resolved),
+                None => {
+                    return Err(WireError::from_code(
+                        "invalid_argument",
+                        format!("approvals.list.params.status is unknown: {value}"),
+                    )
+                    .with_details(wire::object(vec![(
+                        "reason",
+                        wire::string("approvals.list.invalid_status"),
+                    )])))
+                }
+            },
+            None => (None, query.include_resolved),
+        };
+        let mut list_query = crate::approvals::ApprovalListQuery::new();
+        list_query.status = status;
+        list_query.run_id = query.run_id.clone();
+        list_query.source = query.source.clone();
+        list_query.include_resolved = include_resolved;
+        list_query.limit = query.limit;
+        list_query.offset = query.offset;
+        let page = runtime.approvals.list(&list_query, ulid::now_unix_ms());
+        Ok(page.to_json())
+    }
+
+    /// approvals.resolve：一次性 approve/deny（无 session/always）；只落定审批状态，不等 worker。
+    pub fn approvals_resolve(
+        &self,
+        query: &crate::protocol::ApprovalsResolveWire,
+    ) -> Result<JsonValue, WireError> {
+        let runtime = self.console_run_runtime()?;
+        let Some(decision) = crate::approvals::ApprovalDecision::parse(&query.decision) else {
+            return Err(WireError::from_code(
+                "invalid_argument",
+                format!(
+                    "approvals.resolve.params.decision must be approve or deny: {}",
+                    query.decision
+                ),
+            )
+            .with_details(wire::object(vec![(
+                "reason",
+                wire::string("approvals.resolve.invalid_decision"),
+            )])));
+        };
+        match runtime.approvals.resolve(
+            &query.approval_id,
+            decision,
+            query.reason.as_deref(),
+            query.expected_card_digest.as_deref(),
+            ulid::now_unix_ms(),
+        ) {
+            Ok(resolution) => Ok(resolution.to_json()),
+            Err(error) => Err(approval_error_to_wire(error)),
+        }
+    }
+
+    /// 旧 resolve_approval 的兼容别名（requestId + approved）。deprecated，行为等价 approvals.resolve 的 once。
+    pub fn approvals_resolve_legacy(
+        &self,
+        request_id: &str,
+        approved: bool,
+    ) -> Result<JsonValue, WireError> {
+        let runtime = self.console_run_runtime()?;
+        match runtime
+            .approvals
+            .resolve_legacy(request_id, approved, ulid::now_unix_ms())
+        {
+            Ok(resolution) => Ok(resolution.to_json()),
+            Err(error) => Err(approval_error_to_wire(error)),
+        }
+    }
+
+    /// run.start：目前只支持 kind=agent；立即返回 runId，worker 线程推进（stdio 主循环不阻塞）。
+    pub fn run_start(&self, query: &crate::protocol::RunStartWire) -> Result<JsonValue, WireError> {
+        if query.kind != "agent" {
+            return Err(WireError::lifecycle(
+                "lifecycle.unsupported_operation",
+                format!(
+                    "run.start kind={} is not supported: only kind=agent is available",
+                    query.kind
+                ),
+            ));
+        }
+        let runtime = self.console_run_runtime()?;
+        let script = match &query.script {
+            Some(JsonValue::Array(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+        let request = crate::agent_run::AgentRunStartRequest {
+            goal: query.goal.clone().unwrap_or_default(),
+            goal_id: query.goal_id.clone(),
+            trace_id: query.trace_id.clone(),
+            script,
+        };
+        runtime
+            .runs
+            .start(request)
+            .map(|started| started.to_json())
+            .map_err(agent_run_error_to_wire)
+    }
+
+    /// run.status：不含完整 output/input 的 run 摘要；未知 runId 返回 run.not_found。
+    pub fn run_status(&self, run_id: &str) -> Result<JsonValue, WireError> {
+        let runtime = self.console_run_runtime()?;
+        match runtime.runs.status(run_id) {
+            Some(status) => Ok(status.to_json()),
+            None => Err(run_not_found_error(run_id)),
+        }
+    }
+
+    /// run.cancel：本轮只取消该 run 的 pending approval 并记 cancelRequested；不冒充完整 cooperative cancel。
+    pub fn run_cancel(&self, run_id: &str) -> Result<JsonValue, WireError> {
+        let runtime = self.console_run_runtime()?;
+        match runtime.runs.cancel(run_id) {
+            Some(cancel) => Ok(cancel.to_json()),
+            None => Err(run_not_found_error(run_id)),
+        }
+    }
+
     /// invocations.list：Node 内存保留的最近 MAX_RECENT_INVOCATIONS 条 invocation 摘要。
     /// 新→旧；支持 limit/offset 与 status/capability/major/traceId 过滤；重启即清空。
     pub fn invocations_list(&self, query: &InvocationsListWire) -> JsonValue {
@@ -993,6 +1173,44 @@ fn recent_invocation_to_json(entry: &RecentInvocation) -> JsonValue {
         pairs.push(("errorCode", wire::string(error_code)));
     }
     wire::object(pairs)
+}
+
+fn approval_error_to_wire(error: crate::approvals::ApprovalError) -> WireError {
+    let code = error.code();
+    let mut pairs: Vec<(&str, JsonValue)> = vec![("reason", wire::string(code))];
+    match &error {
+        crate::approvals::ApprovalError::NotPending { status }
+        | crate::approvals::ApprovalError::AlreadyResolved { status } => {
+            pairs.push(("status", wire::string(status.as_str())));
+        }
+        crate::approvals::ApprovalError::AmbiguousRequestId { matches } => {
+            pairs.push(("matches", wire::number(*matches as i64)));
+        }
+        crate::approvals::ApprovalError::LimitExceeded { reason } => {
+            pairs.push(("cause", wire::string(reason)));
+        }
+        _ => {}
+    }
+    WireError::new(code, "permission", false, error.message()).with_details(wire::object(pairs))
+}
+
+fn agent_run_error_to_wire(error: crate::agent_run::AgentRunError) -> WireError {
+    let code = error.code;
+    WireError::new(code, "lifecycle", false, error.message)
+        .with_details(wire::object(vec![("reason", wire::string(code))]))
+}
+
+fn run_not_found_error(run_id: &str) -> WireError {
+    WireError::new(
+        "run.not_found",
+        "lifecycle",
+        false,
+        format!("run not found: {run_id}"),
+    )
+    .with_details(wire::object(vec![
+        ("reason", wire::string("run.not_found")),
+        ("runId", wire::string(run_id)),
+    ]))
 }
 
 #[derive(Clone, Debug)]

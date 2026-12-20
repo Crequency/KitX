@@ -9,8 +9,9 @@
 //! - 隔离测试身份：`--identity <label>` → `IsolatedIdentity`（`u-kitx-test-<label>`）+ 测试 Grant。
 //!   默认给该身份 `*` 能力模式；`--grant <pattern>` 可重复给出以收窄（用于验证权限拒绝）。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kitx_governance::kernel_adapter::{GovernanceApproval, GovernanceAuthorizer};
 use kitx_governance::{
@@ -22,17 +23,78 @@ use kitx_node::wire::{self, WireError};
 use kitx_node::{Node, NodeConfig, PackageHost};
 use kitx_standard::json::JsonValue;
 
-/// 把本次运行的 actual-approval recorder 适配成 governance 审批 handler（R5-A / 第四波）。
+/// per-run 的实际审批 recorder 路由表（Console/stdin Agent run 的 ApprovalRegistry 决定后，
+/// agent runtime 写的 approved 记录在此被 GovernanceApproval 按 challenge.context.run_id 查询）。
+#[derive(Default)]
+struct RecorderRegistry {
+    by_run: Mutex<HashMap<String, Arc<kitx_node::approval::RuntimeApprovalRecorder>>>,
+}
+
+impl RecorderRegistry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn recorder_for(
+        &self,
+        run_id: &str,
+    ) -> Option<Arc<kitx_node::approval::RuntimeApprovalRecorder>> {
+        self.by_run
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(run_id)
+            .cloned()
+    }
+}
+
+impl kitx_node::agent_run::RecorderRoute for RecorderRegistry {
+    fn register(&self, run_id: &str, recorder: Arc<kitx_node::approval::RuntimeApprovalRecorder>) {
+        self.by_run
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(run_id.to_string(), recorder);
+    }
+
+    fn unregister(&self, run_id: &str) {
+        self.by_run
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(run_id);
+    }
+}
+
+/// 把 actual-approval recorder 适配成 governance 审批 handler（R5-A / 第四波 + Console 多 run）。
 /// 逐项匹配 challenge 的 run/trace/principal/capability/requestId/effects；不再 capability-only。
+/// - 固定 recorder（CLI agent/workflow 的 approval_recorder）：保持原行为；
+/// - 否则按 challenge.context.runId 在 RecorderRegistry 中查找 per-run recorder（Console approvals）。
 struct RecorderGovernanceApproval {
-    recorder: Arc<kitx_node::approval::RuntimeApprovalRecorder>,
+    recorder: Option<Arc<kitx_node::approval::RuntimeApprovalRecorder>>,
+    routes: Option<Arc<RecorderRegistry>>,
 }
 
 impl GovernanceApproval for RecorderGovernanceApproval {
     fn approve(&self, challenge: &ApprovalChallenge) -> bool {
+        // stdio Node 的 GovernanceAuthorizer 没有 per-run run_id（通常为 None）。Agent runtime 的
+        // recorder 记录 run_id=trace_id，因此路由与 view 都要在 run_id 缺省时回退到 trace_id。
+        let route_id = challenge.run_id().or_else(|| challenge.trace_id());
+        let Some(route_id) = route_id else {
+            return false;
+        };
+        let recorder = match &self.recorder {
+            Some(recorder) => Arc::clone(recorder),
+            None => {
+                let Some(routes) = self.routes.as_ref() else {
+                    return false;
+                };
+                let Some(recorder) = routes.recorder_for(route_id) else {
+                    return false;
+                };
+                recorder
+            }
+        };
         let capability_key = format!("{}@{}", challenge.capability, challenge.major);
         let view = kitx_node::approval::ApprovalChallengeView {
-            run_id: challenge.run_id(),
+            run_id: Some(route_id),
             trace_id: challenge.trace_id(),
             principal_kind: challenge.principal().kind.as_str(),
             principal_id: challenge.principal_id(),
@@ -40,7 +102,7 @@ impl GovernanceApproval for RecorderGovernanceApproval {
             request_id: challenge.request_id(),
             effects: challenge.effects().as_str(),
         };
-        self.recorder.approve_challenge(&view)
+        recorder.approve_challenge(&view)
     }
 }
 
@@ -361,15 +423,17 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
     }
     let grant_count = store.list().len();
     let governance = Arc::new(Authorizer::new(Arc::clone(&store)));
+    let recorder_registry = RecorderRegistry::new();
     let mut kernel_authorizer = GovernanceAuthorizer::new(Arc::clone(&governance));
     if let Some(run_id) = &options.approval_run_id {
         kernel_authorizer = kernel_authorizer.with_run_id(run_id.clone());
     }
-    if let Some(recorder) = &options.approval_recorder {
-        kernel_authorizer = kernel_authorizer.with_approval(Arc::new(RecorderGovernanceApproval {
-            recorder: Arc::clone(recorder),
-        }));
-    }
+    // 始终安装 dispatcher：固定 recorder 时保持原行为；否则按 challenge.context.runId 路由到
+    // 本次 Console agent run 的 per-run recorder。没有匹配路由时 approve=false（fail-closed，行为同未安装）。
+    kernel_authorizer = kernel_authorizer.with_approval(Arc::new(RecorderGovernanceApproval {
+        recorder: options.approval_recorder.clone(),
+        routes: Some(Arc::clone(&recorder_registry)),
+    }));
     kernel.set_authorizer(Arc::new(kernel_authorizer));
 
     // 默认主体用 kernel Principal 的 wire 形状（spec/06 §3 principal）。
@@ -410,6 +474,37 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
             Err(error) => eprintln!("[kitx-cli] package store unavailable: {}", error.message),
         }
     }
+
+    // Console approvals / Agent run producer：只经 stdio 控制方法暴露（Remote listener 不认识这些方法）。
+    // stdin owner 是 authority（同 OS 用户可信，无 caller auth）。真实 ProviderRuntime manifest 从
+    // 组合根注入；缺失时 AgentRunHost::start 会 fail closed（不构造假 run）。
+    let approval_registry = kitx_node::approvals::ApprovalRegistry::new();
+    let provider_manifests: Vec<JsonValue> = provider_runtime
+        .as_ref()
+        .map(|runtime| {
+            runtime
+                .providers()
+                .into_iter()
+                .map(|provider| provider.manifest().document().clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let agent_run_host = Arc::new(kitx_node::agent_run::AgentRunHost::new(
+        kitx_node::agent_run::AgentRunHostConfig {
+            kernel: Arc::clone(&kernel),
+            provider_manifests,
+            default_principal: kernel_default_principal.clone(),
+            grant_store: Some(Arc::clone(&store)),
+            grant_issuer: Some(default_principal.clone()),
+            registry: Arc::clone(&approval_registry),
+            recorder_route: Arc::clone(&recorder_registry)
+                as Arc<dyn kitx_node::agent_run::RecorderRoute>,
+            limits: kitx_node::agent::RunLimits::default(),
+            include_test_only: options.with_scenario_providers || options.with_simulated_camera,
+            approval_ttl_ms: kitx_node::approvals::DEFAULT_APPROVAL_TTL_MS,
+        },
+    ));
+    node.set_agent_run_host(agent_run_host, approval_registry);
 
     let provider_runtime_for_result = provider_runtime.clone();
     if let Some(store_root) = store_root {

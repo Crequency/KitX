@@ -89,8 +89,8 @@
 
 - `protocol`：**必须**为 1。缺失 → `protocol.error`；其它值 → `protocol.version_unsupported` 并关闭连接。
 - `id`：调用方生成的关联串，1–128 字符，不可解析；Node 原样带回。
-- `method`：`invoke` / `cancel` / `status` / `capabilities` / `ping` / `shutdown` / `resolve_approval`（后者 M2 不支持，回 `lifecycle.unsupported_operation`）。
-- Console 本地 API（协议 1 additive）：`grants.list` / `grants.revoke` / `audit.list` / `invocations.list`，见 §3.6。
+- `method`：`invoke` / `cancel` / `status` / `capabilities` / `ping` / `shutdown` / `resolve_approval`（已 deprecated，映射见 §3.7）；`approvals.*` / `run.*` 见 §3.7。
+- Console 本地 API（协议 1 additive）：`grants.list` / `grants.revoke` / `audit.list` / `invocations.list`，见 §3.6；`approvals.list` / `approvals.resolve` / `run.start` / `run.status` / `run.cancel` 见 §3.7。
 
 ### 3.1 `invoke`
 
@@ -185,7 +185,7 @@
 → {"protocol":1,"id":"s-1","result":{"shuttingDown":true}}  然后进程取消在途并退出
 ```
 
-- `resolve_approval` 在 M2 不支持：回 `ErrorFrame` `lifecycle.unsupported_operation`。
+- `resolve_approval` 为 deprecated 兼容别名：`{requestId, approved}` 映射到 approvals.resolve 的一次性决议（详见 §3.7）；不再回 unsupported。
 
 ### 3.6 Console 本地 API（协议 1 additive；只读 + Grant 撤销）
 
@@ -261,6 +261,50 @@ ControlResult.result:
 - 每项是摘要（不含 output/error.message/binding；不是 status 的替代）；running 表示在途，终态后 status/timing/errorCode/replayed 来自 InvocationResult。
 - invocations.list 不依赖 governance Authorizer：即使未注入 governance，Node 内存历史仍返回 available=true/source=in-memory；只有 grants.*/audit.list 在该情形返回 lifecycle.unsupported_operation。
 - 若后续 Node 移除内存历史结构，必须以 available=false / 结构化 not_available 返回而非编造；当前实现 available 恒 true 且 source=in-memory。
+
+### 3.7 Console approvals 与 Agent run（协议 1 additive）
+
+新增本地控制面方法：approvals.list / approvals.resolve / run.start / run.status / run.cancel。全部走 ControlResult / ErrorFrame，不是 invoke 信封；只在 stdio 控制面使用（Remote listener 不暴露）。信任边界见 §0（无 caller auth，stdin owner authority）。Node 未注入 Agent run host 时这些方法回 lifecycle.unsupported_operation（不伪造空）。
+
+#### approvals.list
+
+{"protocol":1,"id":"a-1","method":"approvals.list","params":{"status":"pending","runId":"run-...","source":"agent","includeResolved":false,"limit":50,"offset":0}}
+params 全部可选。status ∈ pending|all|approved|denied|expired|cancelled，默认 pending；status=all 等同 includeResolved=true。limit 1..=200（缺省 50），offset ≥0。未知 status 回 invalid_argument。
+ControlResult.result:
+    {"approvals":[
+      {"approvalId":"apr-...","requestId":"apr-...","source":"agent","kind":"...","status":"pending",
+       "runId":"run-...","traceId":"...","nodeId":null,"capability":"kitx.desktop.setWallpaper@1",
+       "provider":"...","summary":"...","reason":"...","permissions":[...],"effects":"writes",
+       "requiresApproval":true,"createdAtMs":...,"expiresAtMs":...,"resolvedAtMs":null,"resolution":null,
+       "cardDigest":"sha256:...","action":{...已去除 input，只有 inputDigest/摘要/权限/baseline...},"workflow":null}
+    ],"total":1,"pending":1,"nowUnixMs":...,"hasMore":false,"retention":{"terminal":256,"maxPending":64}}
+
+- 卡片一律来自 ApprovalRegistry 的 ApprovalView 投影：**绝不包含 ActionRequest.input 原文/文件内容/token**；只含 inputDigest、summary、permissions/effects/baseline 等白名单字段。
+- 默认只 pending；终态保留（in-memory，最多 256 条 terminal）。pending 按 expiresAtMs asc/createdAtMs asc；resolved 按 resolvedAtMs desc。total 是过滤后总数，pending 是过滤后 pending 总数。
+- 空列表是合法真实空（没有 pending 时 approvals=[]）。状态过期由服务端读取时结算；没有 producer 时不会伪造对象。
+
+#### approvals.resolve
+
+{"protocol":1,"id":"a-2","method":"approvals.resolve","params":{"approvalId":"apr-...","decision":"approve","reason":"ok","expectedCardDigest":"sha256:..."}}
+- approvalId 或 requestId 二选一（同时给且不同 → invalid_argument）；requestId 是 Phase 1 兼容别名。
+- decision 仅 approve|deny；不支持 session/always。reason 可选，≤512 字符，去控制字符，仅作审计/展示。expectedCardDigest 可选，不匹配 → approval.stale。
+- ControlResult.result: {"approvalId":"...","status":"approved|denied","decision":"approve|deny|null","scope":"once","resolvedAtMs":...,"resolvedBy":"local-stdio","reason":...,"alreadyResolved":false}。
+- 一次性（scope=once），resolvedBy 固定 "local-stdio" 标签（不是强认证身份）。结果只表示审批状态已落定，不表示工具/run 完成；Console 继续轮询 run.status/approvals.list。
+- 结构错误（ErrorFrame code 以及 details.reason 同值）：approval.not_found / approval.not_pending / approval.expired / approval.already_resolved / approval.stale / approval.ambiguous_request_id / approval.limit_exceeded / approval.invalid。details.status 给出当前状态。
+- 旧 resolve_approval {requestId, approved} 仍可用，作为 deprecated 别名映射到 resolve_legacy：先 exact approvalId，再唯一 requestId；0/多匹配 → approval.not_found / approval.ambiguous_request_id。
+
+#### run.start / run.status / run.cancel
+
+{"protocol":1,"id":"r-1","method":"run.start","params":{"kind":"agent","goal":"...","goalId":"...","traceId":"...","script":[{"kind":"..."}]}}
+← {"protocol":1,"id":"r-1","result":{"runId":"run-<ULID>","traceId":"...","status":"running"}}
+
+- Phase 1 只接受 kind:"agent"；其它 kind → lifecycle.unsupported_operation。不接受客户端 principal / policy / grant / providerManifests / candidatePackage* 字段（invalid_argument）；runId 服务端生成；traceId 缺省=runId。
+- goal 必须非空（≤4096 chars），script 必须是非空 JSON 数组（≤128 条，每条 kind 非空）。无效 → agent.script_invalid。缺真实 ProviderRuntime manifest → agent.provider_runtime_missing；缺 governance store/issuer → agent.governance_missing（fail closed，不构造假 run）。
+- run.start 立即返回（worker 在线程中推进）；stdio 主循环不阻塞。缺少 Agent run host 时 lifecycle.unsupported_operation。
+- {"protocol":1,"id":"r-2","method":"run.status","params":{"runId":"run-..."}} → result: {runId,traceId,status,startedAtMs,endedAtMs?,exitCode?,error?,pendingApprovals,cancelRequested}（status 例：running|completed|failed|blocked|cancelled）。未知 runId → ErrorFrame run.not_found。
+- {"protocol":1,"id":"r-3","method":"run.cancel","params":{"runId":"run-..."}} → result: {runId,cancelled,cancelRequested,pendingApprovalsCancelled,status,note}。只取消该 run 的 pending approval 并置 cancelRequested；不冒充完整 cooperative cancel（正在执行的模型/工具不一定可中断）。未知 runId → run.not_found。
+
+审批 TTL 默认 300000 ms（5 分钟），实际 expiresAtMs = min(now+TTL, run deadline)。终态 pending→approved|denied|expired|cancelled 一次且不可变；stdin EOF / shutdown 会把 pending 标 cancelled(node_shutdown) 并唤醒 worker。审批审计保留在 ApprovalRegistry（非 governance AuditRecord 的 allow/deny 判定）。
 
 ## 4. 最小会话示例
 

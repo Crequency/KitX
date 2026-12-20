@@ -192,13 +192,34 @@ pub fn serve_stdio(node: Node) -> Result<(), NodeError> {
                 let result = node.invocations_list(&query);
                 write_frame(&writer, &wire::control_result(&envelope.id, result));
             }
-            Request::ResolveApproval { .. } => {
-                let error = WireError::lifecycle(
-                    "lifecycle.unsupported_operation",
-                    "resolve_approval is not supported by this node yet",
-                );
-                write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error));
-            }
+            Request::ApprovalsList(query) => match node.approvals_list(&query) {
+                Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
+                Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
+            },
+            Request::ApprovalsResolve(query) => match node.approvals_resolve(&query) {
+                Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
+                Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
+            },
+            Request::RunStart(query) => match node.run_start(&query) {
+                Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
+                Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
+            },
+            Request::RunStatus { run_id } => match node.run_status(&run_id) {
+                Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
+                Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
+            },
+            Request::RunCancel { run_id } => match node.run_cancel(&run_id) {
+                Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
+                Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
+            },
+            // 旧 resolve_approval {requestId, approved} → approvals.resolve 的一次性兼容别名（deprecated）。
+            Request::ResolveApproval {
+                request_id,
+                approved,
+            } => match node.approvals_resolve_legacy(&request_id, approved) {
+                Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
+                Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
+            },
         }
     }
 
