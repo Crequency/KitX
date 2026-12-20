@@ -393,6 +393,8 @@ certificate/clockSkewMs/maxRevocationAgeMs）。**`identityFile` 必须配 `revo
 `anyVerified`。`grants[]` 是显式 governance Grant；`subject` 为会话 peer 的
 `device(nodeId).with_account_id(issuer/account).with_device_id(nodeId)`。每条显式 Grant 的
 `constraints.maxCalls` 必填且 >=1（operator-grant parity）；缺失/0 会被 `lifecycle.invalid_config` 拒绝。
+capabilities 必须具体 `name@major`：`*`/`?`/段通配/`@*`/缺省 major 全拒；resources 字符串或解析后的
+pattern 含 `*`/`?` 全拒。只收紧 FFI config，不改变通用 Governance wildcard 语义。
 
 test-only（需 create config `testSupport=true` **且** `--features test-support` 构建）：
 `"ephemeralLabel":"..."` 用确定性 issuer seed 生成临时设备身份；未配 `revocationsUrl` 时是显式

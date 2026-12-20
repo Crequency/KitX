@@ -1,11 +1,10 @@
 name: M3 · Network
 
-# M3 network-stack CI: workspace gate with --all-targets, FFI test-support (incl. abi_v1 + network_listener),
-# fmt, loopback e2e suites, single-host live demos, CLI discover-invoke dialing with operator grant,
-# operator peer grant suite, and FFI release build.
+# M3 network-stack CI: workspace gate with --all-targets, FFI test-support (incl. lib, abi_v1, cap_revocation_e2e + network_listener),
+# fmt, loopback e2e suites, single-host live demos, CLI discover-invoke dialing with signed CAP revocations,
+# operator peer grant suite, FFI CAP revocation e2e (mock CAP over loopback HTTP), and an FFI release build.
 # Tests are single-host loopback only; they do not establish roadmap M3 acceptance.
-# Identity revocation on the new discovery and FFI paths is local-fresh (no CAP revocations).
-# C harness, real LAN, phone, Flutter and Android/iOS validation are not run here.
+# C harness, real LAN, phone, Flutter and Android/iOS validation are not run here; FFI ResourceBytes is empty.
 # Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
 # Not included here: live_cap_ed25519 (needs the private KitX-Cloud CAP service).
 
@@ -149,8 +148,8 @@ jobs:
           exit $code
 
       # Single-host loopback live demos (real UDP/TCP sockets). They do not establish
-      # roadmap M3 acceptance or CLI automatic discovery dialing. Run serially with
-      # --nocapture so the gate can assert the snapshot dialing evidence.
+      # roadmap M3 acceptance. CLI discovery dialing is covered by discover_invoke_cli below.
+      # Run serially with --nocapture so the gate can assert the snapshot dialing evidence.
       # UDP loopback tests can be sensitive to CI scheduling; on failure read the
       # uploaded log first and distinguish flake from regression before rerunning.
       - name: M3 single-host discovery live (real UDP)
@@ -199,6 +198,14 @@ jobs:
           cargo build -p kitx-node-ffi --release --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/13-ffi-release.log
           $code = $LASTEXITCODE
           Write-Host "kitx-node-ffi release build exit=$code"
+          exit $code
+
+      - name: M3 FFI CAP revocation e2e (mock CAP loopback HTTP)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-node-ffi --test cap_revocation_e2e -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/14-cap-revocation-e2e.log
+          $code = $LASTEXITCODE
+          Write-Host "cap_revocation_e2e exit=$code"
           exit $code
 
       - name: Summarize and assert M3 gate logs

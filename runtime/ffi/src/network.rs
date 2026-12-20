@@ -313,13 +313,8 @@ fn parse_grant(value: &JsonValue, index: usize) -> Result<GrantSpec, NetworkErro
             ))
         })?
         .iter()
-        .map(|item| {
-            item.as_str().map(str::to_string).ok_or_else(|| {
-                NetworkError::config(format!(
-                    "network.grants[{index}].capabilities[] must be strings"
-                ))
-            })
-        })
+        .enumerate()
+        .map(|(capability_index, item)| parse_concrete_capability(item, index, capability_index))
         .collect::<Result<Vec<_>, _>>()?;
     if capabilities.is_empty() {
         return Err(NetworkError::config(format!(
@@ -336,19 +331,8 @@ fn parse_grant(value: &JsonValue, index: usize) -> Result<GrantSpec, NetworkErro
                 ))
             })?
             .iter()
-            .map(|item| {
-                let spec = item.as_str().ok_or_else(|| {
-                    NetworkError::config(format!(
-                        "network.grants[{index}].resources[] must be strings"
-                    ))
-                })?;
-                ResourcePattern::parse(spec).map_err(|error| {
-                    NetworkError::config(format!(
-                        "network.grants[{index}].resources: {}",
-                        error.message()
-                    ))
-                })
-            })
+            .enumerate()
+            .map(|(resource_index, item)| parse_concrete_resource(item, index, resource_index))
             .collect::<Result<Vec<_>, _>>()?,
     };
     let grant_id = optional_string(value, "grantId")?
@@ -388,6 +372,74 @@ fn parse_grant(value: &JsonValue, index: usize) -> Result<GrantSpec, NetworkErro
         resources,
         constraints,
     })
+}
+
+/// FFI explicit grant 是生产限权路径：capability 必须具体 `name@major`，拒绝 `*`、段通配、
+/// `@*` 与缺省 major；与 operator grant 的口径一致。通用 Governance 的 wildcard 语义不变。
+fn parse_concrete_capability(
+    value: &JsonValue,
+    grant_index: usize,
+    capability_index: usize,
+) -> Result<String, NetworkError> {
+    let text = value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| {
+            NetworkError::config(format!(
+                "network.grants[{grant_index}].capabilities[{capability_index}] must be a non-empty string"
+            ))
+        })?;
+    if text.contains('*') || text.contains('?') {
+        return Err(NetworkError::config(format!(
+            "network.grants[{grant_index}].capabilities[{capability_index}] must not contain wildcard '*' or '?' (concrete capabilities only): {text}"
+        )));
+    }
+    let Some((name, major)) = text.split_once('@') else {
+        return Err(NetworkError::config(format!(
+            "network.grants[{grant_index}].capabilities[{capability_index}] must include a concrete @major (implicit @* is not allowed): {text}"
+        )));
+    };
+    if name.is_empty() || major.is_empty() || major.contains('@') {
+        return Err(NetworkError::config(format!(
+            "network.grants[{grant_index}].capabilities[{capability_index}] must have the form name@major: {text}"
+        )));
+    }
+    match major.parse::<u32>() {
+        Ok(0) | Err(_) => Err(NetworkError::config(format!(
+            "network.grants[{grant_index}].capabilities[{capability_index}] has an invalid @major: {text}"
+        ))),
+        Ok(_) => Ok(text.to_string()),
+    }
+}
+
+/// FFI explicit grant 的 resource 必须是具体值；字符串或解析后的 pattern 含 `*`/`?` 都拒绝。
+fn parse_concrete_resource(
+    value: &JsonValue,
+    grant_index: usize,
+    resource_index: usize,
+) -> Result<ResourcePattern, NetworkError> {
+    let spec = value.as_str().ok_or_else(|| {
+        NetworkError::config(format!(
+            "network.grants[{grant_index}].resources[{resource_index}] must be a string"
+        ))
+    })?;
+    if spec.contains('*') || spec.contains('?') {
+        return Err(NetworkError::config(format!(
+            "network.grants[{grant_index}].resources[{resource_index}] must not contain wildcard '*' or '?' (concrete resources only): {spec}"
+        )));
+    }
+    let pattern = ResourcePattern::parse(spec).map_err(|error| {
+        NetworkError::config(format!(
+            "network.grants[{grant_index}].resources[{resource_index}]: {}",
+            error.message()
+        ))
+    })?;
+    if pattern.pattern.contains('*') || pattern.pattern.contains('?') {
+        return Err(NetworkError::config(format!(
+            "network.grants[{grant_index}].resources[{resource_index}] must be concrete: {spec}"
+        )));
+    }
+    Ok(pattern)
 }
 
 fn parse_governance_principal(
@@ -1415,6 +1467,54 @@ mod tests {
             parsed.tls_ca.as_deref(),
             Some(std::path::Path::new("/tmp/cap-ca.pem"))
         );
+    }
+
+    fn grant_config(capability: &str, resource: &str) -> String {
+        format!(
+            r#"{{"bind":"127.0.0.1:0","ephemeralLabel":"lan","grants":[{{"grantId":"grant-x","subject":{{"kind":"device","id":"peer"}},"capabilities":["{}"],"resources":["{}"],"constraints":{{"maxCalls":1}}}}]}}"#,
+            capability, resource
+        )
+    }
+
+    #[test]
+    fn explicit_grants_reject_wildcard_capability_and_resource() {
+        for capability in [
+            "*@1",
+            "*",
+            "kitx.*@1",
+            "kitx.system.info@*",
+            "kitx.system.info",
+        ] {
+            let error = config(&grant_config(capability, "device:camera"))
+                .expect_err("wildcard/implicit capability must be rejected");
+            assert_eq!(error.code, "lifecycle.invalid_config");
+            assert!(
+                error.message.contains("wildcard")
+                    || error.message.contains("@major")
+                    || error.message.contains("capabilities"),
+                "unexpected error for {capability}: {}",
+                error.message
+            );
+        }
+        for resource in ["*", "resource:*", "resource:?", "path:/tmp/*"] {
+            let error = config(&grant_config("kitx.system.info@1", resource))
+                .expect_err("wildcard resource must be rejected");
+            assert_eq!(error.code, "lifecycle.invalid_config");
+            assert!(
+                error.message.contains("wildcard") || error.message.contains("concrete"),
+                "unexpected error for {resource}: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_grants_accept_concrete_capability_and_resource() {
+        let parsed = config(&grant_config("kitx.system.info@1", "device:camera"))
+            .expect("concrete grant must be accepted");
+        assert_eq!(parsed.grants.len(), 1);
+        assert_eq!(parsed.grants[0].capabilities[0], "kitx.system.info@1");
+        assert_eq!(parsed.grants[0].resources[0].as_spec(), "device:camera");
     }
 
     #[test]

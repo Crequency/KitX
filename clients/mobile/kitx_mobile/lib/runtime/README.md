@@ -138,7 +138,9 @@ final status = await bridge.startNetwork(<String, Object?>{
 await bridge.stopNetwork();
 ```
 
-Dart 侧的 `startNetwork` 只在 `ready` 时可用；`close()` 会先 `network_stop` 再 shutdown/destroy。
+显式 `grants[]` 的 capabilities 必须是具体 `name@major`，resources 不得含 `*`/`?`；
+`constraints.maxCalls` 必填 >=1。Dart 侧的 `startNetwork` 只在 `ready` 时可用；`close()` 会先
+`network_stop` 再 shutdown/destroy。
 `identityFile` 必须配 `revocationsUrl`（CAP `/v1/revocations`）；启动时立即拉取，失败即
 `lifecycle.invalid_config`，后台刷新失败/过期会 fail-closed。test-only `ephemeralLabel` 未配 URL
 才是显式 local-fresh 测试模式。

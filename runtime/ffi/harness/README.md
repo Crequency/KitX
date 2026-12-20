@@ -8,6 +8,8 @@
 
 - Linux x86_64（VM/WSL 均可；跨主机需可达的网卡地址）。
 - Rust 工具链与 `cc`；本仓库 `runtime/ffi` 已是 workspace member。
+- `network.grants[]` 的 capabilities 必须是具体 `name@major`，resources 不得含 `*`/`?`；
+  `constraints.maxCalls` 必填 >=1（R13P2/R14P1-01）。
 - 一对 CAP 签发的 identity bundle（服务端 `network.identityFile`；客户端 probe 的 `--identity-file`），
   同一 issuer。**不要提交私钥**；bundle 放 `.meta/` 或临时目录。
 - 可达的 CAP `/v1/revocations`（服务端 `network.revocationsUrl` + `tlsCa`/`tlsWebpkiRoots`；

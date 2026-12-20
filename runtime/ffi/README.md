@@ -20,6 +20,7 @@
 | `src/payload.rs` | M2 Node 结果帧 → ABI 完成载荷（`ok=1` 仅 output；`ok=0` `{code,message}`）。 |
 | `tests/abi_v1.rs` | Rust ABI v1 用例（**已写、本轮未运行**）：见 `abi-v1.md` 第 9 节。 |
 | `tests/network_listener.rs` | WP2 真实 TCP/KSH-1 远程 system.info 用例（`test-support`；test-only ephemeral 身份）。 |
+| `tests/cap_revocation_e2e.rs` | R14：mock CAP（真实 Ed25519 签名页 + loopback HTTP）+ production identityFile/revocationsUrl；未撤销成功、device 撤销拒绝、stale/坏签名/seq 回退 fail-closed。 |
 | `examples/lan_probe.rs` | PC/WSL 侧 identity bundle + 真实 KSH-1 探测 system.info。 |
 | `harness/` | Linux x86_64 真实 `dlopen` C harness + runbook（不实现客户端）。 |
 | `include/kitx_node.h` | C 头文件（契约；M3 追加 `kitx_node_release_completion`、network_* 声明）。 |
@@ -59,6 +60,8 @@
 - 测试命令（集成后，限流）：
   `cargo test -p kitx-node-ffi --features test-support --test abi_v1 -j 4 -- --test-threads=4`；
   不带 feature 时 5 个 test-only 用例被 `#[cfg]` 跳过。
+  CAP revocation e2e（production identityFile，不需要 test-support）：
+  `cargo test -p kitx-node-ffi --test cap_revocation_e2e -j 4 -- --test-threads=4`。
 
 ## 内嵌 Node 与 config（void config 默认行为）
 
@@ -118,6 +121,8 @@ FFI Node 可被另一进程/主机调用：`kitx_node_network_start(config_json)
 ```
 
 - `network.grants[]` 的 `constraints.maxCalls` **必填且 >=1**（operator-grant parity）；缺失/0 拒绝。
+  capabilities 必须是具体 `name@major`，`*`/`?`/段通配/`@*`/缺省 major 全拒；resources 字符串或解析后的 pattern
+  含 `*`/`?` 全拒（只收紧 FFI config，不改通用 Governance wildcard 语义）。
 - `identityFile` 与 CLI `--identity-file` 同 schema；**必须配 `revocationsUrl`**（CAP `/v1/revocations`，
   可选 `tlsCa`/`tlsWebpkiRoots`（二者互斥）/`revocationsToken`/`revocationsIntervalMs`）。
   `revocationsUrl` 生产应使用 `https://`；非 loopback 的明文 `http://` 会被 StdHttpTransport 拒绝（fail-closed）。
