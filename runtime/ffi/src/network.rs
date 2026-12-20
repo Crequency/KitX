@@ -10,9 +10,11 @@
 //!   `testSupport=true` 时可用；确定性 issuer seed 只用于自动化/LAN 模拟）。
 //! - 授权使用 `kitx_governance::GrantStore` + `GovernanceAuthorizer`。生产路径必须显式
 //!   `grants[]`；test-only 的 `allowAnyVerifiedPeer` 会为已认证 peer 动态生成单能力 Grant。
-//! - 吊销 oracle 目前是 local-fresh：**不拉取 CAP 吊销列表**。identity-file 的生产部署
-//!   必须由后续 integration 注入真实 CAP revocation source；本轮的 test/LAN 验收明确
-//!   标注该限制，不把它冒充成完整生产吊销。
+//! - `identityFile` 必须显式配置 CAP revocation（`revocationsUrl`；可选 `tlsCa`/
+//!   `tlsWebpkiRoots`/`revocationsToken`/`revocationsIntervalMs`）；启动时立即拉取一次，
+//!   失败即拒绝启动，后台按 interval 刷新；刷新失败/过期由 cap oracle 返回 Unknown，
+//!   `IdentityAdapter` fail-closed。test-only `ephemeralLabel` 未配置 revocationsUrl 时才是
+//!   local-fresh 测试模式，status 会明确标注 `revocations: local-fresh-test`。
 //! - 资源字节传输尚未接入（`ResourceBytes` 为空；system.info 这种无 resource 的能力可用）。
 
 use std::collections::HashSet;
@@ -30,8 +32,8 @@ use kitx_governance::{
     Principal as GovernancePrincipal, PrincipalKind as GovernancePrincipalKind, ResourcePattern,
 };
 use kitx_identity::{
-    AccountId, CertId, DeviceCertificate, DeviceKeyMaterial, DeviceSecretKeys, Ed25519PublicKey,
-    IssuerId, IssuerSigningKey, RevocationKey, RevocationOracle, RevocationStatus, TrustedIssuer,
+    verify_device_certificate, AccountId, CertId, DeviceCertificate, DeviceKeyMaterial,
+    DeviceSecretKeys, Ed25519PublicKey, IssuerId, IssuerSigningKey, TrustedIssuer,
 };
 use kitx_kernel::{
     AuthorizationLease, Authorizer as KernelAuthorizer, ContractEntry, InvocationRequest, Kernel,
@@ -39,7 +41,8 @@ use kitx_kernel::{
 };
 use kitx_network::crypto::software::SoftwareCrypto;
 use kitx_network::{
-    handshake, IdentityAdapter, IdentityAdapterConfig, IdentityProvider, PeerPolicy, SystemClock,
+    handshake, IdentityAdapter, IdentityAdapterConfig, IdentityProvider, LocalIdentity,
+    PeerIdentity, PeerPolicy, SystemClock,
 };
 use kitx_node::{Node, NodeListener, NodeState};
 use kitx_remote::{
@@ -48,6 +51,10 @@ use kitx_remote::{
     VerifiedPeer,
 };
 use kitx_standard::json::{parse_json, JsonValue, Number};
+
+use crate::revocation::{
+    HttpRevocationSource, RefreshableRevocationOracle, RevocationRefresher, RevocationSource,
+};
 
 /// FFI 网络出口的错误（code 只使用既有 ABI 非契约 namespace，方便 Dart 映射）。
 #[derive(Clone, Debug)]
@@ -113,6 +120,14 @@ pub struct GrantSpec {
 pub struct NetworkConfig {
     pub bind: SocketAddr,
     pub identity: IdentitySource,
+    /// CAP `/v1/revocations` base URL；identityFile 时必填（不再 local-fresh）。
+    pub revocations_url: Option<String>,
+    pub revocations_token: Option<String>,
+    /// `--tls-ca` 同义：CAP HTTPS 的 CA PEM。
+    pub tls_ca: Option<PathBuf>,
+    pub tls_webpki_roots: bool,
+    pub revocations_interval_ms: u64,
+    pub revocations_timeout_ms: u64,
     pub peer_policy: PeerPolicy,
     pub max_handshakes: usize,
     pub accept_poll_ms: u64,
@@ -169,6 +184,33 @@ impl NetworkConfig {
             }
         };
 
+        let revocations_url = optional_string(value, "revocationsUrl")?;
+        let revocations_token = optional_string(value, "revocationsToken")?;
+        let tls_ca = optional_string(value, "tlsCa")?.map(PathBuf::from);
+        let tls_webpki_roots = optional_bool(value, "tlsWebpkiRoots")?.unwrap_or(false);
+        if tls_ca.is_some() && tls_webpki_roots {
+            return Err(NetworkError::config(
+                "network.tlsCa and network.tlsWebpkiRoots are mutually exclusive",
+            ));
+        }
+        if matches!(&identity, IdentitySource::File(_)) && revocations_url.is_none() {
+            return Err(NetworkError::config(
+                "network.identityFile requires network.revocationsUrl (CAP /v1/revocations); local-fresh is not accepted for identity bundles",
+            ));
+        }
+        if let Some(url) = &revocations_url {
+            if url.trim().is_empty() || !(url.starts_with("http://") || url.starts_with("https://"))
+            {
+                return Err(NetworkError::config(
+                    "network.revocationsUrl must be a non-empty http(s) URL",
+                ));
+            }
+        } else if tls_ca.is_some() || revocations_token.is_some() || tls_webpki_roots {
+            return Err(NetworkError::config(
+                "network.tlsCa/revocationsToken/tlsWebpkiRoots require network.revocationsUrl",
+            ));
+        }
+
         let peer_policy = match optional_string(value, "peerPolicy")?.as_deref() {
             None | Some("sameAccountOnly") | Some("same_account_only") => {
                 PeerPolicy::SameAccountOnly
@@ -211,6 +253,16 @@ impl NetworkConfig {
         let config = Self {
             bind,
             identity,
+            revocations_url,
+            revocations_token,
+            tls_ca,
+            tls_webpki_roots,
+            revocations_interval_ms: optional_u64(value, "revocationsIntervalMs")?
+                .unwrap_or(60_000)
+                .max(200),
+            revocations_timeout_ms: optional_u64(value, "revocationsTimeoutMs")?
+                .unwrap_or(10_000)
+                .max(1),
             peer_policy,
             max_handshakes: optional_usize(value, "maxHandshakes")?.unwrap_or(16).max(1),
             accept_poll_ms: optional_u64(value, "acceptPollMs")?.unwrap_or(10).max(1),
@@ -301,19 +353,33 @@ fn parse_grant(value: &JsonValue, index: usize) -> Result<GrantSpec, NetworkErro
     };
     let grant_id = optional_string(value, "grantId")?
         .unwrap_or_else(|| format!("grant-ffi-{}", sanitize_grant_suffix(&subject.id)));
-    let constraints = if let Some(raw) = value.lookup("constraints") {
-        let max_calls = optional_u64(raw, "maxCalls")?;
-        let max_concurrency =
-            optional_u64(raw, "maxConcurrency")?.map(|n| n.min(u32::MAX as u64) as u32);
-        let expires_at = optional_i64(raw, "expiresAt")?;
-        Some(Constraints {
-            expires_at,
-            max_calls,
-            max_concurrency,
-            ..Constraints::default()
-        })
-    } else {
-        None
+    let constraints = match value.lookup("constraints") {
+        None => {
+            return Err(NetworkError::config(format!(
+                "network.grants[{index}].constraints.maxCalls is required (operator-grant parity)"
+            )))
+        }
+        Some(raw) => {
+            let max_calls = optional_u64(raw, "maxCalls")?.ok_or_else(|| {
+                NetworkError::config(format!(
+                    "network.grants[{index}].constraints.maxCalls is required (>= 1)"
+                ))
+            })?;
+            if max_calls == 0 {
+                return Err(NetworkError::config(format!(
+                    "network.grants[{index}].constraints.maxCalls must be >= 1"
+                )));
+            }
+            let max_concurrency =
+                optional_u64(raw, "maxConcurrency")?.map(|n| n.min(u32::MAX as u64) as u32);
+            let expires_at = optional_i64(raw, "expiresAt")?;
+            Some(Constraints {
+                expires_at,
+                max_calls: Some(max_calls),
+                max_concurrency,
+                ..Constraints::default()
+            })
+        }
     };
     Ok(GrantSpec {
         grant_id,
@@ -350,32 +416,80 @@ fn parse_governance_principal(
     Ok(principal)
 }
 
+/// 把 IdentityAdapter 的 peer 证书验证包一层：仅在签发者验签/有效期/NodeId 绑定全部通过后
+/// 学习 (issuer,certId)→(nodeId,accountId) 映射，让 CAP 的 kind=device/account 吊销条目
+/// 也能命中 `RevocationKey(issuer, certId)`。未认证证书绝不写入映射（fail-closed）。
+struct LearningIdentityProvider {
+    adapter: Arc<IdentityAdapter>,
+    oracle: Arc<RefreshableRevocationOracle>,
+}
+
+impl IdentityProvider for LearningIdentityProvider {
+    fn local_identity(&self) -> kitx_network::Result<LocalIdentity> {
+        self.adapter.local_identity()
+    }
+
+    fn sign(&self, domain: &str, payload: &[u8]) -> kitx_network::Result<Vec<u8>> {
+        self.adapter.sign(domain, payload)
+    }
+
+    fn verify_peer_certificate(
+        &self,
+        certificate: &[u8],
+        now_unix_ms: i64,
+    ) -> kitx_network::Result<PeerIdentity> {
+        if let Ok(parsed) = DeviceCertificate::from_json_slice(certificate) {
+            if verify_device_certificate(
+                &parsed,
+                self.adapter.trusted_issuer(),
+                now_unix_ms,
+                self.adapter.clock_skew_ms(),
+            )
+            .is_ok()
+            {
+                self.oracle.learn_certificate(
+                    parsed.issuer_id.as_str(),
+                    parsed.cert_id.as_str(),
+                    parsed.node_id.as_str(),
+                    parsed.account_id.as_str(),
+                );
+            }
+        }
+        self.adapter
+            .verify_peer_certificate(certificate, now_unix_ms)
+    }
+}
+
 /// 一条已加载的本机网络身份。
 struct LoadedIdentity {
     adapter: Arc<IdentityAdapter>,
-    oracle: Arc<dyn RevocationOracle + Send + Sync>,
+    oracle: Arc<RefreshableRevocationOracle>,
+    provider: Arc<dyn IdentityProvider>,
     signer: Arc<dyn EnvelopeSigner>,
     node_id: String,
     account: String,
     max_revocation_age_ms: i64,
     mode: &'static str,
+    revocation_mode: &'static str,
+    revocation_refresher: Option<RevocationRefresher>,
 }
 
-fn load_identity(config: &NetworkConfig) -> Result<LoadedIdentity, NetworkError> {
-    let max_age = config.max_revocation_age_ms;
-    match &config.identity {
-        IdentitySource::File(path) => load_identity_file(path, config.clock_skew_ms, max_age),
-        IdentitySource::Ephemeral { label } => {
-            load_ephemeral_identity(label, config.clock_skew_ms, max_age)
+impl Drop for LoadedIdentity {
+    fn drop(&mut self) {
+        if let Some(refresher) = self.revocation_refresher.take() {
+            refresher.stop_detached();
         }
     }
 }
 
-fn load_identity_file(
-    path: &Path,
-    clock_skew_ms: i64,
-    max_revocation_age_ms: i64,
-) -> Result<LoadedIdentity, NetworkError> {
+fn load_identity(config: &NetworkConfig) -> Result<LoadedIdentity, NetworkError> {
+    match &config.identity {
+        IdentitySource::File(path) => load_identity_file(path, config),
+        IdentitySource::Ephemeral { label } => load_ephemeral_identity(label, config),
+    }
+}
+
+fn load_identity_file(path: &Path, config: &NetworkConfig) -> Result<LoadedIdentity, NetworkError> {
     let text = std::fs::read_to_string(path).map_err(|error| {
         NetworkError::config(format!(
             "network.identityFile cannot be read ({}): {error}",
@@ -420,12 +534,19 @@ fn load_identity_file(
         .lookup("clockSkewMs")
         .and_then(JsonValue::as_integer)
         .and_then(|number| i64::try_from(number).ok())
-        .unwrap_or(clock_skew_ms);
+        .unwrap_or(config.clock_skew_ms);
     let max_revocation_age_ms = value
         .lookup("maxRevocationAgeMs")
         .and_then(JsonValue::as_integer)
         .and_then(|number| i64::try_from(number).ok())
-        .unwrap_or(max_revocation_age_ms);
+        .unwrap_or(config.max_revocation_age_ms);
+    let now = now_unix_ms();
+    if config.revocations_url.is_none() {
+        return Err(NetworkError::config(
+            "network.identityFile requires network.revocationsUrl (CAP /v1/revocations); local-fresh is not accepted",
+        ));
+    }
+    let (oracle, refresher) = build_cap_revocation(config, &trusted, max_revocation_age_ms, now)?;
     finish_identity(
         trusted,
         keys,
@@ -433,14 +554,16 @@ fn load_identity_file(
         clock_skew_ms,
         max_revocation_age_ms,
         "bundle",
+        oracle,
+        Some(refresher),
+        "cap",
     )
 }
 
 #[cfg(feature = "test-support")]
 fn load_ephemeral_identity(
     label: &str,
-    clock_skew_ms: i64,
-    max_revocation_age_ms: i64,
+    config: &NetworkConfig,
 ) -> Result<LoadedIdentity, NetworkError> {
     let seed = ephemeral_seed(label);
     let issuer = IssuerSigningKey::from_seed(
@@ -465,25 +588,77 @@ fn load_ephemeral_identity(
         now + 3_600_000,
     )
     .map_err(|error| NetworkError::config(format!("ephemeral certificate: {error}")))?;
+    let (oracle, refresher, revocation_mode) = if config.revocations_url.is_some() {
+        let (oracle, refresher) =
+            build_cap_revocation(config, &trusted, config.max_revocation_age_ms, now)?;
+        (oracle, Some(refresher), "cap")
+    } else {
+        (
+            RefreshableRevocationOracle::local_fresh(now),
+            None,
+            "local-fresh-test",
+        )
+    };
     finish_identity(
         trusted,
         keys,
         certificate,
-        clock_skew_ms,
-        max_revocation_age_ms,
+        config.clock_skew_ms,
+        config.max_revocation_age_ms,
         "ephemeral-test",
+        oracle,
+        refresher,
+        revocation_mode,
     )
 }
 
 #[cfg(not(feature = "test-support"))]
 fn load_ephemeral_identity(
     _label: &str,
-    _clock_skew_ms: i64,
-    _max_revocation_age_ms: i64,
+    _config: &NetworkConfig,
 ) -> Result<LoadedIdentity, NetworkError> {
     Err(NetworkError::config(
         "network.ephemeralLabel requires a test-support feature build",
     ))
+}
+
+fn build_cap_revocation(
+    config: &NetworkConfig,
+    trusted: &TrustedIssuer,
+    max_revocation_age_ms: i64,
+    now: i64,
+) -> Result<(Arc<RefreshableRevocationOracle>, RevocationRefresher), NetworkError> {
+    let url = config.revocations_url.as_deref().ok_or_else(|| {
+        NetworkError::config(
+            "network.revocationsUrl is required for CAP revocation (no local-fresh fallback)",
+        )
+    })?;
+    let mut source = HttpRevocationSource::new(url, config.revocations_token.clone())
+        .with_timeout_ms(config.revocations_timeout_ms);
+    if let Some(path) = &config.tls_ca {
+        source = source
+            .with_tls_ca_pem_file(path.as_path())
+            .map_err(|error| {
+                NetworkError::config(format!("network.tlsCa cannot be loaded: {error}"))
+            })?;
+    }
+    if config.tls_webpki_roots {
+        let tls = kitx_account::TlsClientConfig::with_webpki_roots()
+            .map_err(|error| NetworkError::config(format!("network.tlsWebpkiRoots: {error}")))?;
+        source = source.with_tls(tls);
+    }
+    let source: Arc<dyn RevocationSource> = Arc::new(source);
+    let oracle = RefreshableRevocationOracle::with_source_and_trust(
+        source,
+        max_revocation_age_ms,
+        now,
+        trusted.clone(),
+    );
+    oracle.refresh(now).map_err(|error| {
+        NetworkError::config(format!("CAP revocation initial refresh failed: {error}"))
+    })?;
+    let refresher = RevocationRefresher::start(Arc::clone(&oracle), config.revocations_interval_ms);
+    Ok((oracle, refresher))
 }
 
 fn finish_identity(
@@ -493,6 +668,9 @@ fn finish_identity(
     clock_skew_ms: i64,
     max_revocation_age_ms: i64,
     mode: &'static str,
+    oracle: Arc<RefreshableRevocationOracle>,
+    revocation_refresher: Option<RevocationRefresher>,
+    revocation_mode: &'static str,
 ) -> Result<LoadedIdentity, NetworkError> {
     if clock_skew_ms < 0 || max_revocation_age_ms < 0 {
         return Err(NetworkError::config(
@@ -500,9 +678,6 @@ fn finish_identity(
         ));
     }
     let now = now_unix_ms();
-    let oracle: Arc<dyn RevocationOracle + Send + Sync> = Arc::new(LocalFreshOracle {
-        max_age_ms: max_revocation_age_ms,
-    });
     let adapter = IdentityAdapter::new(
         keys,
         certificate,
@@ -511,7 +686,7 @@ fn finish_identity(
             clock_skew_ms,
             max_revocation_age_ms,
         },
-        Arc::clone(&oracle),
+        Arc::clone(&oracle) as Arc<dyn kitx_identity::RevocationOracle + Send + Sync>,
         now,
     )
     .map_err(|error| NetworkError::config(format!("identity adapter: {error}")))?;
@@ -523,17 +698,23 @@ fn finish_identity(
     let account = adapter.local_account().to_string();
     let signer = IdentityAdapterEnvelopeSigner::new(Arc::clone(&adapter))
         .map_err(|error| NetworkError::config(format!("identity envelope signer: {error}")))?;
+    let provider: Arc<dyn IdentityProvider> = Arc::new(LearningIdentityProvider {
+        adapter: Arc::clone(&adapter),
+        oracle: Arc::clone(&oracle),
+    });
     Ok(LoadedIdentity {
         adapter,
         oracle,
+        provider,
         signer: Arc::new(signer),
         node_id,
         account,
         max_revocation_age_ms,
         mode,
+        revocation_mode,
+        revocation_refresher,
     })
 }
-
 /// test-only 确定性 issuer seed（与 clients/cli 的 ephemeral_seed 同算法；测试客户端可复算）。
 #[cfg(feature = "test-support")]
 fn ephemeral_seed(label: &str) -> [u8; 32] {
@@ -544,21 +725,6 @@ fn ephemeral_seed(label: &str) -> [u8; 32] {
     seed
 }
 
-/// local-fresh 吊销 oracle：不请求 CAP，只保证本地观察值不过期（**不含真实吊销**）。
-struct LocalFreshOracle {
-    max_age_ms: i64,
-}
-
-impl RevocationOracle for LocalFreshOracle {
-    fn status(&self, _key: &RevocationKey) -> RevocationStatus {
-        let now = now_unix_ms();
-        let half = self.max_age_ms.max(2) / 2;
-        RevocationStatus::NotRevoked {
-            checked_at_ms: now.saturating_sub(half),
-        }
-    }
-}
-
 /// 运行中的网络 listener。Drop 时 NodeListener 自身会尽力停止。
 pub struct NetworkRuntime {
     /// `Option` 是为了在 `stop`/`Drop` 中取出并 shutdown 一次；避免 Drop 类型无法 move 字段。
@@ -566,6 +732,8 @@ pub struct NetworkRuntime {
     shared: Arc<NetworkShared>,
     kernel: Arc<Kernel>,
     local_authorizer: Arc<dyn KernelAuthorizer>,
+    /// CAP 刷新线程在 runtime drop 时停止（字段 drop）；仅由 Drop 语义使用。
+    _revocation_refresher: Option<RevocationRefresher>,
 }
 
 impl NetworkRuntime {
@@ -587,13 +755,7 @@ impl NetworkRuntime {
             NetworkError::config(format!("network config is not valid JSON: {error:?}"))
         })?;
         let config = NetworkConfig::from_json(&value, allow_test_network)?;
-        let identity = load_identity(&config)?;
-        if let IdentitySource::File(_) = &config.identity {
-            // 明确记录安全边界；不把 local-fresh 当作 CAP 吊销。
-            if config.log {
-                eprintln!("[kitx-ffi-net] warning: identityFile uses local-fresh revocation (CAP revocation refresh is not connected)");
-            }
-        }
+        let mut identity = load_identity(&config)?;
 
         let store = Arc::new(GrantStore::new());
         let issuer = GovernancePrincipal::account(identity.account.clone());
@@ -622,6 +784,7 @@ impl NetworkRuntime {
         let shared = Arc::new(NetworkShared::new(
             identity.node_id.clone(),
             identity.mode,
+            identity.revocation_mode,
             config.bind,
             config.log,
         ));
@@ -645,10 +808,12 @@ impl NetworkRuntime {
 
         let signer = Arc::clone(&identity.signer);
         let verifier = Arc::new(IdentityEnvelopeVerifier);
+        let revocation_oracle: Arc<dyn kitx_identity::RevocationOracle + Send + Sync> =
+            identity.oracle.clone();
         let trust_check = Arc::new(ObservedTrustCheck {
             inner: IdentityAdapterTrustCheck::new(
                 Arc::clone(&identity.adapter),
-                Arc::clone(&identity.oracle),
+                revocation_oracle,
                 identity.max_revocation_age_ms,
             ),
             shared: Arc::clone(&shared),
@@ -672,7 +837,7 @@ impl NetworkRuntime {
             .with_handshake(handshake_config)
             .with_max_handshakes(config.max_handshakes);
         listener_config.accept_poll_ms = config.accept_poll_ms;
-        let identity_provider: Arc<dyn IdentityProvider> = identity.adapter.clone();
+        let identity_provider: Arc<dyn IdentityProvider> = Arc::clone(&identity.provider);
         let crypto: Arc<dyn kitx_network::CryptoSuite> = Arc::new(SoftwareCrypto::new());
         let clock: Arc<dyn kitx_network::Clock> = Arc::new(SystemClock);
         let listener =
@@ -688,10 +853,11 @@ impl NetworkRuntime {
         shared.running.store(true, Ordering::SeqCst);
         if config.log {
             eprintln!(
-                "[kitx-ffi-net] listener addr={} nodeId={} identity={}",
+                "[kitx-ffi-net] listener addr={} nodeId={} identity={} revocations={}",
                 listener.local_addr(),
                 identity.node_id,
-                identity.mode
+                identity.mode,
+                identity.revocation_mode
             );
         }
         let runtime = Self {
@@ -699,6 +865,7 @@ impl NetworkRuntime {
             shared,
             kernel: Arc::clone(node.kernel()),
             local_authorizer,
+            _revocation_refresher: identity.revocation_refresher.take(),
         };
         authorizer_guard.armed = false;
         Ok(runtime)
@@ -710,6 +877,11 @@ impl NetworkRuntime {
     }
 
     pub fn stop(mut self, timeout: Duration) -> JsonValue {
+        // 先发停止信号并 detach 刷新线程，避免 network_stop 被 CAP HTTP timeout 拖住；
+        // 线程只持有 Arc oracle，安全。
+        if let Some(refresher) = self._revocation_refresher.take() {
+            refresher.stop_detached();
+        }
         // 即使 listener.shutdown 内部 panic，也在 unwinding 时恢复本地 authorizer。
         let _authorizer_guard = AuthorizerGuard {
             kernel: Arc::clone(&self.kernel),
@@ -755,6 +927,9 @@ impl Drop for AuthorizerGuard {
 
 impl Drop for NetworkRuntime {
     fn drop(&mut self) {
+        if let Some(refresher) = self._revocation_refresher.take() {
+            refresher.stop_detached();
+        }
         // 兜底：如果调用方直接 drop 而未 stop，至少停止 listener 并恢复本地 authorizer。
         if let Some(mut listener) = self.listener.take() {
             let _ = listener.shutdown_with_timeout(Duration::from_millis(0));
@@ -769,6 +944,7 @@ impl Drop for NetworkRuntime {
 struct NetworkShared {
     node_id: String,
     identity_mode: &'static str,
+    revocation_mode: &'static str,
     bind: SocketAddr,
     log: bool,
     running: AtomicBool,
@@ -794,10 +970,17 @@ struct StopInfo {
 }
 
 impl NetworkShared {
-    fn new(node_id: String, identity_mode: &'static str, bind: SocketAddr, log: bool) -> Self {
+    fn new(
+        node_id: String,
+        identity_mode: &'static str,
+        revocation_mode: &'static str,
+        bind: SocketAddr,
+        log: bool,
+    ) -> Self {
         Self {
             node_id,
             identity_mode,
+            revocation_mode,
             bind,
             log,
             running: AtomicBool::new(false),
@@ -898,6 +1081,10 @@ impl NetworkShared {
             (
                 "identity".to_string(),
                 JsonValue::String(self.identity_mode.to_string()),
+            ),
+            (
+                "revocations".to_string(),
+                JsonValue::String(self.revocation_mode.to_string()),
             ),
             ("acceptedSessions".to_string(), number(accepted as u64)),
             ("handshakeFailures".to_string(), number(failures as u64)),
@@ -1217,12 +1404,47 @@ mod tests {
     #[test]
     fn parses_identity_file_and_explicit_grants() {
         let parsed = config(
-            r#"{"bind":"0.0.0.0:56895","identityFile":"/tmp/id.json","peerPolicy":"sameAccountOnly","grants":[{"grantId":"grant-lan-1","subject":{"kind":"device","id":"peer-node","accountId":"issuer.test/acct-1","deviceId":"peer-node"},"capabilities":["kitx.system.info@1"],"resources":[]}]}"#,
+            r#"{"bind":"0.0.0.0:56895","identityFile":"/tmp/id.json","revocationsUrl":"https://cap.test","tlsCa":"/tmp/cap-ca.pem","peerPolicy":"sameAccountOnly","grants":[{"grantId":"grant-lan-1","subject":{"kind":"device","id":"peer-node","accountId":"issuer.test/acct-1","deviceId":"peer-node"},"capabilities":["kitx.system.info@1"],"resources":[],"constraints":{"maxCalls":2}}]}"#,
         )
         .expect("config");
         assert_eq!(parsed.grants.len(), 1);
         assert_eq!(parsed.grants[0].grant_id, "grant-lan-1");
         assert!(matches!(parsed.identity, IdentitySource::File(_)));
+        assert_eq!(parsed.revocations_url.as_deref(), Some("https://cap.test"));
+        assert_eq!(
+            parsed.tls_ca.as_deref(),
+            Some(std::path::Path::new("/tmp/cap-ca.pem"))
+        );
+    }
+
+    #[test]
+    fn grants_require_positive_max_calls() {
+        let missing = config(
+            r#"{"bind":"127.0.0.1:0","ephemeralLabel":"lan","grants":[{"grantId":"grant-x","subject":{"kind":"device","id":"peer"},"capabilities":["kitx.system.info@1"],"resources":[]}]}"#,
+        )
+        .expect_err("missing constraints.maxCalls must be rejected");
+        assert!(missing.message.contains("maxCalls"));
+        let zero = config(
+            r#"{"bind":"127.0.0.1:0","ephemeralLabel":"lan","grants":[{"grantId":"grant-x","subject":{"kind":"device","id":"peer"},"capabilities":["kitx.system.info@1"],"resources":[],"constraints":{"maxCalls":0}}]}"#,
+        )
+        .expect_err("zero maxCalls must be rejected");
+        assert!(zero.message.contains("maxCalls"));
+    }
+
+    #[test]
+    fn ephemeral_without_revocations_url_is_explicit_test_mode() {
+        let parsed = config(r#"{"bind":"127.0.0.1:0","ephemeralLabel":"lan"}"#)
+            .expect("ephemeral test config");
+        assert!(parsed.revocations_url.is_none());
+        assert!(matches!(parsed.identity, IdentitySource::Ephemeral { .. }));
+    }
+
+    #[test]
+    fn identity_file_requires_cap_revocations_url() {
+        let value = parse_json(r#"{"bind":"127.0.0.1:0","identityFile":"/tmp/id.json"}"#).unwrap();
+        let error = NetworkConfig::from_json(&value, true).expect_err("must reject local-fresh");
+        assert_eq!(error.code, "lifecycle.invalid_config");
+        assert!(error.message.contains("revocationsUrl"));
     }
 
     #[test]

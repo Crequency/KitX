@@ -2,8 +2,10 @@
 //!
 //! 目标：远程节点调用仍由目标端 Kernel 的 `GovernanceAuthorizer`（同一 `GrantStore`）真正判定；
 //! 这里的 loader 只是把**操作者显式写下的**受限 Grant 解析为 `kitx_governance::Grant` 并插入
-//! `GrantStore`。没有缺省 wildcard：`capabilities` 必填、`resources` 必填（可空数组）、
-//! `constraints.maxCalls` 必填。每个 Grant 的 subject 必须精确等于远端 `VerifiedPeer.governance_principal()`：
+//! `GrantStore`。没有缺省 wildcard，并且 operator 解析边界**显式拒绝显式/隐式通配**：
+//! capability pattern 含 `*` 直接报错，缺省 `@major`（等价 `@*`）也拒绝；resource pattern 含 `*` 或 `?` 直接报错。
+//! 通用 Governance 的 wildcard 规则不变（只收紧 operator 文件这一条生产限权路径）。
+//! `capabilities` 必填、`resources` 必填（可空数组）、`constraints.maxCalls` 必填。每个 Grant 的 subject 必须精确等于远端 `VerifiedPeer.governance_principal()`：
 //! `device(nodeId).accountId(issuer/account).deviceId(nodeId)`。
 //!
 //! 文件（version 1，root object）：
@@ -246,13 +248,20 @@ fn parse_resource_pattern(
     context: &str,
 ) -> Result<ResourcePattern, OperatorGrantError> {
     if let Some(text) = value.as_str() {
-        return ResourcePattern::parse(text).map_err(|error| {
+        if !text.contains(':') && (text.contains('*') || text.contains('?')) {
+            return Err(OperatorGrantError::invalid(format!(
+                "{context} must not contain wildcard characters '*' or '?' (operator grants must name concrete resources): {text}"
+            )));
+        }
+        let pattern = ResourcePattern::parse(text).map_err(|error| {
             OperatorGrantError::invalid(format!(
                 "{context}: {}: {}",
                 error.code_str(),
                 error.message()
             ))
-        });
+        })?;
+        reject_operator_resource_wildcard(&pattern, context)?;
+        return Ok(pattern);
     }
     let fields = object(value, context)?;
     check_known_fields(fields, &["kind", "pattern"], context)?;
@@ -260,14 +269,31 @@ fn parse_resource_pattern(
     let kind = ResourceKind::from_str(kind_text).ok_or_else(|| {
         OperatorGrantError::invalid(format!("{context}.kind is not a known resource kind"))
     })?;
-    let pattern = required_string(value, "pattern", context)?;
-    ResourcePattern::new(kind, pattern).map_err(|error| {
+    let pattern_text = required_string(value, "pattern", context)?;
+    let pattern = ResourcePattern::new(kind, pattern_text).map_err(|error| {
         OperatorGrantError::invalid(format!(
             "{context}: {}: {}",
             error.code_str(),
             error.message()
         ))
-    })
+    })?;
+    reject_operator_resource_wildcard(&pattern, context)?;
+    Ok(pattern)
+}
+
+/// operator grant 是生产限权路径：resource 必须是具体值，不能含路径/媒体/网络通配。
+/// 通用 Governance 的 wildcard 语义不变；这里只在 operator 文件解析边界收紧。
+fn reject_operator_resource_wildcard(
+    pattern: &ResourcePattern,
+    context: &str,
+) -> Result<(), OperatorGrantError> {
+    if pattern.pattern.contains('*') || pattern.pattern.contains('?') {
+        return Err(OperatorGrantError::invalid(format!(
+            "{context} must not contain wildcard characters '*' or '?' (operator grants must name concrete resources): {}",
+            pattern.as_spec()
+        )));
+    }
+    Ok(())
 }
 
 fn parse_expires_at(value: &JsonValue, context: &str) -> Result<Option<i64>, OperatorGrantError> {
@@ -357,6 +383,17 @@ fn parse_grant(value: &JsonValue, index: usize) -> Result<Grant, OperatorGrantEr
                     "{context}.capabilities[{capability_index}] must be a non-empty string"
                 ))
             })?;
+        if text.contains('*') {
+            return Err(OperatorGrantError::invalid(format!(
+                "{context}.capabilities[{capability_index}] must not contain wildcard '*' (operator grants must name concrete capabilities): {text}"
+            )));
+        }
+        // spec/09 §3.1: 能力模式缺省 @major 等价 @*，在 operator 路径也属于隐式通配，必须要求明确 major。
+        if !text.contains('@') {
+            return Err(OperatorGrantError::invalid(format!(
+                "{context}.capabilities[{capability_index}] must include a concrete @major (implicit @* wildcard is not allowed in operator grants): {text}"
+            )));
+        }
         parsed_capabilities.push(text.to_string());
     }
 
@@ -658,5 +695,78 @@ mod tests {
             grants[0].constraints.as_ref().and_then(|c| c.expires_at),
             crate::time::parse_utc_ms("2030-01-01T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn rejects_wildcard_capability_patterns() {
+        for capability in [
+            "*",
+            "*@1",
+            "kitx.*@1",
+            "kitx.camera.capture@*",
+            // spec/09：缺省 @major 等价 @*，在 operator 路径属于隐式通配，也必须拒绝。
+            "kitx.camera.capture",
+        ] {
+            let document =
+                sample_json("1893456000000").replace("kitx.camera.capture@1", capability);
+            let error = parse_operator_grant_document(&document)
+                .expect_err("operator wildcard capability must be rejected");
+            let message = error.to_string();
+            assert!(
+                message.contains("wildcard"),
+                "capability {capability:?} should fail with an explicit wildcard error: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_wildcard_resource_patterns() {
+        let cases = [
+            r#"["*"]"#,
+            r#"["device:*"]"#,
+            r#"[{"kind":"device","pattern":"*"}]"#,
+            r#"["resource:*"]"#,
+            r#"["path:~/Pictures/**"]"#,
+            r#"["media:image/*"]"#,
+            r#"["network:*.example.com:443"]"#,
+            r#"["device:cam?"]"#,
+        ];
+        for resources in cases {
+            let document = sample_json("1893456000000").replace(r#"["device:camera"]"#, resources);
+            let error = parse_operator_grant_document(&document)
+                .expect_err("operator wildcard resource must be rejected");
+            let message = error.to_string();
+            assert!(
+                message.contains("wildcard"),
+                "resources {resources} should fail with an explicit wildcard error: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_concrete_capabilities_and_resources() {
+        let document = sample_json("1893456000000")
+            .replace("kitx.camera.capture@1", "kitx.system.info@1")
+            .replace(r#"["device:camera"]"#, r#"["resource:acct-photo"]"#);
+        let grants = parse_operator_grant_document(&document).expect("concrete values accepted");
+        assert_eq!(
+            grants[0].capabilities,
+            vec!["kitx.system.info@1".to_string()]
+        );
+        assert_eq!(
+            grants[0]
+                .resources
+                .iter()
+                .map(ResourcePattern::as_spec)
+                .collect::<Vec<_>>(),
+            vec!["resource:acct-photo".to_string()]
+        );
+
+        // object-form concrete resource is accepted too.
+        let object_document = sample_json("1893456000000").replace(
+            r#"["device:camera"]"#,
+            r#"[{"kind":"device","pattern":"camera"}]"#,
+        );
+        assert!(parse_operator_grant_document(&object_document).is_ok());
     }
 }

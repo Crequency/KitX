@@ -33,6 +33,7 @@ mod config;
 mod embedded;
 mod network;
 mod payload;
+pub mod revocation;
 
 pub use abi::*;
 pub use config::{FfiConfig, ProviderSelection};

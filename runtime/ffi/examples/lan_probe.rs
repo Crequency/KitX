@@ -2,11 +2,13 @@
 //!
 //! 用法（PC/WSL）：
 //!   cargo run -p kitx-node-ffi --example lan_probe -- \
-//!     --identity-file /tmp/identity.json --addr 10.0.30.156:56895
+//!     --identity-file /tmp/identity.json --addr 10.0.30.156:56895 \
+//!     --revocations-url https://cap.example --tls-ca /tmp/cap-ca.pem
 //!
 //! identity bundle 与 CLI `--identity-file` 同一 schema；客户端与 FFI 监听端必须 pin 同一 issuer，
 //! 且监听端 `network.grants[]` 要包含本客户端 NodeId/account 的 system.info 授权。
-//! 本 probe 使用 local-fresh 吊销（不拉 CAP）；仅用于 M3 LAN 验收，不冒充生产吊销。
+//! 本 probe 与 FFI listener 一样要求 CAP revocation：必须提供 `--revocations-url`，启动时
+//! 立即拉取 `/v1/revocations` 并由后台线程刷新；缺配置/拉取失败直接退出，不使用 local-fresh。
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -15,11 +17,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kitx_identity::{
     DeviceCertificate, DeviceKeyMaterial, DeviceSecretKeys, Ed25519PublicKey, IssuerId,
-    MemoryRevocationOracle, RevocationOracle, TrustedIssuer,
+    TrustedIssuer,
 };
 use kitx_network::{
     handshake_as_client, Clock, HandshakeConfig, IdentityAdapter, IdentityAdapterConfig,
     IdentityProvider, SystemClock, TcpFrameParts, DEFAULT_FRAME_LIMIT,
+};
+use kitx_node_ffi::revocation::{
+    HttpRevocationSource, RefreshableRevocationOracle, RevocationRefresher, RevocationSource,
 };
 use kitx_remote::{
     CallRequest, IdentityAdapterEnvelopeSigner, IdentityEnvelopeVerifier, NetworkTransport,
@@ -35,13 +40,24 @@ fn now_ms() -> i64 {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: lan_probe --identity-file <bundle.json> --addr <ip:port> [--capability kitx.system.info] [--major 1]");
+    eprintln!(
+        "usage: lan_probe --identity-file <bundle.json> --addr <ip:port> --revocations-url <CAP base URL> "
+    );
+    eprintln!("       [--revocations-token <token>] [--tls-ca <pem>] [--tls-webpki-roots] ");
+    eprintln!("       [--revocations-interval-ms 60000] [--revocations-timeout-ms 10000] ");
+    eprintln!("       [--capability kitx.system.info] [--major 1]");
     std::process::exit(2);
 }
 
 fn main() {
     let mut identity_file: Option<PathBuf> = None;
     let mut addr: Option<SocketAddr> = None;
+    let mut revocations_url: Option<String> = None;
+    let mut revocations_token: Option<String> = None;
+    let mut tls_ca: Option<PathBuf> = None;
+    let mut tls_webpki_roots = false;
+    let mut revocations_interval_ms = 60_000u64;
+    let mut revocations_timeout_ms = 10_000u64;
     let mut capability = "kitx.system.info".to_string();
     let mut major = 1u32;
     let mut args = std::env::args().skip(1);
@@ -57,6 +73,28 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            "--revocations-url" => {
+                revocations_url = Some(args.next().unwrap_or_else(|| usage()));
+            }
+            "--revocations-token" => {
+                revocations_token = Some(args.next().unwrap_or_else(|| usage()));
+            }
+            "--tls-ca" => tls_ca = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
+            "--tls-webpki-roots" => tls_webpki_roots = true,
+            "--revocations-interval-ms" => {
+                revocations_interval_ms = args
+                    .next()
+                    .unwrap_or_else(|| usage())
+                    .parse()
+                    .unwrap_or(60_000);
+            }
+            "--revocations-timeout-ms" => {
+                revocations_timeout_ms = args
+                    .next()
+                    .unwrap_or_else(|| usage())
+                    .parse()
+                    .unwrap_or(10_000);
+            }
             "--capability" => capability = args.next().unwrap_or_else(|| usage()),
             "--major" => {
                 major = args.next().unwrap_or_else(|| usage()).parse().unwrap_or(1);
@@ -70,9 +108,26 @@ fn main() {
     }
     let identity_file = identity_file.unwrap_or_else(|| usage());
     let addr = addr.unwrap_or_else(|| usage());
+    let revocations_url = revocations_url.unwrap_or_else(|| {
+        eprintln!("identityFile requires --revocations-url (CAP /v1/revocations); local-fresh is not accepted");
+        std::process::exit(2);
+    });
+    if tls_ca.is_some() && tls_webpki_roots {
+        eprintln!("--tls-ca and --tls-webpki-roots are mutually exclusive");
+        std::process::exit(2);
+    }
 
-    let adapter = load_identity(&identity_file).unwrap_or_else(|error| {
-        eprintln!("identity bundle: {error}");
+    let (adapter, _revocation_refresher) = load_identity(
+        &identity_file,
+        &revocations_url,
+        revocations_token,
+        tls_ca,
+        tls_webpki_roots,
+        revocations_interval_ms,
+        revocations_timeout_ms,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("identity/revocation: {error}");
         std::process::exit(2);
     });
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -116,7 +171,15 @@ fn main() {
     }
 }
 
-fn load_identity(path: &PathBuf) -> Result<Arc<IdentityAdapter>, String> {
+fn load_identity(
+    path: &PathBuf,
+    revocations_url: &str,
+    revocations_token: Option<String>,
+    tls_ca: Option<PathBuf>,
+    tls_webpki_roots: bool,
+    revocations_interval_ms: u64,
+    revocations_timeout_ms: u64,
+) -> Result<(Arc<IdentityAdapter>, RevocationRefresher), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("read {}: {error}", path.display()))?;
     let value = parse_json(&text).map_err(|error| format!("JSON: {error:?}"))?;
@@ -160,8 +223,30 @@ fn load_identity(path: &PathBuf) -> Result<Arc<IdentityAdapter>, String> {
         .and_then(|number| i64::try_from(number).ok())
         .unwrap_or(300_000);
     let now = now_ms();
-    let oracle: Arc<dyn RevocationOracle + Send + Sync> =
-        Arc::new(MemoryRevocationOracle::new(now));
+
+    let mut source = HttpRevocationSource::new(revocations_url, revocations_token)
+        .with_timeout_ms(revocations_timeout_ms);
+    if let Some(path) = tls_ca {
+        source = source
+            .with_tls_ca_pem_file(path.as_path())
+            .map_err(|error| format!("tlsCa: {error}"))?;
+    }
+    if tls_webpki_roots {
+        let tls = kitx_account::TlsClientConfig::with_webpki_roots()
+            .map_err(|error| format!("tlsWebpkiRoots: {error}"))?;
+        source = source.with_tls(tls);
+    }
+    let source: Arc<dyn RevocationSource> = Arc::new(source);
+    let oracle = RefreshableRevocationOracle::with_source_and_trust(
+        source,
+        max_revocation_age_ms,
+        now,
+        trusted.clone(),
+    );
+    oracle
+        .refresh(now)
+        .map_err(|error| format!("CAP revocation initial refresh: {error}"))?;
+    let refresher = RevocationRefresher::start(Arc::clone(&oracle), revocations_interval_ms);
     let adapter = IdentityAdapter::new(
         keys,
         certificate,
@@ -170,9 +255,9 @@ fn load_identity(path: &PathBuf) -> Result<Arc<IdentityAdapter>, String> {
             clock_skew_ms,
             max_revocation_age_ms,
         },
-        oracle,
+        Arc::clone(&oracle) as Arc<dyn kitx_identity::RevocationOracle + Send + Sync>,
         now,
     )
     .map_err(|error| format!("adapter: {error}"))?;
-    Ok(Arc::new(adapter))
+    Ok((Arc::new(adapter), refresher))
 }

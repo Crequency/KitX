@@ -165,7 +165,7 @@ fn ffi_node_listener_accepts_real_tcp_remote_system_info() {
 
     let node = unsafe { FfiNode::create(r#"{"testSupport":true}"#) };
     let grant = format!(
-        r#"{{"grantId":"grant-wp2-listen","subject":{{"kind":"device","id":"{}","accountId":"kitx.local.test/acct-local-test","deviceId":"{}"}},"capabilities":["kitx.system.info@1"],"resources":[]}}"#,
+        r#"{{"grantId":"grant-wp2-listen","subject":{{"kind":"device","id":"{}","accountId":"kitx.local.test/acct-local-test","deviceId":"{}"}},"capabilities":["kitx.system.info@1"],"resources":[],"constraints":{{"maxCalls":2}}}}"#,
         client_node, client_node
     );
     let network_config = format!(

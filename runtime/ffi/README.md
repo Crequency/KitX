@@ -15,6 +15,7 @@
 | `src/abi.rs` | C ABI 导出实现：create/start/submit/cancel/suspend/resume/shutdown/destroy + release_completion + network_start/stop/status；线程/锁/回调/关闭抑制。 |
 | `src/config.rs` | create config JSON 解析（`FfiConfig` / `ProviderSelection`）。 |
 | `src/network.rs` | M3 WP2：内嵌 Node 的 KSH-1/RemoteService listener、identity bundle 加载、Governance Grant、网络状态/日志。 |
+| `src/revocation.rs` | R13：CAP `/v1/revocations` HTTP/TLS 源、验签/seq/stale oracle、后台刷新；identityFile 使用。 |
 | `src/embedded.rs` | 内嵌 Kernel + 契约（`include_str!` 读 standard，不改 standard）+ 轻量 Provider：greet / system.info / test-only slow / test-only 模拟相机。 |
 | `src/payload.rs` | M2 Node 结果帧 → ABI 完成载荷（`ok=1` 仅 output；`ok=0` `{code,message}`）。 |
 | `tests/abi_v1.rs` | Rust ABI v1 用例（**已写、本轮未运行**）：见 `abi-v1.md` 第 9 节。 |
@@ -99,6 +100,9 @@ FFI Node 可被另一进程/主机调用：`kitx_node_network_start(config_json)
 {
   "bind": "0.0.0.0:56895",
   "identityFile": "/path/to/cap-identity.json",
+  "revocationsUrl": "https://cap.example",
+  "tlsCa": "/path/to/cap-ca.pem",
+  "revocationsIntervalMs": 60000,
   "peerPolicy": "sameAccountOnly",
   "log": true,
   "grants": [{
@@ -106,20 +110,27 @@ FFI Node 可被另一进程/主机调用：`kitx_node_network_start(config_json)
     "subject": {"kind":"device","id":"<peerNodeId>",
                 "accountId":"<issuer>/<account>","deviceId":"<peerNodeId>"},
     "capabilities": ["kitx.system.info@1"],
-    "resources": []
+    "resources": [],
+    "constraints": { "maxCalls": 10 }
   }]
 }
 
 ```
 
-- `identityFile` 与 CLI `--identity-file` 同 schema；`grants[]` 是显式 Grant（subject 为会话 peer
-  的 device+scoped account+deviceId）。test-only `ephemeralLabel`/`allowAnyVerifiedPeer` 仅用于
-  `test-support` 构建，默认/release 构建会被 `lifecycle.invalid_config` 拒绝。
-- `kitx_node_network_status` 返回 `running/bind/localAddr/nodeId/identity/...lastSession/
+- `network.grants[]` 的 `constraints.maxCalls` **必填且 >=1**（operator-grant parity）；缺失/0 拒绝。
+- `identityFile` 与 CLI `--identity-file` 同 schema；**必须配 `revocationsUrl`**（CAP `/v1/revocations`，
+  可选 `tlsCa`/`tlsWebpkiRoots`（二者互斥）/`revocationsToken`/`revocationsIntervalMs`）。
+  `revocationsUrl` 生产应使用 `https://`；非 loopback 的明文 `http://` 会被 StdHttpTransport 拒绝（fail-closed）。
+  启动时立即拉取一次，
+  失败即 `lifecycle.invalid_config`；后台按 interval 刷新，刷新失败/过期由 IdentityAdapter fail-closed。
+  test-only `ephemeralLabel` 未配 URL 才是 local-fresh 测试模式（status 标 `revocations: local-fresh-test`）；
+  `allowAnyVerifiedPeer` 也仅 test-support。默认/release 构建拒绝这些 test-only 字段。
+- `kitx_node_network_status` 返回 `running/bind/localAddr/nodeId/identity/revocations/...lastSession/
   lastInvocationId`；stderr 打 `[kitx-ffi-net] listener/session/invocation` 日志。
 - `shutdown`/`destroy` 先停 listener；`network_stop` 幂等，未运行时返回 `running:false`。
-- **限制**：吊销 oracle 是 local-fresh（不拉 CAP）；`ResourceBytes` 为空（system.info 可用，
-  camera ResourceRef 下载归 WP3）；未构建 Android/iOS。
+- **限制**：identityFile 已接 CAP revocation（立即拉取 + 后台刷新 + stale fail-closed）；test-only
+  ephemeral 仍可显式 local-fresh。`ResourceBytes` 为空（system.info 可用，camera ResourceRef 下载归 WP3）；
+  未构建 Android/iOS。
 - Linux 验收：`harness/README.md` 的 dlopen C harness + `examples/lan_probe.rs`；自动化用例
   `tests/network_listener.rs` 是真实 TCP loopback，不是 LAN 证据。
 
@@ -140,7 +151,7 @@ FFI Node 可被另一进程/主机调用：`kitx_node_network_start(config_json)
 - 未运行 `cargo check/test`；Dart 未 `flutter analyze/test`；未构建 Android/iOS 产物或测 16KB page size/
   iOS 符号/`NativeCallable.listener` AOT 真机行为；
 - 未做固定线程池 ≤4（M3 仍复用 M2 Node 每调用线程 + FFI waiter 线程；无忙轮询）；
-- 网络 listener 的吊销只用 local-fresh（未接 CAP 吊销刷新）；未接 ResourceBytes 存储/传输；
+- 网络 listener 的 identityFile 已接 CAP 吊销刷新；ephemeral 仍是显式 local-fresh test-only；未接 ResourceBytes 存储/传输；
 - 未构建 Android/iOS；Linux C harness/`lan_probe` 需要 Lead/CI 在 VM 上实跑，本轮未运行；
 - 未做 Dart 逐契约 schema 输出校验（依赖 Kernel 契约校验；Dart 缺 `message` 校验不在本地做）；
 - `on_event` 保留/忽略（Node 不产生事件）、未做 progress/stream。

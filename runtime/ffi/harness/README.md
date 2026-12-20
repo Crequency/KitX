@@ -10,6 +10,8 @@
 - Rust 工具链与 `cc`；本仓库 `runtime/ffi` 已是 workspace member。
 - 一对 CAP 签发的 identity bundle（服务端 `network.identityFile`；客户端 probe 的 `--identity-file`），
   同一 issuer。**不要提交私钥**；bundle 放 `.meta/` 或临时目录。
+- 可达的 CAP `/v1/revocations`（服务端 `network.revocationsUrl` + `tlsCa`/`tlsWebpkiRoots`；
+  客户端 probe 对应 `--revocations-url`/`--tls-ca`）。**identityFile 不再接受 local-fresh**。
 - 客户端 NodeId/account 已知，并写入服务端 `network.grants[]`。
 
 ## 构建 + 启动服务端
@@ -32,6 +34,9 @@
 {
   "bind": "0.0.0.0:56895",
   "identityFile": "/path/to/server-identity.json",
+  "revocationsUrl": "https://cap.example",
+  "tlsCa": "/path/to/cap-ca.pem",
+  "revocationsIntervalMs": 60000,
   "peerPolicy": "sameAccountOnly",
   "log": true,
   "grants": [{
@@ -43,7 +48,8 @@
       "deviceId": "<clientNodeId>"
     },
     "capabilities": ["kitx.system.info@1"],
-    "resources": []
+    "resources": [],
+    "constraints": { "maxCalls": 10 }
   }]
 }
 ```
@@ -57,7 +63,8 @@ harness 会打印 `networkStatus: {...}`，其中 `localAddr`/`nodeId` 用于客
 
 ```bash
 cargo run -p kitx-node-ffi --example lan_probe -- \
-  --identity-file /path/to/client-identity.json --addr <server-ip>:56895
+  --identity-file /path/to/client-identity.json --addr <server-ip>:56895 \
+  --revocations-url https://cap.example --tls-ca /path/to/cap-ca.pem
 ```
 
 成功输出含 `status=succeeded result={"os":...}`。这是真 TCP + KSH-1 + 签名调用；不是 loopback
@@ -71,7 +78,8 @@ cargo run -p kitx-node-ffi --example lan_probe -- \
 
 ## 限制
 
-- 当前 FFI 的吊销 oracle 是 local-fresh，不拉 CAP 吊销列表；生产接入需 integration 注入真实
-  `RevocationSource`。不要把本 harness 当作生产安全部署。
+- FFI identityFile 启动时会立即拉取 CAP `/v1/revocations` 并要求成功；后台按 interval 刷新，
+  刷新失败/过期时 `IdentityAdapter` fail-closed。test-only ephemeral 未配 URL 才是 local-fresh
+  （status 标 `revocations: local-fresh-test`）。
 - 没有接 `ResourceBytes` 存储/传输；system.info 可用，camera 的 ResourceRef 下载留 WP3。
 - 真机 Android/iOS 仍未构建；本 harness 只验证 Linux x86_64 的 FFI→network 平台路径。

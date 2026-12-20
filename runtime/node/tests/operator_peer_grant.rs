@@ -546,3 +546,72 @@ fn operator_peer_grant_max_bytes_limits_resource_reads() {
         "capture happened but read did not add a resource"
     );
 }
+
+#[test]
+fn operator_peer_grant_file_rejects_wildcards_and_accepts_concrete_values() {
+    let now = now_ms();
+    let client_node = client_node_id();
+
+    // capability wildcard：* / *@1 / 段通配 / @* / 缺省 @major（隐式 @*）全部显式拒绝。
+    for capability in [
+        "*",
+        "*@1",
+        "kitx.*@1",
+        "kitx.camera.capture@*",
+        "kitx.camera.capture",
+    ] {
+        let document = grant_document(&[grant_fragment(
+            "grant-operator-wildcard-cap",
+            &client_node,
+            &[capability],
+            &["device:camera"],
+            1,
+            None,
+            Some(now + 60_000),
+        )]);
+        let error = parse_operator_grant_document(&document)
+            .expect_err("wildcard capability must be rejected at the operator boundary");
+        assert!(
+            error.to_string().contains("wildcard"),
+            "capability {capability:?}: {error}"
+        );
+    }
+
+    // resource wildcard（device/string/object 以外的各类 pattern 也覆盖）。
+    for resource in [
+        "device:*",
+        "resource:*",
+        "path:~/Pictures/**",
+        "media:image/*",
+        "network:*.example.com:443",
+        "device:cam?",
+    ] {
+        let document = grant_document(&[grant_fragment(
+            "grant-operator-wildcard-resource",
+            &client_node,
+            &["kitx.camera.capture@1"],
+            &[resource],
+            1,
+            None,
+            Some(now + 60_000),
+        )]);
+        let error = parse_operator_grant_document(&document)
+            .expect_err("wildcard resource must be rejected at the operator boundary");
+        assert!(
+            error.to_string().contains("wildcard"),
+            "resource {resource}: {error}"
+        );
+    }
+
+    // 合法具体值仍接受（且无资源 [] 也可用于 system.info 类能力）。
+    let concrete = grant_document(&[grant_fragment(
+        "grant-operator-concrete",
+        &client_node,
+        &["kitx.camera.capture@1"],
+        &["device:camera"],
+        1,
+        None,
+        Some(now + 60_000),
+    )]);
+    assert!(parse_operator_grant_document(&concrete).is_ok());
+}

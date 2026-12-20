@@ -10,16 +10,16 @@
     09-multi-node-live.log, 10-discovery-remote-live.log,
     11-discover-invoke-cli.log, 12-operator-peer-grant.log, 13-ffi-release.log
   Asserts:
-    - workspace tests: >= 795 passed, 0 failed, no non-ok blocks (observed baseline 795/0/2, 105 blocks)
-    - FFI --features test-support: >= 28 passed, 0 failed (observed 28/0/0; abi_v1 >= 14, network_listener >= 1)
-    - kitx-node + kitx-cli suite: >= 128 passed, 0 failed and both loopback e2e names passed
+    - workspace tests: >= 803 passed, 0 failed, no non-ok blocks (observed baseline 803/0/2, 105 blocks)
+    - FFI --features test-support: >= 31 passed, 0 failed (observed 31/0/0; lib 16, abi_v1 14, network_listener 1)
+    - kitx-node + kitx-cli suite: >= 133 passed, 0 failed (node lib >= 48) and both loopback e2e names passed
     - kitx-network: >= 104 passed, 0 failed
     - single-host live suites m3_discovery_live / m3_multi_node_live / m3_discovery_remote_live: each >= 1 passed, 0 failed; expected test names and snapshot endpoint evidence present
-    - CLI discover_invoke_cli: >= 2 passed, 0 failed with both test names present
-    - kitx-node operator_peer_grant: >= 3 passed, 0 failed with all three test names present
+    - CLI discover_invoke_cli: >= 3 passed, 0 failed with all three test names present
+    - kitx-node operator_peer_grant: >= 4 passed, 0 failed with all four test names present
     - FFI release build: 13-ffi-release.log contains cargo Finished (built without test-support)
     - check/build logs contain cargo Finished lines and fmt log exists
-  Scope: single-host loopback only (CLI discover-invoke + operator grants + FFI network listener included); this does not establish roadmap M3 acceptance. Identity revocation on discover-invoke/FFI identityFile is local-fresh only; operator wildcard scopes are not rejected; C harness, real LAN, phone, Flutter and Android/iOS are not run.
+  Scope: single-host loopback only (CLI discover-invoke with CAP revocations, operator grants, FFI network listener included); NOT roadmap M3 acceptance. CLI revocation P1 closed and operator wildcard rejected; FFI revocation is code-only without CAP e2e; FFI network.grants still allows wildcard; C harness, real LAN, phone, Flutter and Android/iOS are not run.
   Writes gate-summary.json/.md and exits 1 on any failure.
 
 .PARAMETER LogDirectory
@@ -93,6 +93,22 @@ function Measure-TestTargets {
     return $counts
 }
 
+
+function Measure-LibTestBlock {
+    param([string]$Text, [string]$CratePrefix)
+    $lines = $Text -split '\r?\n'
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\s*Running unittests src\\lib\.rs \(' -and $lines[$i] -match ('\\' + [regex]::Escape($CratePrefix) + '-[0-9a-f]+\.exe\)')) {
+            for ($j = $i + 1; $j -lt $lines.Count; $j++) {
+                if ($lines[$j] -match '^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored;') {
+                    return [pscustomobject]@{ exists = $true; status = $Matches[1]; passed = [int]$Matches[2]; failed = [int]$Matches[3]; ignored = [int]$Matches[4] }
+                }
+            }
+        }
+    }
+    return [pscustomobject]@{ exists = $false; status = 'missing'; passed = 0; failed = 1; ignored = 0 }
+}
+
 $workspacePath = Join-Path $logsDir '02-test.log'
 $ffiPath = Join-Path $logsDir '04-ffi-test.log'
 $nodeCliPath = Join-Path $logsDir '06-node-cli.log'
@@ -113,13 +129,19 @@ $discoveryRemoteLive = Measure-TestLog $discoveryRemoteLivePath
 $discoverInvoke = Measure-TestLog $discoverInvokePath
 $operatorPeerGrant = Measure-TestLog $operatorPeerGrantPath
 $ffiTargets = Measure-TestTargets $ffi.text
+$nodeLib = Measure-LibTestBlock -Text $nodeCli.text -CratePrefix 'kitx_node'
+$ffiLib = Measure-LibTestBlock -Text $ffi.text -CratePrefix 'kitx_node_ffi'
 
-$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 795
-Add-Check 'workspace tests (>=795 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
-$ffiOk = $ffi.exists -and $ffi.failed -eq 0 -and $ffi.badBlocks -eq 0 -and $ffi.passed -ge 28
-Add-Check 'FFI test-support tests (>=28 passed, 0 failed)' $ffiOk "exists=$($ffi.exists) blocks=$($ffi.blocks) passed=$($ffi.passed) failed=$($ffi.failed) ignored=$($ffi.ignored) badBlocks=$($ffi.badBlocks)"
-$nodeCliOk = $nodeCli.exists -and $nodeCli.failed -eq 0 -and $nodeCli.badBlocks -eq 0 -and $nodeCli.passed -ge 128
-Add-Check 'kitx-node + kitx-cli suite (>=128 passed, 0 failed)' $nodeCliOk "exists=$($nodeCli.exists) blocks=$($nodeCli.blocks) passed=$($nodeCli.passed) failed=$($nodeCli.failed) ignored=$($nodeCli.ignored) badBlocks=$($nodeCli.badBlocks)"
+$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 803
+Add-Check 'workspace tests (>=803 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
+$ffiOk = $ffi.exists -and $ffi.failed -eq 0 -and $ffi.badBlocks -eq 0 -and $ffi.passed -ge 31
+Add-Check 'FFI test-support tests (>=31 passed, 0 failed)' $ffiOk "exists=$($ffi.exists) blocks=$($ffi.blocks) passed=$($ffi.passed) failed=$($ffi.failed) ignored=$($ffi.ignored) badBlocks=$($ffi.badBlocks)"
+$ffiLibOk = $ffiLib.exists -and $ffiLib.status -eq 'ok' -and $ffiLib.failed -eq 0 -and $ffiLib.passed -ge 16
+Add-Check 'FFI lib suite (>=16 passed, 0 failed)' $ffiLibOk "exists=$($ffiLib.exists) status=$($ffiLib.status) passed=$($ffiLib.passed) failed=$($ffiLib.failed) ignored=$($ffiLib.ignored)"
+$nodeCliOk = $nodeCli.exists -and $nodeCli.failed -eq 0 -and $nodeCli.badBlocks -eq 0 -and $nodeCli.passed -ge 133
+Add-Check 'kitx-node + kitx-cli suite (>=133 passed, 0 failed)' $nodeCliOk "exists=$($nodeCli.exists) blocks=$($nodeCli.blocks) passed=$($nodeCli.passed) failed=$($nodeCli.failed) ignored=$($nodeCli.ignored) badBlocks=$($nodeCli.badBlocks)"
+$nodeLibOk = $nodeLib.exists -and $nodeLib.status -eq 'ok' -and $nodeLib.failed -eq 0 -and $nodeLib.passed -ge 48
+Add-Check 'kitx-node lib suite (>=48 passed, 0 failed)' $nodeLibOk "exists=$($nodeLib.exists) status=$($nodeLib.status) passed=$($nodeLib.passed) failed=$($nodeLib.failed) ignored=$($nodeLib.ignored)"
 $networkOk = $network.exists -and $network.failed -eq 0 -and $network.badBlocks -eq 0 -and $network.passed -ge 104
 Add-Check 'kitx-network suite (>=104 passed, 0 failed)' $networkOk "exists=$($network.exists) blocks=$($network.blocks) passed=$($network.passed) failed=$($network.failed) ignored=$($network.ignored) badBlocks=$($network.badBlocks)"
 $discoveryLiveOk = $discoveryLive.exists -and $discoveryLive.failed -eq 0 -and $discoveryLive.badBlocks -eq 0 -and $discoveryLive.passed -ge 1
@@ -139,14 +161,14 @@ $ffiNetworkListenerOk = $ffiTargets.ContainsKey('network_listener') -and $ffiNet
 Add-Check 'FFI network_listener suite (>=1 passed, 0 failed)' $ffiNetworkListenerOk "status=$($ffiNetworkListener.status) passed=$($ffiNetworkListener.passed) failed=$($ffiNetworkListener.failed) ignored=$($ffiNetworkListener.ignored)"
 $hasFfiNetworkName = $ffi.text.Contains('test ffi_node_listener_accepts_real_tcp_remote_system_info ... ok')
 Add-Check 'FFI network_listener loopback e2e test name' $hasFfiNetworkName 'expected ffi_node_listener_accepts_real_tcp_remote_system_info ... ok line not found in 04-ffi-test.log'
-$discoverInvokeOk = $discoverInvoke.exists -and $discoverInvoke.failed -eq 0 -and $discoverInvoke.badBlocks -eq 0 -and $discoverInvoke.passed -ge 2
-Add-Check 'discover_invoke_cli suite (>=2 passed, 0 failed)' $discoverInvokeOk "exists=$($discoverInvoke.exists) blocks=$($discoverInvoke.blocks) passed=$($discoverInvoke.passed) failed=$($discoverInvoke.failed) ignored=$($discoverInvoke.ignored) badBlocks=$($discoverInvoke.badBlocks)"
-$hasDiscoverInvokeNames = $discoverInvoke.text.Contains('discover_invoke_cli_consumes_snapshot_then_operator_grant_authorizes') -and $discoverInvoke.text.Contains('discover_invoke_help_documents_product_path_and_operator_grant')
-Add-Check 'discover_invoke_cli test names present (2/2)' $hasDiscoverInvokeNames 'expected both discover_invoke_cli test names in 11-discover-invoke-cli.log'
-$operatorPeerGrantOk = $operatorPeerGrant.exists -and $operatorPeerGrant.failed -eq 0 -and $operatorPeerGrant.badBlocks -eq 0 -and $operatorPeerGrant.passed -ge 3
-Add-Check 'operator_peer_grant suite (>=3 passed, 0 failed)' $operatorPeerGrantOk "exists=$($operatorPeerGrant.exists) blocks=$($operatorPeerGrant.blocks) passed=$($operatorPeerGrant.passed) failed=$($operatorPeerGrant.failed) ignored=$($operatorPeerGrant.ignored) badBlocks=$($operatorPeerGrant.badBlocks)"
-$hasOperatorPeerGrantNames = $operatorPeerGrant.text.Contains('test operator_peer_grant_required_and_scoped_calls_and_max_calls ... ok') -and $operatorPeerGrant.text.Contains('test operator_peer_grant_revocation_and_expiry_are_denied ... ok') -and $operatorPeerGrant.text.Contains('test operator_peer_grant_max_bytes_limits_resource_reads ... ok')
-Add-Check 'operator_peer_grant test names present (3/3)' $hasOperatorPeerGrantNames 'expected all three operator_peer_grant test names in 12-operator-peer-grant.log'
+$discoverInvokeOk = $discoverInvoke.exists -and $discoverInvoke.failed -eq 0 -and $discoverInvoke.badBlocks -eq 0 -and $discoverInvoke.passed -ge 3
+Add-Check 'discover_invoke_cli suite (>=3 passed, 0 failed)' $discoverInvokeOk "exists=$($discoverInvoke.exists) blocks=$($discoverInvoke.blocks) passed=$($discoverInvoke.passed) failed=$($discoverInvoke.failed) ignored=$($discoverInvoke.ignored) badBlocks=$($discoverInvoke.badBlocks)"
+$hasDiscoverInvokeNames = $discoverInvoke.text.Contains('discover_invoke_cli_consumes_snapshot_then_operator_grant_authorizes') -and $discoverInvoke.text.Contains('discover_invoke_help_documents_product_path_and_operator_grant') -and $discoverInvoke.text.Contains('discover_invoke_rejects_revoked_peer_via_signed_cap_revocation_list')
+Add-Check 'discover_invoke_cli test names present (3/3)' $hasDiscoverInvokeNames 'expected all three discover_invoke_cli test names in 11-discover-invoke-cli.log'
+$operatorPeerGrantOk = $operatorPeerGrant.exists -and $operatorPeerGrant.failed -eq 0 -and $operatorPeerGrant.badBlocks -eq 0 -and $operatorPeerGrant.passed -ge 4
+Add-Check 'operator_peer_grant suite (>=4 passed, 0 failed)' $operatorPeerGrantOk "exists=$($operatorPeerGrant.exists) blocks=$($operatorPeerGrant.blocks) passed=$($operatorPeerGrant.passed) failed=$($operatorPeerGrant.failed) ignored=$($operatorPeerGrant.ignored) badBlocks=$($operatorPeerGrant.badBlocks)"
+$hasOperatorPeerGrantNames = $operatorPeerGrant.text.Contains('test operator_peer_grant_required_and_scoped_calls_and_max_calls ... ok') -and $operatorPeerGrant.text.Contains('test operator_peer_grant_revocation_and_expiry_are_denied ... ok') -and $operatorPeerGrant.text.Contains('test operator_peer_grant_max_bytes_limits_resource_reads ... ok') -and $operatorPeerGrant.text.Contains('test operator_peer_grant_file_rejects_wildcards_and_accepts_concrete_values ... ok')
+Add-Check 'operator_peer_grant test names present (4/4)' $hasOperatorPeerGrantNames 'expected all four operator_peer_grant test names in 12-operator-peer-grant.log'
 
 $cliE2e = 'test cli_node_listen_accepts_ephemeral_loopback_handshake_and_signed_cancel ... ok'
 $nodeE2e = 'test listener_granted_camera_call_and_resource_download_succeed ... ok'
@@ -187,17 +209,19 @@ Add-Check 'FFI release build has cargo Finished line (no test-support)' $ffiRele
 
 $status = if ($script:failures.Count -eq 0) { 'pass' } else { 'fail' }
 $suites = @(
-    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 795; ok = $workspaceOk }
-    [ordered]@{ name = 'ffi-test-support'; log = 'logs/04-ffi-test.log'; blocks = $ffi.blocks; passed = $ffi.passed; failed = $ffi.failed; ignored = $ffi.ignored; minimumPassed = 28; ok = $ffiOk }
+    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 803; ok = $workspaceOk }
+    [ordered]@{ name = 'ffi-test-support'; log = 'logs/04-ffi-test.log'; blocks = $ffi.blocks; passed = $ffi.passed; failed = $ffi.failed; ignored = $ffi.ignored; minimumPassed = 31; ok = $ffiOk }
+    [ordered]@{ name = 'ffi-lib'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiLib.passed; failed = $ffiLib.failed; ignored = $ffiLib.ignored; minimumPassed = 16; ok = $ffiLibOk }
     [ordered]@{ name = 'ffi-abi-v1'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiAbi.passed; failed = $ffiAbi.failed; ignored = $ffiAbi.ignored; minimumPassed = 14; ok = $ffiAbiOk }
     [ordered]@{ name = 'ffi-network-listener'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiNetworkListener.passed; failed = $ffiNetworkListener.failed; ignored = $ffiNetworkListener.ignored; minimumPassed = 1; ok = $ffiNetworkListenerOk }
-    [ordered]@{ name = 'node-cli-loopback'; log = 'logs/06-node-cli.log'; blocks = $nodeCli.blocks; passed = $nodeCli.passed; failed = $nodeCli.failed; ignored = $nodeCli.ignored; minimumPassed = 128; ok = $nodeCliOk }
+    [ordered]@{ name = 'node-cli-loopback'; log = 'logs/06-node-cli.log'; blocks = $nodeCli.blocks; passed = $nodeCli.passed; failed = $nodeCli.failed; ignored = $nodeCli.ignored; minimumPassed = 133; ok = $nodeCliOk }
+    [ordered]@{ name = 'node-lib'; log = 'logs/06-node-cli.log'; blocks = 1; passed = $nodeLib.passed; failed = $nodeLib.failed; ignored = $nodeLib.ignored; minimumPassed = 48; ok = $nodeLibOk }
     [ordered]@{ name = 'kitx-network'; log = 'logs/07-network.log'; blocks = $network.blocks; passed = $network.passed; failed = $network.failed; ignored = $network.ignored; minimumPassed = 104; ok = $networkOk }
     [ordered]@{ name = 'm3-discovery-live'; log = 'logs/08-discovery-live.log'; blocks = $discoveryLive.blocks; passed = $discoveryLive.passed; failed = $discoveryLive.failed; ignored = $discoveryLive.ignored; minimumPassed = 1; ok = $discoveryLiveOk }
     [ordered]@{ name = 'm3-multi-node-live'; log = 'logs/09-multi-node-live.log'; blocks = $multiNodeLive.blocks; passed = $multiNodeLive.passed; failed = $multiNodeLive.failed; ignored = $multiNodeLive.ignored; minimumPassed = 1; ok = $multiNodeLiveOk }
     [ordered]@{ name = 'm3-discovery-remote-live'; log = 'logs/10-discovery-remote-live.log'; blocks = $discoveryRemoteLive.blocks; passed = $discoveryRemoteLive.passed; failed = $discoveryRemoteLive.failed; ignored = $discoveryRemoteLive.ignored; minimumPassed = 1; ok = $discoveryRemoteLiveOk }
-    [ordered]@{ name = 'discover-invoke-cli'; log = 'logs/11-discover-invoke-cli.log'; blocks = $discoverInvoke.blocks; passed = $discoverInvoke.passed; failed = $discoverInvoke.failed; ignored = $discoverInvoke.ignored; minimumPassed = 2; ok = $discoverInvokeOk }
-    [ordered]@{ name = 'operator-peer-grant'; log = 'logs/12-operator-peer-grant.log'; blocks = $operatorPeerGrant.blocks; passed = $operatorPeerGrant.passed; failed = $operatorPeerGrant.failed; ignored = $operatorPeerGrant.ignored; minimumPassed = 3; ok = $operatorPeerGrantOk }
+    [ordered]@{ name = 'discover-invoke-cli'; log = 'logs/11-discover-invoke-cli.log'; blocks = $discoverInvoke.blocks; passed = $discoverInvoke.passed; failed = $discoverInvoke.failed; ignored = $discoverInvoke.ignored; minimumPassed = 3; ok = $discoverInvokeOk }
+    [ordered]@{ name = 'operator-peer-grant'; log = 'logs/12-operator-peer-grant.log'; blocks = $operatorPeerGrant.blocks; passed = $operatorPeerGrant.passed; failed = $operatorPeerGrant.failed; ignored = $operatorPeerGrant.ignored; minimumPassed = 4; ok = $operatorPeerGrantOk }
 )
 $summary = [ordered]@{
     schemaVersion = 1
@@ -211,8 +235,8 @@ $summary = [ordered]@{
     suites = $suites
     loopbackE2e = [ordered]@{ cli = $hasCliE2e; nodeListener = $hasNodeE2e }
     singleHostLive = [ordered]@{ discovery = $hasDiscoveryName; multiNode = $hasMultiNodeName; discoveryRemote = $hasDiscoveryRemoteName; snapshotEndpointEvidence = $hasSnapshotEvidence }
-    scope = 'Single-host loopback only (CLI discover-invoke, operator grants, FFI network listener included); NOT roadmap M3 acceptance. Identity revocation on discover-invoke/FFI identityFile is local-fresh only; operator wildcard scopes are not rejected; C harness, real LAN, phone, Flutter and Android/iOS are not run.'
-    caveats = @('R13P1-01: discover-invoke and FFI identityFile use local-fresh revocation (no CAP revocations)','R13P1-02: operator grant parser does not reject wildcard scopes','R13P1-03: operator grant revoke has no CLI runtime path','C harness, real LAN, Android/iOS, Dart/Flutter and real devices were not run; FFI networking is loopback only')
+    scope = 'Single-host loopback only (CLI discover-invoke with CAP revocations, operator grants, FFI network listener included); NOT roadmap M3 acceptance. CLI revocation P1 closed and operator wildcard rejected; FFI revocation is code-only without CAP e2e; FFI network.grants still allows wildcard; C harness, real LAN, phone, Flutter and Android/iOS are not run.'
+    caveats = @('R13P1-01 CLI revocation closed; FFI revocation code is not yet covered by a CAP-revocation e2e','R14P1-01: FFI network.grants still allows wildcard scopes','R13P1-03: operator grant revoke has no CLI runtime path','R14 P2: FFI ResourceBytes is empty; C harness, real LAN, Android/iOS, Dart/Flutter and real devices were not run')
     logs = [ordered]@{ check = 'logs/01-check.log'; workspaceTest = 'logs/02-test.log'; buildAll = 'logs/03-build-all.log'; ffiTest = 'logs/04-ffi-test.log'; fmt = 'logs/05-fmt.log'; nodeCli = 'logs/06-node-cli.log'; network = 'logs/07-network.log'; discoveryLive = 'logs/08-discovery-live.log'; multiNodeLive = 'logs/09-multi-node-live.log'; discoveryRemoteLive = 'logs/10-discovery-remote-live.log'; discoverInvokeCli = 'logs/11-discover-invoke-cli.log'; operatorPeerGrant = 'logs/12-operator-peer-grant.log'; ffiRelease = 'logs/13-ffi-release.log' }
 }
 $summaryJsonPath = Join-Path $outDir 'gate-summary.json'
@@ -235,7 +259,7 @@ $md.Add("- Loopback e2e — NodeListener granted camera call/resource digest: **
 $md.Add("- Single-host live names — discovery: **$hasDiscoveryName**; multi-node: **$hasMultiNodeName**; discovery-remote: **$hasDiscoveryRemoteName**")
 $md.Add("- Integrated live snapshot endpoint evidence (DiscoveryRunner snapshot, verified trust, system.info OK): **$hasSnapshotEvidence**")
 $md.Add("- New: discover_invoke_cli **$discoverInvokeOk** ($($discoverInvoke.passed) passed); operator_peer_grant **$operatorPeerGrantOk** ($($operatorPeerGrant.passed) passed); FFI abi_v1 **$ffiAbiOk** ($($ffiAbi.passed)); FFI network_listener **$ffiNetworkListenerOk** ($($ffiNetworkListener.passed)); FFI release build **$ffiReleaseOk**
-- Scope: single-host loopback only (CLI discover-invoke + operator grants + FFI network listener included); **not roadmap M3 acceptance**. Identity revocation on discover-invoke/FFI identityFile is local-fresh only; operator wildcard scopes are not rejected; C harness, real LAN, phone, Flutter and Android/iOS are not run.")
+- Scope: single-host loopback only (CLI discover-invoke with CAP revocations + operator grants + FFI network listener included); **not roadmap M3 acceptance**. CLI revocation P1 closed; FFI revocation is code-only without CAP e2e; FFI network.grants still allows wildcard; C harness, real LAN, phone, Flutter and Android/iOS are not run.")
 if ($script:failures.Count -gt 0) {
     $md.Add('')
     $md.Add("## Failures ($($script:failures.Count))")

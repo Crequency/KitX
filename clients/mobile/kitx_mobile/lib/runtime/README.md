@@ -118,6 +118,8 @@ await bridge.start();
 final status = await bridge.startNetwork(<String, Object?>{
   'bind': '0.0.0.0:56895',
   'identityFile': '/path/to/cap-identity.json',
+  'revocationsUrl': 'https://cap.example',
+  'tlsCa': '/path/to/cap-ca.pem',
   'peerPolicy': 'sameAccountOnly',
   'grants': [
     <String, Object?>{
@@ -128,6 +130,7 @@ final status = await bridge.startNetwork(<String, Object?>{
       },
       'capabilities': <String>['kitx.system.info@1'],
       'resources': <String>[],
+      'constraints': <String, Object?>{'maxCalls': 10},
     },
   ],
 });
@@ -136,6 +139,9 @@ await bridge.stopNetwork();
 ```
 
 Dart 侧的 `startNetwork` 只在 `ready` 时可用；`close()` 会先 `network_stop` 再 shutdown/destroy。
+`identityFile` 必须配 `revocationsUrl`（CAP `/v1/revocations`）；启动时立即拉取，失败即
+`lifecycle.invalid_config`，后台刷新失败/过期会 fail-closed。test-only `ephemeralLabel` 未配 URL
+才是显式 local-fresh 测试模式。
 test-only `ephemeralLabel`/`allowAnyVerifiedPeer` 需要 `test-support` native 构建且 create config
 `testSupport=true`；生产/release 不要用。
 Android 打包约定：`jniLibs/<abi>/libkitx_node.so`（`arm64-v8a`/`armeabi-v7a`/`x86_64`）；iOS：
@@ -149,8 +155,9 @@ Android 打包约定：`jniLibs/<abi>/libkitx_node.so`（`arm64-v8a`/`armeabi-v7
 - 无 Dart 侧新增 test（写范围不含 `test/**`）；后续补：纯 Dart payload 映射测试、listener 生命周期
   测试、真实 .so 的 ABI v1 套件。
 - 固定池 ≤4 未做（Node 每调用线程 + FFI waiter 线程）；不忙轮询。
-- 生产授权/吊销未完整：本地 ABI 默认 `DenyUnlessNoPermissions`；网络路径已接 `GovernanceAuthorizer`
-  与 `network.grants[]`，但吊销 oracle 是 local-fresh（不拉 CAP），生产需注入真实 revocation source。
+- 生产授权/吊销：本地 ABI 默认 `DenyUnlessNoPermissions`；网络路径已接 `GovernanceAuthorizer`
+  与 `network.grants[]`；identityFile 已接 CAP `/v1/revocations`（启动立即拉取 + 后台刷新 + stale fail-closed）。
+  test-only `ephemeralLabel` 未配 URL 才是显式 local-fresh。
   `testSupport=true` 只有在 native 库以 Cargo feature `test-support` 构建（debug/test-only；release 构建会被 `compile_error!` 拒绝）时才可用；否则 `create`/`start` 会以 `lifecycle.invalid_config` 失败。`AllowAllAuthorizer` 是 test-only 模拟，不得生产开启。
 - `on_event` 忽略（Node 不产生事件）；无 progress/stream。
 - 没有 page/app 集成；不声称已在 Android/iOS 运行。

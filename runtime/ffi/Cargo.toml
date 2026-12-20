@@ -25,6 +25,7 @@ kitx-identity = { workspace = true }
 kitx-network = { workspace = true }
 kitx-remote = { workspace = true }
 kitx-governance = { workspace = true, features = ["kernel-adapter"] }
+kitx-account = { workspace = true }
 
 # tests/abi_v1.rs 由 cargo test -p kitx-node-ffi --test abi_v1 自动发现。
 #

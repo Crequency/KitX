@@ -94,6 +94,8 @@ struct HandleInner {
 struct NetworkSlot {
     runtime: Option<NetworkRuntime>,
     last_status: Option<JsonValue>,
+    /// stop 已取出 runtime、正在（锁外）关闭；阻止并发 start。
+    stopping: bool,
 }
 
 impl HandleInner {
@@ -1012,11 +1014,11 @@ unsafe fn network_start_inner(
         return KITX_REFUSED;
     }
     let mut slot = handle.inner.lock_network();
-    if slot.runtime.is_some() {
+    if slot.runtime.is_some() || slot.stopping {
         write_error(
             error_out,
             "lifecycle.invalid_state",
-            "network listener is already running",
+            "network listener is already running or stopping",
             None,
         );
         return KITX_REFUSED;
@@ -1088,12 +1090,26 @@ unsafe fn network_stop_inner(
         write_error(error_out, "ffi.internal", "handle is null", None);
         return KITX_INVALID_HANDLE;
     };
-    let mut slot = handle.inner.lock_network();
-    let status = match slot.runtime.take() {
-        Some(runtime) => runtime.stop(Duration::from_millis(timeout_ms as u64)),
-        None => slot.last_status.clone().unwrap_or_else(not_started_status),
+    let runtime = {
+        let mut slot = handle.inner.lock_network();
+        if slot.runtime.is_none() {
+            let status = slot.last_status.clone().unwrap_or_else(not_started_status);
+            write_status(out_status, &status);
+            return KITX_OK;
+        }
+        slot.stopping = true;
+        slot.runtime.take()
     };
-    slot.last_status = Some(status.clone());
+    // stop 可能阻塞在 listener/refresh 线程；不要在持锁时做，避免 status/start 被卡住。
+    let status = match runtime {
+        Some(runtime) => runtime.stop(Duration::from_millis(timeout_ms as u64)),
+        None => not_started_status(),
+    };
+    {
+        let mut slot = handle.inner.lock_network();
+        slot.stopping = false;
+        slot.last_status = Some(status.clone());
+    }
     write_status(out_status, &status);
     KITX_OK
 }

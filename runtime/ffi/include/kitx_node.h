@@ -163,11 +163,15 @@ void kitx_node_release_completion(kitx_node_handle *handle, uint64_t request_id)
  * {
  *   "bind":"0.0.0.0:56895",
  *   "identityFile":"/path/identity.json",   // CAP identity bundle；与 CLI --identity-file 同 schema
+ *   "revocationsUrl":"https://cap.example",  // identityFile 必填；CAP /v1/revocations
+ *   "tlsCa":"/path/cap-ca.pem",              // 可选；或 "tlsWebpkiRoots":true
+ *   "revocationsIntervalMs":60000,            // 可选；后台刷新间隔
  *   "peerPolicy":"sameAccountOnly",         // 或 anyVerified
  *   "grants":[{"grantId":"grant-lan-1",
  *               "subject":{"kind":"device","id":"<peerNodeId>",
  *                           "accountId":"<issuer>/<account>","deviceId":"<peerNodeId>"},
- *               "capabilities":["kitx.system.info@1"],"resources":[]}]
+ *               "capabilities":["kitx.system.info@1"],"resources":[],
+ *               "constraints":{"maxCalls":10}}]
  * }
  * test-only（需 create config testSupport=true 且 test-support feature 构建）：
  *   "ephemeralLabel" 或 "allowAnyVerifiedPeer"+ "testPeerCapabilities"。
@@ -197,7 +201,7 @@ int32_t kitx_node_network_stop(
 
 /*
  * M3 additive（v1 内追加导出）：读取网络 listener 状态 JSON。
- * 字段：running/bind/localAddr/nodeId/identity/acceptedSessions/handshakeFailures/
+ * 字段：running/bind/localAddr/nodeId/identity/revocations/acceptedSessions/handshakeFailures/
  * rejectedOverLimit/heldSessions/activeHandshakes/authorizedCalls/deniedCalls/
  * lastSession/lastPeerNode/lastInvocationId/lastCapability（可能为 null）。
  * out_status 仅在本次调用期间有效。返回 0 / -1。

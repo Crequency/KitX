@@ -356,6 +356,10 @@ int32_t kitx_node_network_status(kitx_node_handle *handle,
 {
   "bind": "0.0.0.0:56895",
   "identityFile": "/path/to/identity.json",
+  "revocationsUrl": "https://cap.example",
+  "tlsCa": "/path/to/cap-ca.pem",
+  "revocationsIntervalMs": 60000,
+  "revocationsTimeoutMs": 10000,
   "peerPolicy": "sameAccountOnly",
   "maxHandshakes": 16,
   "handshakeTimeoutMs": 10000,
@@ -381,12 +385,18 @@ int32_t kitx_node_network_status(kitx_node_handle *handle,
 ```
 
 `identityFile` 与 CLI `--identity-file` 同一 bundle schema（issuerId/issuerRootPublicKey/keyMaterial/
-certificate/clockSkewMs/maxRevocationAgeMs）。`peerPolicy` 取 `sameAccountOnly`（默认）或
+certificate/clockSkewMs/maxRevocationAgeMs）。**`identityFile` 必须配 `revocationsUrl`**（CAP
+`/v1/revocations`；可选 `revocationsToken`/`tlsCa`/`tlsWebpkiRoots`（二者互斥）/`revocationsIntervalMs`/
+`revocationsTimeoutMs`）：生产应使用 `https://`（非 loopback 明文 `http://` 会被 StdHttpTransport 拒绝），
+启动时立即拉取一次，失败即拒绝启动；后台按 interval 刷新，刷新失败或超过
+`maxRevocationAgeMs` 时 `IdentityAdapter` fail-closed。`peerPolicy` 取 `sameAccountOnly`（默认）或
 `anyVerified`。`grants[]` 是显式 governance Grant；`subject` 为会话 peer 的
-`device(nodeId).with_account_id(issuer/account).with_device_id(nodeId)`。
+`device(nodeId).with_account_id(issuer/account).with_device_id(nodeId)`。每条显式 Grant 的
+`constraints.maxCalls` 必填且 >=1（operator-grant parity）；缺失/0 会被 `lifecycle.invalid_config` 拒绝。
 
 test-only（需 create config `testSupport=true` **且** `--features test-support` 构建）：
-`"ephemeralLabel":"..."` 用确定性 issuer seed 生成临时设备身份；`"allowAnyVerifiedPeer":true`
+`"ephemeralLabel":"..."` 用确定性 issuer seed 生成临时设备身份；未配 `revocationsUrl` 时是显式
+local-fresh 测试模式（status `revocations: local-fresh-test`）。`"allowAnyVerifiedPeer":true`
 则对每个通过握手的 device peer 动态生成 `testPeerCapabilities`（默认 `kitx.system.info@1`）的 Grant。
 两者在默认/release 构建中会被 `lifecycle.invalid_config` 拒绝；**不得用于生产**。
 
@@ -401,6 +411,7 @@ test-only（需 create config `testSupport=true` **且** `--features test-suppor
   "localAddr": "0.0.0.0:56895",
   "nodeId": "<43-char nodeId>",
   "identity": "bundle",
+  "revocations": "cap",
   "acceptedSessions": 1,
   "handshakeFailures": 0,
   "rejectedOverLimit": 0,
@@ -415,7 +426,7 @@ test-only（需 create config `testSupport=true` **且** `--features test-suppor
 }
 ```
 
-stderr 日志（`log=true`）：listener 的 `addr/nodeId/identity`、每条新 session 的
+stderr 日志（`log=true`）：listener 的 `addr/nodeId/identity/revocations`、每条新 session 的
 `session/peer/account`、每次授权调用的 `invocation/capability/principal/session`、以及 denied 码。
 `lastSession`/`lastInvocationId` 是诊断用的最近值，不用于审计；并发下可能被后续调用覆盖。
 
@@ -424,9 +435,9 @@ stderr 日志（`log=true`）：listener 的 `addr/nodeId/identity`、每条新 
 - 本地 ABI 调用仍走每个句柄的本地 authorizer（默认 `DenyUnlessNoPermissions`；testSupport 下
   `AllowAll`），网络路径走 `FfiNetworkAuthorizer`：remote principal 必须命中 `grants[]`
   （或 test-only `allowAnyVerifiedPeer`），本地 principal 才回退本地 authorizer。
-- **吊销**：当前 oracle 是 local-fresh（不拉 CAP 列表）。`identityFile` 仅 pin issuer/证书/
-  有效期，不提供 CAP 撤销同步；生产接入必须注入真实 `RevocationSource`，不得把本实现
-  当完整生产吊销。
+- **吊销**：`identityFile` 必须配 `revocationsUrl`；启动时立即拉取并验签，后台刷新。CAP 请求失败、
+  列表 stale、seq 回退或签名失败 → oracle Unknown → 握手/会话 fail-closed。test-only
+  `ephemeralLabel` 未配 URL 时是显式 local-fresh 测试模式，不能用于生产。
 - `ResourceBytes` 为空：`kitx.system.info@1`（无 resource）可端到端；camera 的 ResourceRef
   下载未接（WP3）。
 - 尚未构建 Android/iOS；Linux x86_64 C harness 只验证 FFI→KSH-1 平台路径，不能替代真机。

@@ -65,10 +65,15 @@ node --discover 选项（自发现；需同时 --listen）:
 
 discover-invoke 选项（产品路径：DiscoveryRunner::snapshot → discovered endpoint 拨号 → KSH-1 → mark_session_verified → RemoteClient）:
   --node <nodeId>              目标 NodeId（必须在 fresh 的 snapshot 中且 is_dialable）
-  --identity-file <path>       本机设备身份 bundle（KSH-1 客户端证书/密钥）
+  --identity-file <path>       本机设备身份 bundle（KSH-1 客户端证书/密钥）；必须配 --revocations-url
+  --revocations-url <base>     CAP 吊销源（GET /v1/revocations?since=；启动即 refresh，签名/issuer pin/stale/拉取失败 fail-closed）
+  --revocations-token <t>      可选 Bearer
+  --tls-ca <pem>               --revocations-url 为 https:// 时的 CA PEM 信任锚（rustls）
+  --tls-webpki-roots           --revocations-url 为 https:// 时用内建 Mozilla CA bundle
+  --revocations-interval-ms <ms> 刷新间隔（缺省 min(maxRevocationAgeMs/2, 60000)）
   --discover-peer <udp>        UDP 引导 peer（可重复；用它收签名 Announce，不是 TCP 拨号地址）
   --discover-group <ip:port>   可选 IPv4 组播组
-  --discover-bind <addr>       UDP 绑定地址（缺省 0.0.0.0:0；loopback 测试建议 127.0.0.1:0）
+  --discover-bind <addr>       UDP 绑定地址（缺省：引导 peer 全 loopback→127.0.0.1:0；否则 0.0.0.0:0 并警告）
   --discover-interval-ms <ms>  Announce 间隔（缺省 1000；被动模式不发 Announce）
   --discover-ttl-ms <ms>       发现表 TTL（缺省 7000）
   --discover-wait-ms <ms>      等目标进入 fresh+dialable snapshot 的最长时间（缺省 8000）
@@ -1970,6 +1975,11 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
     let mut input_text: Option<String> = None;
     let mut input_file: Option<String> = None;
     let mut timeout_ms: u64 = 10_000;
+    let mut revocations_url: Option<String> = None;
+    let mut revocations_token: Option<String> = None;
+    let mut revocations_interval_ms: Option<u64> = None;
+    let mut revocations_tls_ca: Option<PathBuf> = None;
+    let mut revocations_webpki_roots = false;
 
     let mut index = 1usize;
     while index < args.len() {
@@ -2055,6 +2065,34 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
                 },
                 Err(failure) => return render_failure(failure, false),
             },
+            "--revocations-url" => match next_value(args, &mut index, flag) {
+                Ok(value) => revocations_url = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--revocations-token" => match next_value(args, &mut index, flag) {
+                Ok(value) => revocations_token = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--revocations-interval-ms" => {
+                match next_value(args, &mut index, flag) {
+                    Ok(value) => match value.parse::<u64>() {
+                        Ok(parsed) => revocations_interval_ms = Some(parsed),
+                        Err(_) => return CliOutcome::error(
+                            2,
+                            "error [invalid_argument]: --revocations-interval-ms 必须是非负整数\n",
+                        ),
+                    },
+                    Err(failure) => return render_failure(failure, false),
+                }
+            }
+            "--tls-ca" => match next_value(args, &mut index, flag) {
+                Ok(value) => revocations_tls_ca = Some(PathBuf::from(value)),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--tls-webpki-roots" => {
+                revocations_webpki_roots = true;
+                index += 1;
+            }
             "--help" | "-h" => return CliOutcome::help(),
             other => {
                 return CliOutcome::error(
@@ -2086,13 +2124,6 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
             "error [invalid_argument]: discover-invoke 需要 --identity-file <path>\n",
         );
     };
-    let discover_bind_addr = match discover_bind_text.as_deref() {
-        Some(text) => match parse_discovery_socket_addr("--discover-bind", text) {
-            Ok(addr) => addr,
-            Err(outcome) => return outcome,
-        },
-        None => std::net::SocketAddr::from(([0u8, 0u8, 0u8, 0u8], 0)),
-    };
     let mut discover_peer_addrs: Vec<std::net::SocketAddr> = Vec::new();
     for text in &discover_peer_texts {
         match parse_discovery_socket_addr("--discover-peer", text) {
@@ -2122,6 +2153,34 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
         return CliOutcome::error(
             2,
             "error [invalid_argument]: discover-invoke 需要至少一个 --discover-peer <udp-addr>（或 --discover-group）\n",
+        );
+    }
+    let discover_bind_addr = match discover_bind_text.as_deref() {
+        Some(text) => match parse_discovery_socket_addr("--discover-bind", text) {
+            Ok(addr) => addr,
+            Err(outcome) => return outcome,
+        },
+        None => {
+            // 与 node listener 的 loopback-safe 原则一致：引导 peer 全是 loopback 时默认只绑回环；
+            // 只要出现非 loopback/组播引导，才退到 0.0.0.0:0 并显式警告（可用 --discover-bind 覆盖）。
+            let loopback_only = !discover_peer_addrs.is_empty()
+                && discover_peer_addrs
+                    .iter()
+                    .all(|addr| addr.ip().is_loopback())
+                && discover_group_addr
+                    .map(|group| group.ip().is_loopback())
+                    .unwrap_or(true);
+            if loopback_only {
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0))
+            } else {
+                std::net::SocketAddr::from(([0, 0, 0, 0], 0))
+            }
+        }
+    };
+    if !discover_bind_addr.ip().is_loopback() {
+        eprintln!(
+            "[discover-invoke] warning: UDP discovery bind {} is not loopback; signed Announce (nodeId + discovered endpoints only) is visible to reachable networks; pass --discover-bind 127.0.0.1:<port> for local-only",
+            discover_bind_addr
         );
     }
 
@@ -2157,7 +2216,22 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
         (None, None) => JsonValue::Object(Vec::new()),
     };
 
-    let identity = match crate::identity::load_identity_file(&identity_file, None) {
+    let revocation_source = match revocation_source_from_flags(
+        revocations_url.as_deref(),
+        revocations_token.as_deref(),
+        revocations_tls_ca.as_deref(),
+        revocations_webpki_roots,
+    ) {
+        Ok(source) => source,
+        Err(outcome) => return outcome,
+    };
+    if revocation_source.is_none() {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: discover-invoke 的 --identity-file 需要 --revocations-url <CAP base URL>（pinned issuer signature verification）；不使用 local-fresh 默认\n",
+        );
+    }
+    let identity = match crate::identity::load_identity_file(&identity_file, revocation_source) {
         Ok(identity) => identity,
         Err(message) => {
             return CliOutcome::error(
@@ -2176,12 +2250,35 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
         "[discover-invoke] identity nodeId={} (bundle, handshake certificate)",
         identity.node_id
     );
+    eprintln!(
+        "[discover-invoke] revocation oracle refreshed from CAP at startup; lastSeq={:?}",
+        identity.oracle.last_seq()
+    );
+    // 与 kitx node 相同的吊销刷新：首次加载 identity 时 load_identity_file 已做一次 refresh
+    // （失败即返回 Err → fail-closed）；随后按同一 interval 规则后台刷新。fetch error 不推进
+    // checked_at，超过 maxRevocationAgeMs 后 oracle.status 变 Unknown → 握手拒绝。
+    let mut rev_refresher: Option<crate::revocation::RevocationRefresher> = None;
+    if identity.oracle.has_source() {
+        let interval = revocations_interval_ms.unwrap_or_else(|| {
+            let half = (identity.max_revocation_age_ms / 2).max(1_000);
+            (half as u64).min(60_000)
+        });
+        rev_refresher = Some(crate::revocation::RevocationRefresher::start(
+            std::sync::Arc::clone(&identity.oracle),
+            interval,
+        ));
+        eprintln!("[kitx-cli] revocation refresher started interval_ms={interval}");
+    }
 
     let crypto: std::sync::Arc<dyn kitx_network::CryptoSuite> =
         std::sync::Arc::new(kitx_network::crypto::software::SoftwareCrypto::new());
     let clock: std::sync::Arc<dyn kitx_network::Clock> =
         std::sync::Arc::new(kitx_network::SystemClock);
-    let provider: std::sync::Arc<dyn kitx_network::IdentityProvider> = identity.adapter.clone();
+    let provider: std::sync::Arc<dyn kitx_network::IdentityProvider> =
+        std::sync::Arc::new(crate::identity::LearningIdentityProvider::new(
+            std::sync::Arc::clone(&identity.adapter),
+            std::sync::Arc::clone(&identity.oracle),
+        ));
     let mut discovery_config = kitx_network::discovery::runner::DiscoveryRunnerConfig::default();
     discovery_config.bind_addr = discover_bind_addr;
     // 拨号端只收签名 Announce（被动模式）；公告里的 endpoint 仅是线索。
@@ -2193,7 +2290,7 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
     let mut runner = match kitx_network::discovery::runner::spawn_discovery_runner(
         discovery_config,
         crypto.clone(),
-        provider,
+        provider.clone(),
         clock.clone(),
         Box::new(|notice| eprintln!("{}", notice.to_line())),
     ) {
@@ -2289,7 +2386,7 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
         };
         match kitx_network::handshake_as_client(
             parts.into_connection(),
-            identity.adapter.as_ref(),
+            provider.as_ref(),
             crypto.clone(),
             clock.clone(),
             &kitx_network::HandshakeConfig::default(),
@@ -2446,6 +2543,9 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
     };
     network_transport.close();
     runner.stop();
+    if let Some(mut refresher) = rev_refresher.take() {
+        refresher.stop();
+    }
     outcome
 }
 
@@ -2992,6 +3092,49 @@ fn parse_discovery_socket_addr(flag: &str, text: &str) -> Result<std::net::Socke
     })
 }
 
+/// 与 kitx node 共用：--revocations-url / --revocations-token / --tls-ca / --tls-webpki-roots
+/// → HttpRevocationSource。None 表示没有配置吊销源（调用方必须对 identity-file fail-closed，不得悄悄 local-fresh）。
+fn revocation_source_from_flags(
+    url: Option<&str>,
+    token: Option<&str>,
+    tls_ca: Option<&Path>,
+    webpki_roots: bool,
+) -> Result<Option<std::sync::Arc<dyn crate::revocation::RevocationSource>>, CliOutcome> {
+    let Some(url) = url else {
+        return Ok(None);
+    };
+    let mut source =
+        crate::revocation::HttpRevocationSource::new(url.to_string(), token.map(str::to_string));
+    if let Some(ca_path) = tls_ca {
+        match kitx_account::TlsClientConfig::from_ca_pem_file(ca_path) {
+            Ok(tls) => source = source.with_tls(tls),
+            Err(error) => {
+                return Err(CliOutcome::error(
+                    2,
+                    format!("error [invalid_argument]: --tls-ca: {}\n", error.message),
+                ))
+            }
+        }
+    }
+    if webpki_roots {
+        match kitx_account::TlsClientConfig::with_webpki_roots() {
+            Ok(tls) => source = source.with_tls(tls),
+            Err(error) => {
+                return Err(CliOutcome::error(
+                    2,
+                    format!(
+                        "error [invalid_argument]: --tls-webpki-roots: {}\n",
+                        error.message
+                    ),
+                ))
+            }
+        }
+    }
+    Ok(Some(
+        std::sync::Arc::new(source) as std::sync::Arc<dyn crate::revocation::RevocationSource>
+    ))
+}
+
 fn run_node(args: &[String]) -> CliOutcome {
     let mut common = CommonOptions::default();
     let mut listen: Option<String> = None;
@@ -3206,46 +3349,15 @@ fn run_node(args: &[String]) -> CliOutcome {
                 );
             }
         };
-        let revocations_source: Option<std::sync::Arc<dyn crate::revocation::RevocationSource>> =
-            match revocations_url.as_ref() {
-                Some(url) => {
-                    let mut source = crate::revocation::HttpRevocationSource::new(
-                        url.clone(),
-                        revocations_token.clone(),
-                    );
-                    if let Some(ca_path) = &revocations_tls_ca {
-                        match kitx_account::TlsClientConfig::from_ca_pem_file(ca_path) {
-                            Ok(tls) => source = source.with_tls(tls),
-                            Err(error) => {
-                                return CliOutcome::error(
-                                    2,
-                                    format!(
-                                        "error [invalid_argument]: --tls-ca: {}\n",
-                                        error.message
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                    if revocations_webpki_roots {
-                        match kitx_account::TlsClientConfig::with_webpki_roots() {
-                            Ok(tls) => source = source.with_tls(tls),
-                            Err(error) => {
-                                return CliOutcome::error(
-                                    2,
-                                    format!(
-                                        "error [invalid_argument]: --tls-webpki-roots: {}\n",
-                                        error.message
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                    Some(std::sync::Arc::new(source)
-                        as std::sync::Arc<dyn crate::revocation::RevocationSource>)
-                }
-                None => None,
-            };
+        let revocations_source = match revocation_source_from_flags(
+            revocations_url.as_deref(),
+            revocations_token.as_deref(),
+            revocations_tls_ca.as_deref(),
+            revocations_webpki_roots,
+        ) {
+            Ok(source) => source,
+            Err(outcome) => return outcome,
+        };
         if identity_file.is_some() && revocations_source.is_none() {
             return CliOutcome::error(
                 2,
