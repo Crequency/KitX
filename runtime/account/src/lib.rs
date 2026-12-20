@@ -24,6 +24,7 @@ pub mod error;
 pub mod http;
 pub mod ids;
 pub mod lap;
+pub mod lap_state;
 pub mod memory;
 pub mod operation;
 pub mod payload;
@@ -46,6 +47,7 @@ pub use http::{
 };
 pub use ids::{validate_identifier, AccountScope, MAX_IDENTIFIER_CHARS};
 pub use lap::{LapCache, LapReceipt};
+pub use lap_state::{lap_state_from_json, lap_state_to_json, LapState, LAP_STATE_SCHEMA};
 pub use memory::{CapConflictRecord, InMemoryCap};
 pub use operation::{
     domain_for_kind, is_known_kind, offline_class, parse_u64_string, OfflineClass,

@@ -31,7 +31,8 @@ pub const USAGE: &str = r#"kitx · KitX M2 命令行（无头 Node / 本地 IPC�
   kitx status --invocation-id <id> [选项]
   kitx ping [选项]
   kitx packages list|install <path>|remove <packageId> <version> [选项]
-  kitx account show|devices|changes|submit|sync|init [选项]   最小 Account Resolver（AccountReplica）
+  kitx account show|devices|changes|pending|submit|rename|sync|init [选项]   最小 Account Resolver（AccountReplica）
+  kitx lap init|status|elect|lease|recover|submit|sync [选项]   LAP state dir 持久化/选举/租约/recover（kitx lap --help）
   kitx node [--stdio] [--listen <addr>] [选项]   启动 stdio NDJSON Node；可选 TCP 监听入口
   kitx workflow validate <file> [选项]           校验 workflow IR（真实 Kernel 契约 + capability-index）
   kitx workflow run <file> [选项]                在真实 Kernel 上执行（每节点走 governance 授权）
@@ -88,11 +89,16 @@ discover-invoke 选项（产品路径：DiscoveryRunner::snapshot → discovered
 
 account 选项:
   --state <file>               账户状态 JSON（也读 KITX_ACCOUNT_STATE）；init 时创建
+  --state-dir <dir>            账户状态目录：缺省状态文件 <dir>/account/state.json（也读 KITX_ACCOUNT_STATE_DIR）
   --after <revision>           changes：只返回 revision 大于该值的 change
   --url <base> --token <t>     sync：HttpAccountAuthority（CAP /v1/sync；https 需配 --tls-ca 或 --tls-webpki-roots）
   --tls-ca <pem>               sync：CA PEM 信任锚（rustls，验证链+主机名；https:// 必需其一）
   --tls-webpki-roots           sync：使用编译内 Mozilla CA bundle（公共 CA；https://）
+  --identity-file <bundle>     rename：本机 identity bundle（keyMaterial）用于 Ed25519 离线签名（不联网）
   --issuer-id/--account-id/--node-id  init 新建副本时的 scope / 本机 NodeId
+  account 子命令: show|devices|changes|pending|submit|rename|sync|init
+    pending                    列出 pending outbox（operationId/sequence/type/target/payload/baseRevision）
+    rename <displayName>       离线发起 Device.Rename：本机 Ed25519 签名 → pending（持久化）；CAP 恢复后 sync 补交
   kitx --help | --version
 
 连接选项（所有命令）:
@@ -103,7 +109,7 @@ account 选项:
   --grant-resource <spec>     该测试身份 Grant 的资源模式（可重复；如 media:image/*；仅与 --identity 同用）
   --with-scenario-providers   显式启用 testOnly 场景模拟 Provider（gallery/style-transfer/set-wallpaper；默认关）
   --with-simulated-camera     显式启用 testOnly SimulatedCamera（注册 kitx.camera.capture@1 + ResourceBytes；默认关，需配 operator grant）
-  --state-dir <dir>            隔离状态目录（包存储默认 <dir>/kxp-store）
+  --state-dir <dir>            隔离状态目录（包存储默认 <dir>/kxp-store；account 默认 <dir>/account/state.json）
   --store <dir>                包 store 根（覆盖 state-dir 推导；也读 KITX_STORE_DIR）
   --trusted-keys <file>        显式包签名信任根 JSON（kitx.trusted-keys/1；默认不信任任何 key）。
                                启动重放依赖它：已安装带签 Provider 的每条命令都须显式带同一信任根；
@@ -288,6 +294,7 @@ pub fn run(args: Vec<String>) -> CliOutcome {
         "ping" => run_ping(&args[1..]),
         "packages" => run_packages(&args[1..]),
         "account" => run_account(&args[1..]),
+        "lap" => crate::lap_cli::run(&args[1..]),
         "node" => run_node(&args[1..]),
         "workflow" => run_workflow(&args[1..]),
         "agent" => run_agent_command(&args[1..]),
@@ -3759,7 +3766,7 @@ fn run_account(args: &[String]) -> CliOutcome {
     let Some(subcommand) = args.first() else {
         return CliOutcome::error(
             2,
-            "error [invalid_argument]: 用法 kitx account show|devices|changes|submit|sync|init [选项]\n",
+            "error [invalid_argument]: 用法 kitx account show|devices|changes|pending|submit|rename|sync|init [选项]\n",
         );
     };
     let sub = subcommand.as_str();
@@ -3773,6 +3780,8 @@ fn run_account(args: &[String]) -> CliOutcome {
     let mut node_id: Option<String> = None;
     let mut tls_ca: Option<PathBuf> = None;
     let mut tls_webpki_roots = false;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut identity_file: Option<PathBuf> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut index = 1usize;
     while index < args.len() {
@@ -3784,6 +3793,14 @@ fn run_account(args: &[String]) -> CliOutcome {
             }
             "--state" => match next_value(args, &mut index, flag) {
                 Ok(value) => state = Some(PathBuf::from(value)),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--state-dir" => match next_value(args, &mut index, flag) {
+                Ok(value) => state_dir = Some(PathBuf::from(value)),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--identity-file" => match next_value(args, &mut index, flag) {
+                Ok(value) => identity_file = Some(PathBuf::from(value)),
                 Err(failure) => return render_failure(failure, as_json),
             },
             "--after" => match next_value(args, &mut index, flag) {
@@ -3845,12 +3862,23 @@ fn run_account(args: &[String]) -> CliOutcome {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     });
+    // WP5：状态文件位置。优先级：--state > KITX_ACCOUNT_STATE > --state-dir / KITX_ACCOUNT_STATE_DIR 下的 account/state.json。
+    let state = state.or_else(|| {
+        state_dir
+            .or_else(|| {
+                std::env::var("KITX_ACCOUNT_STATE_DIR")
+                    .ok()
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .map(|directory| directory.join("account").join("state.json"))
+    });
 
     let result = (|| -> Result<JsonValue, Failure> {
         if sub == "init" {
             let Some(state_path) = state else {
                 return Err(Failure::invalid_argument(
-                    "kitx account init 需要 --state <file>",
+                    "kitx account init 需要 --state <file> / --state-dir <dir>（或 KITX_ACCOUNT_STATE / KITX_ACCOUNT_STATE_DIR）",
                 ));
             };
             let Some(issuer) = issuer_id else {
@@ -3870,6 +3898,17 @@ fn run_account(args: &[String]) -> CliOutcome {
             };
             let scope = kitx_account::AccountScope::new(issuer, account);
             let replica = kitx_account::AccountReplica::new(scope, node);
+            if let Some(parent) = state_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    Failure::invalid_argument(format!(
+                        "cannot create account state directory {}: {error}",
+                        parent.display()
+                    ))
+                })?;
+            }
             kitx_node::ReplicaAccountResolver::save_replica(&state_path, &replica)
                 .map_err(|error| Failure::from_wire(&error))?;
             return Ok(wire::object(vec![
@@ -3880,7 +3919,7 @@ fn run_account(args: &[String]) -> CliOutcome {
 
         let Some(state_path) = state else {
             return Err(Failure::invalid_argument(
-                "kitx account 需要 --state <file>（或 KITX_ACCOUNT_STATE）",
+                "kitx account 需要 --state <file>（或 KITX_ACCOUNT_STATE）或 --state-dir <dir>（或 KITX_ACCOUNT_STATE_DIR）",
             ));
         };
         let replica = kitx_node::ReplicaAccountResolver::load_replica(&state_path)
@@ -3896,6 +3935,9 @@ fn run_account(args: &[String]) -> CliOutcome {
             "changes" => kitx_node::ReplicaAccountResolver::new(replica)
                 .get_changes(after)
                 .map_err(|error| Failure::from_wire(&error)),
+            "pending" => kitx_node::ReplicaAccountResolver::new(replica)
+                .pending_operations_json()
+                .map_err(|error| Failure::from_wire(&error)),
             "submit" => {
                 let Some(envelope_path) = positionals.first() else {
                     return Err(Failure::invalid_argument(
@@ -3906,6 +3948,48 @@ fn run_account(args: &[String]) -> CliOutcome {
                 kitx_node::ReplicaAccountResolver::new(replica)
                     .with_persist_path(state_path.to_string_lossy().to_string())
                     .submit_operation(&envelope)
+                    .map_err(|error| Failure::from_wire(&error))
+            }
+            "rename" => {
+                let Some(display_name) = positionals.first() else {
+                    return Err(Failure::invalid_argument(
+                        "用法：kitx account rename <displayName> --state <file> --identity-file <identity.json>",
+                    ));
+                };
+                let Some(identity_path) = identity_file else {
+                    return Err(Failure::invalid_argument(
+                        "kitx account rename 需要 --identity-file <identity.json>（同 node --identity-file 格式；含 keyMaterial）",
+                    ));
+                };
+                let signer = crate::identity::load_account_operation_signer(&identity_path)
+                    .map_err(Failure::invalid_argument)?;
+                if signer.issuer_id != replica.scope().issuer_id
+                    || signer.account_id != replica.scope().account_id
+                {
+                    return Err(Failure::invalid_argument(format!(
+                        "identity file scope {}/{} does not match account state scope {}/{}",
+                        signer.issuer_id,
+                        signer.account_id,
+                        replica.scope().issuer_id,
+                        replica.scope().account_id
+                    )));
+                }
+                if signer.node_id != replica.node_id() {
+                    return Err(Failure::invalid_argument(format!(
+                        "identity file nodeId {} does not match account state nodeId {}",
+                        signer.node_id,
+                        replica.node_id()
+                    )));
+                }
+                let target = signer.node_id.clone();
+                let payload = wire::object(vec![("name", wire::string(display_name))]);
+                kitx_node::ReplicaAccountResolver::new(replica)
+                    .with_persist_path(state_path.to_string_lossy().to_string())
+                    .submit_local_operation("Device.Rename", &target, payload, move |envelope| {
+                        signer.sign_operation(envelope).unwrap_or_else(|error| {
+                            panic!("kitx account rename: cannot sign Device.Rename: {error}")
+                        })
+                    })
                     .map_err(|error| Failure::from_wire(&error))
             }
             "sync" => {

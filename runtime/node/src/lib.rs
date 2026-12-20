@@ -16,6 +16,7 @@ pub mod agent;
 pub mod approval;
 pub mod confirmation;
 pub mod convert;
+pub mod lap;
 pub mod listener;
 pub mod node;
 pub mod operator_grant;
@@ -28,6 +29,7 @@ pub mod wire;
 pub mod workflow;
 
 pub use account::{AccountResolver, ReplicaAccountResolver};
+pub use lap::{LapStore, LAP_STATE_FILE, LAP_STATUS_SCHEMA};
 pub use listener::{ListenerConfig, ListenerError, ListenerReport, ListenerSnapshot, NodeListener};
 pub use node::{
     CancelOutcome, Node, NodeBuilder, NodeConfig, NodeError, NodeState, PendingInvocation,

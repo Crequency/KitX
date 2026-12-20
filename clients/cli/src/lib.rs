@@ -9,5 +9,6 @@ pub mod assembly;
 pub mod cli;
 pub mod identity;
 pub mod ipc;
+pub mod lap_cli;
 pub mod providers;
 pub mod revocation;

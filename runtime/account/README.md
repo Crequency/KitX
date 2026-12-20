@@ -243,8 +243,39 @@ projected_snapshot() = confirmed + pending 乐观叠加
 - 不验签、不防女巫 / 拜占庭、不防重放：投票与候选结构体未经签名，成员身份由 session/identity 层负责；
 - **允许同时多个有效 LAP**（07 §3.3：网络分区 / 家庭与办公网长期并存正常）；租约是软状态，不是 fencing token，不保证唯一 Leader；
 - 租约只影响协调者选择，**不延长证书、Grant 或数据访问期限**；
-- 没有持久化、真实网络、可见范围裁剪、审计；`recover_from` 只从内存副本恢复，持久化日志由存储适配器接续；
+- 核心库本身不落盘、没有真实网络选举传输、可见范围裁剪、审计；WP4 的 state-dir 持久化/CLI 入口见下方「LAP 产品化（WP4）」。`recover_from` 只从副本状态恢复，持久化日志由存储适配器接续；
 - 没有实现 07 §4 的限额 / 临时分享 / 额度消费等离线策略（只有 `OfflineClass` 分类 + 吊销重验）。
+
+### LAP 产品化（WP4；Node/CLI state dir）
+
+- `runtime/account/src/lap_state.rs`：`LapState { node_id, lap_id, cache, election, monitor, config, saved_at_ms }`；
+  `lap_state_to_json` / `lap_state_from_json`（schema `kitx.lap-state/1`）roundtrip 持久化
+  `LapCache`（含 `AccountReplica` 的 confirmed snapshot / position / pending / `localSequence` / `nextLogSeq`）、
+  `Election`（members / candidates / votes）、`LeaseMonitor`（lease / cooldownUntilMs / config）。
+- `runtime/node/src/lap.rs`：`LapStore`（`<state-dir>/lap-state.json`，临时文件 + rename 原子写）。
+  `init / load / save / status_json / install_election / observe_lease / heartbeat_lease / recover_from_sources / receive_operation / sync_with`。
+  `AccountReplica` 重建只恢复 confirmed snapshot + position + pending（不恢复 change_log / notices / 已确认 records）；
+  `restore_counters(localSequence, nextLogSeq)` 保证重启后 `submit_local` 不复用旧 `node:sequence` operationId。
+- CLI：`kitx lap init|status|elect|lease|recover|submit|sync`；`kitx lap --help` 列出全部选项。
+  典型本地 3 state dir 流程（LAN 选举传输后续替换；本轮 CLI 的 `--members` / `--vote` 是显式注入点）：
+
+```powershell
+kitx lap init --state-dir state-a --issuer-id <issuer> --account-id <acct> --node-id node-a --from-account account-a.json
+kitx lap elect --state-dir state-a --term 1 --members node-a,node-b,node-c `
+  --vote node-a=node-a --vote node-b=node-a --vote node-c=node-a --grant-lease
+kitx lap status --state-dir state-a              # JSON: term/lease/holder/role/pendingCount/pendingOperationIds/election.tally
+kitx lap lease --state-dir state-a --heartbeat    # 当前 holder+term 且有效才续租；--observe 过期→冷却
+kitx lap recover --state-dir state-b --from state-a --from state-c --term 2   # 接替：最新快照 + 全部 pending
+kitx lap submit --state-dir state-b envelope.json  # 只缓存 pending（LapReceipt.cached ≠ CAP accepted）
+kitx lap sync --state-dir state-b --url https://<cap> --token <t> --tls-ca <pem>
+```
+
+- **认证边界（硬约束）**：`Election` 的选票、`LapLease` 都没有签名 / MAC，也不防重放、女巫、拜占庭；
+  `--members` / `--vote` 只能由已验证的发现 / session 成员（未来 LAN 传输）填入，不能把任意字符串当投票人。
+  这里只是 07 §3.2 的协调提议，**不是安全选举或共识**；允许同时多个有效 LAP；`LapLease` 是软状态，**不是 fencing token**，
+  不延长证书 / Grant / 数据访问期限。`recover_from` 信任本机可读的副本状态，但不验证其它 LAP 的选票。
+  若需安全选举，须另加签名投票 / 证书绑定 / 防重放与 quorum 证明（本轮未做，不声称已做）。
+- 本轮只写码 + rustfmt，**未编译未运行**（Lead 指示）；`runtime/account/tests/lap_persistence.rs` 与 `runtime/node/src/lap.rs` 内测试为静态新增，待集成 owner 跑。
 
 ## Live CAP E2E（真实联调；m3-review 第二轮）
 

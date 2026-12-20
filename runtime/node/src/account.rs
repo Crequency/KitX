@@ -137,6 +137,87 @@ impl ReplicaAccountResolver {
         }
         Ok(report_json)
     }
+
+    /// WP5：离线发起一条**本机**操作（如 `Device.Rename`）——分配 operationId/sequence
+    /// （`<nodeId>:<sequence>`，sequence = local_sequence + 1），调用 `sign` 得到 Ed25519 签名，
+    /// 进入 pending 并**立即持久化**（不依赖 CAP 可达；CAP 恢复后 `sync` 会补交）。
+    ///
+    /// 注意：`sign` 是 `FnOnce(&OperationEnvelope) -> String`（同 AccountReplica::submit_local）；
+    /// 签名失败无处返回错误，调用方应在闭包内确保成功（CLI 的 payload 只有 `name`，可规范化）。
+    pub fn submit_local_operation<F>(
+        &self,
+        kind: &str,
+        target: &str,
+        payload: JsonValue,
+        sign: F,
+    ) -> Result<JsonValue, WireError>
+    where
+        F: FnOnce(&OperationEnvelope) -> String,
+    {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| WireError::from_code("internal", "account resolver lock poisoned"))?;
+        let now_ms = now_unix_ms();
+        let envelope = guard
+            .replica
+            .submit_local(kind, target, payload, now_ms, sign)
+            .map_err(replica_error_to_wire)?;
+        let pending = guard.replica.pending_count();
+        let path = guard.persist_path.clone();
+        if let Some(path) = path {
+            ReplicaAccountResolver::save_replica(Path::new(&path), &guard.replica)?;
+        }
+        Ok(wire::object(vec![
+            ("operationId", wire::string(&envelope.operation_id)),
+            (
+                "sequence",
+                JsonValue::Number(Number::new(envelope.sequence.to_string())),
+            ),
+            ("type", wire::string(&envelope.kind)),
+            ("target", wire::string(&envelope.target)),
+            ("outcome", wire::string("added")),
+            ("pendingCount", wire::number(pending as i64)),
+        ]))
+    }
+
+    /// WP5：pending outbox 只读视图（`kitx account pending`）。
+    pub fn pending_operations_json(&self) -> Result<JsonValue, WireError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| WireError::from_code("internal", "account resolver lock poisoned"))?;
+        let pending: Vec<JsonValue> = guard
+            .replica
+            .pending_operations()
+            .iter()
+            .map(|envelope| {
+                wire::object(vec![
+                    ("operationId", wire::string(&envelope.operation_id)),
+                    (
+                        "sequence",
+                        JsonValue::Number(Number::new(envelope.sequence.to_string())),
+                    ),
+                    ("type", wire::string(&envelope.kind)),
+                    ("target", wire::string(&envelope.target)),
+                    ("payload", envelope.payload.clone()),
+                    (
+                        "baseRevision",
+                        JsonValue::Number(Number::new(envelope.base_revision.to_string())),
+                    ),
+                ])
+            })
+            .collect();
+        Ok(wire::object(vec![
+            ("nodeId", wire::string(guard.replica.node_id())),
+            (
+                "revision",
+                JsonValue::Number(Number::new(guard.replica.position().revision.to_string())),
+            ),
+            ("pendingCount", wire::number(pending.len() as i64)),
+            ("pending", JsonValue::Array(pending)),
+        ]))
+    }
 }
 
 impl AccountResolver for ReplicaAccountResolver {
@@ -328,6 +409,11 @@ pub fn state_json(replica: &AccountReplica) -> JsonValue {
             "snapshot",
             account_snapshot_to_json(replica.confirmed_snapshot()),
         ),
+        (
+            "localSequence",
+            wire::number(replica.local_sequence() as i64),
+        ),
+        ("nextLogSeq", wire::number(replica.next_log_seq() as i64)),
         ("pending", JsonValue::Array(pending)),
         ("records", JsonValue::Array(records)),
     ])
@@ -426,6 +512,39 @@ pub fn replica_from_state_json(value: &JsonValue) -> Result<AccountReplica, Wire
         }
     }
     replica.reconcile_local_sequence();
+    // WP5：恢复本机 sequence / log_seq 水位（只增不减）。否则 pending 清空后重启，
+    // local_sequence 归零 → 下一次 submit_local 会复用已被确认操作使用过的 operationId
+    // （"<nodeId>:1"）→ CAP 报 idempotency_conflict / operation_id_reuse。
+    let mut local_sequence = value
+        .lookup("localSequence")
+        .and_then(JsonValue::as_integer)
+        .unwrap_or(0)
+        .max(0) as u64;
+    let mut next_log_seq = value
+        .lookup("nextLogSeq")
+        .and_then(JsonValue::as_integer)
+        .unwrap_or(0)
+        .max(0) as u64;
+    // 向后兼容：旧状态文件没有这两个字段时，从 records（含已确认记录）取本机 actor 的最大值兜底。
+    if let Some(records) = value.lookup("records").and_then(JsonValue::as_array) {
+        for record in records {
+            if let Some(log_seq) = record.lookup("logSeq").and_then(JsonValue::as_integer) {
+                next_log_seq = next_log_seq.max(log_seq.max(0) as u64);
+            }
+            if let Some(sequence) = record
+                .lookup("envelope")
+                .filter(|envelope| {
+                    envelope.lookup("actorNodeId").and_then(JsonValue::as_str) == Some(node_id)
+                })
+                .and_then(|envelope| envelope.lookup("sequence"))
+                .and_then(JsonValue::as_str)
+                .and_then(|text| text.parse::<u64>().ok())
+            {
+                local_sequence = local_sequence.max(sequence);
+            }
+        }
+    }
+    replica.restore_counters(local_sequence, next_log_seq);
     Ok(replica)
 }
 
@@ -586,6 +705,67 @@ mod tests {
         );
         assert_eq!(
             again.lookup("pendingCount").and_then(JsonValue::as_integer),
+            Some(1)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn local_sequence_survives_reload_without_pending() {
+        let path = temp_state_path("sequence");
+        let resolver = ReplicaAccountResolver::new(AccountReplica::new(scope(), "node-a"))
+            .with_persist_path(path.to_string_lossy().to_string());
+        let first = resolver
+            .submit_local_operation(
+                "Device.Rename",
+                "node-a",
+                wire::object(vec![("name", wire::string("First Name"))]),
+                |envelope| format!("sig-{}", envelope.sequence),
+            )
+            .expect("first local operation");
+        assert_eq!(
+            first.lookup("operationId").and_then(JsonValue::as_str),
+            Some("node-a:1")
+        );
+        assert_eq!(
+            first.lookup("pendingCount").and_then(JsonValue::as_integer),
+            Some(1)
+        );
+
+        // 模拟「该操作已被 CAP 接受、pending 清空」后的状态文件：localSequence 仍在。
+        let mut value =
+            kitx_standard::json::parse_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        if let JsonValue::Object(pairs) = &mut value {
+            for (key, item) in pairs.iter_mut() {
+                if key == "pending" {
+                    *item = JsonValue::Array(Vec::new());
+                }
+            }
+        }
+        std::fs::write(&path, kitx_standard::json::to_json_string(&value)).unwrap();
+
+        let loaded = ReplicaAccountResolver::load_replica(&path).expect("reload replica");
+        assert_eq!(loaded.pending_count(), 0);
+        assert_eq!(loaded.local_sequence(), 1);
+        let resolver = ReplicaAccountResolver::new(loaded)
+            .with_persist_path(path.to_string_lossy().to_string());
+        let second = resolver
+            .submit_local_operation(
+                "Device.Rename",
+                "node-a",
+                wire::object(vec![("name", wire::string("Second Name"))]),
+                |envelope| format!("sig-{}", envelope.sequence),
+            )
+            .expect("second local operation");
+        assert_eq!(
+            second.lookup("operationId").and_then(JsonValue::as_str),
+            Some("node-a:2")
+        );
+        let pending = resolver.pending_operations_json().expect("pending view");
+        assert_eq!(
+            pending
+                .lookup("pendingCount")
+                .and_then(JsonValue::as_integer),
             Some(1)
         );
         let _ = std::fs::remove_file(&path);

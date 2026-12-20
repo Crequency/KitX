@@ -214,6 +214,28 @@ impl AccountReplica {
         self.records.values()
     }
 
+    /// 本机 actor 下一个 `submit_local` 将使用的 sequence（= 已分配的最大 sequence）。
+    /// 持久化适配器可把它写入状态文件，重载时用 [`AccountReplica::restore_counters`] 恢复。
+    pub fn local_sequence(&self) -> u64 {
+        self.local_sequence
+    }
+
+    /// 下一个本地记录将使用的 `log_seq`。
+    pub fn next_log_seq(&self) -> u64 {
+        self.next_log_seq
+    }
+
+    /// 持久化恢复：把 `local_sequence` / `next_log_seq` 提升到至少给定值（只增不减）。
+    /// 这防止重载后 `submit_local` 再次分配已被确认操作使用过的 operationId。
+    pub fn restore_counters(&mut self, local_sequence: u64, next_log_seq: u64) {
+        if local_sequence > self.local_sequence {
+            self.local_sequence = local_sequence;
+        }
+        if next_log_seq > self.next_log_seq {
+            self.next_log_seq = next_log_seq;
+        }
+    }
+
     /// 把 `local_sequence` 提升到本副本已见过的本机 actor 操作的最大 sequence。
     /// 在从快照 / 交接恢复后调用，避免本机新操作的 operationId 与既有操作回绕冲突。
     pub fn reconcile_local_sequence(&mut self) {

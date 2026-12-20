@@ -45,10 +45,36 @@ impl LapCache {
         }
     }
 
+    /// 从已持久化的 `AccountReplica` 构造 LAP 缓存（holder 仍是 LAP 协调者标识；replica 自己的
+    /// `node_id()` 保留为设备 NodeId，可与 holder 不同）。scope 必须与 replica 的 scope 一致。
+    pub fn from_replica(
+        scope: AccountScope,
+        holder: impl Into<String>,
+        term: u64,
+        replica: AccountReplica,
+    ) -> Result<Self, ReplicaError> {
+        if !replica.scope().same_as(&scope) {
+            return Err(ReplicaError::ScopeMismatch {
+                expected: scope.key(),
+                found: replica.scope().key(),
+            });
+        }
+        Ok(Self {
+            scope,
+            holder: holder.into(),
+            term,
+            replica,
+        })
+    }
+
+    /// 持久化恢复 / 新任期选举后更新 LAP 任期。任期只用于协调者选择，不是安全 fencing token。
+    pub fn set_term(&mut self, term: u64) {
+        self.term = term;
+    }
+
     pub fn scope(&self) -> &AccountScope {
         &self.scope
     }
-
     pub fn holder(&self) -> &str {
         &self.holder
     }
@@ -80,6 +106,11 @@ impl LapCache {
 
     pub fn pending_operations(&self) -> Vec<OperationEnvelope> {
         self.replica.pending_operations()
+    }
+
+    /// 当前未确认操作数量（不构造完整 envelope 列表的便利方法）。
+    pub fn pending_count(&self) -> usize {
+        self.replica.pending_operations().len()
     }
 
     /// 接收设备提交的未确认操作。只缓存，不回云端确认；同 ID 异内容返回 `OperationIdReuse`。

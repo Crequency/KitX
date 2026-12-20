@@ -150,6 +150,63 @@ pub fn load_identity_file(
     )
 }
 
+/// 仅装载**离线账户操作签名**所需材料（不构建网络 adapter、不刷新吊销、不联网）。
+pub struct AccountOperationSigner {
+    pub issuer_id: String,
+    pub account_id: String,
+    pub node_id: String,
+    pub keys: DeviceSecretKeys,
+}
+
+impl AccountOperationSigner {
+    /// 用设备 Ed25519 私钥签 `kitx.account.operation.v1` 载荷（返回无填充 base64url 签名）。
+    pub fn sign_operation(
+        &self,
+        envelope: &kitx_account::OperationEnvelope,
+    ) -> Result<String, String> {
+        let payload = envelope
+            .signing_payload()
+            .map_err(|error| format!("operation signing payload: {error}"))?;
+        let signature = self
+            .keys
+            .sign(kitx_identity::DOMAIN_ACCOUNT_OPERATION, &payload)
+            .map_err(|error| format!("sign account operation: {error}"))?;
+        Ok(signature.to_base64url())
+    }
+}
+
+/// 从 identity bundle（与 `--identity-file` 同格式）读取 keyMaterial + certificate，
+/// 供 `kitx account rename` 离线签名使用。不联网、不检查吊销（CAP 在 sync 时验签 + 吊销）。
+pub fn load_account_operation_signer(path: &Path) -> Result<AccountOperationSigner, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read identity file: {error}"))?;
+    let value =
+        parse_json(&text).map_err(|error| format!("identity file is not valid JSON: {error}"))?;
+    let issuer_id = required_str(&value, "issuerId")?.to_string();
+    let material_text = required_str(&value, "keyMaterial")?;
+    let material_bytes = kitx_network::b64::decode(material_text)
+        .map_err(|error| format!("keyMaterial is not base64url: {error}"))?;
+    let material = DeviceKeyMaterial::try_from_slice(&material_bytes)
+        .map_err(|error| format!("keyMaterial: {error}"))?;
+    let keys = DeviceSecretKeys::from_key_material(&material);
+    let certificate_value = value
+        .lookup("certificate")
+        .ok_or_else(|| "identity file missing certificate".to_string())?;
+    let certificate_bytes = kitx_standard::json::to_json_string(certificate_value).into_bytes();
+    let certificate = DeviceCertificate::from_json_slice(&certificate_bytes)
+        .map_err(|error| format!("certificate: {error}"))?;
+    let node_id = keys.node_id().as_str().to_string();
+    if certificate.node_id.as_str() != node_id {
+        return Err("identity certificate nodeId does not match keyMaterial".to_string());
+    }
+    Ok(AccountOperationSigner {
+        issuer_id,
+        account_id: certificate.account_id.as_str().to_string(),
+        node_id,
+        keys,
+    })
+}
+
 fn build_listener_identity(
     trusted: TrustedIssuer,
     keys: DeviceSecretKeys,

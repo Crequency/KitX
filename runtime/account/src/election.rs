@@ -263,6 +263,23 @@ impl LeaseMonitor {
         }
     }
 
+    /// 持久化恢复：把保存的租约与冷却状态装回 monitor（ttl/cooldown 来自同一份配置）。
+    pub fn from_parts(
+        scope: AccountScope,
+        ttl_ms: i64,
+        cooldown_ms: i64,
+        lease: Option<LapLease>,
+        cooldown_until_ms: i64,
+    ) -> Self {
+        Self {
+            scope,
+            ttl_ms,
+            cooldown_ms,
+            lease,
+            cooldown_until_ms,
+        }
+    }
+
     pub fn scope(&self) -> &AccountScope {
         &self.scope
     }

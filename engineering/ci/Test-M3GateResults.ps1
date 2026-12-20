@@ -9,12 +9,16 @@
     05-fmt.log, 06-node-cli.log, 07-network.log, 08-discovery-live.log,
     09-multi-node-live.log, 10-discovery-remote-live.log,
     11-discover-invoke-cli.log, 12-operator-peer-grant.log, 13-ffi-release.log,
-    14-cap-revocation-e2e.log, 15-kitx-remote.log
+    14-cap-revocation-e2e.log, 15-kitx-remote.log, 16-lap-persistence.log,
+    17-lap-cli.log, 18-account-offline-wp5.log
   Asserts:
-    - workspace tests: >= 812 passed, 0 failed, no non-ok blocks (observed baseline 812/0/2, 106 blocks)
+    - workspace tests: >= 819 passed, 0 failed, no non-ok blocks (observed baseline 819/0/2, 109 blocks)
     - FFI --features test-support: >= 39 passed, 0 failed (observed 39/0/0; lib 18, abi_v1 14, cap_revocation_e2e 5, network_listener 2)
-    - kitx-node + kitx-cli suite: >= 134 passed, 0 failed (node lib >= 48) and both loopback e2e names passed
+    - kitx-node + kitx-cli suite: >= 138 passed, 0 failed (node lib >= 50) and both loopback e2e names passed
     - kitx-remote suite: >= 24 passed, 0 failed
+    - kitx-account lap_persistence suite: >= 3 passed, 0 failed and all three test names present
+    - kitx-cli lap_cli suite: >= 1 passed, 0 failed and its test name present
+    - kitx-cli account_offline_wp5_e2e: >= 1 passed, 0 failed; default CI is env-gated skip/pass (NOT proof of real CAP e2e)
     - kitx-network: >= 104 passed, 0 failed
     - single-host live suites m3_discovery_live / m3_multi_node_live / m3_discovery_remote_live: each >= 1 passed, 0 failed; expected test names and snapshot endpoint evidence present
     - CLI discover_invoke_cli: >= 4 passed, 0 failed with all four test names present (incl. SimulatedCamera capture/download)
@@ -22,11 +26,11 @@
     - FFI release build: 13-ffi-release.log contains cargo Finished (built without test-support)
     - FFI cap_revocation_e2e: >= 5 passed, 0 failed (dedicated log 14-cap-revocation-e2e.log; names present)
     - check/build logs contain cargo Finished lines and fmt log exists
-  Scope: single-host loopback only (CLI discover-invoke with signed CAP revocations, operator grants, FFI cap_revocation_e2e mock loopback HTTP + network listener included); NOT roadmap M3 acceptance. Mock CAP is loopback HTTP only; FFI ResourceBytes is empty; C harness, real LAN, phone, Flutter and Android/iOS are not run.
+  Scope: single-host loopback only (CLI discover-invoke with signed CAP revocations, operator grants, FFI cap_revocation_e2e mock loopback HTTP + network listener + ResourceBytes capture/download + opt-in testOnly SimulatedCamera CLI camera/download, LAP persistence/CLI and env-gated account offline WP5 test included); NOT roadmap M3 acceptance. WP4 LAP is local persistence/coordination only, not a secure election (R18P1-02 remains open: no signed votes/leases, no fencing, no consensus/authenticated membership). The default CI account_offline_wp5_e2e is env-gated skip/pass and is not proof of real CAP e2e; the real CAP e2e was run locally via clients/cli/scripts/account-cli-wp5-e2e.ps1 with env. Test-key artifacts live only under .meta and are not committed. ResourceBytes has no total cap/eviction; SimulatedCamera testOnly has no compile-time gate; C harness, real LAN FFI, phone, Flutter and Android/iOS are not run.
   Writes gate-summary.json/.md and exits 1 on any failure.
 
 .PARAMETER LogDirectory
-  Directory with the fifteen log files (default artifacts/m3-network/logs).
+  Directory with the eighteen log files (default artifacts/m3-network/logs).
 .PARAMETER OutputDirectory
   Directory for gate-summary.json/.md (default artifacts/m3-network).
 #>
@@ -124,6 +128,9 @@ $operatorPeerGrantPath = Join-Path $logsDir '12-operator-peer-grant.log'
 $ffiReleasePath = Join-Path $logsDir '13-ffi-release.log'
 $capRevocationE2ePath = Join-Path $logsDir '14-cap-revocation-e2e.log'
 $kitxRemotePath = Join-Path $logsDir '15-kitx-remote.log'
+$lapPersistencePath = Join-Path $logsDir '16-lap-persistence.log'
+$lapCliPath = Join-Path $logsDir '17-lap-cli.log'
+$accountOfflineWp5Path = Join-Path $logsDir '18-account-offline-wp5.log'
 $workspace = Measure-TestLog $workspacePath
 $ffi = Measure-TestLog $ffiPath
 $nodeCli = Measure-TestLog $nodeCliPath
@@ -135,22 +142,36 @@ $discoverInvoke = Measure-TestLog $discoverInvokePath
 $operatorPeerGrant = Measure-TestLog $operatorPeerGrantPath
 $capRevocationE2e = Measure-TestLog $capRevocationE2ePath
 $kitxRemote = Measure-TestLog $kitxRemotePath
+$lapPersistence = Measure-TestLog $lapPersistencePath
+$lapCli = Measure-TestLog $lapCliPath
+$accountOfflineWp5 = Measure-TestLog $accountOfflineWp5Path
 $ffiTargets = Measure-TestTargets $ffi.text
 $nodeLib = Measure-LibTestBlock -Text $nodeCli.text -CratePrefix 'kitx_node'
 $ffiLib = Measure-LibTestBlock -Text $ffi.text -CratePrefix 'kitx_node_ffi'
 
-$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 812
-Add-Check 'workspace tests (>=812 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
+$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 819
+Add-Check 'workspace tests (>=819 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
 $ffiOk = $ffi.exists -and $ffi.failed -eq 0 -and $ffi.badBlocks -eq 0 -and $ffi.passed -ge 39
 Add-Check 'FFI test-support tests (>=39 passed, 0 failed)' $ffiOk "exists=$($ffi.exists) blocks=$($ffi.blocks) passed=$($ffi.passed) failed=$($ffi.failed) ignored=$($ffi.ignored) badBlocks=$($ffi.badBlocks)"
 $ffiLibOk = $ffiLib.exists -and $ffiLib.status -eq 'ok' -and $ffiLib.failed -eq 0 -and $ffiLib.passed -ge 18
 Add-Check 'FFI lib suite (>=18 passed, 0 failed)' $ffiLibOk "exists=$($ffiLib.exists) status=$($ffiLib.status) passed=$($ffiLib.passed) failed=$($ffiLib.failed) ignored=$($ffiLib.ignored)"
-$nodeCliOk = $nodeCli.exists -and $nodeCli.failed -eq 0 -and $nodeCli.badBlocks -eq 0 -and $nodeCli.passed -ge 134
-Add-Check 'kitx-node + kitx-cli suite (>=134 passed, 0 failed)' $nodeCliOk "exists=$($nodeCli.exists) blocks=$($nodeCli.blocks) passed=$($nodeCli.passed) failed=$($nodeCli.failed) ignored=$($nodeCli.ignored) badBlocks=$($nodeCli.badBlocks)"
-$nodeLibOk = $nodeLib.exists -and $nodeLib.status -eq 'ok' -and $nodeLib.failed -eq 0 -and $nodeLib.passed -ge 48
-Add-Check 'kitx-node lib suite (>=48 passed, 0 failed)' $nodeLibOk "exists=$($nodeLib.exists) status=$($nodeLib.status) passed=$($nodeLib.passed) failed=$($nodeLib.failed) ignored=$($nodeLib.ignored)"
+$nodeCliOk = $nodeCli.exists -and $nodeCli.failed -eq 0 -and $nodeCli.badBlocks -eq 0 -and $nodeCli.passed -ge 138
+Add-Check 'kitx-node + kitx-cli suite (>=138 passed, 0 failed)' $nodeCliOk "exists=$($nodeCli.exists) blocks=$($nodeCli.blocks) passed=$($nodeCli.passed) failed=$($nodeCli.failed) ignored=$($nodeCli.ignored) badBlocks=$($nodeCli.badBlocks)"
+$nodeLibOk = $nodeLib.exists -and $nodeLib.status -eq 'ok' -and $nodeLib.failed -eq 0 -and $nodeLib.passed -ge 50
+Add-Check 'kitx-node lib suite (>=50 passed, 0 failed)' $nodeLibOk "exists=$($nodeLib.exists) status=$($nodeLib.status) passed=$($nodeLib.passed) failed=$($nodeLib.failed) ignored=$($nodeLib.ignored)"
 $kitxRemoteOk = $kitxRemote.exists -and $kitxRemote.failed -eq 0 -and $kitxRemote.badBlocks -eq 0 -and $kitxRemote.passed -ge 24
 Add-Check 'kitx-remote suite (>=24 passed, 0 failed)' $kitxRemoteOk "exists=$($kitxRemote.exists) blocks=$($kitxRemote.blocks) passed=$($kitxRemote.passed) failed=$($kitxRemote.failed) ignored=$($kitxRemote.ignored) badBlocks=$($kitxRemote.badBlocks)"
+$lapPersistenceOk = $lapPersistence.exists -and $lapPersistence.failed -eq 0 -and $lapPersistence.badBlocks -eq 0 -and $lapPersistence.passed -ge 3
+Add-Check 'kitx-account lap_persistence suite (>=3 passed, 0 failed)' $lapPersistenceOk "exists=$($lapPersistence.exists) blocks=$($lapPersistence.blocks) passed=$($lapPersistence.passed) failed=$($lapPersistence.failed) ignored=$($lapPersistence.ignored) badBlocks=$($lapPersistence.badBlocks)"
+$hasLapPersistenceNames = $lapPersistence.text.Contains('test lap_state_roundtrip_preserves_term_pending_election_lease_and_sequence ... ok') -and $lapPersistence.text.Contains('test lease_monitor_cooldown_and_expiry_survive_roundtrip ... ok') -and $lapPersistence.text.Contains('test recovery_from_persisted_sources_merges_best_snapshot_and_all_pending ... ok')
+Add-Check 'lap_persistence test names present (3/3)' $hasLapPersistenceNames 'expected all three lap_persistence test names in 16-lap-persistence.log'
+$lapCliOk = $lapCli.exists -and $lapCli.failed -eq 0 -and $lapCli.badBlocks -eq 0 -and $lapCli.passed -ge 1
+Add-Check 'kitx-cli lap_cli suite (>=1 passed, 0 failed)' $lapCliOk "exists=$($lapCli.exists) blocks=$($lapCli.blocks) passed=$($lapCli.passed) failed=$($lapCli.failed) ignored=$($lapCli.ignored) badBlocks=$($lapCli.badBlocks)"
+$hasLapCliName = $lapCli.text.Contains('test lap_cli_init_elect_submit_status_and_recover_keep_pending ... ok')
+Add-Check 'lap_cli test name present' $hasLapCliName 'expected lap_cli_init_elect_submit_status_and_recover_keep_pending in 17-lap-cli.log'
+$accountOfflineWp5Ok = $accountOfflineWp5.exists -and $accountOfflineWp5.failed -eq 0 -and $accountOfflineWp5.badBlocks -eq 0 -and $accountOfflineWp5.passed -ge 1
+Add-Check 'account_offline_wp5_e2e suite (>=1 passed, 0 failed; env-gated skip/pass)' $accountOfflineWp5Ok "exists=$($accountOfflineWp5.exists) blocks=$($accountOfflineWp5.blocks) passed=$($accountOfflineWp5.passed) failed=$($accountOfflineWp5.failed) ignored=$($accountOfflineWp5.ignored) badBlocks=$($accountOfflineWp5.badBlocks)"
+$accountOfflineWp5EnvGatedSkip = $accountOfflineWp5.text.Contains('skip account_offline_wp5_e2e: KITX_ACCOUNT_WP5_CAP_EXE not set')
 $networkOk = $network.exists -and $network.failed -eq 0 -and $network.badBlocks -eq 0 -and $network.passed -ge 104
 Add-Check 'kitx-network suite (>=104 passed, 0 failed)' $networkOk "exists=$($network.exists) blocks=$($network.blocks) passed=$($network.passed) failed=$($network.failed) ignored=$($network.ignored) badBlocks=$($network.badBlocks)"
 $discoveryLiveOk = $discoveryLive.exists -and $discoveryLive.failed -eq 0 -and $discoveryLive.badBlocks -eq 0 -and $discoveryLive.passed -ge 1
@@ -227,14 +248,17 @@ Add-Check 'FFI release build has cargo Finished line (no test-support)' $ffiRele
 
 $status = if ($script:failures.Count -eq 0) { 'pass' } else { 'fail' }
 $suites = @(
-    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 812; ok = $workspaceOk }
+    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 819; ok = $workspaceOk }
     [ordered]@{ name = 'ffi-test-support'; log = 'logs/04-ffi-test.log'; blocks = $ffi.blocks; passed = $ffi.passed; failed = $ffi.failed; ignored = $ffi.ignored; minimumPassed = 39; ok = $ffiOk }
     [ordered]@{ name = 'ffi-lib'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiLib.passed; failed = $ffiLib.failed; ignored = $ffiLib.ignored; minimumPassed = 18; ok = $ffiLibOk }
     [ordered]@{ name = 'ffi-abi-v1'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiAbi.passed; failed = $ffiAbi.failed; ignored = $ffiAbi.ignored; minimumPassed = 14; ok = $ffiAbiOk }
     [ordered]@{ name = 'ffi-network-listener'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiNetworkListener.passed; failed = $ffiNetworkListener.failed; ignored = $ffiNetworkListener.ignored; minimumPassed = 2; ok = $ffiNetworkListenerOk }
-    [ordered]@{ name = 'node-cli-loopback'; log = 'logs/06-node-cli.log'; blocks = $nodeCli.blocks; passed = $nodeCli.passed; failed = $nodeCli.failed; ignored = $nodeCli.ignored; minimumPassed = 134; ok = $nodeCliOk }
-    [ordered]@{ name = 'node-lib'; log = 'logs/06-node-cli.log'; blocks = 1; passed = $nodeLib.passed; failed = $nodeLib.failed; ignored = $nodeLib.ignored; minimumPassed = 48; ok = $nodeLibOk }
+    [ordered]@{ name = 'node-cli-loopback'; log = 'logs/06-node-cli.log'; blocks = $nodeCli.blocks; passed = $nodeCli.passed; failed = $nodeCli.failed; ignored = $nodeCli.ignored; minimumPassed = 138; ok = $nodeCliOk }
+    [ordered]@{ name = 'node-lib'; log = 'logs/06-node-cli.log'; blocks = 1; passed = $nodeLib.passed; failed = $nodeLib.failed; ignored = $nodeLib.ignored; minimumPassed = 50; ok = $nodeLibOk }
     [ordered]@{ name = 'kitx-remote'; log = 'logs/15-kitx-remote.log'; blocks = $kitxRemote.blocks; passed = $kitxRemote.passed; failed = $kitxRemote.failed; ignored = $kitxRemote.ignored; minimumPassed = 24; ok = $kitxRemoteOk }
+    [ordered]@{ name = 'lap-persistence'; log = 'logs/16-lap-persistence.log'; blocks = $lapPersistence.blocks; passed = $lapPersistence.passed; failed = $lapPersistence.failed; ignored = $lapPersistence.ignored; minimumPassed = 3; ok = $lapPersistenceOk }
+    [ordered]@{ name = 'lap-cli'; log = 'logs/17-lap-cli.log'; blocks = $lapCli.blocks; passed = $lapCli.passed; failed = $lapCli.failed; ignored = $lapCli.ignored; minimumPassed = 1; ok = $lapCliOk }
+    [ordered]@{ name = 'account-offline-wp5-e2e'; log = 'logs/18-account-offline-wp5.log'; blocks = $accountOfflineWp5.blocks; passed = $accountOfflineWp5.passed; failed = $accountOfflineWp5.failed; ignored = $accountOfflineWp5.ignored; minimumPassed = 1; ok = $accountOfflineWp5Ok }
     [ordered]@{ name = 'kitx-network'; log = 'logs/07-network.log'; blocks = $network.blocks; passed = $network.passed; failed = $network.failed; ignored = $network.ignored; minimumPassed = 104; ok = $networkOk }
     [ordered]@{ name = 'm3-discovery-live'; log = 'logs/08-discovery-live.log'; blocks = $discoveryLive.blocks; passed = $discoveryLive.passed; failed = $discoveryLive.failed; ignored = $discoveryLive.ignored; minimumPassed = 1; ok = $discoveryLiveOk }
     [ordered]@{ name = 'm3-multi-node-live'; log = 'logs/09-multi-node-live.log'; blocks = $multiNodeLive.blocks; passed = $multiNodeLive.passed; failed = $multiNodeLive.failed; ignored = $multiNodeLive.ignored; minimumPassed = 1; ok = $multiNodeLiveOk }
@@ -255,9 +279,10 @@ $summary = [ordered]@{
     suites = $suites
     loopbackE2e = [ordered]@{ cli = $hasCliE2e; nodeListener = $hasNodeE2e }
     singleHostLive = [ordered]@{ discovery = $hasDiscoveryName; multiNode = $hasMultiNodeName; discoveryRemote = $hasDiscoveryRemoteName; snapshotEndpointEvidence = $hasSnapshotEvidence }
-    scope = 'Single-host loopback only (CLI discover-invoke with signed CAP revocations, operator grants, FFI cap_revocation_e2e mock loopback HTTP + network listener + ResourceBytes capture/download + opt-in testOnly SimulatedCamera CLI camera/download included); NOT roadmap M3 acceptance. testOnly SimulatedCamera is an explicit release CLI flag without a compile-time feature gate; ResourceBytes has no total cap/eviction; WP3 LAN re-test and C harness/real LAN FFI/Android-iOS/real devices have not run.'
-    caveats = @('R14P1-01/R14P1-02 closed: FFI concrete grants and CAP-revocation behavior tests are present', 'Mock CAP is loopback HTTP only; the real CAP TLS path is not covered by e2e', 'R16P2-01: FFI ResourceBytes has no total byte cap or TTL/revocation eviction', 'SimulatedCamera testOnly is an explicit --with-simulated-camera release CLI flag without a compile-time feature gate', 'WP3 CLI camera/download evidence is loopback simulated-camera only; the VM/WSL LAN re-test has not been run', 'C harness, real LAN FFI, Android/iOS, Dart/Flutter and real devices were not run', 'download_resource collects the whole response and ResourceBytes is unbounded', 'R13P1-03: operator grant runtime revoke has no CLI path', 'FFI network.grants subject does not enforce operator-style accountId/deviceId consistency')
-    logs = [ordered]@{ check = 'logs/01-check.log'; workspaceTest = 'logs/02-test.log'; buildAll = 'logs/03-build-all.log'; ffiTest = 'logs/04-ffi-test.log'; fmt = 'logs/05-fmt.log'; nodeCli = 'logs/06-node-cli.log'; network = 'logs/07-network.log'; discoveryLive = 'logs/08-discovery-live.log'; multiNodeLive = 'logs/09-multi-node-live.log'; discoveryRemoteLive = 'logs/10-discovery-remote-live.log'; discoverInvokeCli = 'logs/11-discover-invoke-cli.log'; operatorPeerGrant = 'logs/12-operator-peer-grant.log'; ffiRelease = 'logs/13-ffi-release.log'; capRevocationE2e = 'logs/14-cap-revocation-e2e.log'; kitxRemote = 'logs/15-kitx-remote.log' }
+    accountOfflineWp5EnvGatedSkip = $accountOfflineWp5EnvGatedSkip
+    scope = 'Single-host loopback only (CLI discover-invoke with signed CAP revocations, operator grants, FFI cap_revocation_e2e mock loopback HTTP + network listener + ResourceBytes capture/download + opt-in testOnly SimulatedCamera CLI camera/download + LAP persistence/CLI and env-gated account offline WP5 test included); NOT roadmap M3 acceptance. WP4 LAP is local persistence/coordination only, not a secure election (R18P1-02 remains open: no signed votes/leases, no fencing, no consensus/authenticated membership). The default CI account_offline_wp5_e2e is env-gated skip/pass and is not proof of real CAP e2e; the real CAP e2e was run locally via clients/cli/scripts/account-cli-wp5-e2e.ps1 with env. Test-key artifacts live only under .meta and are not committed. ResourceBytes has no total cap/eviction; SimulatedCamera testOnly has no compile-time gate; C harness, real LAN FFI, phone, Flutter and Android/iOS are not run.'
+    caveats = @('R14P1-01/R14P1-02 closed: FFI concrete grants and CAP-revocation behavior tests are present', 'Mock CAP is loopback HTTP only; the real CAP TLS path is not covered by e2e', 'R16P2-01: FFI ResourceBytes has no total byte cap or TTL/revocation eviction', 'SimulatedCamera testOnly is an explicit --with-simulated-camera release CLI flag without a compile-time feature gate', 'WP3 CLI camera/download evidence is loopback simulated-camera only; the VM/WSL LAN re-test has not been run', 'C harness, real LAN FFI, Android/iOS, Dart/Flutter and real devices were not run', 'download_resource collects the whole response and ResourceBytes is unbounded', 'R13P1-03: operator grant runtime revoke has no CLI path', 'FFI network.grants subject does not enforce operator-style accountId/deviceId consistency', 'R18P1-02 remains open: WP4 LAP is local persistence/coordination only, not a secure election (no signed votes/leases, no fencing/consensus/authenticated membership)', 'WP5 default CI account_offline_wp5_e2e is env-gated skip/pass when KITX_ACCOUNT_WP5_CAP_EXE is unset; the real CAP e2e was run locally via clients/cli/scripts/account-cli-wp5-e2e.ps1 and is not claimed by default CI', 'Test-key artifacts (issuer seed/private keys) live only under .meta and are not committed', 'LapStore has no cross-process lock or fsync')
+    logs = [ordered]@{ check = 'logs/01-check.log'; workspaceTest = 'logs/02-test.log'; buildAll = 'logs/03-build-all.log'; ffiTest = 'logs/04-ffi-test.log'; fmt = 'logs/05-fmt.log'; nodeCli = 'logs/06-node-cli.log'; network = 'logs/07-network.log'; discoveryLive = 'logs/08-discovery-live.log'; multiNodeLive = 'logs/09-multi-node-live.log'; discoveryRemoteLive = 'logs/10-discovery-remote-live.log'; discoverInvokeCli = 'logs/11-discover-invoke-cli.log'; operatorPeerGrant = 'logs/12-operator-peer-grant.log'; ffiRelease = 'logs/13-ffi-release.log'; capRevocationE2e = 'logs/14-cap-revocation-e2e.log'; kitxRemote = 'logs/15-kitx-remote.log'; lapPersistence = 'logs/16-lap-persistence.log'; lapCli = 'logs/17-lap-cli.log'; accountOfflineWp5 = 'logs/18-account-offline-wp5.log' }
 }
 $summaryJsonPath = Join-Path $outDir 'gate-summary.json'
 $summaryMdPath = Join-Path $outDir 'gate-summary.md'
@@ -280,7 +305,8 @@ $md.Add("- Single-host live names — discovery: **$hasDiscoveryName**; multi-no
 $md.Add("- Integrated live snapshot endpoint evidence (DiscoveryRunner snapshot, verified trust, system.info OK): **$hasSnapshotEvidence**")
 $md.Add("- New: discover_invoke_cli **$discoverInvokeOk** ($($discoverInvoke.passed) passed); operator_peer_grant **$operatorPeerGrantOk** ($($operatorPeerGrant.passed) passed); FFI abi_v1 **$ffiAbiOk** ($($ffiAbi.passed)); FFI network_listener **$ffiNetworkListenerOk** ($($ffiNetworkListener.passed)); FFI release build **$ffiReleaseOk**")
 $md.Add("- cap_revocation_e2e **$capRevocationE2eOk** ($($capRevocationE2e.passed) passed); FFI feature cap target **$ffiCapRevocationOk** ($($ffiCapRevocation.passed)); FFI lib **$ffiLibOk** ($($ffiLib.passed)); node lib **$nodeLibOk** ($($nodeLib.passed))")
-$md.Add("- Scope: single-host loopback only (CLI discover-invoke with signed CAP revocations + operator grants + FFI cap_revocation_e2e mock loopback HTTP + network listener + ResourceBytes capture/download + opt-in testOnly SimulatedCamera CLI camera/download included); **not roadmap M3 acceptance**. testOnly SimulatedCamera is an explicit release CLI flag without a compile-time feature gate; ResourceBytes has no total cap/eviction; WP3 LAN re-test has not run; C harness, real LAN FFI, Android/iOS and real devices are not run.")
+$md.Add("- LAP persistence **$lapPersistenceOk** ($($lapPersistence.passed) passed); lap_cli **$lapCliOk** ($($lapCli.passed) passed); account_offline_wp5_e2e **$accountOfflineWp5Ok** ($($accountOfflineWp5.passed) passed; envGatedSkip=$accountOfflineWp5EnvGatedSkip)")
+$md.Add("- Scope: single-host loopback only (CLI discover-invoke with signed CAP revocations + operator grants + FFI cap_revocation_e2e mock loopback HTTP + network listener + ResourceBytes capture/download + opt-in testOnly SimulatedCamera CLI camera/download + LAP persistence/CLI and env-gated account offline WP5 test included); **not roadmap M3 acceptance**. WP4 LAP is local persistence/coordination only, not a secure election (R18P1-02 remains open); default CI account_offline_wp5_e2e is env-gated skip/pass, real CAP e2e was run locally via script env; test-key artifacts only under .meta; ResourceBytes has no total cap/eviction; WP3 LAN re-test and C harness/real LAN FFI/Android-iOS/real devices are not run.")
 if ($script:failures.Count -gt 0) {
     $md.Add('')
     $md.Add("## Failures ($($script:failures.Count))")
@@ -293,7 +319,7 @@ if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value (($md -join [Environment]::NewLine) + [Environment]::NewLine) -Encoding utf8
 }
 
-Write-Host ("M3 gate summary: status=$status checks=$(@($script:checks | Where-Object { $_.ok -eq $true }).Count)/$($script:checks.Count) workspace=$($workspace.passed)/$($workspace.failed)/$($workspace.ignored) ffi=$($ffi.passed)/$($ffi.failed)/$($ffi.ignored) nodeCli=$($nodeCli.passed)/$($nodeCli.failed)/$($nodeCli.ignored) network=$($network.passed)/$($network.failed)/$($network.ignored) discoveryLive=$($discoveryLive.passed)/$($discoveryLive.failed)/$($discoveryLive.ignored) multiNodeLive=$($multiNodeLive.passed)/$($multiNodeLive.failed)/$($multiNodeLive.ignored) discoveryRemoteLive=$($discoveryRemoteLive.passed)/$($discoveryRemoteLive.failed)/$($discoveryRemoteLive.ignored) discoverInvokeCli=$($discoverInvoke.passed)/$($discoverInvoke.failed)/$($discoverInvoke.ignored) operatorPeerGrant=$($operatorPeerGrant.passed)/$($operatorPeerGrant.failed)/$($operatorPeerGrant.ignored) ffiAbi=$($ffiAbi.passed) ffiNetworkListener=$($ffiNetworkListener.passed) ffiCapRevocation=$($ffiCapRevocation.passed) ffiLib=$($ffiLib.passed) nodeLib=$($nodeLib.passed) ffiRelease=$ffiReleaseOk capRevocationE2e=$($capRevocationE2e.passed)/$($capRevocationE2e.failed)/$($capRevocationE2e.ignored) kitxRemote=$($kitxRemote.passed)/$($kitxRemote.failed)/$($kitxRemote.ignored)")
+Write-Host ("M3 gate summary: status=$status checks=$(@($script:checks | Where-Object { $_.ok -eq $true }).Count)/$($script:checks.Count) workspace=$($workspace.passed)/$($workspace.failed)/$($workspace.ignored) ffi=$($ffi.passed)/$($ffi.failed)/$($ffi.ignored) nodeCli=$($nodeCli.passed)/$($nodeCli.failed)/$($nodeCli.ignored) network=$($network.passed)/$($network.failed)/$($network.ignored) discoveryLive=$($discoveryLive.passed)/$($discoveryLive.failed)/$($discoveryLive.ignored) multiNodeLive=$($multiNodeLive.passed)/$($multiNodeLive.failed)/$($multiNodeLive.ignored) discoveryRemoteLive=$($discoveryRemoteLive.passed)/$($discoveryRemoteLive.failed)/$($discoveryRemoteLive.ignored) discoverInvokeCli=$($discoverInvoke.passed)/$($discoverInvoke.failed)/$($discoverInvoke.ignored) operatorPeerGrant=$($operatorPeerGrant.passed)/$($operatorPeerGrant.failed)/$($operatorPeerGrant.ignored) ffiAbi=$($ffiAbi.passed) ffiNetworkListener=$($ffiNetworkListener.passed) ffiCapRevocation=$($ffiCapRevocation.passed) ffiLib=$($ffiLib.passed) nodeLib=$($nodeLib.passed) ffiRelease=$ffiReleaseOk capRevocationE2e=$($capRevocationE2e.passed)/$($capRevocationE2e.failed)/$($capRevocationE2e.ignored) kitxRemote=$($kitxRemote.passed)/$($kitxRemote.failed)/$($kitxRemote.ignored) lapPersistence=$($lapPersistence.passed)/$($lapPersistence.failed)/$($lapPersistence.ignored) lapCli=$($lapCli.passed)/$($lapCli.failed)/$($lapCli.ignored) accountOfflineWp5=$($accountOfflineWp5.passed)/$($accountOfflineWp5.failed)/$($accountOfflineWp5.ignored) accountOfflineWp5Skip=$accountOfflineWp5EnvGatedSkip")
 Write-Host "Summary: $summaryJsonPath"
 if ($script:failures.Count -gt 0) {
     Write-Host "::error title=M3 gate summary failed::$($script:failures.Count) check(s) failed"
