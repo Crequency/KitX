@@ -2,9 +2,10 @@ name: M3 · Network
 
 # M3 network-stack CI: workspace gate with --all-targets, FFI test-support (incl. lib, abi_v1, cap_revocation_e2e + network_listener),
 # fmt, loopback e2e suites, single-host live demos, CLI discover-invoke dialing with signed CAP revocations,
-# operator peer grant suite, FFI CAP revocation e2e (mock CAP over loopback HTTP), and an FFI release build.
+# operator peer grant suite, FFI CAP revocation e2e (mock CAP over loopback HTTP), FFI ResourceBytes camera capture/download,
+# opt-in testOnly SimulatedCamera CLI coverage, kitx-remote suite, and an FFI release build.
 # Tests are single-host loopback only; they do not establish roadmap M3 acceptance.
-# C harness, real LAN, phone, Flutter and Android/iOS validation are not run here; FFI ResourceBytes is empty.
+# C harness, real LAN phone/Android/iOS and real devices are not validated here; ResourceBytes has no total cap.
 # Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
 # Not included here: live_cap_ed25519 (needs the private KitX-Cloud CAP service).
 
@@ -206,6 +207,14 @@ jobs:
           cargo test -j 4 --locked -p kitx-node-ffi --test cap_revocation_e2e -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/14-cap-revocation-e2e.log
           $code = $LASTEXITCODE
           Write-Host "cap_revocation_e2e exit=$code"
+          exit $code
+
+      - name: M3 kitx-remote library suite (kitx-remote)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-remote --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/15-kitx-remote.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-remote suite exit=$code"
           exit $code
 
       - name: Summarize and assert M3 gate logs

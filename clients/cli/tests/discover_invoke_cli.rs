@@ -160,6 +160,7 @@ impl ServerHarness {
         server_udp: SocketAddr,
         client_udp: SocketAddr,
         grant_file: Option<&Path>,
+        with_simulated_camera: bool,
     ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kitx"));
         command
@@ -174,6 +175,9 @@ impl ServerHarness {
             .args(["--discover-interval-ms", "200", "--discover-ttl-ms", "3000"]);
         if let Some(path) = grant_file {
             command.arg("--operator-grant-file").arg(path);
+        }
+        if with_simulated_camera {
+            command.arg("--with-simulated-camera");
         }
         command
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
@@ -332,10 +336,48 @@ fn run_discover_invoke_cli(
     client_udp: SocketAddr,
     revocations_url: Option<&str>,
 ) -> Output {
+    run_discover_invoke_cli_with_args(
+        client_identity,
+        node_id,
+        server_udp,
+        client_udp,
+        revocations_url,
+        &[],
+    )
+}
+
+fn run_discover_invoke_cli_with_args(
+    client_identity: &Path,
+    node_id: &str,
+    server_udp: SocketAddr,
+    client_udp: SocketAddr,
+    revocations_url: Option<&str>,
+    extra_args: &[&str],
+) -> Output {
+    run_discover_invoke_cli_with_capability(
+        client_identity,
+        node_id,
+        server_udp,
+        client_udp,
+        revocations_url,
+        "kitx.system.info@1",
+        extra_args,
+    )
+}
+
+fn run_discover_invoke_cli_with_capability(
+    client_identity: &Path,
+    node_id: &str,
+    server_udp: SocketAddr,
+    client_udp: SocketAddr,
+    revocations_url: Option<&str>,
+    capability: &str,
+    extra_args: &[&str],
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kitx"));
     command
         .arg("discover-invoke")
-        .arg("kitx.system.info@1")
+        .arg(capability)
         .arg("--node")
         .arg(node_id)
         .arg("--identity-file")
@@ -363,6 +405,7 @@ fn run_discover_invoke_cli(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command.args(extra_args.iter().copied());
     let mut child = command.spawn().expect("spawn kitx discover-invoke");
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
@@ -529,6 +572,7 @@ fn discover_invoke_cli_consumes_snapshot_then_operator_grant_authorizes() {
         format!("127.0.0.1:{deny_server_udp}").parse().unwrap(),
         format!("127.0.0.1:{deny_client_udp}").parse().unwrap(),
         None,
+        false,
     );
     let deny_node = deny_server.node_id.clone();
     let deny = run_discover_invoke_cli(
@@ -574,6 +618,7 @@ fn discover_invoke_cli_consumes_snapshot_then_operator_grant_authorizes() {
         format!("127.0.0.1:{allow_server_udp}").parse().unwrap(),
         format!("127.0.0.1:{allow_client_udp}").parse().unwrap(),
         Some(&grant_path),
+        false,
     );
     let allow_node = allow_server.node_id.clone();
     let first = run_discover_invoke_cli(
@@ -829,6 +874,7 @@ fn discover_invoke_rejects_revoked_peer_via_signed_cap_revocation_list() {
         format!("127.0.0.1:{server_udp}").parse().unwrap(),
         format!("127.0.0.1:{client_udp}").parse().unwrap(),
         None,
+        false,
     );
     let server_node = server.node_id.clone();
 
@@ -883,6 +929,264 @@ fn discover_invoke_rejects_revoked_peer_via_signed_cap_revocation_list() {
 }
 
 #[test]
+fn discover_invoke_simulated_camera_captures_downloads_and_counts_grant() {
+    let now = now_ms();
+    let temp_root = std::env::temp_dir().join(format!(
+        "kitx-discover-invoke-camera-{}-{}",
+        std::process::id(),
+        now
+    ));
+    let _ = std::fs::remove_dir_all(&temp_root);
+    std::fs::create_dir_all(&temp_root).expect("create temp root");
+    let _temp_guard = TempDirGuard(temp_root.clone());
+
+    let issuer = IssuerSigningKey::from_seed(
+        IssuerId::parse("kitx.local.test").expect("ephemeral issuer id"),
+        &ephemeral_seed("node-listen"),
+    );
+    let root_public_text = issuer.trusted_issuer().root_public_key.to_base64url();
+    let account = "acct-local-test";
+    let account_scope = "kitx.local.test/acct-local-test";
+    let keys = DeviceSecretKeys::from_key_material(&DeviceKeyMaterial::from_bytes([0x6Au8; 64]));
+    let cert = issue_device_certificate(
+        &issuer,
+        CertId::parse(&format!(
+            "cert-discover-invoke-camera-{}",
+            std::process::id()
+        ))
+        .expect("client cert id"),
+        AccountId::parse(account).expect("account id"),
+        &keys.public_keys(),
+        now - 60_000,
+        now + 3_600_000,
+    )
+    .expect("issue client device certificate");
+    let certificate_json = parse_json(
+        &String::from_utf8(cert.to_json_bytes().expect("cert json")).expect("cert utf8"),
+    )
+    .expect("cert json value");
+    let client_node = keys.node_id().to_string();
+    let material = keys.to_key_material();
+    let key_material_text = kitx_network::b64::encode(material.as_bytes());
+    let bundle = object(vec![
+        ("issuerId", text("kitx.local.test")),
+        ("issuerRootPublicKey", text(&root_public_text)),
+        ("keyMaterial", text(&key_material_text)),
+        ("certificate", certificate_json),
+        ("clockSkewMs", number(5_000)),
+        ("maxRevocationAgeMs", number(300_000)),
+    ]);
+    let client_identity = temp_root.join("client.identity.json");
+    std::fs::write(&client_identity, to_json_string(&bundle))
+        .expect("write client identity bundle");
+
+    // WP3：operator grant 必须是具体 cap/resource（无 wildcard）：
+    // - camera: kitx.camera.capture@1 + device:camera, maxCalls=2（第 3 次 quota_exceeded）
+    // - read:   kitx.tmpfs.read@1 + resource:acct-photo, maxCalls=32 / maxBytes=1_000_000
+    let subject = object(vec![
+        ("kind", text("device")),
+        ("id", text(&client_node)),
+        ("accountId", text(account_scope)),
+        ("deviceId", text(&client_node)),
+    ]);
+    let camera_grant = object(vec![
+        ("grantId", text("grant-operator-camera-wp3")),
+        (
+            "issuer",
+            object(vec![("kind", text("local_user")), ("id", text("operator"))]),
+        ),
+        ("subject", subject.clone()),
+        (
+            "capabilities",
+            JsonValue::Array(vec![text("kitx.camera.capture@1")]),
+        ),
+        ("resources", JsonValue::Array(vec![text("device:camera")])),
+        ("constraints", object(vec![("maxCalls", number(2))])),
+    ]);
+    let read_grant = object(vec![
+        ("grantId", text("grant-operator-camera-read-wp3")),
+        (
+            "issuer",
+            object(vec![("kind", text("local_user")), ("id", text("operator"))]),
+        ),
+        ("subject", subject.clone()),
+        (
+            "capabilities",
+            JsonValue::Array(vec![text("kitx.tmpfs.read@1")]),
+        ),
+        (
+            "resources",
+            JsonValue::Array(vec![text("resource:acct-photo")]),
+        ),
+        (
+            "constraints",
+            object(vec![
+                ("maxCalls", number(32)),
+                ("maxBytes", number(1_000_000)),
+            ]),
+        ),
+    ]);
+    let grant_document = object(vec![
+        ("version", number(1)),
+        ("grants", JsonValue::Array(vec![camera_grant, read_grant])),
+    ]);
+    let grant_text = to_json_string(&grant_document);
+    assert!(
+        !grant_text.contains('*') && !grant_text.contains('?'),
+        "WP3 operator grants must be concrete (no wildcard): {grant_text}"
+    );
+    let grant_path = temp_root.join("operator-camera-grants.json");
+    std::fs::write(&grant_path, grant_text).expect("write operator camera grants");
+
+    let empty_page = signed_revocation_page(&issuer, 1, now, &[]);
+    let (revocations_url, _revocation_body) = spawn_mock_cap(empty_page);
+
+    let server_udp = fresh_udp_port();
+    let client_udp = fresh_udp_port();
+    assert_ne!(server_udp, client_udp);
+    let server = ServerHarness::start(
+        temp_root.join("server-camera-state"),
+        format!("127.0.0.1:{server_udp}").parse().unwrap(),
+        format!("127.0.0.1:{client_udp}").parse().unwrap(),
+        Some(&grant_path),
+        true,
+    );
+    let server_node = server.node_id.clone();
+
+    let mut digests: Vec<String> = Vec::new();
+    for attempt in 0..2 {
+        let out_path = temp_root.join(format!("capture-{attempt}.bin"));
+        let out_text = out_path.to_string_lossy().to_string();
+        let extra_args = ["--resource-out", out_text.as_str()];
+        let output = run_discover_invoke_cli_with_capability(
+            &client_identity,
+            &server_node,
+            server.server_udp,
+            server.client_udp,
+            Some(&revocations_url),
+            "kitx.camera.capture@1",
+            &extra_args,
+        );
+        print_client_output(&format!("camera-{attempt}"), &output);
+        assert!(
+            output.status.success(),
+            "discover-invoke camera capture + resource download #{attempt} should succeed"
+        );
+        let value = parse_result_json(&output);
+        assert_eq!(
+            value
+                .lookup("result")
+                .and_then(|result| result.lookup("status"))
+                .and_then(JsonValue::as_str),
+            Some("succeeded"),
+            "camera capture should return a succeeded RemoteResult"
+        );
+        let photo_value = value
+            .lookup("result")
+            .and_then(|result| result.lookup("output"))
+            .and_then(|output| output.lookup("photo"))
+            .expect("camera output.photo ResourceRef");
+        let reference =
+            kitx_remote::resource_ref_from_json(photo_value).expect("valid camera ResourceRef");
+        assert_eq!(reference.media_type, "image/png");
+        assert_eq!(reference.owner.account, "acct-photo");
+        assert!(reference.size > 0, "photo resource should have bytes");
+
+        let evidence = value
+            .lookup("resourceDownload")
+            .expect("--resource-out adds resourceDownload evidence to --json output");
+        assert_eq!(
+            evidence.lookup("digestMatch").and_then(JsonValue::as_bool),
+            Some(true),
+            "evidence digestMatch"
+        );
+        assert_eq!(
+            evidence.lookup("sizeMatch").and_then(JsonValue::as_bool),
+            Some(true),
+            "evidence sizeMatch"
+        );
+        let bytes = std::fs::read(&out_path).expect("read saved resource bytes");
+        assert_eq!(
+            bytes.len() as u64,
+            reference.size,
+            "saved byte size must match ResourceRef.size"
+        );
+        let actual_hex = kitx_standard::sha256::sha256_hex(&bytes);
+        assert_eq!(
+            reference.digest,
+            format!("sha256:{actual_hex}"),
+            "saved bytes sha256 must match ResourceRef.digest"
+        );
+        assert_eq!(
+            evidence.lookup("sha256").and_then(JsonValue::as_str),
+            Some(actual_hex.as_str())
+        );
+        let stderr_text = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr_text.contains("resource download OK")
+                && stderr_text.contains("resource verified digestMatch=true sizeMatch=true"),
+            "resource download evidence logs missing:\n{stderr_text}"
+        );
+        digests.push(reference.digest);
+    }
+    assert_ne!(
+        digests[0], digests[1],
+        "two camera captures should produce different bytes/digests"
+    );
+
+    // 第 3 次 capture：camera grant maxCalls=2 已耗尽 → quota_exceeded（不再下载/写文件）。
+    let third_out = temp_root.join("capture-3.bin");
+    let third_text = third_out.to_string_lossy().to_string();
+    let third_args = ["--resource-out", third_text.as_str()];
+    let third = run_discover_invoke_cli_with_capability(
+        &client_identity,
+        &server_node,
+        server.server_udp,
+        server.client_udp,
+        Some(&revocations_url),
+        "kitx.camera.capture@1",
+        &third_args,
+    );
+    print_client_output("camera-quota-third", &third);
+    assert!(
+        !third.status.success(),
+        "third camera capture should be quota-denied"
+    );
+    let third_json = parse_result_json(&third);
+    let third_error = third_json
+        .lookup("result")
+        .and_then(|result| result.lookup("error"))
+        .expect("third camera result error");
+    assert_eq!(
+        third_error.lookup("code").and_then(JsonValue::as_str),
+        Some("permission.denied")
+    );
+    assert_eq!(
+        third_error
+            .lookup("details")
+            .and_then(|details| details.lookup("reason"))
+            .and_then(JsonValue::as_str),
+        Some("quota_exceeded"),
+        "third capture must report quota_exceeded"
+    );
+    assert!(
+        !third_out.exists(),
+        "quota-denied capture must not write a resource file"
+    );
+
+    let server_logs = server.stop();
+    let all_logs = server_logs.join("\n");
+    assert!(
+        all_logs.contains("[sim-camera]")
+            && all_logs.contains("testOnly=true")
+            && all_logs.contains("kitx.camera.capture@1"),
+        "server should log test-only SimulatedCamera install evidence:\n{all_logs}"
+    );
+    assert!(all_logs.contains("grantId=grant-operator-camera-wp3"));
+    assert!(all_logs.contains("grantId=grant-operator-camera-read-wp3"));
+}
+
+#[test]
 fn discover_invoke_help_documents_product_path_and_operator_grant() {
     let output = Command::new(env!("CARGO_BIN_EXE_kitx"))
         .arg("--help")
@@ -920,5 +1224,13 @@ fn discover_invoke_help_documents_product_path_and_operator_grant() {
     assert!(
         help.contains("fail-closed"),
         "help explains revocation fail-closed behavior"
+    );
+    assert!(
+        help.contains("--with-simulated-camera"),
+        "help mentions --with-simulated-camera test-only flag"
+    );
+    assert!(
+        help.contains("--resource-out <file>"),
+        "help mentions --resource-out resource download"
     );
 }

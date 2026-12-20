@@ -165,6 +165,8 @@ pub struct SimulatedCamera {
     ttl_ms: u64,
     next_photo: AtomicU64,
     wait_for_cancel: AtomicBool,
+    /// CLI 长驻 listener 用：每次 invoke 取当前系统时钟（默认 false，PhotoWorld 仍用固定 now_ms 保持确定性）。
+    use_system_clock: bool,
 }
 
 impl SimulatedCamera {
@@ -192,7 +194,15 @@ impl SimulatedCamera {
             ttl_ms: PHOTO_TTL_MS,
             next_photo: AtomicU64::new(0),
             wait_for_cancel: AtomicBool::new(false),
+            use_system_clock: false,
         }
+    }
+
+    /// CLI 长驻 `kitx node --listen --listen-sim-camera` 用：每次 capture 用当前系统时钟刷新
+    /// uploadedAt/expiresAt（默认 PhotoWorld 仍固定 `now_ms`，确定性测试不受影响）。
+    pub fn with_system_clock(mut self) -> Self {
+        self.use_system_clock = true;
+        self
     }
 
     /// 测试取消：让 invoke 循环等待 control.request_cancel() 直到被取消。
@@ -224,6 +234,11 @@ impl Provider for SimulatedCamera {
         let sequence = self.next_photo.fetch_add(1, Ordering::SeqCst);
         let bytes = synthetic_photo_bytes(sequence);
         let file_id = photo_file_id(&self.owner.device, sequence);
+        let now_ms = if self.use_system_clock {
+            current_unix_ms().unwrap_or(self.now_ms)
+        } else {
+            self.now_ms
+        };
         let reference = self
             .resources
             .publish_bytes(
@@ -232,7 +247,7 @@ impl Provider for SimulatedCamera {
                 1,
                 PHOTO_MEDIA_TYPE,
                 &bytes,
-                self.now_ms,
+                now_ms,
                 Some(self.ttl_ms),
             )
             .map_err(remote_to_kernel_error)?;
@@ -246,6 +261,90 @@ fn remote_to_kernel_error(error: RemoteError) -> KernelError {
         converted = converted.with_details(details.clone());
     }
     converted
+}
+
+fn current_unix_ms() -> Option<i64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+}
+
+/// CLI `--listen` 显式启用 test-only SimulatedCamera 后返回的审计摘要。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimulatedCameraInstall {
+    pub contract_digest: String,
+    pub provider_id: String,
+    pub provider_version: String,
+    pub capability: String,
+    pub owner_account: String,
+    pub owner_device: String,
+    pub ttl_ms: u64,
+}
+
+impl SimulatedCameraInstall {
+    /// 稳定单行启动日志（明确 testOnly，便于 LAN 证据标注 simulated）。
+    pub fn to_line(&self) -> String {
+        format!(
+            "[sim-camera] provider={} capability={} contractDigest={} owner={}/{} ttlMs={} testOnly=true",
+            self.provider_id,
+            self.capability,
+            self.contract_digest,
+            self.owner_account,
+            self.owner_device,
+            self.ttl_ms
+        )
+    }
+}
+
+/// CLI/Node 的 SimulatedCamera owner 约定：account 固定 `acct-photo`（operator read grant 用
+/// concrete resource `resource:acct-photo`），device 为 `dev-<nodeId>`。
+pub fn simulated_camera_owner(node_id: &str) -> ResourceOwner {
+    ResourceOwner::new(SIM_ACCOUNT_ID, format!("dev-{node_id}"))
+}
+
+/// 显式把 test-only 的 SimulatedCamera 契约 + provider 注册进已有 Kernel；调用方必须传入与
+/// `RemoteService` 共享的同一个 `Arc<ResourceBytes>`，否则 ResourceRef 找不到 bytes。
+///
+/// 默认生产路径不要调用；CLI 只在显式 test-only flag（例如 `--listen-sim-camera`）时走这里。
+/// 返回的摘要含 providerId / capability / contractDigest / owner / ttl，可打审计日志。
+pub fn install_simulated_camera(
+    kernel: &Kernel,
+    resources: Arc<ResourceBytes>,
+    owner: ResourceOwner,
+    now_ms: i64,
+) -> Result<SimulatedCameraInstall, RemoteError> {
+    let document = camera_contract_document()?;
+    let contract = kernel
+        .register_contract(document)
+        .map_err(RemoteError::from)?;
+    let owner_account = owner.account.clone();
+    let owner_device = owner.device.clone();
+    let provider = Arc::new(
+        SimulatedCamera::new(owner, resources, &contract.digest, now_ms).with_system_clock(),
+    );
+    let descriptor = kernel
+        .register_provider(provider)
+        .map_err(RemoteError::from)?;
+    Ok(SimulatedCameraInstall {
+        contract_digest: contract.digest,
+        provider_id: descriptor.id,
+        provider_version: descriptor.version,
+        capability: format!("{PHOTO_CAPABILITY}@{PHOTO_MAJOR}"),
+        owner_account,
+        owner_device,
+        ttl_ms: PHOTO_TTL_MS,
+    })
+}
+
+/// 便利入口：owner 按 `simulated_camera_owner(node_id)` 约定生成；其余同 `install_simulated_camera`。
+pub fn install_simulated_camera_for_node(
+    kernel: &Kernel,
+    resources: Arc<ResourceBytes>,
+    node_id: &str,
+    now_ms: i64,
+) -> Result<SimulatedCameraInstall, RemoteError> {
+    install_simulated_camera(kernel, resources, simulated_camera_owner(node_id), now_ms)
 }
 
 /// 合成照片字节：有 PNG 魔数 + 可区分的序列内容；**不是可解码图片**，只用于协议/摘要测试。
@@ -622,4 +721,47 @@ pub fn fresh_nonce(world: &PhotoWorld, seq: u64) -> String {
         &format!("test-forge-{}", world.client_session.peer.session_id),
         10_000 + seq,
     )
+}
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+
+    #[test]
+    fn install_simulated_camera_registers_test_only_contract_and_shared_provider() {
+        let kernel = Kernel::new("sim-camera-install-test");
+        let resources = Arc::new(ResourceBytes::new());
+        let install = install_simulated_camera_for_node(
+            &kernel,
+            Arc::clone(&resources),
+            "node-cli-123",
+            1_800_000_000_000,
+        )
+        .expect("install simulated camera");
+        assert_eq!(install.capability, "kitx.camera.capture@1");
+        assert_eq!(install.provider_id, CAMERA_PROVIDER_ID);
+        assert_eq!(install.provider_version, CAMERA_PROVIDER_VERSION);
+        assert_eq!(install.owner_account, "acct-photo");
+        assert_eq!(install.owner_device, "dev-node-cli-123");
+        assert!(install.contract_digest.starts_with("sha256:"));
+        assert!(install.to_line().contains("testOnly=true"));
+
+        let catalogue = kernel.catalogue();
+        let camera = catalogue
+            .iter()
+            .find(|entry| entry.capability == PHOTO_CAPABILITY && entry.major == PHOTO_MAJOR)
+            .expect("camera contract in catalogue");
+        assert!(camera.available);
+        assert!(camera.test_only);
+        assert_eq!(camera.provider_id.as_deref(), Some(CAMERA_PROVIDER_ID));
+        assert_eq!(camera.contract_digest, install.contract_digest);
+        assert!(kernel
+            .provider_ids()
+            .iter()
+            .any(|id| id == CAMERA_PROVIDER_ID));
+        assert_eq!(
+            resources.len(),
+            0,
+            "installation must not pre-publish bytes"
+        );
+    }
 }

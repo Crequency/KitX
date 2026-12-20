@@ -79,7 +79,10 @@ discover-invoke 选项（产品路径：DiscoveryRunner::snapshot → discovered
   --discover-wait-ms <ms>      等目标进入 fresh+dialable snapshot 的最长时间（缺省 8000）
   --input <json> / --input-file <file>   调用输入（缺省 {}）
   --timeout-ms <ms>            RemoteClient 调用超时（缺省 10000）
-  --json                       输出 RemoteResult JSON（成功与失败均）
+  --json                       输出 RemoteResult JSON（成功与失败均；带 --resource-out 时额外资源 evidence）
+  --resource-out <file>        成功后下载 output.<resource-field> 的 ResourceRef（分块）→ 校验 digest/size → 写文件（--out 同义）
+  --resource-field <path>      ResourceRef 所在 output 字段/点路径（缺省 photo；camera 返回 {photo}）
+  --chunk-size <bytes>         resource download 分块大小（缺省 65536）
   stderr 日志: snapshot trust=discovered → dialing discovered endpoint ... → KSH-1 OK → mark_session_verified trust=verified → call succeeded
   授权：目标节点须由 operator grant 文件（上）显式授予；无 Grant 返回 permission.denied，计数由 Governance GrantStore 权威执行。
 
@@ -99,6 +102,7 @@ account 选项:
   --grant <pattern>            该身份的能力模式（可重复；缺省 "*"；"none" 表示不授予）
   --grant-resource <spec>     该测试身份 Grant 的资源模式（可重复；如 media:image/*；仅与 --identity 同用）
   --with-scenario-providers   显式启用 testOnly 场景模拟 Provider（gallery/style-transfer/set-wallpaper；默认关）
+  --with-simulated-camera     显式启用 testOnly SimulatedCamera（注册 kitx.camera.capture@1 + ResourceBytes；默认关，需配 operator grant）
   --state-dir <dir>            隔离状态目录（包存储默认 <dir>/kxp-store）
   --store <dir>                包 store 根（覆盖 state-dir 推导；也读 KITX_STORE_DIR）
   --trusted-keys <file>        显式包签名信任根 JSON（kitx.trusted-keys/1；默认不信任任何 key）。
@@ -412,6 +416,8 @@ struct CommonOptions {
     grants: Vec<String>,
     grant_resources: Vec<String>,
     with_scenario_providers: bool,
+    /// 仅显式 --with-simulated-camera：注册 test-only SimulatedCamera（kitx.camera.capture@1）。
+    with_simulated_camera: bool,
     approval_recorder: Option<Arc<kitx_node::approval::RuntimeApprovalRecorder>>,
     /// 第四波：写入 GovernanceAuthorizer 的 run_id（challenge.context 的 run 上下文）。
     approval_run_id: Option<String>,
@@ -434,6 +440,7 @@ fn headless_options(common: &CommonOptions) -> HeadlessOptions {
         grant_patterns: common.grants.clone(),
         grant_resources: common.grant_resources.clone(),
         with_scenario_providers: common.with_scenario_providers,
+        with_simulated_camera: common.with_simulated_camera,
         approval_recorder: common.approval_recorder.clone(),
         approval_run_id: common.approval_run_id.clone(),
         agent_session: common.agent_session.clone(),
@@ -481,6 +488,10 @@ fn consume_common_flag(
         }
         "--with-scenario-providers" => {
             common.with_scenario_providers = true;
+            *index += 1;
+        }
+        "--with-simulated-camera" => {
+            common.with_simulated_camera = true;
             *index += 1;
         }
         "--state-dir" => {
@@ -1941,6 +1952,79 @@ fn render_invoke_result(frame: &JsonValue, as_json: bool) -> CliOutcome {
 // discover-invoke：产品路径 发现 → 拨号 → 授权调用
 // ---------------------------------------------------------------------------
 
+/// discover-invoke --resource-out：把成功 output.<field> 的 ResourceRef 经同一 KSH-1 会话分块下载，
+/// verify_resource_bytes + 独立 sha256/size 证据检查通过后写文件，返回可审计 evidence JSON。
+fn save_downloaded_resource_from_result(
+    remote: &kitx_remote::RemoteClient,
+    result: &kitx_remote::RemoteResult,
+    field: &str,
+    out_path: &Path,
+    timeout_ms: u64,
+    chunk_size: u32,
+) -> Result<JsonValue, Failure> {
+    let output = result
+        .output()
+        .ok_or_else(|| Failure::internal("successful result has no output for --resource-out"))?;
+    let mut value = output;
+    for segment in field.split('.') {
+        value = value.lookup(segment).ok_or_else(|| {
+            Failure::invalid_argument(format!("--resource-field 未找到: {field}"))
+        })?;
+    }
+    let reference = kitx_remote::resource_ref_from_json(value)
+        .map_err(|error| Failure::from_error_json(error.to_json()))?;
+    eprintln!(
+        "[discover-invoke] resource download start fileId={} revision={} size={} digest={}",
+        reference.file_id, reference.revision, reference.size, reference.digest
+    );
+    let bytes = remote
+        .download_resource(&reference, now_unix_ms(), timeout_ms, chunk_size)
+        .map_err(|error| Failure::from_error_json(error.to_json()))?;
+    kitx_remote::verify_resource_bytes(&reference, &bytes)
+        .map_err(|error| Failure::from_error_json(error.to_json()))?;
+    let actual_hex = kitx_standard::sha256::sha256_hex(&bytes);
+    let actual_digest = format!("sha256:{actual_hex}");
+    let digest_match = actual_digest == reference.digest;
+    let size_match = bytes.len() as u64 == reference.size;
+    if !digest_match || !size_match {
+        return Err(Failure::internal(format!(
+            "downloaded resource failed digest/size verification: expected {} / {}, got {} / {}",
+            reference.digest,
+            reference.size,
+            actual_digest,
+            bytes.len()
+        )));
+    }
+    std::fs::write(out_path, &bytes).map_err(|error| {
+        Failure::internal(format!(
+            "写入 --resource-out {} 失败: {error}",
+            out_path.display()
+        ))
+    })?;
+    eprintln!(
+        "[discover-invoke] resource download OK fileId={} bytes={} digest={} out={}",
+        reference.file_id,
+        bytes.len(),
+        reference.digest,
+        out_path.display()
+    );
+    eprintln!(
+        "[discover-invoke] resource verified digestMatch=true sizeMatch=true sha256={actual_hex}"
+    );
+    Ok(wire::object(vec![
+        ("nodeId", wire::string(&result.from_node)),
+        ("fileId", wire::string(&reference.file_id)),
+        ("digest", wire::string(&reference.digest)),
+        ("size", wire::number(reference.size as i64)),
+        ("bytes", wire::number(bytes.len() as i64)),
+        ("sha256", wire::string(&actual_hex)),
+        ("digestMatch", wire::boolean(digest_match)),
+        ("sizeMatch", wire::boolean(size_match)),
+        ("outFile", wire::string(&out_path.display().to_string())),
+        ("resourceRef", kitx_remote::resource_ref_to_json(&reference)),
+    ]))
+}
+
 fn run_discover_invoke(args: &[String]) -> CliOutcome {
     let Some(target) = args.first() else {
         return CliOutcome::error(
@@ -1980,6 +2064,9 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
     let mut revocations_interval_ms: Option<u64> = None;
     let mut revocations_tls_ca: Option<PathBuf> = None;
     let mut revocations_webpki_roots = false;
+    let mut resource_out: Option<PathBuf> = None;
+    let mut resource_field: String = "photo".to_string();
+    let mut chunk_size: u32 = 64 * 1024;
 
     let mut index = 1usize;
     while index < args.len() {
@@ -2093,6 +2180,26 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
                 revocations_webpki_roots = true;
                 index += 1;
             }
+            "--resource-out" | "--out" => match next_value(args, &mut index, flag) {
+                Ok(value) => resource_out = Some(PathBuf::from(value)),
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--resource-field" => match next_value(args, &mut index, flag) {
+                Ok(value) => resource_field = value,
+                Err(failure) => return render_failure(failure, false),
+            },
+            "--chunk-size" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.parse::<u32>() {
+                    Ok(parsed) if parsed > 0 => chunk_size = parsed,
+                    _ => {
+                        return CliOutcome::error(
+                            2,
+                            "error [invalid_argument]: --chunk-size 必须是正整数\n",
+                        )
+                    }
+                },
+                Err(failure) => return render_failure(failure, false),
+            },
             "--help" | "-h" => return CliOutcome::help(),
             other => {
                 return CliOutcome::error(
@@ -2216,6 +2323,12 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
         (None, None) => JsonValue::Object(Vec::new()),
     };
 
+    if resource_out.is_none() && (resource_field != "photo" || chunk_size != 64 * 1024) {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: --resource-field / --chunk-size 需要 --resource-out <file>\n",
+        );
+    }
     let revocation_source = match revocation_source_from_flags(
         revocations_url.as_deref(),
         revocations_token.as_deref(),
@@ -2482,7 +2595,8 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
         major,
         target_node.to_text()
     );
-    let outcome = match remote.call(&request, now_unix_ms()) {
+    let call_result = remote.call(&request, now_unix_ms());
+    let mut outcome = match &call_result {
         Ok(result) => {
             let exit_code = if result.is_success() {
                 0
@@ -2541,6 +2655,43 @@ fn run_discover_invoke(args: &[String]) -> CliOutcome {
             render_failure(Failure::from_error_json(error.to_json()), as_json)
         }
     };
+    if let Ok(result) = &call_result {
+        if result.is_success() {
+            if let Some(out_path) = resource_out.as_deref() {
+                match save_downloaded_resource_from_result(
+                    &remote,
+                    result,
+                    &resource_field,
+                    out_path,
+                    timeout_ms,
+                    chunk_size,
+                ) {
+                    Ok(evidence) => {
+                        if as_json {
+                            let mut value = result.to_json();
+                            if let JsonValue::Object(pairs) = &mut value {
+                                pairs.push(("resourceDownload".to_string(), evidence));
+                            }
+                            outcome = CliOutcome {
+                                exit_code: 0,
+                                stdout: format!("{}\n", wire::to_line(&value)),
+                                stderr: String::new(),
+                            };
+                        } else {
+                            outcome = CliOutcome {
+                                exit_code: 0,
+                                stdout: format!("{}\n", wire::to_line(&evidence)),
+                                stderr: String::new(),
+                            };
+                        }
+                    }
+                    Err(failure) => {
+                        outcome = render_failure(failure, as_json);
+                    }
+                }
+            }
+        }
+    }
     network_transport.close();
     runner.stop();
     if let Some(mut refresher) = rev_refresher.take() {
@@ -3276,6 +3427,12 @@ fn run_node(args: &[String]) -> CliOutcome {
         }
     }
     // M3 live：UDP 自发现选项校验（只有显式 --discover 才启动发现线程；不改既有 --listen/--stdio 语义）。
+    if common.with_simulated_camera && listen.is_none() {
+        return CliOutcome::error(
+            2,
+            "error [invalid_argument]: --with-simulated-camera 需要同时给出 --listen <addr>\n",
+        );
+    }
     if discover && listen.is_none() {
         return CliOutcome::error(
             2,
@@ -3408,7 +3565,29 @@ fn run_node(args: &[String]) -> CliOutcome {
             std::sync::Arc::clone(&oracle_for_trust),
             max_revocation_age_ms,
         ));
-        let listener_resources = std::sync::Arc::new(kitx_remote::ResourceBytes::new());
+        let listener_resources = std::sync::Arc::clone(&assembled.remote_resources);
+        // 仅显式 --with-simulated-camera：test-only SimulatedCamera（kitx.camera.capture@1）。
+        // 必须与 RemoteService 共享同一 ResourceBytes，capture 发布的 ResourceRef 才能被下载。
+        if options.with_simulated_camera {
+            match kitx_remote::install_simulated_camera_for_node(
+                &assembled.kernel,
+                std::sync::Arc::clone(&listener_resources),
+                &node_id,
+                now_unix_ms(),
+            ) {
+                Ok(install) => eprintln!("[kitx-cli] {}", install.to_line()),
+                Err(error) => {
+                    return CliOutcome::error(
+                        70,
+                        format!(
+                            "[kitx-cli] sim camera: {} ({})\n",
+                            error.message,
+                            error.code.as_str()
+                        ),
+                    )
+                }
+            }
+        }
         if let Some(text) = options.listen_e2e_resource.as_deref() {
             let owner = kitx_governance::ResourceOwner::new("acct-photo", format!("dev-{node_id}"));
             match listener_resources.publish_bytes(

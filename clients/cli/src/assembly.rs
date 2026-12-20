@@ -84,6 +84,9 @@ pub struct HeadlessOptions {
     /// 显式启用 testOnly 场景模拟 Provider（gallery/style-transfer/set-wallpaper）。
     /// 不用于生产；不打开该 flag 时目录里永远不会出现 testOnly offer。
     pub with_scenario_providers: bool,
+    /// 仅显式 --with-simulated-camera：注册 test-only SimulatedCamera（kitx.camera.capture@1）
+    /// 并把发布字节的 ResourceBytes 交给 node listener 的 RemoteService 复用。
+    pub with_simulated_camera: bool,
     /// 仅 testOnly scenario + CLI 显式审批 opt-in：本次运行的 actual-approval recorder。
     /// None → 不安装 governance approval handler（默认 fail-closed）；没有静态 allow-list。
     pub approval_recorder: Option<Arc<kitx_node::approval::RuntimeApprovalRecorder>>,
@@ -176,6 +179,8 @@ pub struct AssembledNode {
     pub governance: Arc<kitx_governance::Authorizer>,
     /// ProviderRuntime 快照：agent BaselineGuard 只读其已注册 Provider manifests（平台/来源事实）。
     pub provider_runtime: Option<Arc<kitx_provider_runtime::ProviderRuntime>>,
+    /// 远程资源内存库：SimulatedCamera 发布 → RemoteService 分块读取共用同一 store。
+    pub remote_resources: Arc<kitx_remote::ResourceBytes>,
 }
 
 /// 组装一个 ready 前的无头 Node（调用方负责 `node.start()`）。
@@ -247,6 +252,8 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
         .map_err(|error| AssemblyError::new(error.code().as_str(), error.message().to_string()))?;
     }
 
+    // 远程资源库由 SimulatedCamera 的 publish 与 RemoteService 的 resourceRead 共用同一实例。
+    let remote_resources = Arc::new(kitx_remote::ResourceBytes::new());
     // ---- 授权：始终安装 governance 适配器（不默认 AllowAll） ----
     let store = Arc::new(GrantStore::new());
     let mut default_principal = GovernancePrincipal::local_user("u-local");
@@ -418,6 +425,7 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
         kernel: Arc::clone(&kernel),
         governance,
         provider_runtime: provider_runtime_for_result,
+        remote_resources,
     })
 }
 

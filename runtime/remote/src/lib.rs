@@ -65,8 +65,9 @@ pub use resources::{
     ResourceReadRequest, ResourceReadResponse, TMPFS_READ_CAPABILITY, TMPFS_READ_MAJOR,
 };
 pub use scenario::{
-    camera_contract_document, run_photo_scenario, run_photo_scenario_repeated, PhotoWorld,
-    SavedPhoto, SimulatedCamera, PHOTO_CAPABILITY, PHOTO_MAJOR,
+    camera_contract_document, install_simulated_camera, install_simulated_camera_for_node,
+    run_photo_scenario, run_photo_scenario_repeated, simulated_camera_owner, PhotoWorld,
+    SavedPhoto, SimulatedCamera, SimulatedCameraInstall, PHOTO_CAPABILITY, PHOTO_MAJOR,
 };
 pub use scope::RemoteScope;
 pub use service::RemoteService;
