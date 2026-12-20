@@ -644,6 +644,11 @@ fn candidate_install_requires_approval_and_installs_real_package() {
         "stderr: {}",
         stderr_text(&approved)
     );
+    let approved_stderr = stderr_text(&approved);
+    assert!(
+        approved_stderr.contains("install: providerId=kitx.example.hello-kitx version=0.2.0-m2"),
+        "approval card must show install version: {approved_stderr}"
+    );
     let payload = stdout_json(&approved);
     assert_eq!(
         payload.lookup("status").and_then(JsonValue::as_str),
@@ -878,4 +883,175 @@ fn candidate_install_with_invalid_signature_is_baseline_fail_and_not_installed()
         Some(0),
         "invalid-signature candidate must not be installed"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Wave12：scripted request_grant → 用户审批 → 宿主签发 GrantStore → 同 run 调用通过治理
+// ---------------------------------------------------------------------------
+
+#[test]
+fn request_grant_after_approval_is_issued_and_next_tool_call_succeeds() {
+    let temp = TempDir::new("grant-flow");
+    // 与 CLI run_agent_run 构造的 Goal principal 完全一致（--identity + --agent-session）。
+    let subject = kitx_kernel::Principal::agent_session("as-wave12-grant").with_on_behalf_of(
+        kitx_kernel::Principal::local_user("u-kitx-test-wave12-grant"),
+    );
+    let script_template = r#"[
+      {"kind":"request_grant","grant":{"subject":__SUBJECT__,"capabilities":["kitx.system.info@1"],"resources":[],"reason":"申请本轮读取系统信息授权"},"reason":"需要读取系统信息"},
+      {"kind":"call_tool","capability":"kitx.system.info","major":1,"input":{"includeProcess":false},"reason":"使用已授权能力"},
+      {"kind":"finish","summary":"授权后系统信息读取完成","result":{"simulated":true}}
+    ]"#;
+    let script = script_template.replace("__SUBJECT__", &to_json_string(&subject.to_json()));
+    let script_path = temp.path().join("grant-script.json");
+    fs::write(&script_path, script).expect("write grant script");
+
+    let out = run_kitx(&[
+        "agent",
+        "run",
+        "--goal",
+        "申请授权并在同一 run 内调用系统信息",
+        "--identity",
+        "wave12-grant",
+        "--agent-session",
+        "as-wave12-grant",
+        "--grant",
+        "none",
+        "--script",
+        script_path.to_str().expect("grant script path"),
+        "--approve-action",
+        "grant_request",
+        "--approve-action",
+        "read_only_tool",
+        "--approve-approval",
+        "apr-0001",
+        "--approve-approval",
+        "apr-0002",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_text(&out));
+    let stderr = stderr_text(&out);
+    assert!(
+        stderr.contains("grant: capabilities=[kitx.system.info@1] resources=[]"),
+        "approval card must show grant range: {stderr}"
+    );
+    let payload = stdout_json(&out);
+    assert_eq!(
+        payload.lookup("status").and_then(JsonValue::as_str),
+        Some("completed")
+    );
+    assert_eq!(
+        payload
+            .lookup("state")
+            .and_then(|state| state.lookup("toolCalls"))
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    let events = trace_events(&payload);
+    let grant_result = events
+        .iter()
+        .find(|event| {
+            event.lookup("kind").and_then(JsonValue::as_str) == Some("host_action_result")
+                && event.lookup("action").and_then(JsonValue::as_str) == Some("grant_request")
+        })
+        .expect("approved grant must reach HostBridge request_grant");
+    assert_eq!(
+        grant_result
+            .lookup("succeeded")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let detail = grant_result
+        .lookup("detail")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    assert!(detail.contains("已由宿主签发 grant-"), "detail: {detail}");
+
+    let tool_finished = events
+        .iter()
+        .find(|event| {
+            event.lookup("kind").and_then(JsonValue::as_str) == Some("tool_call_finished")
+                && event.lookup("capability").and_then(JsonValue::as_str)
+                    == Some("kitx.system.info@1")
+        })
+        .expect("grant inserted into shared GrantStore must allow the later kernel call");
+    assert_eq!(
+        tool_finished.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded")
+    );
+
+    let approvals: Vec<&JsonValue> = events
+        .iter()
+        .filter(|event| {
+            event.lookup("kind").and_then(JsonValue::as_str) == Some("approval_resolved")
+        })
+        .collect();
+    assert_eq!(
+        approvals.len(),
+        2,
+        "grant + tool each require one exact approval"
+    );
+    assert!(approvals.iter().all(|event| {
+        event.lookup("approved").and_then(JsonValue::as_bool) == Some(true)
+            && event.lookup("scope").and_then(JsonValue::as_str) == Some("once")
+    }));
+}
+
+#[test]
+fn request_grant_denied_or_only_model_decides_never_reaches_host_bridge() {
+    let temp = TempDir::new("grant-denied");
+    let subject = kitx_kernel::Principal::agent_session("as-wave12-grant-denied")
+        .with_on_behalf_of(kitx_kernel::Principal::local_user(
+            "u-kitx-test-wave12-grant-denied",
+        ));
+    let script_template = r#"[
+      {"kind":"request_grant","grant":{"subject":__SUBJECT__,"capabilities":["kitx.system.info@1"],"resources":[],"reason":"申请系统信息授权"},"reason":"申请"},
+      {"kind":"finish","summary":"不应完成","result":{"simulated":true}}
+    ]"#;
+    let script = script_template.replace("__SUBJECT__", &to_json_string(&subject.to_json()));
+    let script_path = temp.path().join("grant-denied-script.json");
+    fs::write(&script_path, script).expect("write denied grant script");
+
+    let out = run_kitx(&[
+        "agent",
+        "run",
+        "--goal",
+        "未获用户的 grant 审批不能签发",
+        "--identity",
+        "wave12-grant-denied",
+        "--agent-session",
+        "as-wave12-grant-denied",
+        "--grant",
+        "none",
+        "--autonomy",
+        "grant_request=model_decides",
+        "--script",
+        script_path.to_str().expect("denied script path"),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(8), "stderr: {}", stderr_text(&out));
+    let payload = stdout_json(&out);
+    assert_eq!(
+        payload.lookup("status").and_then(JsonValue::as_str),
+        Some("blocked_by_policy")
+    );
+    assert_eq!(
+        payload
+            .lookup("blocked")
+            .and_then(|blocked| blocked.lookup("source"))
+            .and_then(JsonValue::as_str),
+        Some("user_denial")
+    );
+    let events = trace_events(&payload);
+    assert!(events.iter().any(|event| {
+        event.lookup("kind").and_then(JsonValue::as_str) == Some("approval_resolved")
+            && event.lookup("approved").and_then(JsonValue::as_bool) == Some(false)
+    }));
+    assert!(!events.iter().any(|event| {
+        event.lookup("kind").and_then(JsonValue::as_str) == Some("host_action_requested")
+            && event.lookup("action").and_then(JsonValue::as_str) == Some("grant_request")
+    }));
+    assert!(!events.iter().any(|event| {
+        event.lookup("kind").and_then(JsonValue::as_str) == Some("host_action_result")
+            && event.lookup("action").and_then(JsonValue::as_str) == Some("grant_request")
+    }));
 }

@@ -5,7 +5,7 @@
 //! - KernelToolInvoker：Agent 的 ToolInvoker -> Kernel::invoke（真实治理授权、绑定、错误）；
 //! - ScriptedGatewayModel：Agent 的 ModelClient -> kitx_model_gateway；后端是
 //!   DeterministicMockBackend 的 scripted 决定（JSON 文本），明确 simulated，不是真实 LLM；
-//! - NodeHostBridge：仅在 AgentRuntime 审批后安装显式 --candidate-package 匹配的候选；Grant 仍拒绝；
+//! - NodeHostBridge：仅在 AgentRuntime 用户审批后安装显式候选并签发 Grant（user issuer → 共享 GrantStore）；
 //! - NodeBaselineGuard：从 Kernel 契约 + capability-index offers（ProviderRuntime manifest 已汇入）
 //!   提取基线事实，交 kitx_agent_runtime::evaluate_baseline 判四维；未知/缺事实一律阻断。
 //!
@@ -13,21 +13,21 @@
 //! 由 CLI 逐卡回调决定（exact approvalId，或交互 y）；未列出的默认 Denied。批准后才把该
 //! 审批上下文写入 recorder 供 GovernanceAuthorizer 的 challenge 全匹配，仍不绕过 Kernel 授权。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kitx_agent_runtime::{
     host_arch_for_manifest, host_os_for_manifest, provider_base_id, ActionRequest, AgentError,
     AgentErrorCode, AgentResult, AgentRuntime, AgentRuntimeConfig, ApprovalResolution,
-    BaselineFactSource, BaselineFacts, CancelToken, CapabilityCard as AgentCapabilityCard,
-    CapabilityGap, CapabilityIndex as AgentCapabilityIndex,
+    ApprovalScope, BaselineFactSource, BaselineFacts, CancelToken,
+    CapabilityCard as AgentCapabilityCard, CapabilityGap, CapabilityIndex as AgentCapabilityIndex,
     CapabilityQuery as AgentCapabilityQuery, CapabilityRef as AgentCapabilityRef,
-    CapabilitySchema as AgentCapabilitySchema, EvaluatedBaselineGuard, Goal, GrantOutcome,
-    GrantRequest, HostBridge, InstallOutcome, InstallRequest, ModelClient, ModelDecision,
-    ModelLocation, ModelRequest as AgentModelRequest, ModelTurn, ModelUsage, PermissionFacts,
-    PlatformFacts, ProviderOrigin, RunOutcome, RunStatus, ToolBinding, ToolCall, ToolFailure,
-    ToolInvoker, ToolOutcome, ToolStatus, TraceEventKind,
+    CapabilitySchema as AgentCapabilitySchema, EvaluatedBaselineGuard, Goal, GrantApproval,
+    GrantOutcome, GrantRequest, HostBridge, InstallOutcome, InstallRequest, ModelClient,
+    ModelDecision, ModelLocation, ModelRequest as AgentModelRequest, ModelTurn, ModelUsage,
+    PermissionFacts, PlatformFacts, ProviderOrigin, RunOutcome, RunStatus, ToolBinding, ToolCall,
+    ToolFailure, ToolInvoker, ToolOutcome, ToolStatus, TraceEventKind,
 };
 pub use kitx_agent_runtime::{
     ActionClass, AutonomyLevel, AutonomyPolicy, RevocationFacts, RunLimits, SignatureFacts,
@@ -564,8 +564,48 @@ pub fn parse_scripted_decision(value: &JsonValue) -> Result<ModelDecision, Strin
                 reason: optional_str(value, "reason"),
             })
         }
+        "request_grant" => {
+            let grant = value
+                .lookup("grant")
+                .ok_or_else(|| "scripted request_grant 缺少 grant 对象".to_string())?;
+            let subject_value = grant
+                .lookup("subject")
+                .ok_or_else(|| "scripted request_grant 缺少 grant.subject".to_string())?;
+            let subject = Principal::from_json(subject_value).map_err(|error| {
+                format!("scripted request_grant subject 无效：{}", error.message)
+            })?;
+            let read_strings = |field: &str| -> Result<Vec<String>, String> {
+                let items = grant
+                    .lookup(field)
+                    .and_then(JsonValue::as_array)
+                    .ok_or_else(|| {
+                        format!("scripted request_grant 缺少字符串数组 grant.{field}")
+                    })?;
+                let mut strings = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(text) = item.as_str() else {
+                        return Err(format!(
+                            "scripted request_grant grant.{field} 含非字符串项"
+                        ));
+                    };
+                    strings.push(text.to_string());
+                }
+                Ok(strings)
+            };
+            let capabilities = read_strings("capabilities")?;
+            let resources = match grant.lookup("resources") {
+                Some(_) => read_strings("resources")?,
+                None => Vec::new(),
+            };
+            let request_reason = required_str(grant, "reason")?.to_string();
+            Ok(ModelDecision::RequestGrant {
+                request: GrantRequest::new(subject, capabilities, request_reason)
+                    .with_resources(resources),
+                reason: optional_str(value, "reason"),
+            })
+        }
         other => Err(format!(
-            "scripted decision kind 不支持：{other}（可用 search_capabilities / call_tool / request_install / report_gap / ask_user / finish）"
+            "scripted decision kind 不支持：{other}（可用 search_capabilities / call_tool / request_install / request_grant / report_gap / ask_user / finish）"
         )),
     }
 }
@@ -741,12 +781,25 @@ impl ModelClient for ScriptedGatewayModel {
 // Host / Baseline（最小、受控）
 // ---------------------------------------------------------------------------
 
-/// Node HostBridge：只做用户审批后由 AgentRuntime 调用的 Provider 安装；安装目标是 CLI 显式给出的
-/// 候选 .kxp（用户 approve 的 InstallRequest 只能选择候选）。Grant 仍由宿主签发，这里拒绝。
-#[derive(Clone, Debug, Default)]
+/// 用户批准时刻起的新 Grant 固定短 TTL（15 分钟）。Grant 的 issuer 是用户/宿主身份，
+/// subject 是批准凭证绑定的请求主体；不是无限期、可继承的 Agent 会话授权。
+pub const AGENT_GRANT_TTL_MS: u64 = 15 * 60 * 1000;
+
+/// Node HostBridge：只做用户审批后由 AgentRuntime 调用的 Provider 安装与 Grant 签发。
+/// install 目标为 CLI 显式 --candidate-package；request_grant 只在收到 runtime 的 GrantApproval
+/// 且摘要/主体/Once 作用域全部匹配时，以宿主/用户 issuer 写入共享 GrantStore。
+#[derive(Clone, Default)]
 pub struct NodeHostBridge {
     candidates: Vec<CandidatePackageFact>,
     install_store: Option<kitx_packages::PackageStore>,
+    /// 与 CLI assembly/Governance kernel authorizer 共享的进程内 GrantStore。
+    grant_store: Option<Arc<kitx_governance::GrantStore>>,
+    /// 真正的用户/宿主 issuer（不是 request.subject 的 AgentSession）。
+    grant_issuer: Option<kitx_governance::Principal>,
+    /// 本次 run 的 Goal principal（kernel Principal）；request.subject 必须完全相等。
+    grant_subject: Option<Principal>,
+    /// 同一 approvalId 最多签发一次 Grant。
+    issued_grant_approval_ids: HashSet<String>,
 }
 
 impl NodeHostBridge {
@@ -759,7 +812,23 @@ impl NodeHostBridge {
             install_store: install_store.map(|store| {
                 store.with_signature_policy(kitx_packages::SignaturePolicy::RequireSignature)
             }),
+            grant_store: None,
+            grant_issuer: None,
+            grant_subject: None,
+            issued_grant_approval_ids: HashSet::new(),
         }
+    }
+
+    fn with_grant_authority(
+        mut self,
+        grant_store: Option<Arc<kitx_governance::GrantStore>>,
+        grant_issuer: Option<kitx_governance::Principal>,
+        expected_subject: Principal,
+    ) -> Self {
+        self.grant_store = grant_store;
+        self.grant_issuer = grant_issuer;
+        self.grant_subject = Some(expected_subject);
+        self
     }
 }
 
@@ -776,12 +845,17 @@ impl HostBridge for NodeHostBridge {
             ));
         };
         // 显式候选路径只在用户审批后被重读；以「已通过 baseline 的同一个待安装包」为封板。
+        // 失败 detail 不写绝对路径（trace 脱敏会把整段含路径的字符串变成 [REDACTED:path]）。
+        let candidate_name = package
+            .archive_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("candidate.kxp");
         let bytes = match std::fs::read(&package.archive_path) {
             Ok(bytes) => bytes,
             Err(error) => {
                 return Ok(InstallOutcome::not_installed(format!(
-                    "未安装：候选包不可读（{}）：{error}",
-                    package.archive_path.display()
+                    "未安装：候选包 {candidate_name} 不可读（{error}）"
                 )))
             }
         };
@@ -851,10 +925,134 @@ impl HostBridge for NodeHostBridge {
         })
     }
 
-    fn request_grant(&mut self, _request: &GrantRequest) -> AgentResult<GrantOutcome> {
-        Err(AgentError::host_action_failed(
-            "kitx agent run 不签发 Grant；测试身份 Grant 只由 CLI --identity 宿主预置，Agent 不能自授权",
-        ))
+    fn request_grant(
+        &mut self,
+        request: &GrantRequest,
+        approval: &GrantApproval,
+    ) -> AgentResult<GrantOutcome> {
+        // runtime 的 GrantApproval 只能由 resolve_approval 在用户批准后构造；这里再次逐项校验，
+        // 绝不把 ModelDecides/policy Allow/历史批准当作签发依据。
+        if approval.scope() != ApprovalScope::Once
+            || !approval.matches(request)
+            || approval.approved_for() != &request.subject
+        {
+            return Err(AgentError::host_action_failed(
+                "Grant 签发拒绝：缺少与该 GrantRequest 完全绑定的逐次用户批准凭证（scope=once / digest / subject）",
+            ));
+        }
+        if approval.approval_id().trim().is_empty() {
+            return Err(AgentError::host_action_failed(
+                "Grant 签发拒绝：用户批准凭证缺少 approvalId",
+            ));
+        }
+        let Some(expected_subject) = self.grant_subject.as_ref() else {
+            return Err(AgentError::host_action_failed(
+                "Grant 签发拒绝：本次 run 没有可校验的 Goal principal",
+            ));
+        };
+        if &request.subject != expected_subject {
+            return Err(AgentError::host_action_failed(
+                "Grant 签发拒绝：request.subject 不是本次 run 的 Agent 会话主体",
+            ));
+        }
+        let Some(store) = self.grant_store.as_ref() else {
+            return Err(AgentError::host_action_failed(
+                "Grant 签发拒绝：没有注入共享 GrantStore（assembly grant store wiring 缺失）",
+            ));
+        };
+        let Some(issuer) = self.grant_issuer.as_ref() else {
+            return Err(AgentError::host_action_failed(
+                "Grant 签发拒绝：没有用户/宿主 issuer",
+            ));
+        };
+        if !matches!(
+            issuer.kind,
+            kitx_governance::PrincipalKind::LocalUser | kitx_governance::PrincipalKind::Account
+        ) {
+            return Err(AgentError::host_action_failed(
+                "Grant 签发拒绝：issuer 必须是用户/账户身份，不能是 Agent 或其它主体",
+            ));
+        }
+        if self
+            .issued_grant_approval_ids
+            .contains(approval.approval_id())
+        {
+            return Err(AgentError::host_action_failed(
+                "Grant 签发拒绝：该 approvalId 已被使用，一次用户批准最多签发一次 Grant",
+            ));
+        }
+        if let Err(error) = request.validate() {
+            return Err(AgentError::host_action_failed(format!(
+                "Grant 签发拒绝：GrantRequest 无效：{}",
+                error.message
+            )));
+        }
+        // capabilities 原样使用用户批准请求的列表（approval.matches 已绑定摘要）；仅做合法性校验。
+        for capability in &request.capabilities {
+            if let Err(error) = kitx_governance::validate_capability_pattern(capability) {
+                return Err(AgentError::host_action_failed(format!(
+                    "Grant 签发拒绝：capability 模式无效或越界：{}",
+                    error.message()
+                )));
+            }
+        }
+        let mut resources = Vec::new();
+        for spec in &request.resources {
+            match kitx_governance::ResourcePattern::parse(spec) {
+                Ok(pattern) => resources.push(pattern),
+                Err(error) => {
+                    return Err(AgentError::host_action_failed(format!(
+                        "Grant 签发拒绝：resource 模式无效：{}",
+                        error.message()
+                    )))
+                }
+            }
+        }
+        let subject = kitx_governance::kernel_adapter::principal_from_kernel(&request.subject);
+        let approved_at_ms = approval.approved_at_ms();
+        let Ok(approved_at) = i64::try_from(approved_at_ms) else {
+            return Err(AgentError::host_action_failed(
+                "Grant 签发拒绝：批准时间超出可表示的 ms 范围",
+            ));
+        };
+        let Some(expires_at) = approved_at.checked_add(AGENT_GRANT_TTL_MS as i64) else {
+            return Err(AgentError::host_action_failed(
+                "Grant 签发拒绝：Grant 有效期计算溢出",
+            ));
+        };
+        let Ok(expires_at_ms) = u64::try_from(expires_at) else {
+            return Err(AgentError::host_action_failed(
+                "Grant 签发拒绝：Grant 有效期不在 u64 范围内",
+            ));
+        };
+        let grant_id = format!("grant-{}", crate::ulid::ulid());
+        let constraints = kitx_governance::Constraints {
+            expires_at: Some(expires_at),
+            ..Default::default()
+        };
+        let grant = kitx_governance::Grant::new(
+            grant_id.clone(),
+            issuer.clone(),
+            subject,
+            request.capabilities.clone(),
+            resources,
+        )
+        .with_constraints(constraints);
+        if let Err(error) = grant.validate() {
+            return Err(AgentError::host_action_failed(format!(
+                "Grant 签发拒绝：Grant 未通过治理校验：{}",
+                error.message()
+            )));
+        }
+        if let Err(error) = store.insert(grant) {
+            return Err(AgentError::host_action_failed(format!(
+                "Grant 写入 GrantStore 失败：{}",
+                error.message()
+            )));
+        }
+        self.issued_grant_approval_ids
+            .insert(approval.approval_id().to_string());
+        Ok(GrantOutcome::new(grant_id).with_expires_at_ms(expires_at_ms))
     }
 }
 
@@ -1485,6 +1683,11 @@ pub struct AgentRunOptions {
     /// CLI 构造的候选验证/安装 PackageStore（带显式 trust keys + revocation list）。
     /// 非 None 才允许候选路径；run_agent 用 AllowUnsigned 保留 invalid 报告，HostBridge 安装时强制 RequireSignature。
     pub candidate_store: Option<kitx_packages::PackageStore>,
+    /// CLI assembly 共享的进程内 GrantStore（Governance kernel authorizer 同一 Arc）；
+    /// None → request_grant 无法签发（fail closed）。
+    pub grant_store: Option<Arc<kitx_governance::GrantStore>>,
+    /// 由 CLI 用户/宿主 principal 转换的 governance issuer；不是 Agent subject。
+    pub grant_issuer: Option<kitx_governance::Principal>,
 }
 
 pub struct AgentRunReport {
@@ -1621,10 +1824,13 @@ where
                 .with_package_revocations(package_revocations)
                 .with_candidate_packages(candidate_facts.clone()),
         )),
-        Box::new(NodeHostBridge::with_candidates(
-            candidate_facts,
-            candidate_store,
-        )),
+        Box::new(
+            NodeHostBridge::with_candidates(candidate_facts, candidate_store).with_grant_authority(
+                options.grant_store.clone(),
+                options.grant_issuer.clone(),
+                options.principal.clone(),
+            ),
+        ),
     )
     .with_policy(options.policy)
     .with_limits(limits);
@@ -1836,19 +2042,17 @@ mod tests {
     }
 
     #[test]
-    fn host_bridge_without_candidate_does_not_install_or_grant() {
+    fn host_bridge_without_candidate_does_not_install() {
         let mut host = NodeHostBridge::default();
         let installation = host
             .install_provider(&InstallRequest::new("example.provider", "test"))
             .expect("install outcome");
         assert!(!installation.installed);
         assert!(installation.detail.contains("没有匹配的显式候选"));
-        let grant = GrantRequest::new(
-            kitx_kernel::Principal::agent_session("as-test"),
-            vec!["kitx.system.info@1".to_string()],
-            "test",
-        );
-        assert!(host.request_grant(&grant).is_err());
+        assert!(host.grant_store.is_none());
+        assert!(host.grant_issuer.is_none());
+        // GrantApproval 无公开构造器、字段私有；grant 路径必须由 AgentRuntime 用户批准驱动，
+        // 不能在这里手工造 token 测试（见 CLI trusted_keys_cli 的 request_grant E2E）。
     }
 
     #[test]
@@ -2122,6 +2326,213 @@ mod tests {
         assert!(!report.is_clear());
         assert_eq!(report.source_revocation, BaselineCheck::Fail);
         assert!(report.notes.iter().any(|note| note.contains("来源已吊销")));
+    }
+
+    fn grant_test_script(
+        subject: &Principal,
+        capabilities: &[&str],
+        resources: &[&str],
+    ) -> Vec<JsonValue> {
+        vec![
+            wire::object(vec![
+                ("kind", wire::string("request_grant")),
+                (
+                    "grant",
+                    wire::object(vec![
+                        ("subject", subject.to_json()),
+                        (
+                            "capabilities",
+                            JsonValue::Array(
+                                capabilities
+                                    .iter()
+                                    .map(|item| JsonValue::String((*item).to_string()))
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "resources",
+                            JsonValue::Array(
+                                resources
+                                    .iter()
+                                    .map(|item| JsonValue::String((*item).to_string()))
+                                    .collect(),
+                            ),
+                        ),
+                        ("reason", wire::string("验证宿主签发 Grant")),
+                    ]),
+                ),
+                ("reason", wire::string("申请授权")),
+            ]),
+            wire::object(vec![
+                ("kind", wire::string("finish")),
+                ("summary", wire::string("grant flow finished")),
+                ("result", JsonValue::Null),
+            ]),
+        ]
+    }
+
+    fn grant_run_options(
+        script: Vec<JsonValue>,
+        subject: Principal,
+        store: Arc<kitx_governance::GrantStore>,
+        issuer: kitx_governance::Principal,
+    ) -> AgentRunOptions {
+        AgentRunOptions {
+            goal: "申请系统信息授权".to_string(),
+            goal_id: "goal-grant-unit".to_string(),
+            trace_id: "trace-grant-unit".to_string(),
+            principal: subject,
+            script,
+            include_test_only: false,
+            policy: AutonomyPolicy::default(),
+            limits: RunLimits::default(),
+            approval_recorder: None,
+            trace_out: None,
+            provider_manifests: Vec::new(),
+            package_signatures: Vec::new(),
+            package_revocations: Vec::new(),
+            candidate_packages: Vec::new(),
+            candidate_store: None,
+            grant_store: Some(store),
+            grant_issuer: Some(issuer),
+        }
+    }
+
+    #[test]
+    fn scripted_grant_after_user_approval_writes_exact_governed_grant() {
+        let subject = Principal::agent_session("as-wave12-grant-unit")
+            .with_on_behalf_of(Principal::local_user("u-wave12-grant-unit"));
+        let issuer = kitx_governance::Principal::local_user("u-wave12-grant-unit");
+        let store = Arc::new(kitx_governance::GrantStore::new());
+        let script = grant_test_script(&subject, &["kitx.system.info@1"], &["media:image/*"]);
+        let options =
+            grant_run_options(script, subject.clone(), Arc::clone(&store), issuer.clone());
+        let before = now_unix_ms() as i64;
+        let kernel = baseline_system_info_kernel();
+        let report = run_agent(&kernel, options, |_card| AgentApprovalChoice::ApproveOnce)
+            .expect("run_agent grant flow");
+        assert_eq!(
+            report.exit_code,
+            0,
+            "payload: {}",
+            to_json_string(&report.payload)
+        );
+        assert_eq!(
+            report.payload.lookup("status").and_then(JsonValue::as_str),
+            Some("completed")
+        );
+        let grants = store.list();
+        assert_eq!(
+            grants.len(),
+            1,
+            "approved grant must be inserted exactly once"
+        );
+        let grant = &grants[0];
+        let expected_subject = kitx_governance::kernel_adapter::principal_from_kernel(&subject);
+        assert_eq!(
+            grant.issuer, issuer,
+            "issuer must be the user/host principal"
+        );
+        assert_eq!(
+            grant.subject, expected_subject,
+            "subject must be the approved request.subject"
+        );
+        assert_eq!(grant.capabilities, vec!["kitx.system.info@1".to_string()]);
+        assert_eq!(
+            grant.resources,
+            vec![
+                kitx_governance::ResourcePattern::parse("media:image/*").expect("resource pattern")
+            ]
+        );
+        assert!(!grant.delegable);
+        assert!(grant.delegation_chain.is_empty());
+        assert!(grant.grant_id.starts_with("grant-"));
+        assert!(grant.validate().is_ok());
+        let expires_at = grant
+            .constraints
+            .as_ref()
+            .and_then(|constraints| constraints.expires_at)
+            .expect("host must set an expiry");
+        let after = now_unix_ms() as i64;
+        assert!(expires_at >= before + AGENT_GRANT_TTL_MS as i64);
+        assert!(expires_at <= after + AGENT_GRANT_TTL_MS as i64);
+
+        // 同进程 Governance Authorizer 看到共享 GrantStore 的新 Grant：请求范围内的能力
+        // 可通过；未授予的 capability 不在范围内（不能越界使用）。
+        let authorizer = kitx_governance::Authorizer::new(Arc::clone(&store));
+        let now = now_unix_ms() as i64;
+        let allowed =
+            kitx_governance::AuthorizeRequest::new(expected_subject.clone(), "kitx.system.info", 1);
+        let decision = authorizer
+            .authorize(&allowed, now)
+            .expect("authorizer must accept granted capability");
+        assert!(decision.is_allowed());
+        assert_eq!(
+            decision
+                .authorization()
+                .map(|authorization| authorization.grant_id()),
+            Some(grant.grant_id.as_str())
+        );
+        let outside =
+            kitx_governance::AuthorizeRequest::new(expected_subject, "kitx.example.greet", 1);
+        let outside_allowed = authorizer
+            .authorize(&outside, now)
+            .map(|decision| decision.is_allowed())
+            .unwrap_or(false);
+        assert!(
+            !outside_allowed,
+            "capability outside the approved range must be denied"
+        );
+    }
+
+    #[test]
+    fn scripted_grant_denied_leaves_the_shared_store_untouched() {
+        let subject = Principal::agent_session("as-wave12-grant-denied")
+            .with_on_behalf_of(Principal::local_user("u-wave12-grant-denied"));
+        let issuer = kitx_governance::Principal::local_user("u-wave12-grant-denied");
+        let store = Arc::new(kitx_governance::GrantStore::new());
+        let script = grant_test_script(&subject, &["kitx.system.info@1"], &[]);
+        let options = grant_run_options(script, subject, Arc::clone(&store), issuer);
+        let kernel = baseline_system_info_kernel();
+        let report = run_agent(&kernel, options, |_card| AgentApprovalChoice::Deny)
+            .expect("run_agent denied grant flow");
+        assert_eq!(report.exit_code, 8);
+        assert_eq!(
+            report.payload.lookup("status").and_then(JsonValue::as_str),
+            Some("blocked_by_policy")
+        );
+        assert!(store.list().is_empty(), "denied Grant must not be inserted");
+    }
+
+    #[test]
+    fn scripted_grant_rejects_invalid_resource_and_invalid_capability_patterns() {
+        let kernel = baseline_system_info_kernel();
+        for (capability, resource) in [
+            ("kitx.system.info@1", "not-a-resource-pattern"),
+            ("not a valid capability", ""),
+        ] {
+            let subject = Principal::agent_session("as-wave12-grant-invalid")
+                .with_on_behalf_of(Principal::local_user("u-wave12-grant-invalid"));
+            let issuer = kitx_governance::Principal::local_user("u-wave12-grant-invalid");
+            let store = Arc::new(kitx_governance::GrantStore::new());
+            let resources: Vec<&str> = if resource.is_empty() {
+                Vec::new()
+            } else {
+                vec![resource]
+            };
+            let script = grant_test_script(&subject, &[capability], &resources);
+            let options = grant_run_options(script, subject, Arc::clone(&store), issuer);
+            let report = run_agent(&kernel, options, |_card| AgentApprovalChoice::ApproveOnce)
+                .expect("run_agent invalid grant flow should return outcome");
+            assert_ne!(
+                report.exit_code, 0,
+                "invalid grant request must not succeed"
+            );
+            assert!(
+                store.list().is_empty(),
+                "invalid capability/resource must be rejected without signing"
+            );
+        }
     }
 
     struct BaselineSystemInfoProvider {

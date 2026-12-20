@@ -187,6 +187,7 @@ impl BaselineGuard for BrokenSignature {
 struct FakeHost {
     installs: Rc<RefCell<Vec<InstallRequest>>>,
     grants: Rc<RefCell<Vec<GrantRequest>>>,
+    grant_approvals: Rc<RefCell<Vec<GrantApproval>>>,
 }
 
 impl FakeHost {
@@ -194,6 +195,7 @@ impl FakeHost {
         Self {
             installs: Rc::new(RefCell::new(Vec::new())),
             grants: Rc::new(RefCell::new(Vec::new())),
+            grant_approvals: Rc::new(RefCell::new(Vec::new())),
         }
     }
 }
@@ -204,8 +206,18 @@ impl HostBridge for FakeHost {
         Ok(InstallOutcome::installed(request.provider_id.clone()))
     }
 
-    fn request_grant(&mut self, request: &GrantRequest) -> AgentResult<GrantOutcome> {
+    fn request_grant(
+        &mut self,
+        request: &GrantRequest,
+        approval: &GrantApproval,
+    ) -> AgentResult<GrantOutcome> {
+        assert!(
+            approval.matches(request),
+            "fake host must receive a matching approval proof"
+        );
+        assert_eq!(approval.scope(), crate::approval::ApprovalScope::Once);
         self.grants.borrow_mut().push(request.clone());
+        self.grant_approvals.borrow_mut().push(approval.clone());
         Ok(GrantOutcome::new("grant-demo-1"))
     }
 }
@@ -335,6 +347,30 @@ fn call_with_input(capability: CapabilityRef, input: JsonValue) -> ModelTurn {
     })
 }
 
+fn grant_request() -> GrantRequest {
+    GrantRequest::new(
+        agent_principal(),
+        vec!["kitx.gallery.latestImage@1".to_string()],
+        "读取手机最新照片",
+    )
+    .with_resources(vec!["kitx-fs://phone/photos/**".to_string()])
+}
+
+fn grant_turn() -> ModelTurn {
+    local_turn(ModelDecision::RequestGrant {
+        request: grant_request(),
+        reason: "需要读取手机照片".to_string(),
+    })
+}
+
+fn install_turn() -> ModelTurn {
+    local_turn(ModelDecision::RequestInstall {
+        request: InstallRequest::new("example.watercolor", "缺失水彩风格能力"),
+        gap: None,
+        reason: "需要安装本地水彩 Provider".to_string(),
+    })
+}
+
 struct Harness {
     runtime: AgentRuntime,
     remaining_turns: Rc<RefCell<VecDeque<ModelTurn>>>,
@@ -342,6 +378,7 @@ struct Harness {
     tool_calls: Rc<RefCell<Vec<ToolCall>>>,
     installs: Rc<RefCell<Vec<InstallRequest>>>,
     grants: Rc<RefCell<Vec<GrantRequest>>>,
+    grant_approvals: Rc<RefCell<Vec<GrantApproval>>>,
 }
 
 fn harness(
@@ -359,6 +396,7 @@ fn harness(
     let tool_calls = tools.calls.clone();
     let installs = host.installs.clone();
     let grants = host.grants.clone();
+    let grant_approvals = host.grant_approvals.clone();
     let config = AgentRuntimeConfig::new(
         "tr-01JB8Q0000000000000000000",
         Box::new(model),
@@ -378,6 +416,7 @@ fn harness(
         tool_calls,
         installs,
         grants,
+        grant_approvals,
     }
 }
 
@@ -702,6 +741,173 @@ fn grant_requests_are_issued_by_the_host_not_the_agent() {
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].subject, agent_principal());
     assert!(grants[0].to_json().lookup("issuer").is_none());
+    let approvals = h.grant_approvals.borrow();
+    assert_eq!(approvals.len(), 1);
+    assert!(approvals[0].matches(&request));
+    assert_eq!(approvals[0].approved_for(), &agent_principal());
+    assert_eq!(approvals[0].scope(), ApprovalScope::Once);
+    assert!(h.runtime.approval_memory().is_empty());
+}
+
+#[test]
+fn grant_is_always_asked_even_when_policy_is_model_decides() {
+    let policy =
+        AutonomyPolicy::new().with_level(ActionClass::GrantRequest, AutonomyLevel::ModelDecides);
+    let model = FakeModel::new(vec![grant_turn(), finish()])
+        .with_autonomy(AutonomyAdvice::Proceed, "模型认为可以授权");
+    let autonomy = model.autonomy.clone();
+    let mut h = harness(
+        policy,
+        RunLimits::default(),
+        model,
+        FakeIndex::new(),
+        FakeTools::new(),
+        FakeHost::new(),
+        Rc::new(Cell::new(1_000)),
+    );
+    let outcome = h.runtime.start(goal()).expect("start");
+    assert_eq!(outcome.status, RunStatus::AwaitingApproval);
+    let approval = outcome.approval.expect("approval request");
+    assert_eq!(approval.action.class, ActionClass::GrantRequest);
+    assert!(!approval.action.requires_approval);
+    assert!(approval.reason.contains("逐次"));
+    assert!(h.grants.borrow().is_empty());
+    // ModelDecides 不应被调用：autonomy 队列未被消费。
+    assert_eq!(autonomy.borrow().len(), 1);
+}
+
+#[test]
+fn grant_approval_scope_is_forced_once_and_not_remembered() {
+    let model = FakeModel::new(vec![grant_turn(), finish()]);
+    let mut h = harness(
+        AutonomyPolicy::new(),
+        RunLimits::default(),
+        model,
+        FakeIndex::new(),
+        FakeTools::new(),
+        FakeHost::new(),
+        Rc::new(Cell::new(1_000)),
+    );
+    let outcome = h.runtime.start(goal()).expect("start");
+    let approval = outcome.approval.expect("approval request");
+    let outcome = h
+        .runtime
+        .resolve_approval(&approval.approval_id, ApprovalResolution::approved_always())
+        .expect("resume");
+    assert_eq!(outcome.status, RunStatus::Completed);
+    let approvals = h.grant_approvals.borrow();
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].scope(), ApprovalScope::Once);
+    assert!(approvals[0].matches(&grant_request()));
+    drop(approvals);
+    assert!(h.runtime.approval_memory().is_empty());
+}
+
+#[test]
+fn a_second_grant_is_asked_again_despite_a_session_approval() {
+    let model = FakeModel::new(vec![grant_turn(), grant_turn(), finish()]);
+    let mut h = harness(
+        AutonomyPolicy::new(),
+        RunLimits::default(),
+        model,
+        FakeIndex::new(),
+        FakeTools::new(),
+        FakeHost::new(),
+        Rc::new(Cell::new(1_000)),
+    );
+    let outcome = h.runtime.start(goal()).expect("start");
+    let first = outcome.approval.expect("first approval request");
+    let outcome = h
+        .runtime
+        .resolve_approval(
+            &first.approval_id,
+            ApprovalResolution::approved_for_session(),
+        )
+        .expect("resume first");
+    assert_eq!(outcome.status, RunStatus::AwaitingApproval);
+    assert_eq!(events_of(&h.runtime, "approval_requested"), 2);
+    assert_eq!(h.grants.borrow().len(), 1);
+    assert!(h.runtime.approval_memory().is_empty());
+    let second = outcome.approval.expect("second approval request");
+    let outcome = h
+        .runtime
+        .resolve_approval(&second.approval_id, ApprovalResolution::approved_once())
+        .expect("resume second");
+    assert_eq!(outcome.status, RunStatus::Completed);
+    assert_eq!(h.grants.borrow().len(), 2);
+    assert_eq!(h.grant_approvals.borrow().len(), 2);
+}
+
+#[test]
+fn denied_grant_never_reaches_the_host_and_terminates() {
+    let model = FakeModel::new(vec![grant_turn(), finish()]);
+    let mut h = harness(
+        AutonomyPolicy::new(),
+        RunLimits::default(),
+        model,
+        FakeIndex::new(),
+        FakeTools::new(),
+        FakeHost::new(),
+        Rc::new(Cell::new(1_000)),
+    );
+    let outcome = h.runtime.start(goal()).expect("start");
+    let approval = outcome.approval.expect("approval request");
+    let outcome = h
+        .runtime
+        .resolve_approval(
+            &approval.approval_id,
+            ApprovalResolution::denied("不给授权"),
+        )
+        .expect("resume");
+    assert_eq!(outcome.status, RunStatus::BlockedByPolicy);
+    assert_eq!(
+        outcome.blocked.expect("blocked").source,
+        PolicySource::UserDenial
+    );
+    assert!(h.grants.borrow().is_empty());
+    assert!(h.grant_approvals.borrow().is_empty());
+    assert!(!has_event(&h.runtime, "host_action_requested"));
+}
+
+#[test]
+fn forbidden_grant_is_blocked_before_an_approval_card() {
+    let policy =
+        AutonomyPolicy::new().with_level(ActionClass::GrantRequest, AutonomyLevel::Forbidden);
+    let model = FakeModel::new(vec![grant_turn()]);
+    let mut h = harness(
+        policy,
+        RunLimits::default(),
+        model,
+        FakeIndex::new(),
+        FakeTools::new(),
+        FakeHost::new(),
+        Rc::new(Cell::new(1_000)),
+    );
+    let outcome = h.runtime.start(goal()).expect("start");
+    assert_eq!(outcome.status, RunStatus::BlockedByPolicy);
+    assert_eq!(events_of(&h.runtime, "approval_requested"), 0);
+    assert!(h.grants.borrow().is_empty());
+}
+
+#[test]
+fn provider_install_model_decides_still_proceeds_without_grant_gate() {
+    let policy =
+        AutonomyPolicy::new().with_level(ActionClass::ProviderInstall, AutonomyLevel::ModelDecides);
+    let model = FakeModel::new(vec![install_turn(), finish()])
+        .with_autonomy(AutonomyAdvice::Proceed, "官方来源，允许安装");
+    let mut h = harness(
+        policy,
+        RunLimits::default(),
+        model,
+        FakeIndex::new(),
+        FakeTools::new(),
+        FakeHost::new(),
+        Rc::new(Cell::new(1_000)),
+    );
+    let outcome = h.runtime.start(goal()).expect("start");
+    assert_eq!(outcome.status, RunStatus::Completed);
+    assert_eq!(h.installs.borrow().len(), 1);
+    assert_eq!(events_of(&h.runtime, "approval_requested"), 0);
 }
 
 #[test]

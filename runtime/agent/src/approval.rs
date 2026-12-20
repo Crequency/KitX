@@ -3,7 +3,7 @@
 //! 审批结果是**用户的选择**；它不签发 Grant、也不安装包。批准后 Runtime 才把动作交给宿主，
 //! 由宿主在自己的权限模型内执行。
 
-use kitx_kernel::Effects;
+use kitx_kernel::{Effects, Principal};
 use kitx_standard::json::JsonValue;
 
 use crate::autonomy::ActionClass;
@@ -300,7 +300,75 @@ impl PendingQuestion {
     }
 }
 
+/// 一次 Grant 申请的**用户批准凭证**。
+///
+/// 字段全私有、没有公开构造器：只有 `AgentRuntime::resolve_approval` 在用户批准后构造；
+/// 宿主（`HostBridge::request_grant`）只能读取与校验，不能伪造。凭证绑定 `GrantRequest`
+/// 的 KCJ 摘要，且作用域恒为 `Once`（Grant 不允许 Session/Always 复用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantApproval {
+    approval_id: String,
+    grant_request_digest: String,
+    approved_for: Principal,
+    approved_at_ms: u64,
+    scope: ApprovalScope,
+}
+
+impl GrantApproval {
+    pub(crate) fn new(
+        approval_id: String,
+        request: &GrantRequest,
+        approved_for: Principal,
+        approved_at_ms: u64,
+    ) -> Self {
+        Self {
+            approval_id,
+            grant_request_digest: digest(&request.to_json()),
+            approved_for,
+            approved_at_ms,
+            scope: ApprovalScope::Once,
+        }
+    }
+
+    pub fn approval_id(&self) -> &str {
+        &self.approval_id
+    }
+
+    pub fn grant_request_digest(&self) -> &str {
+        &self.grant_request_digest
+    }
+
+    pub fn approved_for(&self) -> &Principal {
+        &self.approved_for
+    }
+
+    pub fn approved_at_ms(&self) -> u64 {
+        self.approved_at_ms
+    }
+
+    /// Grant 批准的作用域恒为 `Once`。
+    pub fn scope(&self) -> ApprovalScope {
+        self.scope
+    }
+
+    /// 凭证是否绑定到这份 GrantRequest（重新计算 KCJ 摘要）。
+    pub fn matches(&self, request: &GrantRequest) -> bool {
+        self.grant_request_digest == digest(&request.to_json())
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        Obj::new()
+            .str("approvalId", self.approval_id.clone())
+            .str("grantRequestDigest", self.grant_request_digest.clone())
+            .value("approvedFor", self.approved_for.to_json())
+            .u64("approvedAtMs", self.approved_at_ms)
+            .str("scope", self.scope.as_str())
+            .build()
+    }
+}
+
 /// 本次运行内的审批记忆（`Session` / `Always` 生效；`Once` 不记录）。
+/// **Grant 永远不写入审批记忆**（即使调用方报 Session/Always）：Grant 必须逐次批准。
 fn scope_rank(scope: ApprovalScope) -> u8 {
     match scope {
         ApprovalScope::Once => 0,
@@ -320,7 +388,8 @@ impl ApprovalMemory {
     }
 
     pub fn remember(&mut self, key: ActionKey, scope: ApprovalScope) {
-        if scope == ApprovalScope::Once {
+        // Grant 是逐次授权：任何作用域都不能被记忆复用。
+        if key.class == ActionClass::GrantRequest || scope == ApprovalScope::Once {
             return;
         }
         if let Some(existing) = self
@@ -427,6 +496,40 @@ mod tests {
             json.lookup("input").and_then(|value| value.as_str()),
             Some("blob://a")
         );
+    }
+
+    #[test]
+    fn grant_approval_is_bound_to_the_exact_request_and_always_once() {
+        let principal = Principal::agent_session("as-1");
+        let request = GrantRequest::new(
+            principal.clone(),
+            vec!["kitx.gallery.latestImage@1".to_string()],
+            "读取照片",
+        )
+        .with_resources(vec!["kitx-fs://phone/photos/**".to_string()]);
+        let approval = GrantApproval::new("apr-0001".to_string(), &request, principal, 42);
+        assert!(approval.matches(&request));
+        assert_eq!(approval.scope(), ApprovalScope::Once);
+        assert_eq!(approval.approved_for(), &Principal::agent_session("as-1"));
+        assert_eq!(approval.approved_at_ms(), 42);
+        let mut widened = request.clone();
+        widened.resources = vec!["kitx-fs://**".to_string()];
+        assert!(!approval.matches(&widened));
+    }
+
+    #[test]
+    fn grants_are_never_remembered_even_with_a_wider_scope() {
+        let request = GrantRequest::new(
+            Principal::agent_session("as-1"),
+            vec!["kitx.gallery.latestImage@1".to_string()],
+            "读取照片",
+        );
+        let key = ActionRequest::for_grant(request, "申请授权").key();
+        let mut memory = ApprovalMemory::new();
+        memory.remember(key.clone(), ApprovalScope::Session);
+        memory.remember(key.clone(), ApprovalScope::Always);
+        assert!(memory.is_empty());
+        assert_eq!(memory.allows(&key), None);
     }
 
     #[test]

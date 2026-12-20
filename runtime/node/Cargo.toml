@@ -27,10 +27,11 @@ kitx-agent-session = { path = "../session" }
 kitx-harness = { path = "../harness" }
 # M4 Wave11：HostBridge 安装显式候选 .kxp 时用 PackageStore.verify_bytes / install_bytes。
 kitx-packages = { path = "../packages/kitx-packages" }
+# M4 Wave12：HostBridge request_grant 通过共享 GrantStore 签发（含 kernel-adapter Principal 转换）。
+kitx-governance = { path = "../governance", features = ["kernel-adapter"] }
 
 [dev-dependencies]
 kitx-identity = { path = "../identity" }
-kitx-governance = { path = "../governance", features = ["kernel-adapter"] }
 
 [lints]
 workspace = true

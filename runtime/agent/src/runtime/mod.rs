@@ -27,7 +27,8 @@ use std::sync::Arc;
 use kitx_standard::json::JsonValue;
 
 use crate::approval::{
-    ActionKey, ActionRequest, ApprovalMemory, ApprovalRequest, ApprovalResolution, PendingQuestion,
+    ActionKey, ActionRequest, ApprovalMemory, ApprovalRequest, ApprovalResolution, ApprovalScope,
+    GrantApproval, PendingQuestion,
 };
 use crate::autonomy::{ActionClass, AutonomyLevel, AutonomyPolicy, PolicySource, PolicyVerdict};
 use crate::budget::{BudgetSnapshot, LimitKind, RunBudget, RunLimits};
@@ -306,9 +307,17 @@ impl AgentRuntimeConfig {
 }
 
 enum PendingAction {
-    Tool { call: ToolCall },
-    Install { request: InstallRequest },
-    Grant { request: GrantRequest },
+    Tool {
+        call: ToolCall,
+    },
+    Install {
+        request: InstallRequest,
+    },
+    /// Grant 必须携带用户批准凭证；凭证只在 `resolve_approval` 中生成。
+    Grant {
+        request: GrantRequest,
+        approval: Option<GrantApproval>,
+    },
 }
 
 enum GateOutcome {
@@ -511,11 +520,18 @@ impl AgentRuntime {
         self.pending_request = None;
         let key = request.action.key();
         let approved = resolution.is_approved();
-        let scope = resolution.scope();
+        let is_grant = request.action.class == ActionClass::GrantRequest;
+        let requested_scope = resolution.scope();
+        // Grant 不允许 Session/Always：即使调用方这样报，也只按一次生效且不写审批记忆。
+        let effective_scope = if is_grant {
+            Some(ApprovalScope::Once)
+        } else {
+            requested_scope
+        };
         self.record(TraceEventKind::ApprovalResolved {
             approval_id: approval_id.to_string(),
             approved,
-            scope,
+            scope: effective_scope,
             reason: resolution.reason_text(),
         });
         if approved {
@@ -535,18 +551,52 @@ impl AgentRuntime {
                 self.state.transition(AgentPhase::Planning)?;
                 return self.finish_blocked(request.action, PolicySource::Baseline, violation);
             }
-            if let Some(scope) = scope {
-                self.approvals.remember(key.clone(), scope);
+            if is_grant {
+                let grant_request = match &action {
+                    PendingAction::Grant { request, .. } => request.clone(),
+                    _ => {
+                        return Err(AgentError::internal("Grant 审批恢复时待执行动作不是 Grant"));
+                    }
+                };
+                let approved_for = match self.goal.as_ref() {
+                    Some(goal) => goal.principal.clone(),
+                    None => return Err(AgentError::internal("缺少目标，无法构造 Grant 批准凭证")),
+                };
+                let approval = GrantApproval::new(
+                    approval_id.to_string(),
+                    &grant_request,
+                    approved_for,
+                    self.clock.now_unix_ms(),
+                );
+                self.pending_action = Some(PendingAction::Grant {
+                    request: grant_request,
+                    approval: Some(approval),
+                });
+                self.transcript.push(TranscriptEntry::PolicyNote {
+                    step: self.step,
+                    text: if requested_scope == Some(ApprovalScope::Once) {
+                        "Grant 已获用户逐次批准；批准凭证只用于本次签发，不写入审批记忆".to_string()
+                    } else {
+                        "Grant 已获用户逐次批准；请求的作用域被强制降为 once（Grant 不可复用批准）"
+                            .to_string()
+                    },
+                });
+            } else {
+                if let Some(scope) = requested_scope {
+                    self.approvals.remember(key.clone(), scope);
+                }
+                self.transcript.push(TranscriptEntry::PolicyNote {
+                    step: self.step,
+                    text: format!(
+                        "用户批准动作「{}」（作用域 {}）",
+                        request.action.summary,
+                        requested_scope
+                            .map(|value| value.as_str())
+                            .unwrap_or("once")
+                    ),
+                });
+                self.pending_action = Some(action);
             }
-            self.transcript.push(TranscriptEntry::PolicyNote {
-                step: self.step,
-                text: format!(
-                    "用户批准动作「{}」（作用域 {}）",
-                    request.action.summary,
-                    scope.map(|value| value.as_str()).unwrap_or("once")
-                ),
-            });
-            self.pending_action = Some(action);
             self.state.transition(AgentPhase::Acting)?;
         } else {
             self.denied.push(key);
@@ -562,7 +612,7 @@ impl AgentRuntime {
             // 安装是 privileged 宿主动作：用户拒绝后不把控制权交回模型继续尝试，
             // 直接以 user_denial 终止本次 run（与 CLI/E2E 的 deny 不安装语义一致）。
             // 普通工具审批仍保持「拒绝后回 Planning，模型可 graceful finish」。
-            if request.action.class == ActionClass::ProviderInstall {
+            if request.action.class == ActionClass::ProviderInstall || is_grant {
                 return self.finish_blocked(
                     request.action,
                     PolicySource::UserDenial,
@@ -941,7 +991,10 @@ impl AgentRuntime {
         }
         let summary = format!("申请授权 {}", request.capabilities.join(", "));
         let action = ActionRequest::for_grant(request.clone(), summary);
-        let pending = PendingAction::Grant { request };
+        let pending = PendingAction::Grant {
+            request,
+            approval: None,
+        };
         self.apply_gate_without_schema(action, pending, now)
     }
 
@@ -1024,6 +1077,22 @@ impl AgentRuntime {
                 source: PolicySource::Policy,
                 reason,
             });
+        }
+        // Grant 是授权申请：无论 AutonomyPolicy 档位（含 ModelDecides→Proceed）、`requires_approval`
+        // 或历史 Session/Always 批准如何，都必须逐次询问用户；此分支不查审批记忆，也不调用模型
+        // 自主判断。`GrantApproval` 只能由 `resolve_approval` 在用户批准后构造。
+        if class == ActionClass::GrantRequest {
+            let reason =
+                "Grant 申请必须逐次用户批准（不能被 autonomy policy 或历史批准替代）".to_string();
+            let request = self.make_approval_request(action, now, reason.clone());
+            self.record_policy(
+                class,
+                level,
+                PolicyVerdict::AwaitApproval,
+                PolicySource::Policy,
+                reason,
+            );
+            return Ok(GateOutcome::AwaitApproval { request });
         }
         if action.requires_approval {
             if let Some(scope) = self.approvals.allows(&key) {
@@ -1266,12 +1335,29 @@ impl AgentRuntime {
                 self.state.transition(AgentPhase::Observing)?;
                 Ok(None)
             }
-            PendingAction::Grant { request } => {
+            PendingAction::Grant { request, approval } => {
+                // 结构性兜底：没有用户批准凭证就绝不调用宿主签发；即使未来 gate 出错，也不会
+                // 让 Grant 在无审批的情况下到达 GrantStore。
+                let Some(approval) = approval else {
+                    return Ok(Some(self.finish_failed(AgentError::internal(
+                        "Grant 执行缺少用户批准凭证（不得无审批签发）",
+                    ))?));
+                };
+                if !approval.matches(&request) {
+                    return Ok(Some(self.finish_failed(AgentError::internal(
+                        "Grant 批准凭证与当前请求不一致（已拒绝签发）",
+                    ))?));
+                }
+                if approval.approved_for() != &request.subject {
+                    return Ok(Some(self.finish_failed(AgentError::internal(
+                        "Grant 批准凭证的批准主体与请求 subject 不一致（已拒绝签发）",
+                    ))?));
+                }
                 self.record(TraceEventKind::HostActionRequested {
                     class: ActionClass::GrantRequest,
                     summary: format!("申请授权 {}", request.capabilities.join(", ")),
                 });
-                let outcome = match self.host.request_grant(&request) {
+                let outcome = match self.host.request_grant(&request, &approval) {
                     Ok(outcome) => outcome,
                     Err(error) => return Ok(Some(self.finish_failed(error)?)),
                 };

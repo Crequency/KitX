@@ -8,7 +8,7 @@
 //! 宿主填 `BaselineFacts`/实现 `BaselineFactSource`，由 `evaluate_baseline` 给出可解释的
 //! `Pass / Fail / Unknown / NotApplicable` 报告。`BaselineGuard` 只是 Runtime 调用的 trait。
 
-use crate::approval::ActionRequest;
+use crate::approval::{ActionRequest, GrantApproval};
 use crate::baseline::BaselineReport;
 use crate::capability::{GrantOutcome, GrantRequest, InstallOutcome, InstallRequest};
 use crate::error::AgentResult;
@@ -21,7 +21,16 @@ pub trait BaselineGuard {
 
 /// 宿主特权动作。实现方必须保证：安装走包管理器的签名/隔离流程；Grant 由用户批准的签发方
 /// 写入 GrantStore，而不是由 Agent 构造。
+///
+/// `request_grant` 的 `approval` 是不可伪造的用户批准凭证：字段私有、无公开构造器，只能由
+/// AgentRuntime 在逐次用户批准后构造。实现方必须校验 `approval.matches(request)`、
+/// `approval.scope() == ApprovalScope::Once`、`approval.approved_for() == &request.subject`，
+/// 再以用户/账户作为 issuer 写入 GrantStore；校验失败必须返回错误，不得签发。
 pub trait HostBridge {
     fn install_provider(&mut self, request: &InstallRequest) -> AgentResult<InstallOutcome>;
-    fn request_grant(&mut self, request: &GrantRequest) -> AgentResult<GrantOutcome>;
+    fn request_grant(
+        &mut self,
+        request: &GrantRequest,
+        approval: &GrantApproval,
+    ) -> AgentResult<GrantOutcome>;
 }

@@ -16,6 +16,7 @@
 //!
 //! 关键不变量：
 //! 1. Agent 永远不能给自己发 Grant：`GrantRequest` 没有 issuer 字段，签发只能由宿主完成；
+//!    Grant 动作无条件逐次审批，宿主只接受 Runtime 构造的不可伪造 `GrantApproval` 凭证；
 //! 2. 三类状态必须分开：Permission/Grant（有没有资格，Node 判定）、AutonomyLevel（要不要问人，
 //!    本 crate 判定）、系统底线（签名/吊销/平台兼容，`BaselineGuard` 判定）；
 //! 3. 模型不输出私有思维链：`ModelDecision` 是结构化决定 + 可展示的理由（`reason`）；
@@ -40,7 +41,7 @@ mod trace;
 
 pub use approval::{
     ActionKey, ActionRequest, ApprovalMemory, ApprovalRequest, ApprovalResolution, ApprovalScope,
-    PendingQuestion,
+    GrantApproval, PendingQuestion,
 };
 pub use autonomy::{
     ActionClass, AutonomyAdvice, AutonomyJudgment, AutonomyLevel, AutonomyPolicy, PolicySource,

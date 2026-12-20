@@ -501,10 +501,17 @@ impl Session {
     /// BaselineGuard 需要它来读已注册 Provider 的真实 manifest（平台/来源事实）。
     fn open_with_provider_runtime(
         common: &CommonOptions,
-    ) -> Result<(Session, Option<Arc<kitx_provider_runtime::ProviderRuntime>>), Failure> {
+    ) -> Result<
+        (
+            Session,
+            Option<Arc<kitx_provider_runtime::ProviderRuntime>>,
+            Option<Arc<kitx_governance::Authorizer>>,
+        ),
+        Failure,
+    > {
         if let Some(command_line) = &common.ipc {
             let client = IpcClient::spawn_command_line(command_line).map_err(ipc_failure)?;
-            return Ok((Session::Ipc(client), None));
+            return Ok((Session::Ipc(client), None, None));
         }
         let options = headless_options(common);
         let assembled = assembly::build_assembled(&options).map_err(|error| {
@@ -519,11 +526,12 @@ impl Session {
         let assembly::AssembledNode {
             node,
             provider_runtime,
+            governance,
             ..
         } = assembled;
         node.start()
             .map_err(|error| Failure::internal(format!("node failed to start: {error}")))?;
-        Ok((Session::Embedded(node), provider_runtime))
+        Ok((Session::Embedded(node), provider_runtime, Some(governance)))
     }
 
     fn capabilities(&mut self, include_test_only: bool) -> Result<JsonValue, Failure> {
@@ -3257,7 +3265,7 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
         common.approval_run_id = Some(trace_id.clone());
         let approval_recorder = Arc::new(kitx_node::approval::RuntimeApprovalRecorder::new());
         common.approval_recorder = Some(Arc::clone(&approval_recorder));
-        let (session, provider_runtime) = Session::open_with_provider_runtime(&common)?;
+        let (session, provider_runtime, governance) = Session::open_with_provider_runtime(&common)?;
         let (kernel, principal_json) = match &session {
             Session::Embedded(node) => (node.kernel().clone(), node.principal_json().clone()),
             Session::Ipc(_) => {
@@ -3294,6 +3302,14 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
                     error.message()
                 ))
             })?;
+        // Wave12：与 Kernel 的 GovernanceAuthorizer 共享同一个 GrantStore；issuer 是用户/宿主
+        // 的默认 principal（从 node default principal 的 kernel 形态转换，不是 AgentSession）。
+        let grant_store = governance
+            .as_ref()
+            .map(|authorizer| Arc::clone(authorizer.store()));
+        let grant_issuer = Some(kitx_governance::kernel_adapter::principal_from_kernel(
+            &user_principal,
+        ));
         let agent_principal =
             kitx_kernel::Principal::agent_session(session_id).with_on_behalf_of(user_principal);
         let allowed_actions = approve_actions.clone();
@@ -3362,6 +3378,8 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
             package_revocations,
             candidate_packages,
             candidate_store,
+            grant_store,
+            grant_issuer,
         };
         let report =
             kitx_node::agent::run_agent(&kernel, options, &mut decide).map_err(|error| {
@@ -3445,6 +3463,32 @@ fn format_agent_approval_card(card: &JsonValue) -> String {
             })
             .unwrap_or_default()
     };
+    if let Some(install) = action.lookup("install") {
+        let field = |name: &str| {
+            install
+                .lookup(name)
+                .and_then(JsonValue::as_str)
+                .unwrap_or("-")
+        };
+        output.push_str(&format!(
+            "  install: providerId={} version={} packageDigest={} reason={}\n",
+            field("providerId"),
+            field("version"),
+            field("packageDigest"),
+            field("reason")
+        ));
+    }
+    if let Some(grant) = action.lookup("grant") {
+        output.push_str(&format!(
+            "  grant: capabilities=[{}] resources=[{}] reason={}\n",
+            list(grant.lookup("capabilities")),
+            list(grant.lookup("resources")),
+            grant
+                .lookup("reason")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("-")
+        ));
+    }
     output.push_str(&format!(
         "  permissions: [{}]\n",
         list(action.lookup("permissions"))
