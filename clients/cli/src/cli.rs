@@ -130,6 +130,8 @@ workflow 选项:
                                 未声明的 class 直接拒绝，绝不自动 approve。
    --approve-approval <id>      逐卡批准指定 approvalId（可重复；还须匹配 --approve-action 的 class）。
                                 未列出的审批卡默认拒绝；--approve-action 单独不再批准任何卡。
+   --candidate-package <path>   显式本地 .kxp 候选包（可重复）；只供宿主 candidate facts + 审批后的真实安装，
+                                不能由模型提供路径；需 --store/--state-dir。
    --approval-interactive       对已允许 class 的审批卡在 stderr 展示摘要并读 stdin 一行（y/yes 才批准）。
    --trace-out <file>           追加脱敏 kitx.trace/v1 信封（agent.trace 文档的 envelopes）到 JSONL。
    --autonomy <class>=<level>   覆盖 AgentRuntime 的 AutonomyPolicy（可重复；level=forbidden|ask|
@@ -393,6 +395,8 @@ struct CommonOptions {
     trusted_keys: Option<kitx_packages::TrustedKeySet>,
     /// Wave10：只来自显式 --revocation-list <file>（kitx.revocation-list/1）；None=未检查。
     revocation_list: Option<kitx_packages::RevocationList>,
+    /// Wave11：用户显式 --candidate-package <path>（可多次）；只供 agent 安装候选，模型不能写路径。
+    candidate_packages: Vec<PathBuf>,
 }
 
 fn headless_options(common: &CommonOptions) -> HeadlessOptions {
@@ -465,6 +469,11 @@ fn consume_common_flag(
                 .map_err(Failure::package)?;
             common.revocation_list = Some(list);
         }
+        "--candidate-package" => common.candidate_packages.push(PathBuf::from(next_value(
+            args,
+            index,
+            "--candidate-package",
+        )?)),
         "--without-provider" => {
             common.without_providers = true;
             *index += 1;
@@ -2168,70 +2177,19 @@ fn store_override(explicit: Option<PathBuf>) -> Option<PathBuf> {
     None
 }
 
-/// m2 Wave9 SignatureReport → kitx_agent_runtime SignatureFacts 的映射（§13.5）。
-/// 只信 report.status/verified；不清空 reason/artifacts，未知 status 保守 Unknown。
+/// m2 SignatureReport → kitx_agent_runtime SignatureFacts 的映射（实现移到 kitx_node::agent，
+/// 供 installed 回执与 Wave11 候选 verify_bytes 共用同一张映射表）。
 pub fn signature_facts_from_report(
     report: &kitx_packages::SignatureReport,
 ) -> kitx_node::agent::SignatureFacts {
-    use kitx_node::agent::SignatureFacts;
-    match report.status.as_str() {
-        "verified" if report.verified => SignatureFacts::Verified {
-            key_id: report.key_id.clone(),
-        },
-        "invalid" => SignatureFacts::Invalid {
-            reason: report
-                .reason
-                .clone()
-                .unwrap_or_else(|| "signature_invalid".to_string()),
-        },
-        "absent" => SignatureFacts::Absent,
-        "present-unverified" => SignatureFacts::PresentUnverified {
-            artifacts: report.artifacts.clone(),
-            reason: report
-                .reason
-                .clone()
-                .unwrap_or_else(|| "present-unverified".to_string()),
-        },
-        "verified" => SignatureFacts::Unknown {
-            reason: "SignatureReport.status=verified 但 verified=false，结论不一致".to_string(),
-        },
-        other => SignatureFacts::Unknown {
-            reason: format!("未知 SignatureReport.status：{other}"),
-        },
-    }
+    kitx_node::agent::signature_facts_from_report(report)
 }
 
-/// m2 Wave10 RevocationReport → kitx_agent_runtime RevocationFacts 的映射。
-/// 只有显式快照的 not-revoked 才可为 NotRevoked（source 原样保留）；not-checked/缺 source 保持 Unknown。
+/// m2 RevocationReport → kitx_agent_runtime RevocationFacts 的映射（与候选 facts 共用实现）。
 pub fn revocation_facts_from_report(
     report: &kitx_packages::RevocationReport,
 ) -> kitx_node::agent::RevocationFacts {
-    use kitx_node::agent::RevocationFacts;
-    match report.status.as_str() {
-        "revoked" => RevocationFacts::Revoked {
-            source: report
-                .source
-                .clone()
-                .unwrap_or_else(|| "operator-revocation-list".to_string()),
-            detail: report.detail.clone(),
-        },
-        "not-revoked" => match report.source.clone() {
-            Some(source) => RevocationFacts::NotRevoked { source },
-            None => RevocationFacts::Unknown {
-                reason: "RevocationReport.status=not-revoked 但缺少 source，不能当作 NotRevoked"
-                    .to_string(),
-            },
-        },
-        "not-checked" => RevocationFacts::NoRevocationSource {
-            reason: report
-                .reason
-                .clone()
-                .unwrap_or_else(|| "no_revocation_list".to_string()),
-        },
-        other => RevocationFacts::Unknown {
-            reason: format!("未知 RevocationReport.status：{other}"),
-        },
-    }
+    kitx_node::agent::revocation_facts_from_report(report)
 }
 
 /// Wave10：仅在显式 --trusted-keys 非空（signature）或显式 --revocation-list（revocation）时
@@ -2353,6 +2311,38 @@ fn package_baseline_facts_for_agent(
             })
             .collect(),
     ))
+}
+
+/// Wave11：显式 --candidate-package 的验证/安装 store（trust keys + revocation list）。
+/// 默认 SignaturePolicy=AllowUnsigned 以保留 candidate 的真实 Invalid 报告给 baseline 判 Fail；
+/// NodeHostBridge 在真正安装时克隆它并强制 RequireSignature。
+fn candidate_package_store_for_agent(
+    common: &CommonOptions,
+) -> Result<Option<kitx_packages::PackageStore>, Failure> {
+    if common.candidate_packages.is_empty() {
+        return Ok(None);
+    }
+    let Some(store_root) = headless_options(common).resolved_store_root() else {
+        return Err(Failure::invalid_argument(
+            "--candidate-package 需要 --store 或 --state-dir（安装目标 store 必须明确）"
+                .to_string(),
+        ));
+    };
+    let Some(standard_root) = assembly::locate_standard_root() else {
+        return Err(Failure::internal(
+            "standard directory not found (set KITX_STANDARD or run from the repository root)"
+                .to_string(),
+        ));
+    };
+    let mut store =
+        kitx_packages::PackageStore::open(store_root, standard_root).map_err(Failure::package)?;
+    if let Some(keys) = common.trusted_keys.as_ref() {
+        store = store.with_trusted_keys(keys.clone());
+    }
+    if let Some(list) = common.revocation_list.as_ref() {
+        store = store.with_revocation_list(list.clone());
+    }
+    Ok(Some(store))
 }
 
 fn render_packages_human(subcommand: &str, payload: &JsonValue) -> String {
@@ -3294,6 +3284,9 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
         }
         // Wave10：只有显式 --trusted-keys 非空才从 PackageStore 的安装回执构造签名事实。
         let (package_signatures, package_revocations) = package_baseline_facts_for_agent(&common)?;
+        // Wave11：用户显式给出的本地候选路径（可多次）与候选验证 store。
+        let candidate_store = candidate_package_store_for_agent(&common)?;
+        let candidate_packages = common.candidate_packages.clone();
         let user_principal =
             kitx_kernel::Principal::from_json(&principal_json).map_err(|error| {
                 Failure::internal(format!(
@@ -3367,6 +3360,8 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
             provider_manifests,
             package_signatures,
             package_revocations,
+            candidate_packages,
+            candidate_store,
         };
         let report =
             kitx_node::agent::run_agent(&kernel, options, &mut decide).map_err(|error| {

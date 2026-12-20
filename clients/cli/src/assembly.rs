@@ -176,6 +176,19 @@ pub struct AssembledNode {
 }
 
 /// 组装一个 ready 前的无头 Node（调用方负责 `node.start()`）。
+/// 测试身份 Grant 的 id 必须满足 `grant-[A-Za-z0-9._-]{1,64}`。
+/// identity label（≤48）与 agent session（默认含 label）相加可能超过 64；
+/// 超长时退化为稳定哈希后缀，避免 CLI 自己的预置 Grant 被 Governance 拒绝。
+fn agent_grant_id(identity: &str, session_id: &str) -> String {
+    let raw = format!("grant-agent-{identity}-{session_id}");
+    if raw.len() <= 70 {
+        return raw;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&raw, &mut hasher);
+    format!("grant-agent-{:016x}", std::hash::Hasher::finish(&hasher))
+}
+
 pub fn build_node(options: &HeadlessOptions) -> Result<Node, AssemblyError> {
     Ok(build_assembled(options)?.node)
 }
@@ -280,7 +293,7 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
             if let Some(session_id) = &options.agent_session {
                 let agent_subject = GovernancePrincipal::agent_session(session_id.clone())
                     .with_on_behalf_of(default_principal.clone());
-                let grant_id = format!("grant-agent-{}-{}", identity.label(), session_id);
+                let grant_id = agent_grant_id(identity.label(), session_id);
                 let grant = Grant::new(
                     grant_id,
                     identity.principal().clone(),

@@ -44,6 +44,28 @@ fn stderr_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn trace_events(payload: &JsonValue) -> Vec<JsonValue> {
+    payload
+        .lookup("trace")
+        .and_then(|trace| trace.lookup("envelopes"))
+        .and_then(JsonValue::as_array)
+        .expect("trace.envelopes")
+        .iter()
+        .map(|envelope| {
+            envelope
+                .lookup("payload")
+                .cloned()
+                .expect("trace envelope payload")
+        })
+        .collect()
+}
+
+fn trace_event<'a>(events: &'a [JsonValue], kind: &str) -> Option<&'a JsonValue> {
+    events
+        .iter()
+        .find(|event| event.lookup("kind").and_then(JsonValue::as_str) == Some(kind))
+}
+
 struct TempDir {
     path: PathBuf,
 }
@@ -534,5 +556,326 @@ fn trusted_keys_flag_enables_require_signature_install_in_cli() {
     assert_eq!(
         payload.lookup("code").and_then(JsonValue::as_str),
         Some("lifecycle.package_signature_required")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Wave11：显式 --candidate-package → candidate PackageFacts → 审批后 HostBridge 真安装
+// ---------------------------------------------------------------------------
+
+const CANDIDATE_INSTALL_SCRIPT: &str = r#"[
+  {"kind":"request_install","install":{"providerId":"kitx.example.hello-kitx","version":"0.2.0-m2","reason":"安装用户显式候选包"},"reason":"申请安装显式候选 Provider"},
+  {"kind":"finish","summary":"候选包安装流程结束","result":{"simulated":true}}
+]"#;
+
+struct CandidateSetup {
+    archive: PathBuf,
+    keys: PathBuf,
+    revocation: PathBuf,
+    script: PathBuf,
+}
+
+fn write_candidate_setup(
+    temp: &TempDir,
+    fixture: &SignedFixture,
+    trusted_key_id: &str,
+    trusted_public: Ed25519PublicKey,
+) -> CandidateSetup {
+    let archive = temp.path().join("candidate.kxp");
+    fs::write(&archive, &fixture.archive).expect("write signed candidate archive");
+    let keys = temp.path().join("candidate-trusted-keys.json");
+    fs::write(&keys, trusted_keys_json(trusted_key_id, &trusted_public))
+        .expect("write candidate trusted keys");
+    let revocation = temp.path().join("candidate-revocation-list.json");
+    fs::write(
+        &revocation,
+        r#"{"schema":"kitx.revocation-list/1","listId":"wave11-test","entries":[]}"#,
+    )
+    .expect("write candidate revocation list");
+    let script = temp.path().join("candidate-install-script.json");
+    fs::write(&script, CANDIDATE_INSTALL_SCRIPT).expect("write candidate install script");
+    CandidateSetup {
+        archive,
+        keys,
+        revocation,
+        script,
+    }
+}
+
+#[test]
+fn candidate_install_requires_approval_and_installs_real_package() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("candidate-install");
+    let setup = write_candidate_setup(&temp, &fixture, &fixture.key_id, fixture.public_key);
+    let store = temp.path().join("store");
+    fs::create_dir_all(&store).expect("create candidate store");
+    let archive_str = setup.archive.to_str().expect("archive path");
+    let keys_str = setup.keys.to_str().expect("keys path");
+    let revocation_str = setup.revocation.to_str().expect("revocation path");
+    let script_str = setup.script.to_str().expect("script path");
+    let store_str = store.to_str().expect("store path");
+
+    let approved = run_kitx(&[
+        "agent",
+        "run",
+        "--goal",
+        "安装用户显式给出的候选包",
+        "--identity",
+        "wave11-candidate-install",
+        "--script",
+        script_str,
+        "--store",
+        store_str,
+        "--trusted-keys",
+        keys_str,
+        "--revocation-list",
+        revocation_str,
+        "--candidate-package",
+        archive_str,
+        "--approve-action",
+        "provider_install",
+        "--approve-approval",
+        "apr-0001",
+        "--json",
+    ]);
+    assert_eq!(
+        approved.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&approved)
+    );
+    let payload = stdout_json(&approved);
+    assert_eq!(
+        payload.lookup("status").and_then(JsonValue::as_str),
+        Some("completed")
+    );
+    let events = trace_events(&payload);
+    let host_result = trace_event(&events, "host_action_result")
+        .expect("approved install must reach HostBridge and record host_action_result");
+    assert_eq!(
+        host_result.lookup("action").and_then(JsonValue::as_str),
+        Some("provider_install")
+    );
+    assert_eq!(
+        host_result.lookup("succeeded").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let detail = host_result
+        .lookup("detail")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    assert!(detail.contains("已安装"), "detail: {detail}");
+    assert!(
+        detail.contains("install-receipt.json"),
+        "detail must point at the receipt: {detail}"
+    );
+
+    let listed = run_kitx(&[
+        "packages",
+        "list",
+        "--store",
+        store_str,
+        "--trusted-keys",
+        keys_str,
+        "--revocation-list",
+        revocation_str,
+        "--json",
+    ]);
+    assert_eq!(
+        listed.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&listed)
+    );
+    let listed = stdout_json(&listed);
+    let packages = listed
+        .lookup("packages")
+        .and_then(JsonValue::as_array)
+        .expect("packages after install");
+    assert_eq!(packages.len(), 1, "one candidate must be installed");
+    assert_eq!(
+        packages[0].lookup("packageId").and_then(JsonValue::as_str),
+        Some("kitx.example.hello-kitx")
+    );
+    assert_eq!(
+        packages[0]
+            .lookup("signature")
+            .and_then(|signature| signature.lookup("status"))
+            .and_then(JsonValue::as_str),
+        Some("verified")
+    );
+}
+
+#[test]
+fn candidate_install_without_approval_does_not_install() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("candidate-unapproved");
+    let setup = write_candidate_setup(&temp, &fixture, &fixture.key_id, fixture.public_key);
+    let store = temp.path().join("store");
+    fs::create_dir_all(&store).expect("create candidate store");
+    let archive_str = setup.archive.to_str().expect("archive path");
+    let keys_str = setup.keys.to_str().expect("keys path");
+    let revocation_str = setup.revocation.to_str().expect("revocation path");
+    let script_str = setup.script.to_str().expect("script path");
+    let store_str = store.to_str().expect("store path");
+
+    let denied = run_kitx(&[
+        "agent",
+        "run",
+        "--goal",
+        "安装用户显式给出的候选包（未批准）",
+        "--identity",
+        "wave11-candidate-unapproved",
+        "--script",
+        script_str,
+        "--store",
+        store_str,
+        "--trusted-keys",
+        keys_str,
+        "--revocation-list",
+        revocation_str,
+        "--candidate-package",
+        archive_str,
+        "--json",
+    ]);
+    assert_eq!(
+        denied.status.code(),
+        Some(8),
+        "stderr: {}",
+        stderr_text(&denied)
+    );
+    let payload = stdout_json(&denied);
+    assert_eq!(
+        payload.lookup("status").and_then(JsonValue::as_str),
+        Some("blocked_by_policy")
+    );
+    assert_eq!(
+        payload
+            .lookup("blocked")
+            .and_then(|blocked| blocked.lookup("source"))
+            .and_then(JsonValue::as_str),
+        Some("user_denial")
+    );
+    let events = trace_events(&payload);
+    assert!(trace_event(&events, "host_action_requested").is_none());
+    assert!(trace_event(&events, "host_action_result").is_none());
+
+    let listed = run_kitx(&[
+        "packages",
+        "list",
+        "--store",
+        store_str,
+        "--trusted-keys",
+        keys_str,
+        "--revocation-list",
+        revocation_str,
+        "--json",
+    ]);
+    assert_eq!(listed.status.code(), Some(0));
+    let listed = stdout_json(&listed);
+    assert_eq!(
+        listed
+            .lookup("packages")
+            .and_then(JsonValue::as_array)
+            .map(|packages| packages.len()),
+        Some(0),
+        "unapproved install must leave the store empty"
+    );
+}
+
+#[test]
+fn candidate_install_with_invalid_signature_is_baseline_fail_and_not_installed() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let wrong_key = DeviceSecretKeys::generate().expect("generate wrong key");
+    let temp = TempDir::new("candidate-invalid-signature");
+    // 同一 keyId、错公钥 → SignatureReport=invalid（不是缺失/未验证）。
+    let setup = write_candidate_setup(
+        &temp,
+        &fixture,
+        &fixture.key_id,
+        wrong_key.public_keys().signing,
+    );
+    let store = temp.path().join("store");
+    fs::create_dir_all(&store).expect("create candidate store");
+    let archive_str = setup.archive.to_str().expect("archive path");
+    let keys_str = setup.keys.to_str().expect("keys path");
+    let revocation_str = setup.revocation.to_str().expect("revocation path");
+    let script_str = setup.script.to_str().expect("script path");
+    let store_str = store.to_str().expect("store path");
+
+    let blocked = run_kitx(&[
+        "agent",
+        "run",
+        "--goal",
+        "安装签名无效的候选包必须被 baseline 阻断",
+        "--identity",
+        "wave11-candidate-invalid",
+        "--script",
+        script_str,
+        "--store",
+        store_str,
+        "--trusted-keys",
+        keys_str,
+        "--revocation-list",
+        revocation_str,
+        "--candidate-package",
+        archive_str,
+        "--approve-action",
+        "provider_install",
+        "--approve-approval",
+        "apr-0001",
+        "--json",
+    ]);
+    assert_eq!(
+        blocked.status.code(),
+        Some(8),
+        "stderr: {}",
+        stderr_text(&blocked)
+    );
+    let payload = stdout_json(&blocked);
+    assert_eq!(
+        payload.lookup("status").and_then(JsonValue::as_str),
+        Some("blocked_by_policy")
+    );
+    assert_eq!(
+        payload
+            .lookup("blocked")
+            .and_then(|blocked| blocked.lookup("source"))
+            .and_then(JsonValue::as_str),
+        Some("baseline")
+    );
+    let reason = payload
+        .lookup("blocked")
+        .and_then(|blocked| blocked.lookup("reason"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    assert!(
+        reason.contains("签名=fail") && reason.contains("包签名无效"),
+        "reason: {reason}"
+    );
+    let events = trace_events(&payload);
+    assert!(trace_event(&events, "host_action_requested").is_none());
+    assert!(trace_event(&events, "approval_requested").is_none());
+
+    let listed = run_kitx(&[
+        "packages",
+        "list",
+        "--store",
+        store_str,
+        "--trusted-keys",
+        keys_str,
+        "--revocation-list",
+        revocation_str,
+        "--json",
+    ]);
+    assert_eq!(listed.status.code(), Some(0));
+    let listed = stdout_json(&listed);
+    assert_eq!(
+        listed
+            .lookup("packages")
+            .and_then(JsonValue::as_array)
+            .map(|packages| packages.len()),
+        Some(0),
+        "invalid-signature candidate must not be installed"
     );
 }

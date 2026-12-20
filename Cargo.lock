@@ -390,6 +390,7 @@ dependencies = [
  "kitx-kernel",
  "kitx-model-gateway",
  "kitx-network",
+ "kitx-packages",
  "kitx-remote",
  "kitx-standard",
  "kitx-workflow",

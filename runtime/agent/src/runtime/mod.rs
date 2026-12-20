@@ -559,6 +559,16 @@ impl AgentRuntime {
                 ),
             });
             self.state.transition(AgentPhase::Planning)?;
+            // 安装是 privileged 宿主动作：用户拒绝后不把控制权交回模型继续尝试，
+            // 直接以 user_denial 终止本次 run（与 CLI/E2E 的 deny 不安装语义一致）。
+            // 普通工具审批仍保持「拒绝后回 Planning，模型可 graceful finish」。
+            if request.action.class == ActionClass::ProviderInstall {
+                return self.finish_blocked(
+                    request.action,
+                    PolicySource::UserDenial,
+                    resolution.reason_text(),
+                );
+            }
         }
         self.drive()
     }

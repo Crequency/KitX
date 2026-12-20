@@ -25,6 +25,8 @@ kitx-model-gateway = { path = "../gateway" }
 # M4：Node 侧 ConfirmationAuthority 适配（harness trait → session 一次性凭证）
 kitx-agent-session = { path = "../session" }
 kitx-harness = { path = "../harness" }
+# M4 Wave11：HostBridge 安装显式候选 .kxp 时用 PackageStore.verify_bytes / install_bytes。
+kitx-packages = { path = "../packages/kitx-packages" }
 
 [dev-dependencies]
 kitx-identity = { path = "../identity" }

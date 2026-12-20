@@ -5,7 +5,7 @@
 //! - KernelToolInvoker：Agent 的 ToolInvoker -> Kernel::invoke（真实治理授权、绑定、错误）；
 //! - ScriptedGatewayModel：Agent 的 ModelClient -> kitx_model_gateway；后端是
 //!   DeterministicMockBackend 的 scripted 决定（JSON 文本），明确 simulated，不是真实 LLM；
-//! - NodeHostBridge：安装/Grant 特权动作暂不开放，均拒绝（Host 由宿主持有）；
+//! - NodeHostBridge：仅在 AgentRuntime 审批后安装显式 --candidate-package 匹配的候选；Grant 仍拒绝；
 //! - NodeBaselineGuard：从 Kernel 契约 + capability-index offers（ProviderRuntime manifest 已汇入）
 //!   提取基线事实，交 kitx_agent_runtime::evaluate_baseline 判四维；未知/缺事实一律阻断。
 //!
@@ -533,8 +533,39 @@ pub fn parse_scripted_decision(value: &JsonValue) -> Result<ModelDecision, Strin
             summary: required_str(value, "summary")?.to_string(),
             result: value.lookup("result").cloned().unwrap_or(JsonValue::Null),
         }),
+        "request_install" => {
+            let install = value
+                .lookup("install")
+                .ok_or_else(|| "scripted request_install 缺少 install 对象".to_string())?;
+            let provider_id = required_str(install, "providerId")?.to_string();
+            let request_reason = required_str(install, "reason")?.to_string();
+            let mut request = InstallRequest::new(provider_id, request_reason);
+            if let Some(version) = install.lookup("version").and_then(JsonValue::as_str) {
+                request = request.with_version(version);
+            }
+            if let Some(digest) = install
+                .lookup("packageDigest")
+                .and_then(JsonValue::as_str)
+            {
+                request = request.with_package_digest(digest);
+            }
+            let gap = value
+                .lookup("gap")
+                .map(|gap| -> Result<CapabilityGap, String> {
+                    Ok(CapabilityGap::new(
+                        required_str(gap, "requirement")?,
+                        required_str(gap, "detail")?,
+                    ))
+                })
+                .transpose()?;
+            Ok(ModelDecision::RequestInstall {
+                request,
+                gap,
+                reason: optional_str(value, "reason"),
+            })
+        }
         other => Err(format!(
-            "scripted decision kind 不支持：{other}（可用 search_capabilities / call_tool / report_gap / ask_user / finish）"
+            "scripted decision kind 不支持：{other}（可用 search_capabilities / call_tool / request_install / report_gap / ask_user / finish）"
         )),
     }
 }
@@ -710,17 +741,114 @@ impl ModelClient for ScriptedGatewayModel {
 // Host / Baseline（最小、受控）
 // ---------------------------------------------------------------------------
 
-/// 最小 HostBridge：安装与 Grant 签发在 kitx agent run 尚未开放，明确拒绝。
-/// 这不是绕过：Agent 仍必须经 runtime 的审批门控才会到达这里，而这里不会签发任何 Grant。
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NodeHostBridge;
+/// Node HostBridge：只做用户审批后由 AgentRuntime 调用的 Provider 安装；安装目标是 CLI 显式给出的
+/// 候选 .kxp（用户 approve 的 InstallRequest 只能选择候选）。Grant 仍由宿主签发，这里拒绝。
+#[derive(Clone, Debug, Default)]
+pub struct NodeHostBridge {
+    candidates: Vec<CandidatePackageFact>,
+    install_store: Option<kitx_packages::PackageStore>,
+}
+
+impl NodeHostBridge {
+    fn with_candidates(
+        candidates: Vec<CandidatePackageFact>,
+        install_store: Option<kitx_packages::PackageStore>,
+    ) -> Self {
+        Self {
+            candidates,
+            install_store: install_store.map(|store| {
+                store.with_signature_policy(kitx_packages::SignaturePolicy::RequireSignature)
+            }),
+        }
+    }
+}
 
 impl HostBridge for NodeHostBridge {
     fn install_provider(&mut self, request: &InstallRequest) -> AgentResult<InstallOutcome> {
-        Ok(InstallOutcome::not_installed(format!(
-            "kitx agent run 未开放 Provider 安装（{}）：请显式使用 kitx packages install",
-            request.provider_id
-        )))
+        let (package, provider) = match find_candidate_package(&self.candidates, request) {
+            Ok(found) => found,
+            Err(reason) => return Ok(InstallOutcome::not_installed(format!("未安装：{reason}"))),
+        };
+        let Some(store) = self.install_store.as_ref() else {
+            return Ok(InstallOutcome::not_installed(
+                "未安装：没有候选安装 PackageStore（--candidate-package 需要显式 --store/--state-dir）"
+                    .to_string(),
+            ));
+        };
+        // 显式候选路径只在用户审批后被重读；以「已通过 baseline 的同一个待安装包」为封板。
+        let bytes = match std::fs::read(&package.archive_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Ok(InstallOutcome::not_installed(format!(
+                    "未安装：候选包不可读（{}）：{error}",
+                    package.archive_path.display()
+                )))
+            }
+        };
+        // with_candidates 已强制 RequireSignature；这里的重新验证还会按当前 store 的
+        // trusted keys + revocation list 产生报告，不只信 gate 时的旧报告。
+        let verified = match store.verify_bytes(&bytes) {
+            Ok(verified) => verified,
+            Err(error) => {
+                return Ok(InstallOutcome::not_installed(format!(
+                    "未安装：候选包在安装时重新验签/校验被拒绝（{}: {}）",
+                    error.code, error.message
+                )))
+            }
+        };
+        if verified.package_digest != package.package_digest
+            || verified.manifest_digest != package.manifest_digest
+        {
+            return Ok(InstallOutcome::not_installed(
+                "未安装：候选文件在批准后已变更，摘要与候选 facts 不一致".to_string(),
+            ));
+        }
+        if !verified.signature.verified {
+            return Ok(InstallOutcome::not_installed(format!(
+                "未安装：候选包签名未验证（{}）",
+                verified.signature.status
+            )));
+        }
+        if verified.revocation.status != kitx_packages::REVOCATION_STATUS_NOT_REVOKED {
+            return Ok(InstallOutcome::not_installed(format!(
+                "未安装：候选包未通过显式 operator 吊销快照（{}）",
+                verified.revocation.status
+            )));
+        }
+        let installed = match store.install_bytes(&bytes) {
+            Ok(installed) => installed,
+            Err(error) => {
+                return Ok(InstallOutcome::not_installed(format!(
+                    "未安装：PackageStore 安装失败（{}: {}）",
+                    error.code, error.message
+                )))
+            }
+        };
+        if installed.package_digest != package.package_digest
+            || installed.manifest_digest != package.manifest_digest
+        {
+            return Ok(InstallOutcome::not_installed(
+                "未安装：安装回执摘要与候选 facts 不一致".to_string(),
+            ));
+        }
+        // 不把绝对安装路径写进 HostBridge detail：trace 默认脱敏策略会把含绝对路径的整段
+        // 字符串替换为 [REDACTED:path]，导致审计看不到安装结果。回执位置固定相对 store 可查。
+        let detail = format!(
+            "已安装 {} {}（provider={} packageId={} packageVersion={} packageDigest={} manifestDigest={} alreadyInstalled={}）；安装回执：.kitx/install-receipt.json；本 run 未注册 ProviderRuntime/Kernel（需下一次同 store 的 run 启动重放）",
+            provider.provider_id,
+            provider.provider_version,
+            provider.provider_id,
+            installed.package_id,
+            installed.version,
+            installed.package_digest,
+            installed.manifest_digest,
+            installed.already_installed,
+        );
+        Ok(InstallOutcome {
+            installed: true,
+            provider_id: Some(request.provider_id.clone()),
+            detail,
+        })
     }
 
     fn request_grant(&mut self, _request: &GrantRequest) -> AgentResult<GrantOutcome> {
@@ -728,6 +856,267 @@ impl HostBridge for NodeHostBridge {
             "kitx agent run 不签发 Grant；测试身份 Grant 只由 CLI --identity 宿主预置，Agent 不能自授权",
         ))
     }
+}
+
+/// m2 SignatureReport → kitx_agent_runtime SignatureFacts 的映射（Wave10 §18.2）。
+/// 只信 report.status/verified；未知 status / 自相矛盾输入保守 Unknown。
+pub fn signature_facts_from_report(report: &kitx_packages::SignatureReport) -> SignatureFacts {
+    match report.status.as_str() {
+        "verified" if report.verified => SignatureFacts::Verified {
+            key_id: report.key_id.clone(),
+        },
+        "invalid" => SignatureFacts::Invalid {
+            reason: report
+                .reason
+                .clone()
+                .unwrap_or_else(|| "signature_invalid".to_string()),
+        },
+        "absent" => SignatureFacts::Absent,
+        "present-unverified" => SignatureFacts::PresentUnverified {
+            artifacts: report.artifacts.clone(),
+            reason: report
+                .reason
+                .clone()
+                .unwrap_or_else(|| "present-unverified".to_string()),
+        },
+        "verified" => SignatureFacts::Unknown {
+            reason: "SignatureReport.status=verified 但 verified=false，结论不一致".to_string(),
+        },
+        other => SignatureFacts::Unknown {
+            reason: format!("未知 SignatureReport.status：{other}"),
+        },
+    }
+}
+
+/// m2 RevocationReport → kitx_agent_runtime RevocationFacts 的映射。
+/// not-revoked 的 source 原样保留；缺 source / not-checked / 未知 status 不冒充已检查。
+pub fn revocation_facts_from_report(report: &kitx_packages::RevocationReport) -> RevocationFacts {
+    match report.status.as_str() {
+        "revoked" => RevocationFacts::Revoked {
+            source: report
+                .source
+                .clone()
+                .unwrap_or_else(|| "operator-revocation-list".to_string()),
+            detail: report.detail.clone(),
+        },
+        "not-revoked" => match report.source.clone() {
+            Some(source) => RevocationFacts::NotRevoked { source },
+            None => RevocationFacts::Unknown {
+                reason: "RevocationReport.status=not-revoked 但缺少 source，不能当作 NotRevoked"
+                    .to_string(),
+            },
+        },
+        "not-checked" => RevocationFacts::NoRevocationSource {
+            reason: report
+                .reason
+                .clone()
+                .unwrap_or_else(|| "no_revocation_list".to_string()),
+        },
+        other => RevocationFacts::Unknown {
+            reason: format!("未知 RevocationReport.status：{other}"),
+        },
+    }
+}
+
+/// 一个显式候选 .kxp 中的 provider 平台/权限声明（来自已经 verify_bytes 验证的 manifest）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateProviderFact {
+    pub provider_id: String,
+    pub provider_version: String,
+    pub platform: Option<PlatformFacts>,
+    pub permissions: PermissionFacts,
+}
+
+/// 显式 --candidate-package 的已验证候选包事实；只由宿主 CLI 交入，模型不能写路径。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidatePackageFact {
+    pub archive_path: PathBuf,
+    pub package_id: String,
+    pub package_version: String,
+    pub package_digest: String,
+    pub manifest_digest: String,
+    pub signature: SignatureFacts,
+    pub revocation: RevocationFacts,
+    pub providers: Vec<CandidateProviderFact>,
+}
+
+/// 独占匹配显式候选：请求的 providerId 必等，version/packageDigest 给出时也必须等。
+/// 没匹配 → Unknown（调用方给 reason）；多个匹配 → Unknown（不自动挑一个）。
+fn find_candidate_package<'a>(
+    candidates: &'a [CandidatePackageFact],
+    request: &InstallRequest,
+) -> Result<(&'a CandidatePackageFact, &'a CandidateProviderFact), String> {
+    let mut matches: Vec<(&CandidatePackageFact, &CandidateProviderFact)> = Vec::new();
+    for package in candidates {
+        if let Some(digest) = request.package_digest.as_deref() {
+            if package.package_digest != digest {
+                continue;
+            }
+        }
+        for provider in &package.providers {
+            if provider.provider_id != request.provider_id {
+                continue;
+            }
+            if let Some(version) = request.version.as_deref() {
+                if provider.provider_version != version {
+                    continue;
+                }
+            }
+            matches.push((package, provider));
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches[0]),
+        0 => Err(format!(
+            "没有匹配的显式候选包（providerId={} version={} packageDigest={}）——只有 CLI --candidate-package 提供且 verify_bytes 过的候选才可安装",
+            request.provider_id,
+            request.version.as_deref().unwrap_or("*"),
+            request.package_digest.as_deref().unwrap_or("*")
+        )),
+        count => Err(format!(
+            "{count} 个显式候选匹配 providerId={}，不自动选择；请加 version/packageDigest 或只保留一个候选",
+            request.provider_id
+        )),
+    }
+}
+
+fn candidate_provider_platform(provider_manifest: &JsonValue) -> Option<PlatformFacts> {
+    let platform = provider_manifest.lookup("platform")?;
+    let os = platform.lookup("os")?.as_array()?;
+    let arch = platform.lookup("arch")?.as_array()?;
+    let declared_os = os
+        .iter()
+        .map(|value| value.as_str().map(|text| text.to_string()))
+        .collect::<Option<Vec<String>>>()?;
+    let declared_arch = arch
+        .iter()
+        .map(|value| value.as_str().map(|text| text.to_string()))
+        .collect::<Option<Vec<String>>>()?;
+    Some(PlatformFacts {
+        declared_os,
+        declared_arch,
+        host_os: host_os_for_manifest(),
+        host_arch: host_arch_for_manifest(),
+    })
+}
+
+fn candidate_provider_permissions(provider_manifest: &JsonValue) -> PermissionFacts {
+    let declared = provider_manifest
+        .lookup("requires")
+        .and_then(|requires| requires.lookup("permissions"))
+        .and_then(JsonValue::as_array)
+        .and_then(|values| {
+            values
+                .iter()
+                .map(|value| value.as_str().map(|text| text.to_string()))
+                .collect::<Option<Vec<String>>>()
+        });
+    match declared {
+        Some(declared) => PermissionFacts {
+            declarations_parsed: Some(true),
+            declared: Some(declared),
+            effective: Vec::new(),
+            notes: Vec::new(),
+        },
+        None => PermissionFacts {
+            declarations_parsed: Some(false),
+            declared: None,
+            effective: Vec::new(),
+            notes: vec!["候选 Provider manifest 的 requires.permissions 无法解析".to_string()],
+        },
+    }
+}
+
+/// Wave11：仅对 CLI 显式 candidate 路径调用 verify_bytes（AllowUnsigned，保留 invalid 报告），
+/// 提取候选 Provider manifest 的平台/权限声明，构造 install action 的 PackageFacts。
+/// verify_bytes 的 Err（结构损坏等）→ 调用方 invalid_argument 终止，绝不自动猜候选。
+fn build_candidate_package_facts(
+    candidate_packages: &[PathBuf],
+    candidate_store: Option<&kitx_packages::PackageStore>,
+) -> Result<Vec<CandidatePackageFact>, String> {
+    if candidate_packages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(store) = candidate_store else {
+        return Err(
+            "--candidate-package 需要显式 --store 或 --state-dir（并需 trusted keys/revocation list）"
+                .to_string(),
+        );
+    };
+    let verification_store = store
+        .clone()
+        .with_signature_policy(kitx_packages::SignaturePolicy::AllowUnsigned);
+    let mut facts = Vec::new();
+    let mut seen_paths: Vec<PathBuf> = Vec::new();
+    for path in candidate_packages {
+        if seen_paths.iter().any(|seen| seen == path) {
+            continue;
+        }
+        seen_paths.push(path.clone());
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("候选包 {} 无法读取：{error}", path.display()))?;
+        let verified = verification_store.verify_bytes(&bytes).map_err(|error| {
+            format!(
+                "候选包 {} 校验失败（{}）：{}",
+                path.display(),
+                error.code,
+                error.message
+            )
+        })?;
+        let entries = kitx_packages::read_tar(&bytes, &kitx_packages::ArchiveLimits::default())
+            .map_err(|error| {
+                format!(
+                    "候选包 {} 归档无法读取（{}）：{}",
+                    path.display(),
+                    error.code,
+                    error.message
+                )
+            })?;
+        let mut providers = Vec::new();
+        for provider in &verified.providers {
+            let Some(entry) = entries
+                .iter()
+                .find(|entry| entry.path == provider.manifest_path)
+            else {
+                return Err(format!(
+                    "候选包 {} 缺少 provider manifest {}",
+                    path.display(),
+                    provider.manifest_path
+                ));
+            };
+            let text = std::str::from_utf8(&entry.bytes).map_err(|_| {
+                format!(
+                    "候选包 {} 的 provider manifest {} 不是 UTF-8",
+                    path.display(),
+                    provider.manifest_path
+                )
+            })?;
+            let document = parse_json(text).map_err(|error| {
+                format!(
+                    "候选包 {} 的 provider manifest {} 不是合法 JSON：{error}",
+                    path.display(),
+                    provider.manifest_path
+                )
+            })?;
+            providers.push(CandidateProviderFact {
+                provider_id: provider.id.clone(),
+                provider_version: provider.version.clone(),
+                platform: candidate_provider_platform(&document),
+                permissions: candidate_provider_permissions(&document),
+            });
+        }
+        facts.push(CandidatePackageFact {
+            archive_path: path.clone(),
+            package_id: verified.package_id.clone(),
+            package_version: verified.version.clone(),
+            package_digest: verified.package_digest.clone(),
+            manifest_digest: verified.manifest_digest.clone(),
+            signature: signature_facts_from_report(&verified.signature),
+            revocation: revocation_facts_from_report(&verified.revocation),
+            providers,
+        });
+    }
+    Ok(facts)
 }
 
 /// 宿主从真实 PackageStore list()/SignatureReport 映射来的 packageDigest → 签名事实。
@@ -760,6 +1149,8 @@ pub struct NodeBaselineGuard {
     package_signatures: HashMap<String, SignatureFacts>,
     /// CLI 显式 --revocation-list 的当前吊销评估（按 packageDigest）。
     package_revocations: HashMap<String, RevocationFacts>,
+    /// CLI 显式 --candidate-package 经 verify_bytes 得到的候选包 facts（从不由模型给路径）。
+    candidate_packages: Vec<CandidatePackageFact>,
 }
 
 impl NodeBaselineGuard {
@@ -770,11 +1161,17 @@ impl NodeBaselineGuard {
             pin_context: None,
             package_signatures: HashMap::new(),
             package_revocations: HashMap::new(),
+            candidate_packages: Vec::new(),
         }
     }
 
     fn with_pin_context(mut self, context: Arc<KernelCallContext>) -> Self {
         self.pin_context = Some(context);
+        self
+    }
+
+    fn with_candidate_packages(mut self, candidates: Vec<CandidatePackageFact>) -> Self {
+        self.candidate_packages = candidates;
         self
     }
 
@@ -857,27 +1254,23 @@ impl NodeBaselineGuard {
             return BaselineFacts::unknown(None, "ProviderInstall 动作缺少 install 请求");
         };
         let provider_id = install.provider_id.clone();
-        let Some(digest) = install.package_digest.as_deref() else {
-            return BaselineFacts::unknown(
-                Some(provider_id),
-                format!(
-                    "安装请求缺少 packageDigest：无法验证 {} 的候选包签名/摘要/平台/权限",
-                    install.provider_id
-                ),
-            );
+        let (package, provider) = match find_candidate_package(&self.candidate_packages, install) {
+            Ok(found) => found,
+            Err(reason) => return BaselineFacts::unknown(Some(provider_id), reason),
         };
         BaselineFacts {
             provider_id: Some(provider_id),
             origin: ProviderOrigin::Package {
-                package_digest: Some(digest.to_string()),
+                package_digest: Some(package.package_digest.clone()),
             },
-            signature: self.signature_for_package_digest(Some(digest)),
-            revocation: self.revocation_for_package_digest(Some(digest)),
-            platform: None,
-            permissions: PermissionFacts::default(),
-            notes: vec![
-                "安装请求尚无已校验的候选 manifest（平台/权限声明未知），基线阻断".to_string(),
-            ],
+            signature: package.signature.clone(),
+            revocation: package.revocation.clone(),
+            platform: provider.platform.clone(),
+            permissions: provider.permissions.clone(),
+            notes: vec![format!(
+                "候选包 {}@{} 来自显式 --candidate-package 的 verify_bytes（同包真实 SignatureReport/RevocationReport）",
+                package.package_id, package.package_version
+            )],
         }
     }
 
@@ -1087,6 +1480,11 @@ pub struct AgentRunOptions {
     /// CLI 组合根在显式 --revocation-list 时，从 PackageStore 当前 RevocationReport
     /// 映射出的 packageDigest→吊销事实。空 -> Package origin 的 source_revocation 事实为 NoRevocationSource/Unknown。
     pub package_revocations: Vec<PackageRevocationFact>,
+    /// CLI 只从用户显式 --candidate-package 传来的本地 .kxp 路径（可多次）；模型不能提供/改写。
+    pub candidate_packages: Vec<PathBuf>,
+    /// CLI 构造的候选验证/安装 PackageStore（带显式 trust keys + revocation list）。
+    /// 非 None 才允许候选路径；run_agent 用 AllowUnsigned 保留 invalid 报告，HostBridge 安装时强制 RequireSignature。
+    pub candidate_store: Option<kitx_packages::PackageStore>,
 }
 
 pub struct AgentRunReport {
@@ -1181,6 +1579,11 @@ where
     let trace_out = options.trace_out.clone();
     let package_signatures = options.package_signatures.clone();
     let package_revocations = options.package_revocations.clone();
+    let candidate_packages = options.candidate_packages.clone();
+    let candidate_store = options.candidate_store.clone();
+    let candidate_facts =
+        build_candidate_package_facts(&candidate_packages, candidate_store.as_ref())
+            .map_err(AgentRunError::invalid_argument)?;
 
     let mut index = NodeCapabilityIndex::new(kernel.as_ref(), options.include_test_only)
         .map_err(AgentRunError::internal)?;
@@ -1215,9 +1618,13 @@ where
             NodeBaselineGuard::new(Arc::clone(kernel), baseline_index)
                 .with_pin_context(Arc::clone(&call_context))
                 .with_package_signatures(package_signatures)
-                .with_package_revocations(package_revocations),
+                .with_package_revocations(package_revocations)
+                .with_candidate_packages(candidate_facts.clone()),
         )),
-        Box::new(NodeHostBridge),
+        Box::new(NodeHostBridge::with_candidates(
+            candidate_facts,
+            candidate_store,
+        )),
     )
     .with_policy(options.policy)
     .with_limits(limits);
@@ -1402,12 +1809,40 @@ mod tests {
     }
 
     #[test]
-    fn minimal_host_bridge_never_installs_or_grants() {
-        let mut host = NodeHostBridge;
+    fn scripted_request_install_builds_install_request_with_optional_candidate_fields() {
+        let value = parse_json(
+            r#"{"kind":"request_install","install":{"providerId":"kitx.example.hello-kitx","version":"0.2.0-m2","packageDigest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reason":"用户显式候选包"},"reason":"申请安装候选包"}"#,
+        )
+        .expect("request_install decision json");
+        let decision = parse_scripted_decision(&value).expect("parse request_install");
+        match decision {
+            ModelDecision::RequestInstall {
+                request,
+                gap,
+                reason,
+            } => {
+                assert_eq!(request.provider_id, "kitx.example.hello-kitx");
+                assert_eq!(request.version.as_deref(), Some("0.2.0-m2"));
+                assert_eq!(
+                    request.package_digest.as_deref(),
+                    Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                );
+                assert_eq!(request.reason, "用户显式候选包");
+                assert!(gap.is_none());
+                assert_eq!(reason, "申请安装候选包");
+            }
+            other => panic!("expected RequestInstall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_bridge_without_candidate_does_not_install_or_grant() {
+        let mut host = NodeHostBridge::default();
         let installation = host
             .install_provider(&InstallRequest::new("example.provider", "test"))
             .expect("install outcome");
         assert!(!installation.installed);
+        assert!(installation.detail.contains("没有匹配的显式候选"));
         let grant = GrantRequest::new(
             kitx_kernel::Principal::agent_session("as-test"),
             vec!["kitx.system.info@1".to_string()],
@@ -1508,7 +1943,7 @@ mod tests {
     }
 
     #[test]
-    fn baseline_guard_blocks_install_without_verified_package_facts() {
+    fn baseline_guard_blocks_install_without_candidate_package_facts() {
         let kernel = Arc::new(Kernel::new("node-baseline-install"));
         let index = kitx_capability_index::CapabilityIndex::new("node-baseline-install");
         let guard = EvaluatedBaselineGuard::new(NodeBaselineGuard::new(kernel, index));
@@ -1523,8 +1958,9 @@ mod tests {
         assert!(report
             .notes
             .iter()
-            .any(|note| note.contains("packageDigest")));
+            .any(|note| note.contains("没有匹配的显式候选包")));
 
+        // 有 packageDigest 但没有候选 facts 仍 Unknown（不能拿已安装回执/模型猜的 digest 当候选）。
         let with_digest = ActionRequest::for_install(
             InstallRequest::new("example.provider", "缺少实现").with_package_digest("sha256:aaaa"),
             "安装 example.provider",
@@ -1535,7 +1971,157 @@ mod tests {
         assert!(report
             .notes
             .iter()
-            .any(|note| note.contains("签名状态未知")));
+            .any(|note| note.contains("没有匹配的显式候选包")));
+    }
+
+    fn candidate_package_fact_for_install(
+        provider_id: &str,
+        package_digest: &str,
+    ) -> CandidatePackageFact {
+        CandidatePackageFact {
+            archive_path: PathBuf::from("explicit-candidate.kxp"),
+            package_id: "kitx.test.candidate".to_string(),
+            package_version: "0.2.0-m2".to_string(),
+            package_digest: package_digest.to_string(),
+            manifest_digest: format!("sha256:{}", "b".repeat(64)),
+            signature: SignatureFacts::Verified {
+                key_id: Some("kitx.test.release.2026".to_string()),
+            },
+            revocation: RevocationFacts::NotRevoked {
+                source: "operator-revocation-list:v1 listId=wave11-test".to_string(),
+            },
+            providers: vec![CandidateProviderFact {
+                provider_id: provider_id.to_string(),
+                provider_version: "0.2.0-m2".to_string(),
+                platform: Some(PlatformFacts {
+                    declared_os: vec![host_os_for_manifest()],
+                    declared_arch: vec![host_arch_for_manifest()],
+                    host_os: host_os_for_manifest(),
+                    host_arch: host_arch_for_manifest(),
+                }),
+                permissions: PermissionFacts {
+                    declarations_parsed: Some(true),
+                    declared: Some(Vec::new()),
+                    effective: Vec::new(),
+                    notes: Vec::new(),
+                },
+            }],
+        }
+    }
+
+    fn install_action_for_candidate(
+        provider_id: &str,
+        version: Option<&str>,
+        package_digest: Option<&str>,
+    ) -> ActionRequest {
+        let mut request = InstallRequest::new(provider_id, "安装显式候选包");
+        if let Some(version) = version {
+            request = request.with_version(version);
+        }
+        if let Some(digest) = package_digest {
+            request = request.with_package_digest(digest);
+        }
+        ActionRequest::for_install(request, "安装显式候选 Provider")
+    }
+
+    #[test]
+    fn install_facts_from_matching_candidate_can_pass_all_dimensions() {
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let candidate = candidate_package_fact_for_install("kitx.example.hello-kitx", &digest);
+        let kernel = Arc::new(Kernel::new("node-install-candidate"));
+        let index = kitx_capability_index::CapabilityIndex::new("node-install-candidate");
+        let guard = EvaluatedBaselineGuard::new(
+            NodeBaselineGuard::new(kernel, index).with_candidate_packages(vec![candidate]),
+        );
+        let report = guard.check(&install_action_for_candidate(
+            "kitx.example.hello-kitx",
+            Some("0.2.0-m2"),
+            Some(&digest),
+        ));
+        assert!(report.is_clear(), "notes: {:?}", report.notes);
+        assert_eq!(report.signature, BaselineCheck::Pass);
+        assert_eq!(report.source_revocation, BaselineCheck::Pass);
+        assert_eq!(report.platform, BaselineCheck::Pass);
+        assert_eq!(report.permissions, BaselineCheck::Pass);
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("候选包 kitx.test.candidate@0.2.0-m2")));
+
+        // packageDigest 是可选约束：只有 providerId/version 时唯一匹配同样可用。
+        assert!(guard
+            .check(&install_action_for_candidate(
+                "kitx.example.hello-kitx",
+                Some("0.2.0-m2"),
+                None,
+            ))
+            .is_clear());
+        // 只有 digest、无 version 也唯一匹配。
+        assert!(guard
+            .check(&install_action_for_candidate(
+                "kitx.example.hello-kitx",
+                None,
+                Some(&digest),
+            ))
+            .is_clear());
+
+        let wrong_digest = format!("sha256:{}", "d".repeat(64));
+        let report = guard.check(&install_action_for_candidate(
+            "kitx.example.hello-kitx",
+            Some("0.2.0-m2"),
+            Some(&wrong_digest),
+        ));
+        assert!(!report.is_clear());
+        assert_eq!(report.signature, BaselineCheck::Unknown);
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("没有匹配的显式候选包")));
+    }
+
+    #[test]
+    fn install_facts_with_invalid_signature_candidate_fail() {
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let mut candidate = candidate_package_fact_for_install("kitx.example.hello-kitx", &digest);
+        candidate.signature = SignatureFacts::Invalid {
+            reason: "signature_invalid".to_string(),
+        };
+        let kernel = Arc::new(Kernel::new("node-install-invalid-signature"));
+        let index = kitx_capability_index::CapabilityIndex::new("node-install-invalid-signature");
+        let guard = EvaluatedBaselineGuard::new(
+            NodeBaselineGuard::new(kernel, index).with_candidate_packages(vec![candidate]),
+        );
+        let report = guard.check(&install_action_for_candidate(
+            "kitx.example.hello-kitx",
+            Some("0.2.0-m2"),
+            Some(&digest),
+        ));
+        assert!(!report.is_clear());
+        assert_eq!(report.signature, BaselineCheck::Fail);
+        assert!(report.notes.iter().any(|note| note.contains("包签名无效")));
+    }
+
+    #[test]
+    fn install_facts_with_revoked_candidate_fail() {
+        let digest = format!("sha256:{}", "f".repeat(64));
+        let mut candidate = candidate_package_fact_for_install("kitx.example.hello-kitx", &digest);
+        candidate.revocation = RevocationFacts::Revoked {
+            source: "operator-revocation-list:v1 listId=wave11-test".to_string(),
+            detail: Some("candidate revoked".to_string()),
+        };
+        let kernel = Arc::new(Kernel::new("node-install-revoked"));
+        let index = kitx_capability_index::CapabilityIndex::new("node-install-revoked");
+        let guard = EvaluatedBaselineGuard::new(
+            NodeBaselineGuard::new(kernel, index).with_candidate_packages(vec![candidate]),
+        );
+        let report = guard.check(&install_action_for_candidate(
+            "kitx.example.hello-kitx",
+            Some("0.2.0-m2"),
+            Some(&digest),
+        ));
+        assert!(!report.is_clear());
+        assert_eq!(report.source_revocation, BaselineCheck::Fail);
+        assert!(report.notes.iter().any(|note| note.contains("来源已吊销")));
     }
 
     struct BaselineSystemInfoProvider {

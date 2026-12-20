@@ -12,7 +12,7 @@
     13-harness-import.log, 14-agent-runtime-lib.log, 15-node-lib.log,
     16-packages.log, 17-trusted-keys-cli.log
   Asserts:
-    - workspace tests: >= 752 passed, 0 failed, no non-ok blocks (observed baseline 752/0/2, 102 blocks)
+    - workspace tests: >= 759 passed, 0 failed, no non-ok blocks (observed baseline 759/0/2, 102 blocks)
     - FFI --features test-support: >= 24 passed, 0 failed (observed 24/0/0)
     - kitx-workflow --features test-support: >= 116 passed, 0 failed and the AllowAllBroker gate test passed
     - kitx-workflow --features kernel-adapter: >= 116 passed, 0 failed (includes workflow lib 45)
@@ -21,9 +21,9 @@
     - workflow/harness observability suites: >= 5 passed each, 0 failed
     - kitx-harness import suite: >= 8 passed, 0 failed
     - kitx-agent-runtime --lib: >= 87 passed, 0 failed
-    - kitx-node --lib: >= 35 passed, 0 failed
+    - kitx-node --lib: >= 39 passed, 0 failed
     - kitx-packages suite: >= 23 passed, 0 failed (kxp_install >= 18)
-    - kitx-cli trusted_keys_cli suite: >= 4 passed, 0 failed
+    - kitx-cli trusted_keys_cli suite: >= 7 passed, 0 failed
     - check/build logs contain cargo Finished lines and fmt log exists
   Writes gate-summary.json/.md and exits 1 on any failure.
 
@@ -127,8 +127,8 @@ $workflowKernel = Measure-TestLog $workflowKernelPath
 $governance = Measure-TestLog $governancePath
 $cliTargets = Measure-CliTargets $cli.text
 
-$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 752
-Add-Check 'workspace tests (>=752 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
+$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 759
+Add-Check 'workspace tests (>=759 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
 $ffiOk = $ffi.exists -and $ffi.failed -eq 0 -and $ffi.badBlocks -eq 0 -and $ffi.passed -ge 24
 Add-Check 'FFI test-support tests (>=24 passed, 0 failed)' $ffiOk "exists=$($ffi.exists) blocks=$($ffi.blocks) passed=$($ffi.passed) failed=$($ffi.failed) ignored=$($ffi.ignored) badBlocks=$($ffi.badBlocks)"
 $workflowOk = $workflowFeature.exists -and $workflowFeature.failed -eq 0 -and $workflowFeature.badBlocks -eq 0 -and $workflowFeature.passed -ge 116
@@ -169,8 +169,8 @@ $workflowKernelOk = $workflowKernel.exists -and $workflowKernel.failed -eq 0 -an
 Add-Check 'kitx-workflow kernel-adapter suite (>=116 passed, 0 failed)' $workflowKernelOk "exists=$($workflowKernel.exists) blocks=$($workflowKernel.blocks) passed=$($workflowKernel.passed) failed=$($workflowKernel.failed) ignored=$($workflowKernel.ignored) badBlocks=$($workflowKernel.badBlocks)"
 $agentRuntimeOk = $agentRuntime.exists -and $agentRuntime.failed -eq 0 -and $agentRuntime.badBlocks -eq 0 -and $agentRuntime.passed -ge 87
 Add-Check 'kitx-agent-runtime lib suite (>=87 passed, 0 failed)' $agentRuntimeOk "exists=$($agentRuntime.exists) blocks=$($agentRuntime.blocks) passed=$($agentRuntime.passed) failed=$($agentRuntime.failed) ignored=$($agentRuntime.ignored) badBlocks=$($agentRuntime.badBlocks)"
-$nodeLibOk = $nodeLib.exists -and $nodeLib.failed -eq 0 -and $nodeLib.badBlocks -eq 0 -and $nodeLib.passed -ge 35
-Add-Check 'kitx-node lib suite (>=35 passed, 0 failed)' $nodeLibOk "exists=$($nodeLib.exists) blocks=$($nodeLib.blocks) passed=$($nodeLib.passed) failed=$($nodeLib.failed) ignored=$($nodeLib.ignored) badBlocks=$($nodeLib.badBlocks)"
+$nodeLibOk = $nodeLib.exists -and $nodeLib.failed -eq 0 -and $nodeLib.badBlocks -eq 0 -and $nodeLib.passed -ge 39
+Add-Check 'kitx-node lib suite (>=39 passed, 0 failed)' $nodeLibOk "exists=$($nodeLib.exists) blocks=$($nodeLib.blocks) passed=$($nodeLib.passed) failed=$($nodeLib.failed) ignored=$($nodeLib.ignored) badBlocks=$($nodeLib.badBlocks)"
 $packagesOk = $packages.exists -and $packages.failed -eq 0 -and $packages.badBlocks -eq 0 -and $packages.passed -ge 23
 Add-Check 'kitx-packages suite (>=23 passed, 0 failed)' $packagesOk "exists=$($packages.exists) blocks=$($packages.blocks) passed=$($packages.passed) failed=$($packages.failed) ignored=$($packages.ignored) badBlocks=$($packages.badBlocks)"
 $kxpInstallOk = $false
@@ -181,8 +181,8 @@ if ($packageTargets.ContainsKey('kxp_install')) {
     $kxpInstallDetail = "passed=$($kxpInstall.passed) failed=$($kxpInstall.failed) ignored=$($kxpInstall.ignored)"
 }
 Add-Check 'kitx-packages kxp_install suite (>=18 passed, 0 failed)' $kxpInstallOk $kxpInstallDetail
-$trustedKeysCliOk = $trustedKeysCli.exists -and $trustedKeysCli.failed -eq 0 -and $trustedKeysCli.badBlocks -eq 0 -and $trustedKeysCli.passed -ge 4
-Add-Check 'kitx-cli trusted_keys_cli suite (>=4 passed, 0 failed)' $trustedKeysCliOk "exists=$($trustedKeysCli.exists) blocks=$($trustedKeysCli.blocks) passed=$($trustedKeysCli.passed) failed=$($trustedKeysCli.failed) ignored=$($trustedKeysCli.ignored) badBlocks=$($trustedKeysCli.badBlocks)"
+$trustedKeysCliOk = $trustedKeysCli.exists -and $trustedKeysCli.failed -eq 0 -and $trustedKeysCli.badBlocks -eq 0 -and $trustedKeysCli.passed -ge 7
+Add-Check 'kitx-cli trusted_keys_cli suite (>=7 passed, 0 failed)' $trustedKeysCliOk "exists=$($trustedKeysCli.exists) blocks=$($trustedKeysCli.blocks) passed=$($trustedKeysCli.passed) failed=$($trustedKeysCli.failed) ignored=$($trustedKeysCli.ignored) badBlocks=$($trustedKeysCli.badBlocks)"
 
 $allowAllTest = 'test ports::tests::allow_all_broker_is_test_only_and_keeps_its_semantics ... ok'
 $hasAllowAllTest = $workflowFeature.text.Contains($allowAllTest)
@@ -206,7 +206,7 @@ Add-Check 'fmt check log exists (exit 0 checked by workflow step)' $fmtOk 'missi
 
 $status = if ($script:failures.Count -eq 0) { 'pass' } else { 'fail' }
 $suites = @(
-    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 752; ok = $workspaceOk }
+    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 759; ok = $workspaceOk }
     [ordered]@{ name = 'ffi-test-support'; log = 'logs/04-ffi-test.log'; blocks = $ffi.blocks; passed = $ffi.passed; failed = $ffi.failed; ignored = $ffi.ignored; minimumPassed = 24; ok = $ffiOk }
     [ordered]@{ name = 'workflow-test-support'; log = 'logs/06-workflow-test-support.log'; blocks = $workflowFeature.blocks; passed = $workflowFeature.passed; failed = $workflowFeature.failed; ignored = $workflowFeature.ignored; minimumPassed = 116; ok = $workflowOk }
     [ordered]@{ name = 'cli-targets'; log = 'logs/07-cli.log'; blocks = $cli.blocks; passed = $cli.passed; failed = $cli.failed; ignored = $cli.ignored; minimumPassed = 35; ok = $cliOk }
@@ -216,9 +216,9 @@ $suites = @(
     [ordered]@{ name = 'workflow-kernel-adapter'; log = 'logs/11-workflow-kernel-adapter.log'; blocks = $workflowKernel.blocks; passed = $workflowKernel.passed; failed = $workflowKernel.failed; ignored = $workflowKernel.ignored; minimumPassed = 116; ok = $workflowKernelOk }
     [ordered]@{ name = 'governance-kernel-adapter'; log = 'logs/12-governance-kernel-adapter.log'; blocks = $governance.blocks; passed = $governance.passed; failed = $governance.failed; ignored = $governance.ignored; minimumPassed = 29; ok = $governanceOk }
     [ordered]@{ name = 'agent-runtime-lib'; log = 'logs/14-agent-runtime-lib.log'; blocks = $agentRuntime.blocks; passed = $agentRuntime.passed; failed = $agentRuntime.failed; ignored = $agentRuntime.ignored; minimumPassed = 87; ok = $agentRuntimeOk }
-    [ordered]@{ name = 'node-lib'; log = 'logs/15-node-lib.log'; blocks = $nodeLib.blocks; passed = $nodeLib.passed; failed = $nodeLib.failed; ignored = $nodeLib.ignored; minimumPassed = 35; ok = $nodeLibOk }
+    [ordered]@{ name = 'node-lib'; log = 'logs/15-node-lib.log'; blocks = $nodeLib.blocks; passed = $nodeLib.passed; failed = $nodeLib.failed; ignored = $nodeLib.ignored; minimumPassed = 39; ok = $nodeLibOk }
     [ordered]@{ name = 'kitx-packages'; log = 'logs/16-packages.log'; blocks = $packages.blocks; passed = $packages.passed; failed = $packages.failed; ignored = $packages.ignored; minimumPassed = 23; ok = $packagesOk }
-    [ordered]@{ name = 'trusted-keys-cli'; log = 'logs/17-trusted-keys-cli.log'; blocks = $trustedKeysCli.blocks; passed = $trustedKeysCli.passed; failed = $trustedKeysCli.failed; ignored = $trustedKeysCli.ignored; minimumPassed = 4; ok = $trustedKeysCliOk }
+    [ordered]@{ name = 'trusted-keys-cli'; log = 'logs/17-trusted-keys-cli.log'; blocks = $trustedKeysCli.blocks; passed = $trustedKeysCli.passed; failed = $trustedKeysCli.failed; ignored = $trustedKeysCli.ignored; minimumPassed = 7; ok = $trustedKeysCliOk }
 )
 $summary = [ordered]@{
     schemaVersion = 1
