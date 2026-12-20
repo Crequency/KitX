@@ -136,6 +136,8 @@ workflow 选项:
    --trace-out <file>           追加脱敏 kitx.trace/v1 信封（agent.trace 文档的 envelopes）到 JSONL。
    --autonomy <class>=<level>   覆盖 AgentRuntime 的 AutonomyPolicy（可重复；level=forbidden|ask|
                                 model_decides；缺省全 ask）。审批仍由 AgentRuntime::gate 决定。
+                                警告：显式 provider_install=model_decides 可让模型自主批准安装而不弹审批卡
+                                （保留原策略；如要每次人工确认请保持 ask）；grant_request 始终强制逐次用户批准。
    scripted 模型经 kitx-model-gateway 的 DeterministicMockBackend 运行，simulated，不是真实 LLM。
    agent run 仅支持进程内 Node，且需要 --identity（宿主预置测试身份 Grant；--grant/--grant-resource 同 invoke）。
    governance 拒绝/工具失败使最终状态虽为 completed 时，CLI 仍非零退出并写 completedWithFailures/toolFailures。
@@ -2200,9 +2202,54 @@ pub fn revocation_facts_from_report(
     kitx_node::agent::revocation_facts_from_report(report)
 }
 
+fn merge_package_signature_fact(
+    map: &mut BTreeMap<String, kitx_node::agent::SignatureFacts>,
+    package_digest: String,
+    fact: kitx_node::agent::SignatureFacts,
+) {
+    use kitx_node::agent::SignatureFacts;
+    match map.get(&package_digest).cloned() {
+        None => {
+            map.insert(package_digest, fact);
+        }
+        Some(existing) if existing == fact => {}
+        Some(_) => {
+            map.insert(
+                package_digest,
+                SignatureFacts::Unknown {
+                    reason: "同一 packageDigest 的多个重验签名结论不一致".to_string(),
+                },
+            );
+        }
+    }
+}
+
+fn merge_package_revocation_fact(
+    map: &mut BTreeMap<String, kitx_node::agent::RevocationFacts>,
+    package_digest: String,
+    fact: kitx_node::agent::RevocationFacts,
+) {
+    use kitx_node::agent::RevocationFacts;
+    match map.get(&package_digest).cloned() {
+        None => {
+            map.insert(package_digest, fact);
+        }
+        Some(existing) if existing == fact => {}
+        Some(_) => {
+            map.insert(
+                package_digest,
+                RevocationFacts::Unknown {
+                    reason: "同一 packageDigest 的多个重验吊销结论不一致".to_string(),
+                },
+            );
+        }
+    }
+}
+
 /// Wave10：仅在显式 --trusted-keys 非空（signature）或显式 --revocation-list（revocation）时
-/// 才从 PackageStore.list() 的当前评估构造事实。没给 key 时绝不消费 receipt 里的 verified；
-/// 没给列表时 revocation 从 report 得到 no_revocation_list（或空 map -> Node fallback Unknown）。
+/// 才构造 facts。没给 key 时绝不消费 receipt 里的 verified；
+/// Wave13：来源是 store.reverify_installed 的安装目录重验结果，不是 list() 回执。
+/// 重验 Err / receipt_consistent=false → 该 digest 的 signature 与 revocation 都 Unknown。
 fn package_baseline_facts_for_agent(
     common: &CommonOptions,
 ) -> Result<
@@ -2246,62 +2293,49 @@ fn package_baseline_facts_for_agent(
     let mut signatures: BTreeMap<String, SignatureFacts> = BTreeMap::new();
     let mut revocations: BTreeMap<String, RevocationFacts> = BTreeMap::new();
     for package in packages {
-        if signature_enabled {
-            let signature = match signature_facts_from_report(&package.signature) {
-                SignatureFacts::Verified { key_id } => {
-                    // list() 读取的是安装时持久化的回执，不会按当前 trust set 重算；
-                    // 只有声明 keyId 仍在本次显式 --trusted-keys 中时才敢继续称 Verified。
-                    let key_is_trusted = key_id
-                        .as_deref()
-                        .and_then(|id| {
-                            common
-                                .trusted_keys
-                                .as_ref()
-                                .and_then(|set| set.get(id))
-                                .map(|_| true)
-                        })
-                        .unwrap_or(false);
-                    if key_is_trusted {
-                        SignatureFacts::Verified { key_id }
-                    } else {
-                        SignatureFacts::Unknown {
-                            reason: "安装回执的 verified keyId 不在本次显式 --trusted-keys 中"
-                                .to_string(),
-                        }
-                    }
-                }
-                other => other,
-            };
-            match signatures.get(&package.package_digest).cloned() {
-                None => {
-                    signatures.insert(package.package_digest.clone(), signature);
-                }
-                Some(existing) if existing == signature => {}
-                Some(_) => {
-                    signatures.insert(
-                        package.package_digest.clone(),
-                        SignatureFacts::Unknown {
-                            reason: "同一 packageDigest 的多个安装回执签名结论不一致".to_string(),
-                        },
-                    );
-                }
-            }
-        }
-        let revocation = revocation_facts_from_report(&package.revocation);
-        match revocations.get(&package.package_digest).cloned() {
-            None => {
-                revocations.insert(package.package_digest.clone(), revocation);
-            }
-            Some(existing) if existing == revocation => {}
-            Some(_) => {
-                revocations.insert(
-                    package.package_digest.clone(),
-                    RevocationFacts::Unknown {
-                        reason: "同一 packageDigest 的多个吊销快照结论不一致".to_string(),
+        // Wave13：不再用 list() 读回执的 package.signature / package.revocation 当事实源；
+        // 用 m2 的已安装目录重验 API，以当前 trusted keys + revocation list 重算。
+        // Ok(rv) 用 rv.package_digest 为 key；Err 时退回 list 的 digest 记 Unknown（不读 receipt）。
+        let (digest, signature, revocation) = match store.reverify_installed(&package) {
+            Ok(reverified) if reverified.receipt_consistent => (
+                reverified.package_digest.clone(),
+                signature_facts_from_report(&reverified.signature),
+                revocation_facts_from_report(&reverified.revocation),
+            ),
+            Ok(reverified) => {
+                let issues = if reverified.receipt_issues.is_empty() {
+                    "安装回执与重验报告不一致".to_string()
+                } else {
+                    format!(
+                        "安装回执与重验报告不一致：{}",
+                        reverified.receipt_issues.join("；")
+                    )
+                };
+                (
+                    reverified.package_digest.clone(),
+                    SignatureFacts::Unknown {
+                        reason: format!("重验安装目录发现不一致回执：{issues}"),
                     },
-                );
+                    RevocationFacts::Unknown {
+                        reason: format!("重验安装目录发现不一致回执：{issues}"),
+                    },
+                )
             }
+            Err(error) => {
+                let reason = format!("已安装包重验失败（{}）：{}", error.code, error.message);
+                (
+                    package.package_digest.clone(),
+                    SignatureFacts::Unknown {
+                        reason: reason.clone(),
+                    },
+                    RevocationFacts::Unknown { reason },
+                )
+            }
+        };
+        if signature_enabled {
+            merge_package_signature_fact(&mut signatures, digest.clone(), signature);
         }
+        merge_package_revocation_fact(&mut revocations, digest, revocation);
     }
     Ok((
         signatures
@@ -3488,6 +3522,33 @@ fn format_agent_approval_card(card: &JsonValue) -> String {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("-")
         ));
+        output.push_str(&format!(
+            "  grantPolicy: one-time only; expires {} minutes after user approval (expiresAtMs set by host; no session/always reuse)\n",
+            kitx_node::agent::AGENT_GRANT_TTL_MS / 60_000
+        ));
+        let wildcard_values = |field: &str| -> Vec<String> {
+            grant
+                .lookup(field)
+                .and_then(JsonValue::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .filter(|value| value.contains('*'))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let wildcard_caps = wildcard_values("capabilities");
+        let wildcard_resources = wildcard_values("resources");
+        if !wildcard_caps.is_empty() || !wildcard_resources.is_empty() {
+            output.push_str(&format!(
+                "  !!! WARNING: wildcard grant scope requested; capabilities=[{}] resources=[{}]; review before approving (hint only; approval decision unchanged)\n",
+                wildcard_caps.join(", "),
+                wildcard_resources.join(", ")
+            ));
+        }
     }
     output.push_str(&format!(
         "  permissions: [{}]\n",

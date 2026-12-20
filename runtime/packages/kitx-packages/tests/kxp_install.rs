@@ -847,3 +847,202 @@ fn signed_package_revocation_list_matches_package_key_and_manifest() {
         "manifestDigest"
     );
 }
+
+fn installed_receipt_path(install_dir: &Path) -> PathBuf {
+    install_dir.join(".kitx").join("install-receipt.json")
+}
+
+#[test]
+fn reverify_installed_does_not_trust_forged_verified_receipt() {
+    let bytes = fs::read(sample_archive()).expect("read sample archive");
+    let forged_keys = DeviceSecretKeys::generate().expect("generate forged key");
+    let trusted = TrustedKeySet::new()
+        .with_key("kitx.forged", forged_keys.public_keys().signing)
+        .expect("trusted key");
+    let temp = TempDir::new("reverify-forged-receipt");
+    let store = PackageStore::open(temp.path(), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted);
+    let installed = store
+        .install_bytes(&bytes)
+        .expect("install unsigned sample");
+    assert_eq!(installed.signature.status, "absent");
+
+    // 伪造 install-receipt 的 signature 字段：把未签名包写成 verified。
+    let receipt_path = installed_receipt_path(&installed.install_dir);
+    let receipt_text = fs::read_to_string(&receipt_path).expect("read receipt");
+    let mut receipt = kitx_standard::json::parse_json(&receipt_text).expect("receipt json");
+    let mut signature = receipt
+        .lookup("signature")
+        .cloned()
+        .expect("receipt signature");
+    set_field(&mut signature, "status", string("verified"));
+    set_field(&mut signature, "verified", JsonValue::Bool(true));
+    set_field(&mut signature, "keyId", string("kitx.forged"));
+    set_field(&mut receipt, "signature", signature);
+    fs::write(&receipt_path, kitx_standard::json::to_json_string(&receipt))
+        .expect("write forged receipt");
+
+    // 普通 list() 仍消费 receipt（显示语义）→ 看起来被伪造为 verified。
+    let listed = store.list().expect("list after forge");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].signature.status, "verified");
+    assert!(listed[0].signature.verified);
+
+    // baseline 用的读盘重验：实际 manifest 无签名 → absent，且 receipt_consistent=false。
+    let reverified = store.reverify_installed(&listed[0]).expect("reverify");
+    assert_eq!(reverified.signature.status, "absent");
+    assert!(!reverified.signature.verified);
+    assert!(!reverified.receipt_consistent);
+    assert!(reverified
+        .receipt_issues
+        .iter()
+        .any(|issue| issue.contains("signature report")));
+}
+
+#[test]
+fn reverify_installed_rejects_same_key_id_with_rotated_public_key() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("reverify-rotation");
+    let store = PackageStore::open(temp.path(), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted_for(&fixture));
+    store
+        .install_bytes(&fixture.archive)
+        .expect("install signed");
+    let listed = store.list().expect("list signed");
+    assert_eq!(listed[0].signature.status, "verified");
+
+    let other = DeviceSecretKeys::generate().expect("generate other key");
+    let rotated = TrustedKeySet::new()
+        .with_key(fixture.key_id.clone(), other.public_keys().signing)
+        .expect("rotated trusted key");
+    let rotated_store = PackageStore::open(temp.path(), standard_dir())
+        .expect("open rotated store")
+        .with_trusted_keys(rotated);
+    let reverified = rotated_store
+        .reverify_installed(&listed[0])
+        .expect("reverify with rotated key");
+    assert_eq!(reverified.signature.status, "invalid");
+    assert!(!reverified.signature.verified);
+    assert!(!reverified.receipt_consistent);
+
+    // 缺 keys：当前无 trusted key 时重验不会给 Verified。
+    let no_trust = PackageStore::open(temp.path(), standard_dir()).expect("open no-trust store");
+    let reverified_no_trust = no_trust
+        .reverify_installed(&listed[0])
+        .expect("reverify without trusted keys");
+    assert_eq!(reverified_no_trust.signature.status, "present-unverified");
+    assert!(!reverified_no_trust.signature.verified);
+    assert!(!reverified_no_trust.receipt_consistent);
+}
+
+#[test]
+fn reverify_installed_detects_tampered_installed_file() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("reverify-tampered-file");
+    let store = PackageStore::open(temp.path(), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted_for(&fixture));
+    store
+        .install_bytes(&fixture.archive)
+        .expect("install signed");
+    let listed = store.list().expect("list signed");
+    assert_eq!(listed[0].signature.status, "verified");
+
+    let relative = listed[0].providers[0].manifest_path.clone();
+    let target = listed[0].install_dir.join(&relative);
+    let mut bytes = fs::read(&target).expect("read installed provider manifest");
+    let position = bytes
+        .iter()
+        .position(|byte| byte.is_ascii_alphabetic())
+        .expect("alphabetic byte");
+    bytes[position] = if bytes[position] == b'x' { b'y' } else { b'x' };
+    fs::write(&target, &bytes).expect("tamper installed file");
+
+    let error = store
+        .reverify_installed(&listed[0])
+        .expect_err("tampered installed file must fail reverify");
+    assert_eq!(error.code, "lifecycle.package_digest_mismatch");
+    assert_eq!(error.reason, "file_digest");
+
+    // 普通 list() 仍只读 receipt（显示语义），不代表可信；baseline 必须使用 reverify。
+    let listed_again = store.list().expect("list after tamper");
+    assert_eq!(listed_again[0].signature.status, "verified");
+}
+
+#[test]
+fn reverify_installed_after_real_signed_install_is_verified() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("reverify-signed");
+    let store = PackageStore::open(temp.path(), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted_for(&fixture));
+    store
+        .install_bytes(&fixture.archive)
+        .expect("install signed");
+    let listed = store.list().expect("list signed");
+
+    let reverified = store
+        .reverify_installed(&listed[0])
+        .expect("reverify real signed install");
+    assert_eq!(reverified.signature.status, "verified");
+    assert!(reverified.signature.verified);
+    assert_eq!(reverified.signature, listed[0].signature);
+    assert_eq!(reverified.package_digest, listed[0].package_digest);
+    assert_eq!(reverified.manifest_digest, listed[0].manifest_digest);
+    assert!(reverified.receipt_consistent);
+    assert!(reverified.receipt_issues.is_empty());
+    assert_eq!(reverified.revocation.status, "not-checked");
+
+    let by_dir = store
+        .reverify_install_dir(&listed[0].install_dir)
+        .expect("reverify by directory");
+    assert_eq!(by_dir.signature, reverified.signature);
+
+    // 当前 revocation list 参与 reverify（按重验得到的 packageDigest 即时 evaluate）。
+    let revocations = revocation_list(
+        "kitx.test.reverify-revoked",
+        vec![revocation_entry(
+            "packageDigest",
+            "packageDigest",
+            &reverified.package_digest,
+            Some("reverify test"),
+        )],
+    );
+    let revoked_store = PackageStore::open(temp.path(), standard_dir())
+        .expect("open revoked store")
+        .with_trusted_keys(trusted_for(&fixture))
+        .with_revocation_list(revocations);
+    let reverified_revoked = revoked_store
+        .reverify_installed(&listed[0])
+        .expect("reverify with revocation list");
+    assert_eq!(reverified_revoked.signature.status, "verified");
+    assert_eq!(reverified_revoked.revocation.status, "revoked");
+    assert!(reverified_revoked.receipt_consistent);
+}
+
+#[test]
+fn reverify_installed_flags_missing_receipt_as_inconsistent() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("reverify-missing-receipt");
+    let store = PackageStore::open(temp.path(), standard_dir())
+        .expect("open store")
+        .with_trusted_keys(trusted_for(&fixture));
+    store
+        .install_bytes(&fixture.archive)
+        .expect("install signed");
+    let listed = store.list().expect("list signed");
+    fs::remove_file(installed_receipt_path(&listed[0].install_dir)).expect("remove receipt");
+
+    // 缺 receipt 不阻止读盘重验，但 receipt_consistent=false → 消费方必须 Unknown。
+    let reverified = store
+        .reverify_installed(&listed[0])
+        .expect("reverify without receipt still reads disk");
+    assert_eq!(reverified.signature.status, "verified");
+    assert!(!reverified.receipt_consistent);
+    assert!(reverified
+        .receipt_issues
+        .iter()
+        .any(|issue| issue.contains("install receipt cannot be read")));
+}

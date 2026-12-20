@@ -934,6 +934,11 @@ fn request_grant_after_approval_is_issued_and_next_tool_call_succeeds() {
         stderr.contains("grant: capabilities=[kitx.system.info@1] resources=[]"),
         "approval card must show grant range: {stderr}"
     );
+    assert!(
+        stderr.contains("one-time only")
+            && stderr.contains("expires 15 minutes after user approval"),
+        "approval card must explain one-time 15-minute grant lifetime: {stderr}"
+    );
     let payload = stdout_json(&out);
     assert_eq!(
         payload.lookup("status").and_then(JsonValue::as_str),
@@ -1053,5 +1058,319 @@ fn request_grant_denied_or_only_model_decides_never_reaches_host_bridge() {
     assert!(!events.iter().any(|event| {
         event.lookup("kind").and_then(JsonValue::as_str) == Some("host_action_result")
             && event.lookup("action").and_then(JsonValue::as_str) == Some("grant_request")
+    }));
+}
+
+#[test]
+fn request_grant_wildcard_card_is_high_visibility_but_decision_is_unchanged() {
+    let temp = TempDir::new("grant-wildcard-card");
+    let subject = kitx_kernel::Principal::agent_session("as-wave12-wildcard").with_on_behalf_of(
+        kitx_kernel::Principal::local_user("u-kitx-test-wave12-wildcard"),
+    );
+    let script = r#"[
+      {"kind":"request_grant","grant":{"subject":__SUBJECT__,"capabilities":["*@*"],"resources":[],"reason":"申请通配授权"},"reason":"通配能力请求"},
+      {"kind":"finish","summary":"不应完成","result":{"simulated":true}}
+    ]"#
+    .replace("__SUBJECT__", &to_json_string(&subject.to_json()));
+    let script_path = temp.path().join("grant-wildcard-script.json");
+    fs::write(&script_path, script).expect("write wildcard grant script");
+
+    // 不给 approve action / approval id：CLI 照样打印审批卡后 Deny（决定不变，exit 8）。
+    let out = run_kitx(&[
+        "agent",
+        "run",
+        "--goal",
+        "通配 grant 只做提示，不改变审批决定",
+        "--identity",
+        "wave12-wildcard",
+        "--agent-session",
+        "as-wave12-wildcard",
+        "--grant",
+        "none",
+        "--script",
+        script_path.to_str().expect("wildcard script path"),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(8));
+    let stderr = stderr_text(&out);
+    assert!(
+        stderr.contains("!!! WARNING: wildcard grant scope requested"),
+        "wildcard approval card must be high-visibility: {stderr}"
+    );
+    assert!(stderr.contains("capabilities=[*@*]"), "{stderr}");
+    assert!(stderr.contains("one-time only"), "{stderr}");
+    let payload = stdout_json(&out);
+    assert_eq!(
+        payload.lookup("status").and_then(JsonValue::as_str),
+        Some("blocked_by_policy")
+    );
+    assert_eq!(
+        payload
+            .lookup("blocked")
+            .and_then(|blocked| blocked.lookup("source"))
+            .and_then(JsonValue::as_str),
+        Some("user_denial")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Wave13：两次独立 run 的真实安装 → 重放 → 调用（不是同 run 直接使用候选）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn two_runs_install_then_replay_calls_installed_hello_kitx_provider() {
+    let fixture = build_signed_fixture("kitx.test.release.2026");
+    let temp = TempDir::new("two-run-replay");
+    let setup = write_candidate_setup(&temp, &fixture, &fixture.key_id, fixture.public_key);
+    let store = temp.path().join("store");
+    fs::create_dir_all(&store).expect("create replay store");
+    let archive_str = setup.archive.to_str().expect("archive path");
+    let keys_str = setup.keys.to_str().expect("keys path");
+    let revocation_str = setup.revocation.to_str().expect("revocation path");
+    let store_str = store.to_str().expect("store path");
+
+    // run 1：同 store，批准并真实安装 signed hello-kitx 候选包。
+    let install_script = temp.path().join("run1-install-script.json");
+    fs::write(&install_script, CANDIDATE_INSTALL_SCRIPT).expect("write run1 install script");
+    let run1 = run_kitx(&[
+        "agent",
+        "run",
+        "--goal",
+        "第一次 run：安装候选 Provider",
+        "--identity",
+        "wave13-run1",
+        "--script",
+        install_script.to_str().expect("run1 script path"),
+        "--store",
+        store_str,
+        "--trusted-keys",
+        keys_str,
+        "--revocation-list",
+        revocation_str,
+        "--candidate-package",
+        archive_str,
+        "--approve-action",
+        "provider_install",
+        "--approve-approval",
+        "apr-0001",
+        "--json",
+    ]);
+    assert_eq!(
+        run1.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&run1)
+    );
+    let run1_payload = stdout_json(&run1);
+    assert_eq!(
+        run1_payload.lookup("status").and_then(JsonValue::as_str),
+        Some("completed")
+    );
+    let run1_events = trace_events(&run1_payload);
+    let install_result = run1_events
+        .iter()
+        .find(|event| {
+            event.lookup("kind").and_then(JsonValue::as_str) == Some("host_action_result")
+                && event.lookup("action").and_then(JsonValue::as_str) == Some("provider_install")
+        })
+        .expect("run1 install host_action_result");
+    assert_eq!(
+        install_result
+            .lookup("succeeded")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    // run1 的 outcome detail 写明本 run 未注册；actual provider only next run.
+    assert!(install_result
+        .lookup("detail")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .contains("已安装"));
+
+    // run 2：完全独立进程、同 --store；不传 --candidate-package。启动重放会从已安装
+    // receipt/manifest 绑定 hello-kitx ProviderRuntime 能力，再让它真的被 Agent 调用。
+    let call_script = temp.path().join("run2-call-script.json");
+    fs::write(
+        &call_script,
+        r#"[
+          {"kind":"call_tool","capability":"kitx.example.greet","major":1,"input":{"name":"Wave13"},"reason":"调用重放后已安装的 hello-kitx 能力"},
+          {"kind":"finish","summary":"已安装 provider 调用完成","result":{"simulated":true}}
+        ]"#,
+    )
+    .expect("write run2 call script");
+    let run2 = run_kitx(&[
+        "agent",
+        "run",
+        "--goal",
+        "第二次 run：重放并调用已安装 Provider",
+        "--identity",
+        "wave13-run2",
+        "--script",
+        call_script.to_str().expect("run2 script path"),
+        "--store",
+        store_str,
+        "--trusted-keys",
+        keys_str,
+        "--revocation-list",
+        revocation_str,
+        "--approve-action",
+        "read_only_tool",
+        "--approve-approval",
+        "apr-0001",
+        "--json",
+    ]);
+    assert_eq!(
+        run2.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_text(&run2)
+    );
+    let run2_payload = stdout_json(&run2);
+    assert_eq!(
+        run2_payload.lookup("status").and_then(JsonValue::as_str),
+        Some("completed")
+    );
+    assert_eq!(
+        run2_payload
+            .lookup("state")
+            .and_then(|state| state.lookup("toolCalls"))
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    let run2_events = trace_events(&run2_payload);
+    let greet = run2_events
+        .iter()
+        .find(|event| {
+            event.lookup("kind").and_then(JsonValue::as_str) == Some("tool_call_finished")
+                && event.lookup("capability").and_then(JsonValue::as_str)
+                    == Some("kitx.example.greet@1")
+        })
+        .expect("run2 must actually call installed hello-kitx provider");
+    assert_eq!(
+        greet.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded"),
+        "run2 greet must succeed: {greet:?}"
+    );
+    let output = greet.lookup("output").expect("greet output");
+    assert_eq!(
+        output.lookup("message").and_then(JsonValue::as_str),
+        Some("Hello, Wave13!")
+    );
+    let binding = greet.lookup("binding").expect("greet binding");
+    assert_eq!(
+        binding.lookup("providerId").and_then(JsonValue::as_str),
+        Some("kitx.example.hello-kitx")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Wave13：旧 receipt 伪造 verified 不再被 baseline 接受（重验安装目录）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn forged_verified_receipt_for_unsigned_package_is_rejected_by_reverification() {
+    let temp = TempDir::new("forged-receipt");
+    let store_path = temp.path().join("store");
+    let store = PackageStore::open(store_path.clone(), standard_dir())
+        .expect("open store for unsigned install");
+    let sample = sample_archive();
+    let installed = store
+        .install_path(&sample)
+        .expect("install unsigned sample package");
+    assert_eq!(installed.signature.status, "absent");
+
+    // 只改 install-receipt 的 signature 声明（files 没动）：旧 Wave10 的 list 代码会把
+    // 这个回执当成 verified；Wave13 的 reverify_installed 必须从安装目录重算并判不一致。
+    let receipt_path = installed
+        .install_dir
+        .join(".kitx")
+        .join("install-receipt.json");
+    let mut receipt = parse_json(&fs::read_to_string(&receipt_path).expect("read install receipt"))
+        .expect("parse install receipt");
+    let forged_signature = parse_json(
+        r#"{"status":"verified","verified":true,"artifacts":[],"keyId":"kitx.test.forged","evidence":[],"reason":null}"#,
+    )
+    .expect("parse forged signature report");
+    set_field(&mut receipt, "signature", forged_signature);
+    fs::write(&receipt_path, to_json_string(&receipt)).expect("write forged receipt");
+
+    let forged_key = DeviceSecretKeys::generate().expect("generate forged trusted key");
+    let keys_path = temp.path().join("forged-trusted-keys.json");
+    fs::write(
+        &keys_path,
+        trusted_keys_json("kitx.test.forged", &forged_key.public_keys().signing),
+    )
+    .expect("write forged trusted key file");
+    let revocation_path = temp.path().join("forged-revocation-list.json");
+    fs::write(
+        &revocation_path,
+        r#"{"schema":"kitx.revocation-list/1","listId":"wave13-test","entries":[]}"#,
+    )
+    .expect("write revocation list");
+
+    let call_script = temp.path().join("call-greet-script.json");
+    fs::write(
+        &call_script,
+        r#"[
+          {"kind":"call_tool","capability":"kitx.example.greet","major":1,"input":{"name":"Forged"},"reason":"尝试调用未签名包安装的 Provider"},
+          {"kind":"finish","summary":"不应到达","result":{"simulated":true}}
+        ]"#,
+    )
+    .expect("write greet script");
+
+    let replay = run_kitx(&[
+        "agent",
+        "run",
+        "--goal",
+        "伪造回执 verified 的未签名包不得获得 baseline 信任",
+        "--identity",
+        "wave13-forged",
+        "--script",
+        call_script.to_str().expect("call script path"),
+        "--store",
+        store_path.to_str().expect("store path"),
+        "--trusted-keys",
+        keys_path.to_str().expect("trusted keys path"),
+        "--revocation-list",
+        revocation_path.to_str().expect("revocation list path"),
+        "--approve-action",
+        "read_only_tool",
+        "--approve-approval",
+        "apr-0001",
+        "--json",
+    ]);
+    assert_eq!(
+        replay.status.code(),
+        Some(8),
+        "forged receipt must be rejected by baseline: {}",
+        stderr_text(&replay)
+    );
+    let payload = stdout_json(&replay);
+    assert_eq!(
+        payload.lookup("status").and_then(JsonValue::as_str),
+        Some("blocked_by_policy")
+    );
+    assert_eq!(
+        payload
+            .lookup("blocked")
+            .and_then(|blocked| blocked.lookup("source"))
+            .and_then(JsonValue::as_str),
+        Some("baseline")
+    );
+    let reason = payload
+        .lookup("blocked")
+        .and_then(|blocked| blocked.lookup("reason"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    assert!(
+        reason.contains("签名=unknown") && reason.contains("重验安装目录"),
+        "forged receipt must map to Unknown (not Verified): {reason}"
+    );
+    let events = trace_events(&payload);
+    assert!(!events.iter().any(|event| {
+        event.lookup("kind").and_then(JsonValue::as_str) == Some("tool_call_finished")
+    }));
+    assert!(!events.iter().any(|event| {
+        event.lookup("kind").and_then(JsonValue::as_str) == Some("approval_requested")
     }));
 }

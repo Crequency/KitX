@@ -32,7 +32,7 @@ pub use signature::{
 };
 pub use store::{
     CapabilityRef, InstallResult, InstalledPackage, InstalledProvider, PackageStore, RemoveResult,
-    VerifiedPackage,
+    ReverifiedInstalledPackage, VerifiedPackage,
 };
 
 /// KXP 安装库在 M2 的语义版本（不是包格式版本）。

@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use kitx_standard::contract::Standard;
 use kitx_standard::json::{self, JsonValue};
 
-use crate::archive::{read_tar, ArchiveEntry, ArchiveLimits};
+use crate::archive::{read_tar, validate_relative_path, ArchiveEntry, ArchiveLimits};
 use crate::digest::sha256_prefixed;
 use crate::error::PackageError;
 use crate::jsonutil::{bool_value, integer, object, string, string_array};
@@ -213,6 +213,43 @@ impl VerifiedPackage {
             ("signature", self.signature.to_json_value()),
             ("revocation", self.revocation.to_json_value()),
             ("warnings", string_array(&self.warnings)),
+        ])
+    }
+}
+
+/// Wave13：从安装目录读盘重验得到的已安装包事实（baseline 用；不信任回执）。
+#[derive(Debug, Clone)]
+pub struct ReverifiedInstalledPackage {
+    pub package_id: String,
+    pub version: String,
+    pub manifest_digest: String,
+    /// 来自重验后的 manifest（不是回执声明）。baseline 应以此作为 packageDigest 的 key。
+    pub package_digest: String,
+    pub install_dir: PathBuf,
+    pub providers: Vec<InstalledProvider>,
+    pub signature: SignatureReport,
+    pub revocation: RevocationReport,
+    pub warnings: Vec<String>,
+    /// true 仅当 install-receipt 可读且其身份/摘要/SignatureReport 与重验结果一致。
+    /// false → 消费方必须按 Unknown 处理（不得 Verified）。
+    pub receipt_consistent: bool,
+    pub receipt_issues: Vec<String>,
+}
+
+impl ReverifiedInstalledPackage {
+    pub fn to_json_value(&self) -> JsonValue {
+        object(vec![
+            ("packageId", string(self.package_id.clone())),
+            ("version", string(self.version.clone())),
+            ("manifestDigest", string(self.manifest_digest.clone())),
+            ("packageDigest", string(self.package_digest.clone())),
+            ("installDir", string(path_to_string(&self.install_dir))),
+            ("providers", providers_json(&self.providers)),
+            ("signature", self.signature.to_json_value()),
+            ("revocation", self.revocation.to_json_value()),
+            ("warnings", string_array(&self.warnings)),
+            ("receiptConsistent", bool_value(self.receipt_consistent)),
+            ("receiptIssues", string_array(&self.receipt_issues)),
         ])
     }
 }
@@ -511,6 +548,78 @@ impl PackageStore {
             .collect())
     }
 
+    /// Wave13：不信任安装回执，从安装目录读盘重验（manifest.json + files[] + signatures/），
+    /// 用当前 trusted_keys 做 Ed25519 verify，用当前 revocation_list 即时 evaluate。
+    /// 只使用 `package.install_dir` 定位目录；返回的 package_digest/signature/revocation 均为重验结果。
+    /// Err（缺文件/篡改/摘要不符等）→ 消费方必须按 Unknown 处理。
+    pub fn reverify_installed(
+        &self,
+        package: &InstalledPackage,
+    ) -> Result<ReverifiedInstalledPackage, PackageError> {
+        self.reverify_install_dir(&package.install_dir)
+    }
+
+    /// 直接对安装目录重验；不读 receipt 作为信任源（仅事后比对 receipt_consistent）。
+    pub fn reverify_install_dir(
+        &self,
+        install_dir: &Path,
+    ) -> Result<ReverifiedInstalledPackage, PackageError> {
+        let entries = read_installed_entries(install_dir, &self.limits)?;
+        let (verified, _entries) = self.verify_entries(entries)?;
+        let mut receipt_issues: Vec<String> = Vec::new();
+        match read_installed(install_dir) {
+            Ok(installed) => {
+                if installed.package_id != verified.package_id {
+                    receipt_issues.push(
+                        "install receipt packageId does not match the reverified manifest"
+                            .to_string(),
+                    );
+                }
+                if installed.version != verified.version {
+                    receipt_issues.push(
+                        "install receipt version does not match the reverified manifest"
+                            .to_string(),
+                    );
+                }
+                if installed.manifest_digest != verified.manifest_digest {
+                    receipt_issues.push(
+                        "install receipt manifestDigest does not match the reverified manifest"
+                            .to_string(),
+                    );
+                }
+                if installed.package_digest != verified.package_digest {
+                    receipt_issues.push(
+                        "install receipt packageDigest does not match the reverified manifest"
+                            .to_string(),
+                    );
+                }
+                if installed.signature != verified.signature {
+                    receipt_issues.push(
+                        "install receipt signature report does not match the reverified signature"
+                            .to_string(),
+                    );
+                }
+            }
+            Err(error) => {
+                receipt_issues.push(format!("install receipt cannot be read: {}", error.reason));
+            }
+        }
+        let receipt_consistent = receipt_issues.is_empty();
+        Ok(ReverifiedInstalledPackage {
+            package_id: verified.package_id,
+            version: verified.version,
+            manifest_digest: verified.manifest_digest,
+            package_digest: verified.package_digest,
+            install_dir: install_dir.to_path_buf(),
+            providers: verified.providers,
+            signature: verified.signature,
+            revocation: verified.revocation,
+            warnings: verified.warnings,
+            receipt_consistent,
+            receipt_issues,
+        })
+    }
+
     /// 移除一个已安装包。`manifest_digest=None` 时要求该 version 在 store 中只有一份摘要。
     pub fn remove(
         &self,
@@ -653,6 +762,20 @@ impl PackageStore {
             ));
         }
         let entries = read_tar(archive, &self.limits)?;
+        self.verify_entries(entries)
+    }
+
+    /// 对已读入的条目做全部校验（verify_inner 与 Wave13 reverify_installed 共用）。
+    fn verify_entries(
+        &self,
+        entries: Vec<ArchiveEntry>,
+    ) -> Result<(VerifiedPackage, Vec<ArchiveEntry>), PackageError> {
+        if self.standard_version.is_empty() {
+            return Err(PackageError::invalid(
+                "standard_unavailable",
+                "package store has no standard root configured",
+            ));
+        }
         let manifest_entry = entries
             .iter()
             .find(|entry| entry.path == "manifest.json")
@@ -888,6 +1011,98 @@ fn write_entry(root: &Path, entry: &ArchiveEntry) -> Result<(), PackageError> {
         fs::create_dir_all(parent)?;
     }
     fs::write(&target, &entry.bytes)?;
+    Ok(())
+}
+
+/// 读取安装目录内除 `.kitx` 回执目录外的所有普通文件，作为重验的 ArchiveEntry 集合。
+/// 拒绝 symlink/重解析点/非普通文件；用当前 ArchiveLimits 限制大小。
+fn read_installed_entries(
+    install_dir: &Path,
+    limits: &ArchiveLimits,
+) -> Result<Vec<ArchiveEntry>, PackageError> {
+    let mut entries: Vec<ArchiveEntry> = Vec::new();
+    let mut total: u64 = 0;
+    collect_installed_entries(install_dir, "", &mut entries, &mut total, limits)?;
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(entries)
+}
+
+fn collect_installed_entries(
+    dir: &Path,
+    prefix: &str,
+    entries: &mut Vec<ArchiveEntry>,
+    total: &mut u64,
+    limits: &ArchiveLimits,
+) -> Result<(), PackageError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(_) => {
+                return Err(PackageError::invalid(
+                    "unsafe_path",
+                    "installed package contains a non-UTF-8 file name",
+                ));
+            }
+        };
+        if prefix.is_empty() && name == RECEIPT_DIR {
+            // .kitx 是宿主回执目录，不是包内容；reverify 从不把它当信任源。
+            continue;
+        }
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{}/{}", prefix, name)
+        };
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_installed_entries(&entry.path(), &path, entries, total, limits)?;
+        } else if file_type.is_file() {
+            validate_relative_path(&path)?;
+            if entries.len() >= limits.max_entries {
+                return Err(PackageError::invalid(
+                    "limit_exceeded",
+                    "installed package has too many files",
+                ));
+            }
+            let metadata = entry.metadata()?;
+            if metadata.len() > limits.max_file_bytes {
+                return Err(PackageError::invalid(
+                    "limit_exceeded",
+                    "installed file exceeds the size limit",
+                ));
+            }
+            let next_total = match (*total).checked_add(metadata.len()) {
+                Some(value) => value,
+                None => {
+                    return Err(PackageError::invalid(
+                        "limit_exceeded",
+                        "installed package total size overflow",
+                    ));
+                }
+            };
+            if next_total > limits.max_total_bytes {
+                return Err(PackageError::invalid(
+                    "limit_exceeded",
+                    "installed package exceeds the total size limit",
+                ));
+            }
+            let bytes = fs::read(entry.path())?;
+            if bytes.len() as u64 != metadata.len() {
+                return Err(PackageError::invalid(
+                    "reverify_io",
+                    "installed file size changed while it was being read",
+                ));
+            }
+            *total = next_total;
+            entries.push(ArchiveEntry { path, bytes });
+        } else {
+            return Err(PackageError::invalid(
+                "unsafe_path",
+                "installed package contains a non-regular file (symlink or reparse point)",
+            ));
+        }
+    }
     Ok(())
 }
 
