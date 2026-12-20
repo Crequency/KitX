@@ -1,0 +1,236 @@
+using System.Text;
+using System.Text.Json;
+
+namespace KitX.Console.Smoke;
+
+/// <summary>
+/// Scripted protocol-1 stdio peer for the pending-map regression tests: duplicate in-flight id,
+/// out-of-order responses, and a shutdown ack that precedes an in-flight invoke result.
+/// Invoked as: KitX.Console.Smoke --fake-node duplicate|out-of-order|shutdown-race
+/// (not a Node implementation; only the few frames these tests need).
+/// </summary>
+internal static class FakeNode
+{
+    public static int Run(string[] args)
+    {
+        var scenario = args.Length > 0 ? args[0] : "duplicate";
+
+        using var output = new StreamWriter(System.Console.OpenStandardOutput(), new UTF8Encoding(false))
+        {
+            AutoFlush = true,
+            NewLine = "\n",
+        };
+
+        Write(output, new Dictionary<string, object?>
+        {
+            ["protocol"] = 1,
+            ["event"] = "ready",
+            ["standardVersion"] = "1.0.0-test",
+            ["nodeVersion"] = "0.0.0-fake",
+            ["instanceId"] = "node-fake",
+            ["capabilities"] = 0,
+            ["principal"] = new Dictionary<string, object?> { ["kind"] = "local_user", ["id"] = "u-fake" },
+            ["grants"] = 1,
+            ["isolatedTestIdentity"] = true,
+        });
+
+        var parked = new List<JsonElement>();
+        var releasedIds = new HashSet<string>(StringComparer.Ordinal);
+        var invocationSequence = 0;
+
+        string? line;
+        while ((line = System.Console.In.ReadLine()) is not null)
+        {
+            if (line.Length == 0)
+                continue;
+
+            JsonElement root;
+            using (var document = JsonDocument.Parse(line))
+                root = document.RootElement.Clone();
+
+            var id = root.TryGetProperty("id", out var idProperty) ? idProperty.GetString() ?? string.Empty : string.Empty;
+            var method = root.TryGetProperty("method", out var methodProperty) ? methodProperty.GetString() ?? string.Empty : string.Empty;
+            var hasParams = root.TryGetProperty("params", out var paramsProperty) && paramsProperty.ValueKind == JsonValueKind.Object;
+
+            switch (method)
+            {
+                case "ping":
+                    if (scenario == "oversized")
+                    {
+                        // One line larger than the 4 MiB frame cap (the protocol violation under test).
+                        var blob = new string('x', 4 * 1024 * 1024 + 96);
+                        output.WriteLine("{\"protocol\":1,\"id\":\"" + id + "\",\"result\":{\"pong\":true,\"blob\":\"" + blob + "\"}}");
+                        break;
+                    }
+
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = new Dictionary<string, object?>
+                        {
+                            ["pong"] = true,
+                            ["state"] = "ready",
+                            ["nodeVersion"] = "0.0.0-fake",
+                            ["instanceId"] = "node-fake",
+                            ["standardVersion"] = "1.0.0-test",
+                        },
+                    });
+                    break;
+
+                case "capabilities":
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = new Dictionary<string, object?>
+                        {
+                            ["standardVersion"] = "1.0.0-test",
+                            ["nodeVersion"] = "0.0.0-fake",
+                            ["instanceId"] = "node-fake",
+                            ["capabilities"] = new List<object>(),
+                        },
+                    });
+                    break;
+
+                case "invoke":
+                    if (scenario == "out-of-order")
+                    {
+                        parked.Add(root);
+                        if (parked.Count == 2)
+                        {
+                            // Answer the second request first, then the first one.
+                            WriteInvokeResult(output, parked[1], ref invocationSequence);
+                            WriteInvokeResult(output, parked[0], ref invocationSequence);
+                            parked.Clear();
+                        }
+                    }
+                    else if (scenario == "shutdown-race")
+                    {
+                        parked.Add(root);
+                    }
+                    else // duplicate
+                    {
+                        if (releasedIds.Contains(id))
+                            WriteInvokeResult(output, root, ref invocationSequence);
+                        else
+                            parked.Add(root);
+                    }
+                    break;
+
+                case "cancel":
+                {
+                    var requestId = hasParams && paramsProperty.TryGetProperty("requestId", out var requestIdProperty)
+                        && requestIdProperty.ValueKind == JsonValueKind.String
+                        ? requestIdProperty.GetString() ?? string.Empty
+                        : string.Empty;
+
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["cancelled"] = false,
+                        ["reason"] = "not_found",
+                    });
+
+                    if (scenario == "duplicate")
+                    {
+                        var index = parked.FindIndex(item =>
+                            item.TryGetProperty("id", out var parkedId)
+                            && parkedId.ValueKind == JsonValueKind.String
+                            && parkedId.GetString() == requestId);
+                        if (index >= 0)
+                        {
+                            var item = parked[index];
+                            parked.RemoveAt(index);
+                            releasedIds.Add(requestId);
+                            WriteInvokeResult(output, item, ref invocationSequence);
+                        }
+                    }
+                    break;
+                }
+
+                case "shutdown":
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = new Dictionary<string, object?> { ["shuttingDown"] = true },
+                    });
+
+                    if (scenario == "shutdown-race" && parked.Count > 0)
+                    {
+                        // The ack goes out first; the in-flight invoke result follows it.
+                        var pending = parked[0];
+                        parked.Clear();
+                        WriteInvokeResult(output, pending, ref invocationSequence);
+                    }
+                    return 0;
+
+                default:
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["error"] = new Dictionary<string, object?>
+                        {
+                            ["code"] = "protocol.error",
+                            ["layer"] = "protocol",
+                            ["retryable"] = false,
+                            ["message"] = "fake node: unsupported method " + method,
+                        },
+                    });
+                    break;
+            }
+        }
+
+        return 0;
+    }
+
+    private static void Write(StreamWriter output, Dictionary<string, object?> frame) =>
+        output.WriteLine(JsonSerializer.Serialize(frame));
+
+    private static void WriteInvokeResult(StreamWriter output, JsonElement invokeRoot, ref int sequence)
+    {
+        sequence++;
+
+        var id = invokeRoot.TryGetProperty("id", out var idProperty) ? idProperty.GetString() ?? string.Empty : string.Empty;
+
+        JsonElement input = default;
+        if (invokeRoot.TryGetProperty("params", out var paramsProperty) && paramsProperty.ValueKind == JsonValueKind.Object
+            && paramsProperty.TryGetProperty("input", out var inputProperty))
+        {
+            input = inputProperty.Clone();
+        }
+
+        var echo = input.ValueKind == JsonValueKind.Undefined
+            ? JsonSerializer.SerializeToElement(new Dictionary<string, object?>())
+            : input;
+
+        Write(output, new Dictionary<string, object?>
+        {
+            ["protocol"] = 1,
+            ["id"] = id,
+            ["invocationId"] = "inv-fake-" + sequence.ToString("D4"),
+            ["status"] = "succeeded",
+            ["output"] = echo,
+            ["binding"] = new Dictionary<string, object?>
+            {
+                ["capability"] = "kitx.system.info",
+                ["major"] = 1,
+                ["contractDigest"] = "sha256:" + new string('0', 64),
+                ["providerId"] = "kitx.fake",
+                ["providerVersion"] = "0.0.0-fake",
+                ["node"] = "node-fake",
+            },
+            ["traceId"] = "tr-fake-" + sequence.ToString("D4"),
+            ["replayed"] = false,
+            ["timing"] = new Dictionary<string, object?>
+            {
+                ["startedAt"] = "2026-12-21T00:00:00.000Z",
+                ["endedAt"] = "2026-12-21T00:00:00.000Z",
+                ["durationMs"] = 0,
+            },
+        });
+    }
+}

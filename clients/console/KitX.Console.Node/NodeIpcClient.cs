@@ -1,0 +1,985 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+
+namespace KitX.Console.Node;
+
+/// <summary>
+/// Console-side client for the relaunch Node's local stdio NDJSON protocol (protocol 1,
+/// runtime/node/PROTOCOL.md). It spawns kitx-node --stdio ..., waits for the ready frame and
+/// correlates responses by id. stdout is protocol only; stderr is drained into a small tail.
+///
+/// Deliberately BCL-only: the UI shell (Avalonia) and the C# Standard SDK can sit on top later.
+/// </summary>
+public sealed class NodeIpcClient : IAsyncDisposable
+{
+    public const int ProtocolVersion = 1;
+
+    /// <summary>Max frame size, not counting the line terminator (runtime/node/PROTOCOL.md §1).</summary>
+    public const int MaxFrameBytes = 4 * 1024 * 1024;
+
+    private const int StderrTailLimit = 40;
+
+    private readonly NodeIpcOptions _options;
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private readonly SemaphoreSlim _writeGate = new(1, 1);
+    private readonly object _sync = new();
+    private readonly Dictionary<string, TaskCompletionSource<JsonElement>> _pending = new(StringComparer.Ordinal);
+    private readonly Queue<string> _stderrTail = new();
+
+    private Process? _process;
+    private Task? _stdoutPump;
+    private Task? _stderrPump;
+    private TaskCompletionSource<JsonElement>? _ready;
+    private NodeConnectionState _state = NodeConnectionState.Disconnected;
+    private NodeReadyInfo? _readyInfo;
+    private bool _stopRequested;
+    private long _requestSequence;
+    private string? _lastUnmatchedError;
+
+    public NodeIpcClient(NodeIpcOptions options)
+    {
+        _options = options ?? throw new ArgumentNullException(nameof(options));
+    }
+
+    public NodeConnectionState State
+    {
+        get { lock (_sync) return _state; }
+    }
+
+    /// <summary>Number of requests still waiting for a response frame (diagnostics and tests).</summary>
+    public int PendingRequestCount
+    {
+        get { lock (_sync) return _pending.Count; }
+    }
+
+    /// <summary>The parsed ready frame of the current/last connection, if any.</summary>
+    public NodeReadyInfo? ReadyInfo
+    {
+        get { lock (_sync) return _readyInfo; }
+    }
+
+    /// <summary>Last uncorrelated error text (protocol diagnostic only; never fails pending calls).</summary>
+    public string? LastUnmatchedError
+    {
+        get { lock (_sync) return _lastUnmatchedError; }
+    }
+
+    /// <summary>Last lines written by the Node to stderr (diagnostics only).</summary>
+    public IReadOnlyList<string> RecentStderr
+    {
+        get { lock (_sync) return new List<string>(_stderrTail); }
+    }
+
+    public event EventHandler<NodeConnectionStateChangedEventArgs>? StateChanged;
+
+    // ------------------------------------------------------------------ lifecycle
+
+    public async Task ConnectAsync(CancellationToken cancellationToken = default)
+    {
+        await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (State == NodeConnectionState.Connected)
+                return;
+
+            await StopProcessAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            SetState(NodeConnectionState.Connecting);
+
+            var ready = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Process process;
+            try
+            {
+                process = StartNodeProcess();
+            }
+            catch (NodeIpcException)
+            {
+                SetState(NodeConnectionState.Faulted);
+                throw;
+            }
+
+            lock (_sync)
+            {
+                _process = process;
+                _ready = ready;
+                _readyInfo = null;
+                _stopRequested = false;
+                _stderrTail.Clear();
+                _lastUnmatchedError = null;
+            }
+
+            _stdoutPump = Task.Run(() => PumpStdoutAsync(process));
+            _stderrPump = Task.Run(() => PumpStderrAsync(process));
+
+            try
+            {
+                await ready.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                ready.TrySetCanceled(cancellationToken);
+                await StopProcessAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                SetState(NodeConnectionState.Faulted);
+                throw;
+            }
+            catch (Exception)
+            {
+                await StopProcessAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                SetState(NodeConnectionState.Faulted);
+                throw;
+            }
+
+            var connected = false;
+            lock (_sync)
+            {
+                if (ReferenceEquals(_process, process) && !_stopRequested)
+                {
+                    _state = NodeConnectionState.Connected;
+                    connected = true;
+                }
+            }
+
+            if (!connected)
+            {
+                SetState(NodeConnectionState.Faulted);
+                throw new NodeIpcException("transport.closed", "The Node closed before the connection became usable.");
+            }
+
+            RaiseStateChanged(NodeConnectionState.Connected);
+        }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
+    }
+
+    public async Task DisconnectAsync(CancellationToken cancellationToken = default)
+    {
+        await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            lock (_sync)
+                _stopRequested = true;
+
+            if (_process is not null)
+            {
+                // Polite shutdown first; closing stdin (EOF) is the fallback below.
+                try
+                {
+                    using var shutdownTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    shutdownTimeout.CancelAfter(TimeSpan.FromSeconds(2));
+                    await SendRequestAsync(NewRequestId("console-shutdown"), "shutdown", null, shutdownTimeout.Token)
+                        .ConfigureAwait(false);
+
+                    // The Node can acknowledge shutdown before its in-flight workers write their final
+                    // result frames (observed with kitx.system.info). Let those already-arriving
+                    // results resolve by id for a short moment before the rest is failed as closed.
+                    await WaitForPendingResponsesAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // The child may already be gone; StopProcessAsync still cleans up.
+                }
+            }
+
+            await StopProcessAsync(_options.ShutdownGracePeriod).ConfigureAwait(false);
+            SetState(NodeConnectionState.Disconnected);
+        }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await DisconnectAsync().ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Best effort on shutdown.
+        }
+    }
+
+    // ------------------------------------------------------------------ protocol methods
+
+    public async Task<NodePingResult> PingAsync(CancellationToken cancellationToken = default)
+    {
+        var frame = await SendRequestAsync(NewRequestId("console-ping"), "ping", null, cancellationToken).ConfigureAwait(false);
+        var result = RequireResult(frame, "ping");
+
+        return new NodePingResult(
+            result.TryGetProperty("pong", out var pong) && pong.ValueKind == JsonValueKind.True,
+            ReadString(result, "state") ?? "unknown",
+            ReadString(result, "nodeVersion"),
+            ReadString(result, "instanceId"),
+            ReadString(result, "standardVersion")
+        );
+    }
+
+    public async Task<NodeCapabilitiesResult> GetCapabilitiesAsync(
+        bool includeTestOnly = false,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["includeTestOnly"] = includeTestOnly,
+        });
+        var frame = await SendRequestAsync(NewRequestId("console-capabilities"), "capabilities", parameters, cancellationToken)
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "capabilities");
+
+        var capabilities = new List<NodeCapabilityInfo>();
+        if (result.TryGetProperty("capabilities", out var list) && list.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in list.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object)
+                    capabilities.Add(ParseCapability(item));
+            }
+        }
+
+        return new NodeCapabilitiesResult(
+            ReadString(result, "standardVersion"),
+            ReadString(result, "nodeVersion"),
+            ReadString(result, "instanceId"),
+            capabilities
+        );
+    }
+
+    public async Task<NodeInvokeResult> InvokeAsync(NodeInvokeRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrWhiteSpace(request.Capability))
+            throw new ArgumentException("Capability must be non-empty.", nameof(request));
+        if (request.Major < 1)
+            throw new ArgumentOutOfRangeException(nameof(request), "Major must be >= 1.");
+
+        var id = string.IsNullOrWhiteSpace(request.RequestId) ? NewRequestId("console") : request.RequestId!;
+        var parameters = new Dictionary<string, object?>
+        {
+            ["capability"] = request.Capability,
+            ["major"] = request.Major,
+            ["input"] = request.Input,
+        };
+        if (request.TimeoutMs is not null)
+            parameters["timeoutMs"] = request.TimeoutMs.Value;
+        if (!string.IsNullOrWhiteSpace(request.IdempotencyKey))
+            parameters["idempotencyKey"] = request.IdempotencyKey;
+        if (!string.IsNullOrWhiteSpace(request.TraceId))
+            parameters["traceId"] = request.TraceId;
+
+        var frame = await SendRequestAsync(id, "invoke", JsonSerializer.SerializeToElement(parameters), cancellationToken)
+            .ConfigureAwait(false);
+
+        // An error frame (no status) is a protocol/lifecycle failure, not an invocation result.
+        if (!frame.TryGetProperty("status", out _))
+        {
+            if (frame.TryGetProperty("error", out var errorProperty) && errorProperty.ValueKind == JsonValueKind.Object)
+            {
+                var error = ParseError(errorProperty);
+                throw new NodeIpcException(error.Code, error.Message, error);
+            }
+
+            throw new NodeIpcException("protocol.error", "The invoke response has neither status nor error.");
+        }
+
+        return new NodeInvokeResult(
+            id,
+            ReadString(frame, "invocationId") ?? string.Empty,
+            ReadString(frame, "status") ?? "unknown",
+            frame.TryGetProperty("output", out var output) ? output.Clone() : null,
+            frame.TryGetProperty("error", out var resultError) && resultError.ValueKind == JsonValueKind.Object
+                ? ParseError(resultError)
+                : null,
+            frame.TryGetProperty("binding", out var binding) ? binding.Clone() : null,
+            ReadString(frame, "traceId"),
+            frame.TryGetProperty("replayed", out var replayed) && replayed.ValueKind == JsonValueKind.True,
+            frame.TryGetProperty("timing", out var timing) ? timing.Clone() : null
+        );
+    }
+
+    /// <summary>Request cancellation of an in-flight invoke by the console-side request id.</summary>
+    public async Task<NodeCancelResult> CancelAsync(string requestId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(requestId))
+            throw new ArgumentException("requestId must be non-empty.", nameof(requestId));
+
+        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["requestId"] = requestId,
+        });
+        var frame = await SendRequestAsync(NewRequestId("console-cancel"), "cancel", parameters, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (frame.TryGetProperty("error", out var errorProperty) && errorProperty.ValueKind == JsonValueKind.Object)
+        {
+            var error = ParseError(errorProperty);
+            throw new NodeIpcException(error.Code, error.Message, error);
+        }
+
+        return new NodeCancelResult(
+            ReadString(frame, "id") ?? string.Empty,
+            frame.TryGetProperty("cancelled", out var cancelled) && cancelled.ValueKind == JsonValueKind.True,
+            ReadString(frame, "invocationId"),
+            ReadString(frame, "reason") ?? "unknown"
+        );
+    }
+
+    /// <summary>Reconciliation query: status by invocationId (spec/06 §10).</summary>
+    public async Task<NodeStatusResult> GetStatusAsync(string invocationId, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(invocationId))
+            throw new ArgumentException("invocationId must be non-empty.", nameof(invocationId));
+
+        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["invocationId"] = invocationId,
+        });
+        var frame = await SendRequestAsync(NewRequestId("console-status"), "status", parameters, cancellationToken)
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "status");
+
+        var found = result.TryGetProperty("found", out var foundProperty) && foundProperty.ValueKind == JsonValueKind.True;
+        if (!found)
+            return new NodeStatusResult(false, null, null, null, null, null);
+
+        return new NodeStatusResult(
+            true,
+            ReadString(result, "invocationId"),
+            ReadString(result, "status"),
+            result.TryGetProperty("output", out var output) ? output.Clone() : null,
+            result.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+                ? ParseError(error)
+                : null,
+            result.TryGetProperty("binding", out var binding) ? binding.Clone() : null
+        );
+    }
+
+    // ------------------------------------------------------------------ transport internals
+
+    private async Task<JsonElement> SendRequestAsync(
+        string id,
+        string method,
+        JsonElement? parameters,
+        CancellationToken cancellationToken
+    )
+    {
+        var source = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        lock (_sync)
+        {
+            if (_state != NodeConnectionState.Connected || _process is null)
+                throw new NodeIpcException("transport.closed", "The Node is not connected.");
+            if (_pending.ContainsKey(id))
+                throw new InvalidOperationException("Request id '" + id + "' is already in flight.");
+            _pending[id] = source;
+        }
+
+        try
+        {
+            await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                Process? process;
+                lock (_sync)
+                    process = _process;
+
+                if (process is null)
+                    throw new NodeIpcException("transport.closed", "The Node connection is closed.");
+
+                var frame = new Dictionary<string, object?>
+                {
+                    ["protocol"] = ProtocolVersion,
+                    ["id"] = id,
+                    ["method"] = method,
+                };
+                if (parameters is not null)
+                    frame["params"] = parameters.Value;
+
+                var json = JsonSerializer.Serialize(frame);
+                if (Encoding.UTF8.GetByteCount(json) > MaxFrameBytes)
+                    throw new NodeIpcException("protocol.frame_too_large", "Request frame exceeds 4 MiB.");
+
+                await process.StandardInput.WriteLineAsync(json).ConfigureAwait(false);
+                await process.StandardInput.FlushAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeGate.Release();
+            }
+
+            return await source.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            throw new NodeIpcException("transport.closed", "Writing to Node stdin failed: " + exception.Message, innerException: exception);
+        }
+        finally
+        {
+            // Always settle the correlation slot: success, failure and cancellation all pass here.
+            // DispatchLine removes the entry when it delivers the frame; the reference check keeps
+            // this finally safe if the same id was already re-registered by a new request.
+            RemovePending(id, source);
+        }
+    }
+
+    private void RemovePending(string id, TaskCompletionSource<JsonElement> source)
+    {
+        lock (_sync)
+        {
+            if (_pending.TryGetValue(id, out var current) && ReferenceEquals(current, source))
+                _pending.Remove(id);
+        }
+    }
+
+    private string NewRequestId(string prefix) =>
+        prefix + "-" + Interlocked.Increment(ref _requestSequence).ToString(CultureInfo.InvariantCulture);
+
+    private Process StartNodeProcess()
+    {
+        var executablePath = _options.ExecutablePath;
+        if (string.IsNullOrWhiteSpace(executablePath))
+            throw new NodeIpcException("transport.unreachable", "No Node executable path is configured.");
+        if (!File.Exists(executablePath))
+            throw new NodeIpcException("transport.unreachable", "kitx-node executable not found: " + executablePath);
+
+        var encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = executablePath,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardInputEncoding = encoding,
+            StandardOutputEncoding = encoding,
+            StandardErrorEncoding = encoding,
+        };
+
+        if (!string.IsNullOrWhiteSpace(_options.WorkingDirectory))
+            startInfo.WorkingDirectory = _options.WorkingDirectory;
+
+        foreach (var argument in _options.Arguments)
+            startInfo.ArgumentList.Add(argument);
+
+        var process = new Process { StartInfo = startInfo };
+        try
+        {
+            if (!process.Start())
+                throw new NodeIpcException("transport.unreachable", "Could not start kitx-node.");
+        }
+        catch (NodeIpcException)
+        {
+            process.Dispose();
+            throw;
+        }
+        catch (Exception exception)
+        {
+            process.Dispose();
+            throw new NodeIpcException("transport.unreachable", "Could not start kitx-node: " + exception.Message, innerException: exception);
+        }
+
+        return process;
+    }
+
+    private async Task PumpStdoutAsync(Process process)
+    {
+        var message = "Node stdout closed.";
+        try
+        {
+            var stream = process.StandardOutput.BaseStream;
+            var buffer = new byte[8192];
+            var line = new MemoryStream();
+            var oversized = false;
+
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length)).ConfigureAwait(false);
+                if (read == 0)
+                    break;
+
+                for (var index = 0; index < read; index++)
+                {
+                    var value = buffer[index];
+                    if (value == (byte)'\n')
+                    {
+                        if (!oversized)
+                        {
+                            var length = (int)line.Length;
+                            if (length > 0 && line.GetBuffer()[length - 1] == (byte)'\r')
+                                length--;
+
+                            if (length > MaxFrameBytes)
+                            {
+                                oversized = true;
+                            }
+                            else if (length > 0)
+                            {
+                                DispatchLine(Encoding.UTF8.GetString(line.GetBuffer(), 0, length));
+                            }
+                        }
+
+                        line.SetLength(0);
+                        if (oversized)
+                        {
+                            message = "Node stdout frame exceeds " + MaxFrameBytes + " bytes.";
+                            RecordUnmatchedError("protocol.frame_too_large", message);
+                            try { process.StandardInput.Close(); } catch (Exception) { /* child is aborted below */ }
+                            return; // finally -> OnTransportClosed -> Faulted + fail pending
+                        }
+                    }
+                    else if (!oversized)
+                    {
+                        if (line.Length >= MaxFrameBytes + 1)
+                        {
+                            oversized = true;
+                            line.SetLength(0); // never buffer more than the cap
+                        }
+                        else
+                        {
+                            line.WriteByte(value);
+                        }
+                    }
+                }
+            }
+
+            // A final frame without a trailing newline: honour it, but still enforce the cap.
+            if (!oversized && line.Length > 0)
+            {
+                var length = (int)line.Length;
+                if (length > 0 && line.GetBuffer()[length - 1] == (byte)'\r')
+                    length--;
+                if (length > MaxFrameBytes)
+                {
+                    message = "Node stdout frame exceeds " + MaxFrameBytes + " bytes.";
+                    RecordUnmatchedError("protocol.frame_too_large", message);
+                    return;
+                }
+
+                if (length > 0)
+                    DispatchLine(Encoding.UTF8.GetString(line.GetBuffer(), 0, length));
+            }
+            else if (oversized)
+            {
+                message = "Node stdout frame exceeds " + MaxFrameBytes + " bytes.";
+                RecordUnmatchedError("protocol.frame_too_large", message);
+                try { process.StandardInput.Close(); } catch (Exception) { /* child is aborted below */ }
+            }
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException or InvalidOperationException)
+        {
+            message = "Reading Node stdout failed: " + exception.Message;
+        }
+        finally
+        {
+            OnTransportClosed(process, message);
+        }
+    }
+
+    /// <summary>Wait (bounded) until every pending request has been settled by a frame or a failure.</summary>
+    private async Task WaitForPendingResponsesAsync(TimeSpan timeout)
+    {
+        using var timeoutSource = new CancellationTokenSource(timeout);
+        while (true)
+        {
+            Task[] waiting;
+            lock (_sync)
+            {
+                if (_pending.Count == 0)
+                    return;
+                waiting = _pending.Values.Select(source => (Task)source.Task).ToArray();
+            }
+
+            try
+            {
+                await Task.WhenAll(waiting).WaitAsync(timeoutSource.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception)
+            {
+                // Faulted requests were already removed; loop to check whether any remain.
+            }
+        }
+    }
+
+
+    private async Task PumpStderrAsync(Process process)
+    {
+        try
+        {
+            var reader = process.StandardError;
+            while (true)
+            {
+                var line = await reader.ReadLineAsync().ConfigureAwait(false);
+                if (line is null)
+                    break;
+
+                lock (_sync)
+                {
+                    _stderrTail.Enqueue(line);
+                    while (_stderrTail.Count > StderrTailLimit)
+                        _stderrTail.Dequeue();
+                }
+            }
+        }
+        catch (Exception)
+        {
+            // stderr is diagnostics only.
+        }
+    }
+
+    private void DispatchLine(string line)
+    {
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(line);
+        }
+        catch (JsonException exception)
+        {
+            RecordUnmatchedError("protocol.error", "Node wrote a non-JSON stdout line: " + exception.Message);
+            return;
+        }
+
+        using (document)
+        {
+            var root = document.RootElement.Clone();
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                RecordUnmatchedError("protocol.error", "Node frame is not a JSON object.");
+                return;
+            }
+
+            if (root.TryGetProperty("event", out var eventProperty))
+            {
+                if (eventProperty.ValueKind == JsonValueKind.String && eventProperty.GetString() == "ready")
+                    HandleReady(root);
+                // spec/06 §8 events are reserved; M2 produces none. Unknown events are ignored.
+                return;
+            }
+
+            if (root.TryGetProperty("id", out var idProperty) && idProperty.ValueKind == JsonValueKind.String)
+            {
+                var id = idProperty.GetString() ?? string.Empty;
+                TaskCompletionSource<JsonElement>? pending = null;
+                if (id.Length != 0)
+                {
+                    lock (_sync)
+                    {
+                        if (_pending.TryGetValue(id, out pending))
+                            _pending.Remove(id);
+                    }
+                }
+
+                if (pending is not null)
+                {
+                    pending.TrySetResult(root);
+                    return;
+                }
+
+                RecordUnmatchedErrorFromFrame(root);
+                return;
+            }
+
+            // ErrorFrame without id: global protocol diagnostic, never fails unrelated pending calls.
+            RecordUnmatchedErrorFromFrame(root);
+        }
+    }
+
+    private void HandleReady(JsonElement root)
+    {
+        TaskCompletionSource<JsonElement>? ready;
+        lock (_sync)
+            ready = _ready;
+
+        if (ready is null)
+            return;
+
+        var protocol = GetInt(root, "protocol");
+        if (protocol != ProtocolVersion)
+        {
+            ready.TrySetException(new NodeIpcException(
+                "protocol.version_unsupported",
+                "The ready frame does not speak protocol " + ProtocolVersion + "."
+            ));
+            return;
+        }
+
+        NodePrincipalInfo? principal = null;
+        if (root.TryGetProperty("principal", out var principalProperty) && principalProperty.ValueKind == JsonValueKind.Object)
+            principal = ParsePrincipal(principalProperty);
+
+        var info = new NodeReadyInfo(
+            protocol!.Value,
+            ReadString(root, "standardVersion") ?? string.Empty,
+            ReadString(root, "nodeVersion") ?? string.Empty,
+            ReadString(root, "instanceId") ?? string.Empty,
+            GetInt(root, "capabilities") ?? 0,
+            principal,
+            GetInt(root, "grants"),
+            root.TryGetProperty("isolatedTestIdentity", out var isolated) && isolated.ValueKind == JsonValueKind.True
+        );
+
+        lock (_sync)
+            _readyInfo = info;
+        ready.TrySetResult(root);
+    }
+
+    private void OnTransportClosed(Process process, string message)
+    {
+        TaskCompletionSource<JsonElement>? ready;
+        var stateChanged = false;
+
+        lock (_sync)
+        {
+            if (!ReferenceEquals(_process, process))
+                return;
+
+            _process = null;
+            ready = _ready;
+            _ready = null;
+
+            if (!_stopRequested && _state != NodeConnectionState.Faulted)
+            {
+                _state = NodeConnectionState.Faulted;
+                stateChanged = true;
+            }
+        }
+
+        ready?.TrySetException(new NodeIpcException("transport.closed", message));
+        FailAllPending(new NodeIpcException("transport.closed", message));
+
+        if (stateChanged)
+            RaiseStateChanged(NodeConnectionState.Faulted);
+    }
+
+    private async Task StopProcessAsync(TimeSpan grace)
+    {
+        Process? process;
+        Task? stdoutPump;
+        Task? stderrPump;
+
+        lock (_sync)
+        {
+            process = _process;
+            _process = null;
+            _ready = null;
+            _stopRequested = true;
+            stdoutPump = _stdoutPump;
+            stderrPump = _stderrPump;
+            _stdoutPump = null;
+            _stderrPump = null;
+        }
+
+        FailAllPending(new NodeIpcException("transport.closed", "The Node connection has been closed."));
+
+        if (process is null)
+            return;
+
+        try
+        {
+            process.StandardInput.Close();
+        }
+        catch (Exception)
+        {
+            // The child may already be gone.
+        }
+
+        try
+        {
+            using var timeout = new CancellationTokenSource(grace);
+            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (Exception)
+            {
+                // already gone
+            }
+
+            try
+            {
+                await process.WaitForExitAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // ignore: tearing down this child anyway
+            }
+        }
+
+        try
+        {
+            var pumps = new List<Task>();
+            if (stdoutPump is not null)
+                pumps.Add(stdoutPump);
+            if (stderrPump is not null)
+                pumps.Add(stderrPump);
+            if (pumps.Count > 0)
+                await Task.WhenAny(Task.WhenAll(pumps), Task.Delay(TimeSpan.FromSeconds(1))).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // ignore
+        }
+
+        try
+        {
+            process.Dispose();
+        }
+        catch (Exception)
+        {
+            // ignore
+        }
+    }
+
+    private void FailAllPending(NodeIpcException exception)
+    {
+        TaskCompletionSource<JsonElement>? ready;
+        List<TaskCompletionSource<JsonElement>> pending;
+
+        lock (_sync)
+        {
+            ready = _ready;
+            pending = new List<TaskCompletionSource<JsonElement>>(_pending.Values);
+            _pending.Clear();
+        }
+
+        ready?.TrySetException(exception);
+        foreach (var source in pending)
+            source.TrySetException(exception);
+    }
+
+    private void SetState(NodeConnectionState state)
+    {
+        var changed = false;
+        lock (_sync)
+        {
+            if (_state != state)
+            {
+                _state = state;
+                changed = true;
+            }
+        }
+
+        if (changed)
+            RaiseStateChanged(state);
+    }
+
+    private void RaiseStateChanged(NodeConnectionState state) =>
+        StateChanged?.Invoke(this, new NodeConnectionStateChangedEventArgs(state));
+
+    private void RecordUnmatchedErrorFromFrame(JsonElement frame)
+    {
+        if (frame.TryGetProperty("error", out var errorProperty) && errorProperty.ValueKind == JsonValueKind.Object)
+        {
+            var error = ParseError(errorProperty);
+            RecordUnmatchedError(error.Code, error.Message);
+        }
+    }
+
+    private void RecordUnmatchedError(string code, string message)
+    {
+        lock (_sync)
+            _lastUnmatchedError = code + ": " + message;
+    }
+
+    private static JsonElement RequireResult(JsonElement frame, string method)
+    {
+        if (frame.TryGetProperty("error", out var errorProperty) && errorProperty.ValueKind == JsonValueKind.Object)
+        {
+            var error = ParseError(errorProperty);
+            throw new NodeIpcException(error.Code, error.Message, error);
+        }
+
+        if (frame.TryGetProperty("result", out var resultProperty) && resultProperty.ValueKind == JsonValueKind.Object)
+            return resultProperty;
+
+        throw new NodeIpcException("protocol.error", "The Node response to " + method + " has no result object.");
+    }
+
+    private static NodeCapabilityInfo ParseCapability(JsonElement item)
+    {
+        var capability = ReadString(item, "capability") ?? string.Empty;
+        var major = GetInt(item, "major") ?? 0;
+        var id = ReadString(item, "id")
+            ?? capability + "@" + major.ToString(CultureInfo.InvariantCulture);
+
+        var permissions = new List<NodePermission>();
+        if (item.TryGetProperty("permissions", out var permissionsProperty) && permissionsProperty.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var permission in permissionsProperty.EnumerateArray())
+            {
+                if (permission.ValueKind == JsonValueKind.Object)
+                    permissions.Add(new NodePermission(ReadString(permission, "scope") ?? string.Empty, ReadString(permission, "resource")));
+                else if (permission.ValueKind == JsonValueKind.String)
+                    permissions.Add(new NodePermission(permission.GetString() ?? string.Empty, null));
+            }
+        }
+
+        return new NodeCapabilityInfo(
+            id,
+            capability,
+            major,
+            ReadString(item, "summary"),
+            ReadString(item, "contractDigest"),
+            ReadString(item, "providerId"),
+            ReadString(item, "providerVersion"),
+            item.TryGetProperty("available", out var available) && available.ValueKind == JsonValueKind.True,
+            ReadString(item, "unavailableReason"),
+            item.TryGetProperty("testOnly", out var testOnly) && testOnly.ValueKind == JsonValueKind.True,
+            item.TryGetProperty("deprecated", out var deprecated) && deprecated.ValueKind == JsonValueKind.True,
+            item.TryGetProperty("experimental", out var experimental) && experimental.ValueKind == JsonValueKind.True,
+            ReadString(item, "effects"),
+            ReadString(item, "approval"),
+            permissions
+        );
+    }
+
+    private static NodePrincipalInfo? ParsePrincipal(JsonElement value)
+    {
+        var kind = ReadString(value, "kind");
+        var id = ReadString(value, "id");
+        if (kind is null || id is null)
+            return null;
+
+        NodePrincipalInfo? onBehalfOf = null;
+        if (value.TryGetProperty("onBehalfOf", out var parent) && parent.ValueKind == JsonValueKind.Object)
+            onBehalfOf = ParsePrincipal(parent);
+
+        return new NodePrincipalInfo(kind, id, ReadString(value, "accountId"), ReadString(value, "deviceId"), onBehalfOf);
+    }
+
+    private static NodeError ParseError(JsonElement error) =>
+        new(
+            ReadString(error, "code") ?? "internal",
+            ReadString(error, "layer") ?? "protocol",
+            error.TryGetProperty("retryable", out var retryable) && retryable.ValueKind == JsonValueKind.True,
+            ReadString(error, "message") ?? string.Empty,
+            error.TryGetProperty("details", out var details) ? details.Clone() : null
+        );
+
+    private static string? ReadString(JsonElement element, string propertyName) =>
+        element.TryGetProperty(propertyName, out var property) && property.ValueKind == JsonValueKind.String
+            ? property.GetString()
+            : null;
+
+    private static int? GetInt(JsonElement element, string propertyName)
+    {
+        if (!element.TryGetProperty(propertyName, out var property) || property.ValueKind != JsonValueKind.Number)
+            return null;
+        return property.TryGetInt32(out var value) ? value : null;
+    }
+}
