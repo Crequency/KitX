@@ -211,6 +211,14 @@ jobs:
           Write-Host "kitx-cli trusted keys suite exit=$code"
           exit $code
 
+      - name: M4 kitx-cli library suite (kitx-cli)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-cli --lib --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/18-cli-lib.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-cli lib suite exit=$code"
+          exit $code
+
       - name: Summarize and assert M4 gate logs
         run: pwsh -NoProfile -File engineering/ci/Test-M4GateResults.ps1 -LogDirectory $env:M4_OUT_DIR/logs -OutputDirectory $env:M4_OUT_DIR
 

@@ -78,7 +78,10 @@ account 选项:
   --with-scenario-providers   显式启用 testOnly 场景模拟 Provider（gallery/style-transfer/set-wallpaper；默认关）
   --state-dir <dir>            隔离状态目录（包存储默认 <dir>/kxp-store）
   --store <dir>                包 store 根（覆盖 state-dir 推导；也读 KITX_STORE_DIR）
-  --trusted-keys <file>        显式包签名信任根 JSON（kitx.trusted-keys/1；默认不信任任何 key）
+  --trusted-keys <file>        显式包签名信任根 JSON（kitx.trusted-keys/1；默认不信任任何 key）。
+                               启动重放依赖它：已安装带签 Provider 的每条命令都须显式带同一信任根；
+                               不带时重验为 present-unverified → 回执不一致 → 包被跳过（stderr 警告）。
+                               新增/轮换 trusted key 后，旧的未验证安装可能需重装才能重放。
   --revocation-list <file>     显式 operator 包吊销快照 JSON（kitx.revocation-list/1；默认不检查）
   --without-provider           M0 兼容：不注册任何 Provider（验证 capability_unavailable）
   --json                       单行 JSON 输出：invoke 为完整 M1 结果信封，其余为结果对象/错误对象
@@ -4764,4 +4767,157 @@ fn now_unix_ms() -> i64 {
 /// `kitx-node` 二进制（无参数调用）：等价于 `kitx node`。
 pub fn node_server() -> i32 {
     node_main()
+}
+
+#[cfg(test)]
+mod wave15_baseline_fact_tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Wave15TempDir(PathBuf);
+
+    impl Wave15TempDir {
+        fn new(label: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "kitx-cli-wave15-{label}-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create wave15 test dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for Wave15TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn wave15_repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn wave15_standard_root() -> PathBuf {
+        wave15_repo_root().join("standard")
+    }
+
+    fn wave15_sample_archive() -> PathBuf {
+        wave15_repo_root().join("runtime/packages/examples/hello-kitx-0.2.0-m2.kxp")
+    }
+
+    /// 安装未签名 sample 到独立 store，并构造带非空 trusted key 的 CommonOptions。
+    /// baseline facts 走 signature_enabled=true 路径；revocation_list 保持 None。
+    fn install_unsigned_sample_for_baseline(temp: &Wave15TempDir) -> (PathBuf, CommonOptions) {
+        let store_path = temp.0.join("store");
+        let store = kitx_packages::PackageStore::open(store_path.clone(), wave15_standard_root())
+            .expect("open wave15 baseline store");
+        let installed = store
+            .install_path(&wave15_sample_archive())
+            .expect("install unsigned sample for wave15 baseline test");
+        assert_eq!(installed.signature.status, "absent");
+        let install_dir = installed.install_dir.clone();
+        let keys = kitx_identity::DeviceSecretKeys::generate().expect("generate wave15 test key");
+        let trusted = kitx_packages::TrustedKeySet::new()
+            .with_key("kitx.test.wave15".to_string(), keys.public_keys().signing)
+            .expect("wave15 trusted key");
+        let common = CommonOptions {
+            store_dir: Some(store_path),
+            trusted_keys: Some(trusted),
+            ..CommonOptions::default()
+        };
+        (install_dir, common)
+    }
+
+    #[test]
+    fn package_baseline_facts_map_ok_but_inconsistent_receipt_to_unknown() {
+        let temp = Wave15TempDir::new("baseline-inconsistent");
+        let (install_dir, common) = install_unsigned_sample_for_baseline(&temp);
+        let receipt_path = install_dir.join(".kitx").join("install-receipt.json");
+        let receipt_text = fs::read_to_string(&receipt_path).expect("read wave15 install receipt");
+        let mut receipt =
+            kitx_standard::json::parse_json(&receipt_text).expect("parse wave15 install receipt");
+        let forged = kitx_standard::json::parse_json(
+            r#"{"status":"verified","verified":true,"artifacts":[],"keyId":"kitx.test.wave15","evidence":[],"reason":null}"#,
+        )
+        .expect("parse wave15 forged signature report");
+        let mut replaced = false;
+        if let JsonValue::Object(pairs) = &mut receipt {
+            for (key, value) in pairs.iter_mut() {
+                if key == "signature" {
+                    *value = forged.clone();
+                    replaced = true;
+                }
+            }
+        }
+        assert!(replaced, "receipt.signature was not replaced");
+        fs::write(&receipt_path, kitx_standard::json::to_json_string(&receipt))
+            .expect("write tampered wave15 receipt");
+
+        // 直接调用 package_baseline_facts_for_agent：reverify Ok（安装目录本身未改）但
+        // receipt_consistent=false（伪造的 verified 与重验 absent 不一致）→ 签名+吊销都 Unknown。
+        let (signature_facts, revocation_facts) =
+            package_baseline_facts_for_agent(&common).expect("wave15 baseline facts");
+        assert_eq!(signature_facts.len(), 1);
+        assert_eq!(revocation_facts.len(), 1);
+        assert_eq!(
+            signature_facts[0].package_digest,
+            revocation_facts[0].package_digest
+        );
+        let signature_reason = match &signature_facts[0].signature {
+            kitx_node::agent::SignatureFacts::Unknown { reason } => reason,
+            other => panic!("inconsistent receipt signature should be Unknown, got {other:?}"),
+        };
+        assert!(
+            signature_reason.contains("重验安装目录"),
+            "unexpected Unknown reason: {signature_reason}"
+        );
+        let revocation_reason = match &revocation_facts[0].revocation {
+            kitx_node::agent::RevocationFacts::Unknown { reason } => reason,
+            other => panic!("inconsistent receipt revocation should be Unknown, got {other:?}"),
+        };
+        assert!(
+            revocation_reason.contains("重验安装目录"),
+            "unexpected Unknown revocation reason: {revocation_reason}"
+        );
+    }
+
+    #[test]
+    fn package_baseline_facts_map_reverify_error_to_unknown() {
+        let temp = Wave15TempDir::new("baseline-reverify-err");
+        let (install_dir, common) = install_unsigned_sample_for_baseline(&temp);
+        let provider_manifest = install_dir
+            .join("providers")
+            .join("kitx.example.hello-kitx")
+            .join("0.2.0-m2")
+            .join("provider-manifest.json");
+        assert!(provider_manifest.is_file());
+        fs::remove_file(&provider_manifest).expect("remove installed provider manifest");
+
+        // 安装目录缺文件 → store.reverify_installed Err → 两维 Unknown（不用 receipt 猜）。
+        let (signature_facts, revocation_facts) =
+            package_baseline_facts_for_agent(&common).expect("wave15 baseline facts after Err");
+        assert_eq!(signature_facts.len(), 1);
+        assert_eq!(revocation_facts.len(), 1);
+        let signature_reason = match &signature_facts[0].signature {
+            kitx_node::agent::SignatureFacts::Unknown { reason } => reason,
+            other => panic!("reverify Err signature should be Unknown, got {other:?}"),
+        };
+        assert!(
+            signature_reason.contains("已安装包重验失败"),
+            "unexpected Err Unknown reason: {signature_reason}"
+        );
+        let revocation_reason = match &revocation_facts[0].revocation {
+            kitx_node::agent::RevocationFacts::Unknown { reason } => reason,
+            other => panic!("reverify Err revocation should be Unknown, got {other:?}"),
+        };
+        assert!(
+            revocation_reason.contains("已安装包重验失败"),
+            "unexpected Err Unknown revocation reason: {revocation_reason}"
+        );
+    }
 }

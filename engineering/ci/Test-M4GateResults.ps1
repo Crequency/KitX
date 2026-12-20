@@ -10,9 +10,9 @@
     09-workflow-observability.log, 10-harness-observability.log,
     11-workflow-kernel-adapter.log, 12-governance-kernel-adapter.log,
     13-harness-import.log, 14-agent-runtime-lib.log, 15-node-lib.log,
-    16-packages.log, 17-trusted-keys-cli.log
+    16-packages.log, 17-trusted-keys-cli.log, 18-cli-lib.log
   Asserts:
-    - workspace tests: >= 782 passed, 0 failed, no non-ok blocks (observed baseline 782/0/2, 102 blocks)
+    - workspace tests: >= 784 passed, 0 failed, no non-ok blocks (observed baseline 784/0/2, 102 blocks)
     - FFI --features test-support: >= 24 passed, 0 failed (observed 24/0/0)
     - kitx-workflow --features test-support: >= 116 passed, 0 failed and the AllowAllBroker gate test passed
     - kitx-workflow --features kernel-adapter: >= 116 passed, 0 failed (includes workflow lib 45)
@@ -24,11 +24,12 @@
     - kitx-node --lib: >= 42 passed, 0 failed
     - kitx-packages suite: >= 29 passed, 0 failed (kxp_install >= 24)
     - kitx-cli trusted_keys_cli suite: >= 13 passed, 0 failed
+    - kitx-cli --lib: >= 16 passed, 0 failed (Wave15 fallback coverage)
     - check/build logs contain cargo Finished lines and fmt log exists
   Writes gate-summary.json/.md and exits 1 on any failure.
 
 .PARAMETER LogDirectory
-  Directory with the sixteen log files (default artifacts/m4-intelligence/logs).
+  Directory with the seventeen log files (default artifacts/m4-intelligence/logs).
 .PARAMETER OutputDirectory
   Directory for gate-summary.json/.md (default artifacts/m4-intelligence).
 #>
@@ -109,6 +110,7 @@ $agentRuntimePath = Join-Path $logsDir '14-agent-runtime-lib.log'
 $nodeLibPath = Join-Path $logsDir '15-node-lib.log'
 $packagesPath = Join-Path $logsDir '16-packages.log'
 $trustedKeysCliPath = Join-Path $logsDir '17-trusted-keys-cli.log'
+$cliLibPath = Join-Path $logsDir '18-cli-lib.log'
 $workflowKernelPath = Join-Path $logsDir '11-workflow-kernel-adapter.log'
 $governancePath = Join-Path $logsDir '12-governance-kernel-adapter.log'
 $workspace = Measure-TestLog $workspacePath
@@ -122,13 +124,14 @@ $agentRuntime = Measure-TestLog $agentRuntimePath
 $nodeLib = Measure-TestLog $nodeLibPath
 $packages = Measure-TestLog $packagesPath
 $trustedKeysCli = Measure-TestLog $trustedKeysCliPath
+$cliLib = Measure-TestLog $cliLibPath
 $packageTargets = Measure-CliTargets $packages.text
 $workflowKernel = Measure-TestLog $workflowKernelPath
 $governance = Measure-TestLog $governancePath
 $cliTargets = Measure-CliTargets $cli.text
 
-$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 782
-Add-Check 'workspace tests (>=782 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
+$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 784
+Add-Check 'workspace tests (>=784 passed, 0 failed)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
 $ffiOk = $ffi.exists -and $ffi.failed -eq 0 -and $ffi.badBlocks -eq 0 -and $ffi.passed -ge 24
 Add-Check 'FFI test-support tests (>=24 passed, 0 failed)' $ffiOk "exists=$($ffi.exists) blocks=$($ffi.blocks) passed=$($ffi.passed) failed=$($ffi.failed) ignored=$($ffi.ignored) badBlocks=$($ffi.badBlocks)"
 $workflowOk = $workflowFeature.exists -and $workflowFeature.failed -eq 0 -and $workflowFeature.badBlocks -eq 0 -and $workflowFeature.passed -ge 116
@@ -183,6 +186,8 @@ if ($packageTargets.ContainsKey('kxp_install')) {
 Add-Check 'kitx-packages kxp_install suite (>=24 passed, 0 failed)' $kxpInstallOk $kxpInstallDetail
 $trustedKeysCliOk = $trustedKeysCli.exists -and $trustedKeysCli.failed -eq 0 -and $trustedKeysCli.badBlocks -eq 0 -and $trustedKeysCli.passed -ge 13
 Add-Check 'kitx-cli trusted_keys_cli suite (>=13 passed, 0 failed)' $trustedKeysCliOk "exists=$($trustedKeysCli.exists) blocks=$($trustedKeysCli.blocks) passed=$($trustedKeysCli.passed) failed=$($trustedKeysCli.failed) ignored=$($trustedKeysCli.ignored) badBlocks=$($trustedKeysCli.badBlocks)"
+$cliLibOk = $cliLib.exists -and $cliLib.failed -eq 0 -and $cliLib.badBlocks -eq 0 -and $cliLib.passed -ge 16
+Add-Check 'kitx-cli lib suite (>=16 passed, 0 failed)' $cliLibOk "exists=$($cliLib.exists) blocks=$($cliLib.blocks) passed=$($cliLib.passed) failed=$($cliLib.failed) ignored=$($cliLib.ignored) badBlocks=$($cliLib.badBlocks)"
 
 $allowAllTest = 'test ports::tests::allow_all_broker_is_test_only_and_keeps_its_semantics ... ok'
 $hasAllowAllTest = $workflowFeature.text.Contains($allowAllTest)
@@ -206,7 +211,7 @@ Add-Check 'fmt check log exists (exit 0 checked by workflow step)' $fmtOk 'missi
 
 $status = if ($script:failures.Count -eq 0) { 'pass' } else { 'fail' }
 $suites = @(
-    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 782; ok = $workspaceOk }
+    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 784; ok = $workspaceOk }
     [ordered]@{ name = 'ffi-test-support'; log = 'logs/04-ffi-test.log'; blocks = $ffi.blocks; passed = $ffi.passed; failed = $ffi.failed; ignored = $ffi.ignored; minimumPassed = 24; ok = $ffiOk }
     [ordered]@{ name = 'workflow-test-support'; log = 'logs/06-workflow-test-support.log'; blocks = $workflowFeature.blocks; passed = $workflowFeature.passed; failed = $workflowFeature.failed; ignored = $workflowFeature.ignored; minimumPassed = 116; ok = $workflowOk }
     [ordered]@{ name = 'cli-targets'; log = 'logs/07-cli.log'; blocks = $cli.blocks; passed = $cli.passed; failed = $cli.failed; ignored = $cli.ignored; minimumPassed = 35; ok = $cliOk }
@@ -219,6 +224,7 @@ $suites = @(
     [ordered]@{ name = 'node-lib'; log = 'logs/15-node-lib.log'; blocks = $nodeLib.blocks; passed = $nodeLib.passed; failed = $nodeLib.failed; ignored = $nodeLib.ignored; minimumPassed = 42; ok = $nodeLibOk }
     [ordered]@{ name = 'kitx-packages'; log = 'logs/16-packages.log'; blocks = $packages.blocks; passed = $packages.passed; failed = $packages.failed; ignored = $packages.ignored; minimumPassed = 29; ok = $packagesOk }
     [ordered]@{ name = 'trusted-keys-cli'; log = 'logs/17-trusted-keys-cli.log'; blocks = $trustedKeysCli.blocks; passed = $trustedKeysCli.passed; failed = $trustedKeysCli.failed; ignored = $trustedKeysCli.ignored; minimumPassed = 13; ok = $trustedKeysCliOk }
+    [ordered]@{ name = 'cli-lib'; log = 'logs/18-cli-lib.log'; blocks = $cliLib.blocks; passed = $cliLib.passed; failed = $cliLib.failed; ignored = $cliLib.ignored; minimumPassed = 16; ok = $cliLibOk }
 )
 $summary = [ordered]@{
     schemaVersion = 1
@@ -232,7 +238,7 @@ $summary = [ordered]@{
     suites = $suites
     cliTargets = $cliTargetSummary
     allowAllBrokerGateTest = $hasAllowAllTest
-    logs = [ordered]@{ check = 'logs/01-check.log'; workspaceTest = 'logs/02-test.log'; buildAll = 'logs/03-build-all.log'; ffiTest = 'logs/04-ffi-test.log'; fmt = 'logs/05-fmt.log'; workflowTestSupport = 'logs/06-workflow-test-support.log'; cli = 'logs/07-cli.log'; workflowObservability = 'logs/09-workflow-observability.log'; harnessObservability = 'logs/10-harness-observability.log'; workflowKernelAdapter = 'logs/11-workflow-kernel-adapter.log'; governanceKernelAdapter = 'logs/12-governance-kernel-adapter.log'; harnessImport = 'logs/13-harness-import.log'; agentRuntimeLib = 'logs/14-agent-runtime-lib.log'; nodeLib = 'logs/15-node-lib.log'; packages = 'logs/16-packages.log'; trustedKeysCli = 'logs/17-trusted-keys-cli.log' }
+    logs = [ordered]@{ check = 'logs/01-check.log'; workspaceTest = 'logs/02-test.log'; buildAll = 'logs/03-build-all.log'; ffiTest = 'logs/04-ffi-test.log'; fmt = 'logs/05-fmt.log'; workflowTestSupport = 'logs/06-workflow-test-support.log'; cli = 'logs/07-cli.log'; workflowObservability = 'logs/09-workflow-observability.log'; harnessObservability = 'logs/10-harness-observability.log'; workflowKernelAdapter = 'logs/11-workflow-kernel-adapter.log'; governanceKernelAdapter = 'logs/12-governance-kernel-adapter.log'; harnessImport = 'logs/13-harness-import.log'; agentRuntimeLib = 'logs/14-agent-runtime-lib.log'; nodeLib = 'logs/15-node-lib.log'; packages = 'logs/16-packages.log'; trustedKeysCli = 'logs/17-trusted-keys-cli.log'; cliLib = 'logs/18-cli-lib.log' }
 }
 $summaryJsonPath = Join-Path $outDir 'gate-summary.json'
 $summaryMdPath = Join-Path $outDir 'gate-summary.md'
@@ -263,7 +269,7 @@ if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value (($md -join [Environment]::NewLine) + [Environment]::NewLine) -Encoding utf8
 }
 
-Write-Host ("M4 gate summary: status=$status checks=$(@($script:checks | Where-Object { $_.ok -eq $true }).Count)/$($script:checks.Count) workspace=$($workspace.passed)/$($workspace.failed)/$($workspace.ignored) ffi=$($ffi.passed)/$($ffi.failed)/$($ffi.ignored) workflowFeature=$($workflowFeature.passed)/$($workflowFeature.failed)/$($workflowFeature.ignored) workflowKernel=$($workflowKernel.passed)/$($workflowKernel.failed)/$($workflowKernel.ignored) governance=$($governance.passed)/$($governance.failed)/$($governance.ignored) cli=$($cli.passed)/$($cli.failed)/$($cli.ignored) workflowObs=$($workflowObs.passed)/$($workflowObs.failed)/$($workflowObs.ignored) harnessObs=$($harnessObs.passed)/$($harnessObs.failed)/$($harnessObs.ignored) harnessImport=$($harnessImport.passed)/$($harnessImport.failed)/$($harnessImport.ignored) agentRuntime=$($agentRuntime.passed)/$($agentRuntime.failed)/$($agentRuntime.ignored) nodeLib=$($nodeLib.passed)/$($nodeLib.failed)/$($nodeLib.ignored) packages=$($packages.passed)/$($packages.failed)/$($packages.ignored) trustedKeysCli=$($trustedKeysCli.passed)/$($trustedKeysCli.failed)/$($trustedKeysCli.ignored)")
+Write-Host ("M4 gate summary: status=$status checks=$(@($script:checks | Where-Object { $_.ok -eq $true }).Count)/$($script:checks.Count) workspace=$($workspace.passed)/$($workspace.failed)/$($workspace.ignored) ffi=$($ffi.passed)/$($ffi.failed)/$($ffi.ignored) workflowFeature=$($workflowFeature.passed)/$($workflowFeature.failed)/$($workflowFeature.ignored) workflowKernel=$($workflowKernel.passed)/$($workflowKernel.failed)/$($workflowKernel.ignored) governance=$($governance.passed)/$($governance.failed)/$($governance.ignored) cli=$($cli.passed)/$($cli.failed)/$($cli.ignored) workflowObs=$($workflowObs.passed)/$($workflowObs.failed)/$($workflowObs.ignored) harnessObs=$($harnessObs.passed)/$($harnessObs.failed)/$($harnessObs.ignored) harnessImport=$($harnessImport.passed)/$($harnessImport.failed)/$($harnessImport.ignored) agentRuntime=$($agentRuntime.passed)/$($agentRuntime.failed)/$($agentRuntime.ignored) nodeLib=$($nodeLib.passed)/$($nodeLib.failed)/$($nodeLib.ignored) packages=$($packages.passed)/$($packages.failed)/$($packages.ignored) trustedKeysCli=$($trustedKeysCli.passed)/$($trustedKeysCli.failed)/$($trustedKeysCli.ignored) cliLib=$($cliLib.passed)/$($cliLib.failed)/$($cliLib.ignored)")
 Write-Host "Summary: $summaryJsonPath"
 if ($script:failures.Count -gt 0) {
     Write-Host "::error title=M4 gate summary failed::$($script:failures.Count) check(s) failed"
