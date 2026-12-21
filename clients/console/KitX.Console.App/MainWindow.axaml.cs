@@ -548,6 +548,9 @@ public partial class MainWindow : Window
 
         if (_cli.AutoWorkflow && _session.State == NodeConnectionState.Connected)
             await RunAutoWorkflowSmokeAsync();
+
+        if (_cli.AutoWorkflowApproval && _session.State == NodeConnectionState.Connected)
+            await RunAutoWorkflowApprovalSmokeAsync();
     }
 
     /// <summary>--auto-pages (short UI smoke): drive the same page handlers the nav buttons call.</summary>
@@ -2626,6 +2629,248 @@ public partial class MainWindow : Window
         System.Console.WriteLine("[app] auto-workflow: PASS workflowId=" + validation.WorkflowId
             + " runId=" + started.RunId + " status=succeeded exitCode=0 steps=" + status.Steps.Count
             + " traceEvents=" + _workflowTraceEvents.Count + " redaction=present");
+        await ShowPageAsync("startup");
+    }
+
+    /// <summary>
+    /// --auto-workflow-approval (gated test-only smoke; needs dev-test identity + dev scenarios):
+    /// real window scenario-wallpaper. Load fixture -> Workflow page validate/run -> wait for the
+    /// workflow approval card and its sanitized material on the Approvals page -> select the row
+    /// -> BeginApprovalConfirmation("approve") (the advanced approve-only path, NOT authorize)
+    /// -> OnConfirmApprovalClick -> approvals.resolve approve -> terminal succeeded exit0,
+    /// wallpaper step succeeded -> audit Allow set-wallpaper exactly 1 -> run.trace through the
+    /// Workflow page handlers (loading all afterSeq pages) contains approval.decided, wallpaper
+    /// node.succeeded and run.finished. Any mismatch sets Program.SmokeExitCode=1 (exit1).
+    /// This path never calls run.authorize for the workflow approval card.
+    /// </summary>
+    private async Task RunAutoWorkflowApprovalSmokeAsync()
+    {
+        void Fail(string message)
+        {
+            Program.SmokeExitCode = 1;
+            System.Console.WriteLine("[app] auto-workflow-approval: FAIL " + message);
+        }
+
+        await ShowPageAsync("workflow");
+        if (_session.State != NodeConnectionState.Connected)
+        {
+            Fail("not connected");
+            return;
+        }
+        if (!_cli.UsesDevTestIdentity || !_cli.DevTestScenarios)
+        {
+            Fail("--auto-workflow-approval requires --dev-test-identity and --dev-test-scenarios");
+            return;
+        }
+
+        _workflowDefinitionBox.Text = WorkflowExamples.ScenarioWallpaperJson;
+        _workflowInputsBox.Text = string.Empty;
+        Render();
+        System.Console.WriteLine("[app] auto-workflow-approval: loaded scenario-wallpaper fixture page=workflow");
+
+        var validated = await ValidateWorkflowFromUiAsync();
+        var validation = _workflowValidation;
+        if (!validated || validation is null || validation.WorkflowId != "wf-cli-scenario-wallpaper"
+            || !validation.Valid || !validation.Runnable || validation.ErrorCount != 0
+            || !validation.Availability.Any(a => a.Capability == "kitx.desktop.set-wallpaper@1" && a.Available && a.TestOnly))
+        {
+            Fail("workflow.validate scenario-wallpaper was not valid/runnable with an available testOnly set-wallpaper provider");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow-approval: validate workflowId=" + validation.WorkflowId
+            + " workflowRevision=" + validation.WorkflowRevision + " valid=true runnable=true"
+            + " availability=" + validation.Availability.Count + " (set-wallpaper available/testOnly=true)"
+            + " order=[" + string.Join(",", validation.Order) + "]");
+
+        var startedOk = await StartWorkflowFromUiAsync();
+        var started = _workflowRunStarted;
+        if (!startedOk || started is null)
+        {
+            Fail("run.start kind=workflow scenario-wallpaper failed");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow-approval: run.start runId=" + started.RunId
+            + " traceId=" + started.TraceId + " workflowId=" + (started.WorkflowId ?? "-"));
+
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (DateTime.UtcNow < deadline && (_workflowRunStatus?.PendingApprovals ?? 0) == 0
+               && !IsTerminalWorkflowStatus(_workflowRunStatus?.Status))
+        {
+            await Task.Delay(100);
+            if (!await RefreshWorkflowStatusFromUiAsync())
+            {
+                Fail("workflow run.status refresh failed while waiting for pending approval");
+                return;
+            }
+        }
+        var pendingStatus = _workflowRunStatus;
+        System.Console.WriteLine("[app] auto-workflow-approval: pending status=" + (pendingStatus?.Status ?? "-")
+            + " pendingApprovals=" + (pendingStatus?.PendingApprovals.ToString() ?? "-") + " steps="
+            + (pendingStatus?.Steps?.Count.ToString() ?? "-"));
+        if (pendingStatus is null || pendingStatus.PendingApprovals < 1)
+        {
+            Fail("scenario-wallpaper workflow did not reach a pending approval");
+            return;
+        }
+
+        await ShowPageAsync("approvals");
+        _approvalsOffset = 0;
+        await _session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", RunId: started.RunId, Limit: 20));
+        Render();
+        var card = _session.Approvals?.Approvals.FirstOrDefault(a =>
+            a.RunId == started.RunId && a.Source == "workflow" && a.Kind == "workflow_approval" && a.Status == "pending");
+        if (card is null)
+        {
+            Fail("approvals.list has no pending workflow approval card for the run");
+            return;
+        }
+        var material = card.Workflow;
+        if (material is null || string.IsNullOrEmpty(material.Prompt) || string.IsNullOrEmpty(material.MaterialDigest)
+            || material.Gates.Count == 0 || material.Permissions.Count == 0 || material.Effects.Count == 0
+            || material.Inputs.Count == 0 || material.Resources.Count == 0)
+        {
+            Fail("workflow approval material missing/incomplete");
+            return;
+        }
+        if (card.AuthorizationScope is not null || card.NodeId != "approve"
+            || card.Capability != "kitx.desktop.set-wallpaper@1")
+        {
+            Fail("workflow approval card has unexpected authorizationScope/nodeId/capability");
+            return;
+        }
+        var row = _approvalRows.FirstOrDefault(r => r.ApprovalId == card.ApprovalId);
+        if (row is null || !row.IsWorkflowCard || !row.CanResolve || row.IsAuthorizationEligible
+            || !row.Details.Contains(material.Prompt, StringComparison.Ordinal)
+            || !row.Details.Contains(material.MaterialDigest, StringComparison.Ordinal)
+            || !row.Details.Contains("workflow approval 材料", StringComparison.Ordinal))
+        {
+            Fail("ApprovalRow not pending workflow material/authorizationScope representation");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow-approval: approval card approvalId=" + card.ApprovalId
+            + " source=" + card.Source + " kind=" + card.Kind + " capability=" + (card.Capability ?? "-")
+            + " authorizationScope=null workflowMaterial promptLen=" + (material.Prompt?.Length ?? 0)
+            + " gates=[" + string.Join(",", material.Gates) + "] inputs=" + material.Inputs.Count
+            + " resources=" + material.Resources.Count + " materialDigest=" + material.MaterialDigest);
+
+        _approvalsListBox.SelectedItem = row;
+        BeginApprovalConfirmation("approve");
+        var confirmText = _approvalConfirmText.Text ?? string.Empty;
+        System.Console.WriteLine("[app] auto-workflow-approval: after approve-choice click confirmPanel="
+            + _approvalConfirmPanel.IsVisible + " pendingDecision=" + (_pendingApprovalDecision ?? "-")
+            + " digestMatches=" + (_pendingApprovalCardDigest == card.CardDigest ? "true" : "false")
+            + " workflowConfirmText=" + (confirmText.Contains("workflow 审批卡", StringComparison.Ordinal) ? "true" : "false"));
+        if (!_approvalConfirmPanel.IsVisible || _pendingApprovalDecision != "approve"
+            || _pendingApprovalRunId != card.RunId || _pendingApprovalCardDigest != card.CardDigest
+            || !confirmText.Contains("workflow 审批卡", StringComparison.Ordinal)
+            || _session.LastRunAuthorization is not null)
+        {
+            Fail("workflow approval confirm state invalid or run.authorize was unexpectedly used");
+            return;
+        }
+
+        OnConfirmApprovalClick(this, null!);
+        deadline = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < deadline && (_approvalBusy || _session.LastApprovalResolution is null))
+            await Task.Delay(50);
+        var resolution = _session.LastApprovalResolution;
+        if (resolution is null || resolution.Status != "approved" || resolution.Decision != "approve"
+            || resolution.AlreadyResolved)
+        {
+            Fail("workflow approvals.resolve approve did not return approved/approve/alreadyResolved=false");
+            return;
+        }
+        if (_session.LastRunAuthorization is not null)
+        {
+            Fail("workflow approve-only path called run.authorize");
+            return;
+        }
+        var feedbackAfterConfirm = _approvalsFeedbackText.Text ?? string.Empty;
+        System.Console.WriteLine("[app] auto-workflow-approval: after confirm resolution=" + resolution.Status
+            + "/" + (resolution.Decision ?? "-") + " lastRunAuthorization=null"
+            + " workflowFeedback=" + (feedbackAfterConfirm.Contains("workflow 审批卡", StringComparison.Ordinal) ? "true" : "false"));
+
+        deadline = DateTime.UtcNow.AddSeconds(20);
+        while (DateTime.UtcNow < deadline && !IsTerminalWorkflowStatus(_workflowRunStatus?.Status))
+        {
+            await Task.Delay(100);
+            if (!await RefreshWorkflowStatusFromUiAsync())
+            {
+                Fail("workflow run.status refresh failed after approve");
+                return;
+            }
+        }
+        var terminal = _workflowRunStatus;
+        if (terminal is null || terminal.Kind != "workflow" || terminal.Status != "succeeded" || terminal.ExitCode != 0
+            || terminal.PendingApprovals != 0 || terminal.Steps is null
+            || !terminal.Steps.Any(s => s.NodeId == "approve" && s.Status == "succeeded"))
+        {
+            Fail("workflow did not reach succeeded exitCode=0 with approve step succeeded after approve");
+            return;
+        }
+        var wallpaperStep = terminal.Steps.FirstOrDefault(s => s.NodeId == "wallpaper");
+        if (wallpaperStep is null || wallpaperStep.Status != "succeeded"
+            || wallpaperStep.Capability != "kitx.desktop.set-wallpaper@1")
+        {
+            Fail("workflow steps.wallpaper was not succeeded with kitx.desktop.set-wallpaper@1");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow-approval: terminal status=succeeded exitCode=0 steps="
+            + terminal.Steps.Count + " " + string.Join(",", terminal.Steps.Select(s => s.NodeId + ":" + s.Status)));
+
+        await _session.RefreshAuditAsync(200, 0);
+        if (_session.Audit is null)
+        {
+            Fail("audit.list failed after approved workflow");
+            return;
+        }
+        var setWallpaperAllows = _session.Audit.Records.Where(r =>
+            r.Decision == "allow" && r.Capability == "kitx.desktop.set-wallpaper").ToList();
+        System.Console.WriteLine("[app] auto-workflow-approval: audit.total=" + _session.Audit.Total
+            + " setWallpaperAllowCount=" + setWallpaperAllows.Count);
+        if (setWallpaperAllows.Count != 1)
+        {
+            Fail("expected exactly 1 governance Allow for kitx.desktop.set-wallpaper, actual=" + setWallpaperAllows.Count);
+            return;
+        }
+
+        var traceOk = await LoadWorkflowTraceFromUiAsync(append: false);
+        if (!traceOk || _workflowTraceResult is null || !_workflowTraceResult.Available)
+        {
+            Fail("workflow run.trace failed/unavailable after succeeded workflow");
+            return;
+        }
+        var pages = 0;
+        while (_workflowTraceResult is { Available: true } && _workflowTraceResult.Total > _workflowTraceEvents.Count && pages < 30)
+        {
+            var before = _workflowTraceEvents.Count;
+            var moreOk = await LoadWorkflowTraceFromUiAsync(append: true);
+            pages++;
+            if (!moreOk || _workflowTraceEvents.Count <= before)
+            {
+                Fail("workflow trace load-more via afterSeq did not advance");
+                return;
+            }
+        }
+        if (_workflowTraceEvents.Count == 0 || _workflowTraceResult.Redaction is null)
+        {
+            Fail("workflow trace events/redaction missing");
+            return;
+        }
+        if (!_workflowTraceEvents.Any(e => e.Kind == "approval.decided")
+            || !_workflowTraceEvents.Any(e => e.Kind == "node.succeeded" && e.NodeId == "wallpaper")
+            || !_workflowTraceEvents.Any(e => e.Kind == "run.finished"))
+        {
+            Fail("workflow trace missing approval.decided / wallpaper node.succeeded / run.finished");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow-approval: trace events=" + _workflowTraceEvents.Count
+            + " pagesLoaded=" + (pages + 1) + " redactionPolicy=" + (_workflowTraceResult.RedactionInfo?.Policy ?? "-")
+            + " approvalDecided=true wallpaperSucceeded=true runFinished=true");
+
+        System.Console.WriteLine("[app] auto-workflow-approval: PASS approvalId=" + card.ApprovalId
+            + " workflowId=" + validation.WorkflowId + " status=succeeded exitCode=0"
+            + " setWallpaperAllowCount=1 noRunAuthorize=true");
         await ShowPageAsync("startup");
     }
 

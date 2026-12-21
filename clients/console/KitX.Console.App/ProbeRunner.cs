@@ -1399,4 +1399,293 @@ internal static class ProbeRunner
 
     private static bool IsTerminalWorkflowStatus(string? status) =>
         status is "succeeded" or "partial_failure" or "failed" or "cancelled" or "deadline_exceeded" or "budget_exceeded" or "invalid";
+
+    // ------------------------------------------------------------------ --probe-workflow-approval (real scenario-wallpaper approval)
+
+    /// <summary>
+    /// --probe-workflow-approval (requires KITX_CONSOLE_SMOKE=1 + --dev-test-identity +
+    /// --dev-test-scenarios): real Node scenario-wallpaper workflow. Validate (testOnly providers
+    /// available) -> run.start kind=workflow -> pending workflow approval card (no
+    /// authorizationScope; material present) -> advanced approve-only via approvals.resolve
+    /// (never run.authorize) -> terminal succeeded exit0, steps approve/wallpaper succeeded,
+    /// trace approval.decided + node.succeeded(wallpaper) + run.finished, governance audit
+    /// Allow for kitx.desktop.set-wallpaper exactly 1. Then a second run is denied: terminal
+    /// failed with error workflow.approval_denied, wallpaper not succeeded, no new Allow.
+    /// </summary>
+    public static async Task<int> RunWorkflowApprovalProbeAsync(AppCli cli)
+    {
+        var nodePath = cli.ResolveNodePath();
+        if (string.IsNullOrWhiteSpace(nodePath))
+        {
+            System.Console.Error.WriteLine("[probe-workflow-approval] no node path: pass --node <path> or set KITX_NODE_PATH.");
+            return 2;
+        }
+
+        System.Console.WriteLine("[probe-workflow-approval] node=" + nodePath);
+        System.Console.WriteLine("[probe-workflow-approval] identity=DEV/TEST via --identity " + (cli.DevTestIdentityLabel ?? "?")
+            + " · scenarios=DEV/TEST opt-in (" + (cli.DevTestScenarios ? "with-scenario-providers + grant-resource media:image/*" : "OFF") + ")");
+
+        await using var session = new ConsoleStartupSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        if (!await session.ConnectAsync(cli.CreateNodeOptions(nodePath), timeout.Token))
+        {
+            System.Console.Error.WriteLine("[probe-workflow-approval] connect failed: " + (session.LastErrorText ?? "unknown"));
+            return 1;
+        }
+
+        var ready = session.ReadyInfo;
+        System.Console.WriteLine("[probe-workflow-approval] ready principal=" + (ready?.Principal?.Kind ?? "?") + "/" + (ready?.Principal?.Id ?? "?")
+            + " grants=" + (ready?.GrantCount?.ToString() ?? "?")
+            + " isolatedTestIdentity=" + (ready?.IsolatedTestIdentity ?? false));
+
+        async Task<int> FailAsync(string message)
+        {
+            System.Console.WriteLine("[probe-workflow-approval][FAIL] " + message);
+            await session.DisconnectAsync(timeout.Token);
+            return 1;
+        }
+
+        async Task<NodeApprovalView?> WaitForPendingCardAsync(string runId)
+        {
+            for (var attempt = 0; attempt < 200; attempt++)
+            {
+                await Task.Delay(100, timeout.Token);
+                var status = await session.GetWorkflowRunStatusAsync(runId, timeout.Token);
+                if (status.PendingApprovals > 0)
+                {
+                    await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", RunId: runId, Limit: 20), timeout.Token);
+                    return session.Approvals?.Approvals.FirstOrDefault(a => a.RunId == runId && a.Status == "pending");
+                }
+                if (IsTerminalWorkflowStatus(status.Status))
+                    return null;
+            }
+            return null;
+        }
+
+        async Task<NodeAgentRunStatus?> WaitForTerminalAsync(string runId)
+        {
+            for (var attempt = 0; attempt < 200; attempt++)
+            {
+                await Task.Delay(100, timeout.Token);
+                var status = await session.GetWorkflowRunStatusAsync(runId, timeout.Token);
+                if (IsTerminalWorkflowStatus(status.Status))
+                    return status;
+            }
+            return null;
+        }
+
+        async Task<List<NodeWorkflowTraceEvent>> LoadAllTraceAsync(string runId)
+        {
+            var events = new List<NodeWorkflowTraceEvent>();
+            NodeWorkflowTraceResult? page = null;
+            long? afterSeq = null;
+            for (var pageIndex = 0; pageIndex < 50; pageIndex++)
+            {
+                page = await session.GetWorkflowTraceAsync(runId, afterSeq, 200, timeout.Token);
+                if (!page.Available)
+                    break;
+                events.AddRange(page.Events);
+                if (page.Total <= events.Count || page.Events.Count == 0)
+                    break;
+                afterSeq = page.Events[^1].Seq;
+            }
+            System.Console.WriteLine("[probe-workflow-approval] trace load runId=" + runId + " pages up to 50 -> events=" + events.Count
+                + " lastAvailable=" + (page?.Available ?? false) + " truncated=" + (page?.Truncated ?? false)
+                + " total=" + (page?.Total ?? 0) + " redaction=" + (page?.Redaction is not null ? "present" : "missing"));
+            return events;
+        }
+
+        if (!cli.UsesDevTestIdentity || !cli.DevTestScenarios)
+            return await FailAsync("probe-workflow-approval requires --dev-test-identity <label> and --dev-test-scenarios");
+        if (ready?.IsolatedTestIdentity != true || (ready.GrantCount ?? 0) < 1)
+            return await FailAsync("expected isolated test identity ready (isolatedTestIdentity=true, grants>=1)");
+
+        using var definitionDocument = JsonDocument.Parse(WorkflowExamples.ScenarioWallpaperJson);
+        var definition = definitionDocument.RootElement.Clone();
+
+        NodeWorkflowValidateResult validation;
+        try
+        {
+            validation = await session.ValidateWorkflowAsync(definition, timeout.Token);
+        }
+        catch (Exception exception)
+        {
+            return await FailAsync("workflow.validate failed: " + ConsoleStartupSession.DescribeError(exception));
+        }
+        System.Console.WriteLine("[probe-workflow-approval] validate workflowId=" + validation.WorkflowId
+            + " workflowRevision=" + validation.WorkflowRevision + " valid=" + (validation.Valid ? "true" : "false")
+            + " runnable=" + (validation.Runnable ? "true" : "false") + " errorCount=" + validation.ErrorCount
+            + " warningCount=" + validation.WarningCount + " issues=" + validation.Issues.Count
+            + " order=[" + string.Join(",", validation.Order) + "]");
+        foreach (var availability in validation.Availability)
+            System.Console.WriteLine("[probe-workflow-approval] availability " + availability.Capability
+                + " available=" + (availability.Available ? "true" : "false")
+                + " testOnly=" + (availability.TestOnly ? "true" : "false")
+                + " reason=" + (availability.Reason ?? "-"));
+        foreach (var issue in validation.Issues)
+            System.Console.WriteLine("[probe-workflow-approval] issue [" + issue.Severity + "] " + issue.Code + ": " + issue.Message);
+
+        if (validation.WorkflowId != "wf-cli-scenario-wallpaper" || validation.WorkflowRevision != 1
+            || !validation.Valid || !validation.Runnable || validation.ErrorCount != 0)
+            return await FailAsync("scenario-wallpaper validate expected wf-cli-scenario-wallpaper rev1 valid/runnable/errorCount0");
+        if (!validation.Requirements.Capabilities.Any(c => c.Contains("set-wallpaper", StringComparison.Ordinal)))
+            return await FailAsync("validation requirements missing set-wallpaper capability");
+        if (!validation.Availability.Any(a => a.Capability.Contains("set-wallpaper", StringComparison.Ordinal) && a.Available))
+            return await FailAsync("validation availability did not expose an available set-wallpaper provider (scenario opt-in missing?)");
+
+        var started = await session.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(definition), timeout.Token);
+        System.Console.WriteLine("[probe-workflow-approval] run.start(approve) runId=" + started.RunId + " traceId=" + started.TraceId
+            + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
+            + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-"));
+
+        var approveCard = await WaitForPendingCardAsync(started.RunId);
+        if (approveCard is null)
+            return await FailAsync("no pending workflow approval card for the approve run");
+        var material = approveCard.Workflow;
+        if (material is null)
+            return await FailAsync("workflow approval card has no sanitized workflow material");
+        System.Console.WriteLine("[probe-workflow-approval] approve card: approvalId=" + approveCard.ApprovalId
+            + " source=" + approveCard.Source + " kind=" + approveCard.Kind + " nodeId=" + (approveCard.NodeId ?? "-")
+            + " capability=" + (approveCard.Capability ?? "-") + " authorizationScope=" + (approveCard.AuthorizationScope is null ? "null" : "non-null")
+            + " requiresApproval=" + (approveCard.RequiresApproval ? "true" : "false")
+            + " materialDigest=" + (material.MaterialDigest ?? "-")
+            + " gates=[" + string.Join(",", material.Gates) + "] permissions=[" + string.Join(",", material.Permissions)
+            + "] effects=[" + string.Join(",", material.Effects) + "] inputs=" + material.Inputs.Count
+            + " resources=" + material.Resources.Count + " promptLen=" + (material.Prompt?.Length ?? 0));
+        if (approveCard.Source != "workflow" || approveCard.Kind != "workflow_approval" || approveCard.Status != "pending")
+            return await FailAsync("pending workflow approval card source/kind/status mismatch");
+        if (approveCard.Capability != "kitx.desktop.set-wallpaper@1" || approveCard.NodeId != "approve")
+            return await FailAsync("workflow approval card capability/nodeId mismatch");
+        if (approveCard.AuthorizationScope is not null)
+            return await FailAsync("workflow approval card unexpectedly exposes authorizationScope");
+        if (string.IsNullOrEmpty(approveCard.CardDigest) || string.IsNullOrEmpty(material.Prompt)
+            || string.IsNullOrEmpty(material.MaterialDigest) || material.Gates.Count == 0
+            || material.Permissions.Count == 0 || material.Effects.Count == 0
+            || material.Inputs.Count == 0 || material.Resources.Count == 0)
+            return await FailAsync("workflow approval material incomplete (prompt/gates/permissions/effects/inputs/resources/materialDigest)");
+
+        // Advanced approve-only path: no run.authorize call for workflow (unsupported); the
+        // authorizationScope hint is null. Only approvals.resolve approve.
+        System.Console.WriteLine("[probe-workflow-approval] approve-only: no run.authorize (workflow card has no authorizationScope; authorize not eligible)");
+        var approved = await session.ResolveApprovalAsync(
+            approveCard.ApprovalId, "approve", "console workflow approval probe approve", approveCard.CardDigest, timeout.Token);
+        System.Console.WriteLine("[probe-workflow-approval] approve resolve: status=" + approved.Status
+            + " decision=" + (approved.Decision ?? "-") + " scope=" + approved.Scope
+            + " resolvedBy=" + approved.ResolvedBy + " alreadyResolved=" + (approved.AlreadyResolved ? "true" : "false"));
+        if (approved.Status != "approved" || approved.Decision != "approve" || approved.AlreadyResolved)
+            return await FailAsync("approvals.resolve approve did not return approved/approve/alreadyResolved=false");
+
+        var approvedTerminal = await WaitForTerminalAsync(started.RunId);
+        if (approvedTerminal is null)
+            return await FailAsync("approved scenario workflow did not reach terminal");
+        System.Console.WriteLine("[probe-workflow-approval] approve terminal: kind=" + (approvedTerminal.Kind ?? "-")
+            + " status=" + approvedTerminal.Status + " exitCode=" + (approvedTerminal.ExitCode?.ToString() ?? "-")
+            + " pendingApprovals=" + approvedTerminal.PendingApprovals + " steps=" + (approvedTerminal.Steps?.Count.ToString() ?? "-")
+            + " error=" + (approvedTerminal.Error ?? approvedTerminal.ErrorDetail?.GetRawText() ?? "-"));
+        if (approvedTerminal.Kind != "workflow" || approvedTerminal.Status != "succeeded" || approvedTerminal.ExitCode != 0
+            || approvedTerminal.PendingApprovals != 0)
+            return await FailAsync("approved scenario workflow must be kind=workflow succeeded exitCode=0 pendingApprovals=0");
+        if (approvedTerminal.Steps is null || approvedTerminal.Steps.Count == 0)
+            return await FailAsync("approved workflow has no steps");
+        foreach (var step in approvedTerminal.Steps)
+            System.Console.WriteLine("[probe-workflow-approval] approved step " + step.NodeId + " status=" + step.Status
+                + " durationMs=" + (step.DurationMs?.ToString() ?? "-") + " errorCode=" + (step.ErrorCode ?? "-")
+                + " capability=" + (step.Capability ?? "-") + " skippedReason=" + (step.SkippedReason ?? "-"));
+        var approveStep = approvedTerminal.Steps.FirstOrDefault(s => s.NodeId == "approve");
+        var wallpaperStep = approvedTerminal.Steps.FirstOrDefault(s => s.NodeId == "wallpaper");
+        if (approveStep?.Status != "succeeded")
+            return await FailAsync("approved workflow steps.approve must be succeeded");
+        if (wallpaperStep?.Status != "succeeded" || wallpaperStep.Capability != "kitx.desktop.set-wallpaper@1")
+            return await FailAsync("approved workflow steps.wallpaper must be succeeded with kitx.desktop.set-wallpaper@1");
+
+        await session.RefreshAuditAsync(200, 0, timeout.Token);
+        if (session.Audit is null)
+            return await FailAsync("audit.list failed after approved workflow");
+        var approvedAllows = session.Audit.Records.Where(r =>
+            r.Decision == "allow" && r.Capability == "kitx.desktop.set-wallpaper").ToList();
+        System.Console.WriteLine("[probe-workflow-approval] approved audit.total=" + session.Audit.Total
+            + " setWallpaperAllows=" + approvedAllows.Count);
+        foreach (var record in approvedAllows)
+            System.Console.WriteLine("  audit allow atMs=" + record.AtUnixMs + " capability=" + record.Capability + "@" + record.Major
+                + " grantId=" + (record.GrantId ?? "-") + " traceId=" + (record.TraceId ?? "-") + " runId=" + (record.RunId ?? "-")
+                + " principal=" + record.Principal.Kind + "/" + record.Principal.Id);
+        if (approvedAllows.Count != 1)
+            return await FailAsync("expected exactly 1 governance Allow for kitx.desktop.set-wallpaper after approved run, actual=" + approvedAllows.Count);
+
+        var approvedEvents = await LoadAllTraceAsync(started.RunId);
+        if (!approvedEvents.Any(e => e.Kind == "approval.decided"))
+            return await FailAsync("approved trace missing approval.decided");
+        if (!approvedEvents.Any(e => e.Kind == "node.succeeded" && e.NodeId == "wallpaper"))
+            return await FailAsync("approved trace missing node.succeeded for wallpaper");
+        if (!approvedEvents.Any(e => e.Kind == "run.finished"))
+            return await FailAsync("approved trace missing run.finished");
+        System.Console.WriteLine("[probe-workflow-approval] approved trace: events=" + approvedEvents.Count
+            + " kinds=[" + string.Join(",", approvedEvents.Select(e => e.Kind).Distinct()) + "]");
+
+        // -------------------- second run: deny path --------------------
+        var deniedRun = await session.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(definition), timeout.Token);
+        System.Console.WriteLine("[probe-workflow-approval] run.start(deny) runId=" + deniedRun.RunId + " traceId=" + deniedRun.TraceId);
+        if (deniedRun.RunId == started.RunId)
+            return await FailAsync("second scenario run unexpectedly reused the first runId");
+        var denyCard = await WaitForPendingCardAsync(deniedRun.RunId);
+        if (denyCard is null)
+            return await FailAsync("no pending workflow approval card for the deny run");
+        if (denyCard.AuthorizationScope is not null || denyCard.Workflow is null)
+            return await FailAsync("deny-run workflow card must have no authorizationScope and present workflow material");
+        var denied = await session.ResolveApprovalAsync(
+            denyCard.ApprovalId, "deny", "console workflow approval probe deny", denyCard.CardDigest, timeout.Token);
+        System.Console.WriteLine("[probe-workflow-approval] deny resolve: status=" + denied.Status
+            + " decision=" + (denied.Decision ?? "-") + " alreadyResolved=" + (denied.AlreadyResolved ? "true" : "false"));
+        if (denied.Status != "denied" || denied.Decision != "deny" || denied.AlreadyResolved)
+            return await FailAsync("approvals.resolve deny did not return denied/deny/alreadyResolved=false");
+
+        var deniedTerminal = await WaitForTerminalAsync(deniedRun.RunId);
+        if (deniedTerminal is null)
+            return await FailAsync("denied scenario workflow did not reach terminal");
+        var deniedErrorCode = deniedTerminal.ErrorDetail is { ValueKind: JsonValueKind.Object } deniedError
+            && deniedError.TryGetProperty("code", out var deniedErrorCodeProperty)
+            && deniedErrorCodeProperty.ValueKind == JsonValueKind.String
+            ? deniedErrorCodeProperty.GetString() : null;
+        System.Console.WriteLine("[probe-workflow-approval] denied terminal: kind=" + (deniedTerminal.Kind ?? "-")
+            + " status=" + deniedTerminal.Status + " exitCode=" + (deniedTerminal.ExitCode?.ToString() ?? "-")
+            + " pendingApprovals=" + deniedTerminal.PendingApprovals + " errorCode=" + (deniedErrorCode ?? "-")
+            + " error=" + (deniedTerminal.ErrorDetail?.GetRawText() ?? deniedTerminal.Error ?? "-"));
+        if (deniedTerminal.Status != "failed" || deniedTerminal.ExitCode == 0
+            || deniedTerminal.PendingApprovals != 0 || deniedErrorCode != "workflow.approval_denied")
+            return await FailAsync("denied workflow must be failed, exitCode != 0, pending0, error.code=workflow.approval_denied");
+        if (deniedTerminal.Steps is null)
+            return await FailAsync("denied workflow has no steps");
+        foreach (var step in deniedTerminal.Steps)
+            System.Console.WriteLine("[probe-workflow-approval] denied step " + step.NodeId + " status=" + step.Status
+                + " durationMs=" + (step.DurationMs?.ToString() ?? "-") + " errorCode=" + (step.ErrorCode ?? "-")
+                + " capability=" + (step.Capability ?? "-") + " skippedReason=" + (step.SkippedReason ?? "-"));
+        var deniedApproveStep = deniedTerminal.Steps.FirstOrDefault(s => s.NodeId == "approve");
+        var deniedWallpaperStep = deniedTerminal.Steps.FirstOrDefault(s => s.NodeId == "wallpaper");
+        if (deniedApproveStep?.Status != "failed")
+            return await FailAsync("denied workflow steps.approve must be failed");
+        if (deniedWallpaperStep?.Status == "succeeded")
+            return await FailAsync("denied workflow must not have steps.wallpaper succeeded");
+
+        await session.RefreshAuditAsync(200, 0, timeout.Token);
+        if (session.Audit is null)
+            return await FailAsync("audit.list failed after denied workflow");
+        var deniedAllows = session.Audit.Records.Where(r =>
+            r.Decision == "allow" && r.Capability == "kitx.desktop.set-wallpaper").ToList();
+        System.Console.WriteLine("[probe-workflow-approval] denied audit.total=" + session.Audit.Total
+            + " setWallpaperAllows=" + deniedAllows.Count + " (before deny=" + approvedAllows.Count + ")");
+        if (deniedAllows.Count != approvedAllows.Count)
+            return await FailAsync("denied workflow produced a new kitx.desktop.set-wallpaper Allow");
+
+        var deniedEvents = await LoadAllTraceAsync(deniedRun.RunId);
+        if (!deniedEvents.Any(e => e.Kind == "approval.decided"))
+            return await FailAsync("denied trace missing approval.decided");
+        if (deniedEvents.Any(e => e.Kind == "node.succeeded" && e.NodeId == "wallpaper"))
+            return await FailAsync("denied trace must not contain node.succeeded for wallpaper");
+        System.Console.WriteLine("[probe-workflow-approval] denied trace: events=" + deniedEvents.Count
+            + " no wallpaper node.succeeded; kinds=[" + string.Join(",", deniedEvents.Select(e => e.Kind).Distinct()) + "]");
+
+        System.Console.WriteLine("[probe-workflow-approval] PASS: real scenario-wallpaper approve (approve-only, no run.authorize) -> succeeded exit0, wallpaper succeeded, audit Allow exactly 1, trace approval.decided/wallpaper node.succeeded/run.finished; deny -> failed exit!=0 workflow.approval_denied, no new Allow");
+        await session.DisconnectAsync(timeout.Token);
+        return 0;
+    }
 }

@@ -15,6 +15,9 @@ public sealed record AppCli
     /// <summary>Set only by the explicit --dev-test-identity flag; null means the default u-local identity.</summary>
     public string? DevTestIdentityLabel { get; init; }
 
+    /// <summary>Gated test-only opt-in: add --with-scenario-providers + --grant-resource media:image/* to the Node args.</summary>
+    public bool DevTestScenarios { get; init; }
+
     /// <summary>Headless startup flow (no window) for automated smoke.</summary>
     public bool Probe { get; init; }
 
@@ -29,6 +32,9 @@ public sealed record AppCli
 
     /// <summary>Headless real-Node workflow probe (validate -> run kind=workflow -> succeeded -> trace; gated).</summary>
     public bool ProbeWorkflow { get; init; }
+
+    /// <summary>Headless real-Node scenario-wallpaper workflow approval probe (needs dev-test identity + scenarios).</summary>
+    public bool ProbeWorkflowApproval { get; init; }
 
     /// <summary>--probe-expect denied|succeeded: explicitly assert the system.info invoke outcome (optional).</summary>
     public string? ProbeExpect { get; init; }
@@ -60,6 +66,9 @@ public sealed record AppCli
     /// <summary>Short UI smoke (gated): drive the Workflow page (validate/run/status/trace) through its handlers.</summary>
     public bool AutoWorkflow { get; init; }
 
+    /// <summary>Short UI smoke (gated): real scenario-wallpaper workflow approval via Workflow + Approvals handlers.</summary>
+    public bool AutoWorkflowApproval { get; init; }
+
     public bool ShowHelp { get; init; }
 
     public bool UsesDevTestIdentity => !string.IsNullOrWhiteSpace(DevTestIdentityLabel);
@@ -83,20 +92,37 @@ public sealed record AppCli
         }
     }
 
-    public NodeIpcOptions CreateNodeOptions(string executablePath) =>
-        UsesDevTestIdentity
-            ? NodeIpcOptions.ForKitxNodeWithIsolatedTestIdentity(executablePath, DevTestIdentityLabel!)
-            : NodeIpcOptions.ForKitxNode(executablePath);
+    public NodeIpcOptions CreateNodeOptions(string executablePath)
+    {
+        var arguments = new List<string>();
+        if (UsesDevTestIdentity)
+        {
+            arguments.Add("--identity");
+            arguments.Add(DevTestIdentityLabel!);
+        }
+        if (DevTestScenarios)
+        {
+            // Gated test-only opt-in (requires KITX_CONSOLE_SMOKE=1 + --dev-test-identity):
+            // register the testOnly scenario providers and the narrow test resource grant their
+            // media:image/* capability contract needs. Never passed by default / production.
+            arguments.Add("--with-scenario-providers");
+            arguments.Add("--grant-resource");
+            arguments.Add("media:image/*");
+        }
+        return NodeIpcOptions.ForKitxNode(executablePath, arguments);
+    }
 
     public static AppCli Parse(string[] args)
     {
         string? nodePath = null;
         string? devLabel = null;
+        var devTestScenarios = false;
         var probe = false;
         var probeApproval = false;
         var probeApprovalApprove = false;
         var probeApprovalAuthorize = false;
         var probeWorkflow = false;
+        var probeWorkflowApproval = false;
         int? autoCloseMs = null;
         var autoInvoke = false;
         var autoPages = false;
@@ -104,6 +130,7 @@ public sealed record AppCli
         var autoApproval = false;
         var autoApprovalAuthorize = false;
         var autoWorkflow = false;
+        var autoWorkflowApproval = false;
         var help = false;
         string? probeExpect = null;
 
@@ -116,6 +143,9 @@ public sealed record AppCli
                     break;
                 case "--dev-test-identity":
                     devLabel = NextValue(args, ref index, "--dev-test-identity");
+                    break;
+                case "--dev-test-scenarios":
+                    devTestScenarios = true;
                     break;
                 case "--probe":
                     probe = true;
@@ -131,6 +161,9 @@ public sealed record AppCli
                     break;
                 case "--probe-workflow":
                     probeWorkflow = true;
+                    break;
+                case "--probe-workflow-approval":
+                    probeWorkflowApproval = true;
                     break;
                 case "--probe-expect":
                     probeExpect = NextValue(args, ref index, "--probe-expect");
@@ -154,6 +187,9 @@ public sealed record AppCli
                     break;
                 case "--auto-workflow":
                     autoWorkflow = true;
+                    break;
+                case "--auto-workflow-approval":
+                    autoWorkflowApproval = true;
                     break;
                 case "--auto-close-ms":
                     var value = NextValue(args, ref index, "--auto-close-ms");
@@ -182,28 +218,42 @@ public sealed record AppCli
             throw new ArgumentException("--probe-approval-approve cannot be combined with --probe or --probe-approval.");
         if (probeApprovalApprove && string.IsNullOrWhiteSpace(devLabel))
             throw new ArgumentException("--probe-approval-approve requires --dev-test-identity <label>.");
+        if (devTestScenarios && !SmokeGateEnabled)
+            throw new ArgumentException("--dev-test-scenarios requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+        if (devTestScenarios && string.IsNullOrWhiteSpace(devLabel))
+            throw new ArgumentException("--dev-test-scenarios requires --dev-test-identity <label> (dev-test only).");
         if (probeWorkflow && !SmokeGateEnabled)
             throw new ArgumentException("--probe-workflow requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
         if (probeWorkflow && (probe || probeApproval || probeApprovalApprove || probeApprovalAuthorize))
             throw new ArgumentException("--probe-workflow cannot be combined with --probe or another --probe-approval* flag.");
+        if (probeWorkflowApproval && !SmokeGateEnabled)
+            throw new ArgumentException("--probe-workflow-approval requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+        if (probeWorkflowApproval && (probe || probeApproval || probeApprovalApprove || probeApprovalAuthorize || probeWorkflow))
+            throw new ArgumentException("--probe-workflow-approval cannot be combined with another probe.");
+        if (probeWorkflowApproval && (string.IsNullOrWhiteSpace(devLabel) || !devTestScenarios))
+            throw new ArgumentException("--probe-workflow-approval requires --dev-test-identity <label> and --dev-test-scenarios.");
+        if (autoWorkflowApproval && (string.IsNullOrWhiteSpace(devLabel) || !devTestScenarios))
+            throw new ArgumentException("--auto-workflow-approval requires --dev-test-identity <label> and --dev-test-scenarios.");
         if (probeApprovalAuthorize && !SmokeGateEnabled)
             throw new ArgumentException("--probe-approval-authorize requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
         if (probeApprovalAuthorize && (probe || probeApproval || probeApprovalApprove))
             throw new ArgumentException("--probe-approval-authorize cannot be combined with --probe, --probe-approval or --probe-approval-approve.");
         if (probeApprovalAuthorize && !string.IsNullOrWhiteSpace(devLabel))
             throw new ArgumentException("--probe-approval-authorize requires default u-local identity (do not pass --dev-test-identity).");
-        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval || autoApprovalAuthorize || autoWorkflow) && !SmokeGateEnabled)
+        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval || autoApprovalAuthorize || autoWorkflow || autoWorkflowApproval) && !SmokeGateEnabled)
             throw new ArgumentException("--auto-* flags require environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
 
         return new AppCli
         {
             NodePath = nodePath,
             DevTestIdentityLabel = devLabel,
+            DevTestScenarios = devTestScenarios,
             Probe = probe,
             ProbeApproval = probeApproval,
             ProbeApprovalApprove = probeApprovalApprove,
             ProbeApprovalAuthorize = probeApprovalAuthorize,
             ProbeWorkflow = probeWorkflow,
+            ProbeWorkflowApproval = probeWorkflowApproval,
             ProbeExpect = probeExpect,
             AutoCloseMs = autoCloseMs,
             AutoInvoke = autoInvoke,
@@ -212,6 +262,7 @@ public sealed record AppCli
             AutoApproval = autoApproval,
             AutoApprovalAuthorize = autoApprovalAuthorize,
             AutoWorkflow = autoWorkflow,
+            AutoWorkflowApproval = autoWorkflowApproval,
             ShowHelp = help,
         };
     }
@@ -242,6 +293,11 @@ public sealed record AppCli
                                     The Node gives an isolated test identity plus a wildcard
                                     test Grant (isolatedTestIdentity=true) and the page shows a
                                     permanent DEV/TEST banner. Not a production identity.
+          --dev-test-scenarios       GATED TEST-ONLY OPT-IN (requires KITX_CONSOLE_SMOKE=1 AND
+                                    --dev-test-identity): additionally starts Node with
+                                    --with-scenario-providers and a test identity resource grant
+                                    --grant-resource media:image/* (for scenario-wallpaper's
+                                    testOnly providers). Never on by default; not production.
           --probe                   Run the same startup flow headless (no window), print the
                                     ready / capabilities / system.info result, then exit. Prints
                                     the system.info outcome (succeeded|denied). Exit 0 means the
@@ -279,6 +335,16 @@ public sealed record AppCli
                                     until terminal -> steps -> run.trace (sanitized, afterSeq
                                     paging). With --dev-test-identity expects succeeded exitCode=0;
                                     without identity (default u-local) expects a permission error.
+          --probe-workflow-approval  GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1,
+                                    --dev-test-identity console-ui, --dev-test-scenarios; not
+                                    combinable with other probes). Real scenario-wallpaper
+                                    workflow: validate -> run kind=workflow -> pending workflow
+                                    approval card (no authorizationScope) -> approve-only via
+                                    approvals.resolve (never run.authorize) -> succeeded exit0,
+                                    set-wallpaper succeeded, trace shows approval.decided /
+                                    node.succeeded / run.finished, audit Allow set-wallpaper
+                                    exactly 1. Then a second run is denied: terminal failed,
+                                    error workflow.approval_denied, no set-wallpaper execution.
           --help                    Show this help.
 
         TEST / SMOKE-ONLY flags (--auto-* require KITX_CONSOLE_SMOKE=1; otherwise exit 2):
@@ -312,6 +378,16 @@ public sealed record AppCli
                                     run.start kind=workflow, refresh status to succeeded, fetch
                                     run.trace (incl. afterSeq paging). Hard-asserts and exits 1 on
                                     any mismatch; no mouse/screenshot.
+          --auto-workflow-approval  GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1,
+                                    --dev-test-identity console-ui, --dev-test-scenarios): real
+                                    window scenario-wallpaper: Workflow page validate/run ->
+                                    wait for the workflow approval card on the approvals page
+                                    (material shown; authorizationScope null) -> select card ->
+                                    BeginConfirm approve (NOT authorize) -> OnConfirm
+                                    approvals.resolve -> terminal succeeded exit0, steps
+                                    (wallpaper succeeded), trace, audit Allow set-wallpaper
+                                    exactly 1; then second run deny -> failed exit != 0 with
+                                    workflow.approval_denied, no Allow. Any mismatch -> exit 1.
           --probe                   Headless flow; with --dev-test-identity it also revokes the
                                     isolated test grant of the throwaway Node it spawned. Also
                                     checks approvals.list and a finish-only run.start/status/cancel.
