@@ -383,4 +383,210 @@ internal static class ProbeRunner
         await session.DisconnectAsync(timeout.Token);
         return allListsLoaded ? 0 : 1;
     }
+
+    // ------------------------------------------------------------------ --probe-approval (real default u-local approval flow)
+
+    /// <summary>
+    /// --probe-approval (requires KITX_CONSOLE_SMOKE=1): on a real Node, default u-local, start an agent
+    /// run whose script calls kitx.system.info@1 after a search. With grants:0 the agent's Ask policy
+    /// produces a REAL pending approval card before governance denies the tool. Assert the sanitized
+    /// card has no input field, do not auto-approve, deny once, then verify denied + run terminal.
+    /// A deny must not execute the tool: invocations.total and audit.total stay 0 even if the script's
+    /// trailing finish makes run.status=completed/exitCode=0. ExitCode=0 is NOT tool success.
+    /// </summary>
+    public static async Task<int> RunApprovalProbeAsync(AppCli cli)
+    {
+        var nodePath = cli.ResolveNodePath();
+        if (string.IsNullOrWhiteSpace(nodePath))
+        {
+            System.Console.Error.WriteLine("[probe-approval] no node path: pass --node <path> or set KITX_NODE_PATH.");
+            return 2;
+        }
+
+        System.Console.WriteLine("[probe-approval] node=" + nodePath);
+        System.Console.WriteLine("[probe-approval] identity=" + (cli.UsesDevTestIdentity
+            ? "DEV/TEST isolated test identity via --identity " + cli.DevTestIdentityLabel
+            : "default u-local (no --identity, grants:0)"));
+
+        await using var session = new ConsoleStartupSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+
+        if (!await session.ConnectAsync(cli.CreateNodeOptions(nodePath), timeout.Token))
+        {
+            System.Console.Error.WriteLine("[probe-approval] connect failed: " + (session.LastErrorText ?? "unknown"));
+            return 1;
+        }
+
+        var ready = session.ReadyInfo;
+        System.Console.WriteLine("[probe-approval] ready principal=" + (ready?.Principal?.Kind ?? "?") + "/" + (ready?.Principal?.Id ?? "?")
+            + " grants=" + (ready?.GrantCount?.ToString() ?? "?")
+            + " isolatedTestIdentity=" + (ready?.IsolatedTestIdentity ?? false));
+
+        async Task<int> FailAsync(string message)
+        {
+            System.Console.WriteLine("[probe-approval][FAIL] " + message);
+            await session.DisconnectAsync(timeout.Token);
+            return 1;
+        }
+
+        // A fresh throwaway Node must start without any pending approval.
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", Limit: 20), timeout.Token);
+        if (session.Approvals is null)
+            return await FailAsync("approvals.list failed: " + (session.ApprovalsErrorText ?? "unknown"));
+        System.Console.WriteLine("[probe-approval] approvals.list before run: total=" + session.Approvals.Total
+            + " pending=" + session.Approvals.Pending + " error=" + (session.ApprovalsErrorText ?? "-"));
+        if (session.Approvals.Pending != 0)
+            return await FailAsync("expected no pending approval before starting the run");
+
+        using var scriptDocument = JsonDocument.Parse(string.Join("\n", new[]
+        {
+            "[",
+            "  {\"kind\":\"search_capabilities\",\"query\":\"system info\",\"reason\":\"console approval probe\"},",
+            "  {\"kind\":\"call_tool\",\"capability\":\"kitx.system.info\",\"major\":1,\"input\":{\"includeProcess\":true},\"reason\":\"console approval probe call\"},",
+            "  {\"kind\":\"finish\",\"summary\":\"console approval probe denied path\",\"result\":{\"ok\":true}}",
+            "]",
+        }));
+        var started = await session.StartAgentRunAsync(
+            new NodeAgentRunStartRequest("console approval probe (search -> system.info -> finish)", scriptDocument.RootElement.Clone()),
+            timeout.Token);
+        if (started is null)
+            return await FailAsync("run.start failed: " + (session.AgentRunErrorText ?? "unknown"));
+        System.Console.WriteLine("[probe-approval] run.start runId=" + started.RunId + " traceId=" + started.TraceId
+            + " status=" + started.Status);
+
+        NodeAgentRunStatus? pendingStatus = null;
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            await Task.Delay(100, timeout.Token);
+            if (!await session.RefreshAgentRunStatusAsync(timeout.Token))
+                return await FailAsync("run.status failed before approval: " + (session.AgentRunErrorText ?? "unknown"));
+            var status = session.AgentRunStatus;
+            if (status is null)
+                continue;
+            if (status.PendingApprovals > 0)
+            {
+                pendingStatus = status;
+                break;
+            }
+            if (status.Status is "completed" or "failed" or "cancelled" or "blocked")
+                break;
+        }
+
+        if (pendingStatus is null)
+        {
+            var current = session.AgentRunStatus;
+            System.Console.WriteLine("[probe-approval] run.status before any pending approval: " + (current is null ? "null"
+                : "status=" + current.Status + " exitCode=" + (current.ExitCode?.ToString() ?? "-")
+                  + " pendingApprovals=" + current.PendingApprovals + " error=" + (current.Error ?? "-")));
+            return await FailAsync("no pending approval was observed; did the run finish without asking?");
+        }
+
+        System.Console.WriteLine("[probe-approval] run.status pendingApprovals=" + pendingStatus.PendingApprovals
+            + " status=" + pendingStatus.Status + " exitCode=" + (pendingStatus.ExitCode?.ToString() ?? "-"));
+
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", Limit: 20), timeout.Token);
+        if (session.Approvals is null)
+            return await FailAsync("approvals.list failed after pending: " + (session.ApprovalsErrorText ?? "unknown"));
+
+        var card = session.Approvals.Approvals.FirstOrDefault(a => a.RunId == started.RunId && a.Status == "pending");
+        if (card is null)
+            return await FailAsync("approvals.list did not return a pending card for the started run");
+        if (session.Approvals.Total < 1 || session.Approvals.Pending < 1)
+            return await FailAsync("approvals page metadata did not count the pending card");
+
+        var cardJson = JsonSerializer.Serialize(card);
+        var hasNoInputField = !cardJson.Contains("input", StringComparison.OrdinalIgnoreCase);
+        System.Console.WriteLine("[probe-approval] pending card: approvalId=" + card.ApprovalId
+            + " kind=" + card.Kind + " status=" + card.Status
+            + " runId=" + card.RunId
+            + " capability=" + (card.Capability ?? "-")
+            + " summaryJson=" + JsonSerializer.Serialize(card.Summary)
+            + " reasonJson=" + JsonSerializer.Serialize(card.Reason)
+            + " effects=" + (card.Effects ?? "-")
+            + " permissions=" + card.Permissions.Count
+            + " requiresApproval=" + (card.RequiresApproval ? "true" : "false")
+            + " cardDigest=" + card.CardDigest
+            + " dtoHasNoInputField=" + (hasNoInputField ? "true" : "false"));
+        if (!hasNoInputField)
+            return await FailAsync("serialized approval DTO unexpectedly contains an input field");
+        if (string.IsNullOrEmpty(card.CardDigest) || card.CreatedAtMs <= 0 || card.ExpiresAtMs <= 0)
+            return await FailAsync("pending card metadata missing (digest/createdAt/expiresAt)");
+
+        // Do NOT approve automatically. Prove the card is still pending and the run is still waiting.
+        await Task.Delay(500, timeout.Token);
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", Limit: 20), timeout.Token);
+        await session.RefreshAgentRunStatusAsync(timeout.Token);
+        var stillPending = session.Approvals?.Approvals.FirstOrDefault(a => a.ApprovalId == card.ApprovalId);
+        System.Console.WriteLine("[probe-approval] after 500ms without a decision: cardStatus=" + (stillPending?.Status ?? "missing")
+            + " runStatus=" + (session.AgentRunStatus?.Status ?? "null")
+            + " pendingApprovals=" + (session.AgentRunStatus?.PendingApprovals.ToString() ?? "null"));
+        if (stillPending?.Status != "pending" || session.AgentRunStatus?.PendingApprovals != 1)
+            return await FailAsync("pending card changed without any Console decision (must not auto approve)");
+
+        var denied = await session.ResolveApprovalAsync(card.ApprovalId, "deny", "console approval probe deny", card.CardDigest, timeout.Token);
+        System.Console.WriteLine("[probe-approval] approvals.resolve decision=deny approvalId=" + denied.ApprovalId
+            + " status=" + denied.Status + " decision=" + (denied.Decision ?? "-")
+            + " scope=" + denied.Scope + " resolvedBy=" + denied.ResolvedBy
+            + " reasonJson=" + JsonSerializer.Serialize(denied.Reason ?? "")
+            + " alreadyResolved=" + (denied.AlreadyResolved ? "true" : "false"));
+        if (denied.Status != "denied" || denied.Decision != "deny" || denied.AlreadyResolved)
+            return await FailAsync("approvals.resolve deny result was not denied/alreadyResolved=false");
+
+        NodeAgentRunStatus? terminal = null;
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            await Task.Delay(100, timeout.Token);
+            if (!await session.RefreshAgentRunStatusAsync(timeout.Token))
+                return await FailAsync("run.status failed after deny: " + (session.AgentRunErrorText ?? "unknown"));
+            var status = session.AgentRunStatus;
+            if (status is null)
+                continue;
+            if (status.Status is "completed" or "failed" or "cancelled" or "blocked")
+            {
+                terminal = status;
+                break;
+            }
+        }
+        if (terminal is null)
+            return await FailAsync("run did not reach a terminal state after deny");
+
+        System.Console.WriteLine("[probe-approval] run after deny: status=" + terminal.Status
+            + " exitCode=" + (terminal.ExitCode?.ToString() ?? "-")
+            + " pendingApprovals=" + terminal.PendingApprovals
+            + " cancelRequested=" + (terminal.CancelRequested ? "true" : "false")
+            + " error=" + (terminal.Error ?? "-"));
+        if (terminal.PendingApprovals != 0)
+            return await FailAsync("run.status pendingApprovals is not 0 after deny");
+
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "all", Limit: 20), timeout.Token);
+        var resolved = session.Approvals?.Approvals.FirstOrDefault(a => a.ApprovalId == card.ApprovalId);
+        if (resolved is null || resolved.Status != "denied" || resolved.Resolution is null)
+            return await FailAsync("approvals.list(all) did not show the denied card with resolution");
+        System.Console.WriteLine("[probe-approval] approvals.list(all): status=" + resolved.Status
+            + " resolutionDecision=" + (resolved.Resolution.Decision ?? "-")
+            + " resolvedBy=" + resolved.Resolution.ResolvedBy
+            + " scope=" + resolved.Resolution.Scope);
+
+        await session.RefreshAuditAsync(200, 0, timeout.Token);
+        await session.RefreshInvocationsAsync(new NodeInvocationListQuery(Limit: 20), timeout.Token);
+        System.Console.WriteLine("[probe-approval] after deny: audit.total=" + (session.Audit?.Total.ToString() ?? "null")
+            + " invocations.total=" + (session.Invocations?.Total.ToString() ?? "null")
+            + " (zero = system.info was NOT executed; run exitCode alone is not proof of tool success)");
+        if (session.Audit is null || session.Invocations is null)
+            return await FailAsync("audit/invocations list failed after deny");
+        if (session.Audit.Total != 0 || session.Invocations.Total != 0)
+        {
+            foreach (var record in session.Audit.Records)
+                System.Console.WriteLine("  audit decision=" + record.Decision + " errorCode=" + (record.ErrorCode ?? "-")
+                    + " capability=" + record.Capability + "@" + record.Major);
+            foreach (var invocation in session.Invocations.Invocations)
+                System.Console.WriteLine("  invocation " + invocation.InvocationId + " status=" + invocation.Status
+                    + " capability=" + invocation.Capability + "@" + invocation.Major);
+            return await FailAsync("deny path produced audit/invocation records (expected none: tool must not execute)");
+        }
+
+        System.Console.WriteLine("[probe-approval] PASS: real pending card (no input field) stayed pending until deny; denied + run terminal; audit=0 invocations=0 (tool not executed).");
+        await session.DisconnectAsync(timeout.Token);
+        return 0;
+    }
 }

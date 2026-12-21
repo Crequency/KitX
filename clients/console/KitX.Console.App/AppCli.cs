@@ -18,6 +18,9 @@ public sealed record AppCli
     /// <summary>Headless startup flow (no window) for automated smoke.</summary>
     public bool Probe { get; init; }
 
+    /// <summary>Headless real-Node approval flow (requires KITX_CONSOLE_SMOKE=1): run.start → pending → deny.</summary>
+    public bool ProbeApproval { get; init; }
+
     /// <summary>--probe-expect denied|succeeded: explicitly assert the system.info invoke outcome (optional).</summary>
     public string? ProbeExpect { get; init; }
 
@@ -38,6 +41,9 @@ public sealed record AppCli
 
     /// <summary>Short UI smoke: after connect, open Agent run page and start a run through the UI handler, then wait for terminal.</summary>
     public bool AutoAgent { get; init; }
+
+    /// <summary>Short UI smoke (real Node, default u-local): approval card through the existing approvals page handlers, then deny.</summary>
+    public bool AutoApproval { get; init; }
 
     public bool ShowHelp { get; init; }
 
@@ -72,10 +78,12 @@ public sealed record AppCli
         string? nodePath = null;
         string? devLabel = null;
         var probe = false;
+        var probeApproval = false;
         int? autoCloseMs = null;
         var autoInvoke = false;
         var autoPages = false;
         var autoAgent = false;
+        var autoApproval = false;
         var help = false;
         string? probeExpect = null;
 
@@ -92,6 +100,9 @@ public sealed record AppCli
                 case "--probe":
                     probe = true;
                     break;
+                case "--probe-approval":
+                    probeApproval = true;
+                    break;
                 case "--probe-expect":
                     probeExpect = NextValue(args, ref index, "--probe-expect");
                     if (probeExpect is not ("denied" or "succeeded"))
@@ -105,6 +116,9 @@ public sealed record AppCli
                     break;
                 case "--auto-agent":
                     autoAgent = true;
+                    break;
+                case "--auto-approval":
+                    autoApproval = true;
                     break;
                 case "--auto-close-ms":
                     var value = NextValue(args, ref index, "--auto-close-ms");
@@ -123,7 +137,11 @@ public sealed record AppCli
 
         if (probeExpect is not null && !probe)
             throw new ArgumentException("--probe-expect requires --probe.");
-        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent) && !SmokeGateEnabled)
+        if (probeApproval && probe)
+            throw new ArgumentException("--probe-approval cannot be combined with --probe.");
+        if (probeApproval && !SmokeGateEnabled)
+            throw new ArgumentException("--probe-approval requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval) && !SmokeGateEnabled)
             throw new ArgumentException("--auto-* flags require environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
 
         return new AppCli
@@ -131,11 +149,13 @@ public sealed record AppCli
             NodePath = nodePath,
             DevTestIdentityLabel = devLabel,
             Probe = probe,
+            ProbeApproval = probeApproval,
             ProbeExpect = probeExpect,
             AutoCloseMs = autoCloseMs,
             AutoInvoke = autoInvoke,
             AutoPages = autoPages,
             AutoAgent = autoAgent,
+            AutoApproval = autoApproval,
             ShowHelp = help,
         };
     }
@@ -174,6 +194,12 @@ public sealed record AppCli
                                     Optional with --probe: assert system.info outcome is denied
                                     (default u-local path) or succeeded (dev-test identity path).
                                     Mismatch exits 1.
+          --probe-approval          TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1): on the real
+                                    Node (default u-local) run search -> call_tool
+                                    kitx.system.info@1 -> finish; wait for a real pending approval
+                                    card; assert its DTO has no input field; do NOT auto-approve;
+                                    deny once with expectedCardDigest; verify denied + run terminal
+                                    and that no invocation/audit allow occurred (tool not executed).
           --help                    Show this help.
 
         TEST / SMOKE-ONLY flags (--auto-* require KITX_CONSOLE_SMOKE=1; otherwise exit 2):
@@ -186,6 +212,12 @@ public sealed record AppCli
                                     default goal/script and press Start through the UI handler; wait
                                     for the run to reach a terminal status (fake host: agentrun-polls).
                                     Combine with --auto-close-ms (recommended 12000).
+          --auto-approval           Short UI smoke (real Node, default u-local): start a run via the
+                                    Agent run UI (search -> call_tool system.info -> finish), wait
+                                    for the real pending approval, select the card on the approvals
+                                    page, press Deny through the UI (two-step confirm), and print
+                                    the denied/run/audit/invocation evidence. Requires
+                                    KITX_CONSOLE_SMOKE=1; no grant is created; nothing auto-approves.
           --probe                   Headless flow; with --dev-test-identity it also revokes the
                                     isolated test grant of the throwaway Node it spawned. Also
                                     checks approvals.list and a finish-only run.start/status/cancel.

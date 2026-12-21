@@ -31,6 +31,9 @@ internal static class Program
         if (cli.Probe)
             return ProbeRunner.RunAsync(cli).GetAwaiter().GetResult();
 
+        if (cli.ProbeApproval)
+            return ProbeRunner.RunApprovalProbeAsync(cli).GetAwaiter().GetResult();
+
         try
         {
             BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);

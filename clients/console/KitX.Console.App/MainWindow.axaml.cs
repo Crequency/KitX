@@ -142,6 +142,15 @@ public partial class MainWindow : Window
         "]",
     });
 
+    private static readonly string ApprovalProbeScript = string.Join("\n", new[]
+    {
+        "[",
+        "  {\"kind\":\"search_capabilities\",\"query\":\"system info\",\"reason\":\"console approval probe\"},",
+        "  {\"kind\":\"call_tool\",\"capability\":\"kitx.system.info\",\"major\":1,\"input\":{\"includeProcess\":true},\"reason\":\"console approval probe call\"},",
+        "  {\"kind\":\"finish\",\"summary\":\"console approval probe denied path\",\"result\":{\"ok\":true}}",
+        "]",
+    });
+
     private NodeGrantsResult? _renderedGrants;
     private NodeInvocationsListResult? _renderedInvocations;
     private NodeAuditListResult? _renderedAudit;
@@ -474,6 +483,9 @@ public partial class MainWindow : Window
 
         if (_cli.AutoAgent && _session.State == NodeConnectionState.Connected)
             await RunAutoAgentRunSmokeAsync();
+
+        if (_cli.AutoApproval && _session.State == NodeConnectionState.Connected)
+            await RunAutoApprovalSmokeAsync();
     }
 
     /// <summary>--auto-pages (short UI smoke): drive the same page handlers the nav buttons call.</summary>
@@ -638,6 +650,122 @@ public partial class MainWindow : Window
             + " exitCode=" + (_session.AgentRunStatus?.ExitCode?.ToString() ?? "-")
             + " ticks=" + _autoRefreshTickCount
             + " timer=" + (_autoRefreshTimer.IsEnabled ? "ON" : "OFF"));
+    }
+
+    /// <summary>
+    /// --auto-approval (gated smoke, real Node default u-local): starts the approval probe
+    /// script through the Agent run UI handler, waits for the real pending card on the
+    /// approvals page, selects the row and presses Deny via the existing two-step UI handlers,
+    /// then prints the denied/run/audit/invocation evidence. Nothing is approved automatically.
+    /// </summary>
+    private async Task RunAutoApprovalSmokeAsync()
+    {
+        await ShowPageAsync("agentrun");
+        if (_session.State != NodeConnectionState.Connected)
+            return;
+
+        _agentGoalBox.Text = "console auto approval run";
+        _agentScriptBox.Text = ApprovalProbeScript;
+        System.Console.WriteLine("[app] auto-approval: start via OnAgentStartClick handler (search -> call_tool system.info -> finish)");
+        OnAgentStartClick(this, null!);
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && (_agentBusy || _session.AgentRunStarted is null))
+            await Task.Delay(50);
+        if (_session.AgentRunStarted is null)
+        {
+            System.Console.WriteLine("[app] auto-approval: run.start failed: " + (_session.AgentRunErrorText ?? "-"));
+            return;
+        }
+
+        deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline
+               && (_session.AgentRunStatus?.PendingApprovals ?? 0) == 0
+               && !IsTerminalAgentRunStatus(_session.AgentRunStatus?.Status))
+            await Task.Delay(100);
+
+        System.Console.WriteLine("[app] auto-approval: after run.start status=" + (_session.AgentRunStatus?.Status ?? "-")
+            + " pendingApprovals=" + (_session.AgentRunStatus?.PendingApprovals.ToString() ?? "-")
+            + " exitCode=" + (_session.AgentRunStatus?.ExitCode?.ToString() ?? "-"));
+
+        if ((_session.AgentRunStatus?.PendingApprovals ?? 0) == 0)
+        {
+            System.Console.WriteLine("[app] auto-approval: no pending approval appeared; stopping");
+            return;
+        }
+
+        await ShowPageAsync("approvals");
+        var card = _session.Approvals?.Approvals.FirstOrDefault(a =>
+            a.RunId == _session.AgentRunStarted.RunId && a.Status == "pending");
+        if (card is null)
+        {
+            System.Console.WriteLine("[app] auto-approval: approvals page has no pending card for the run");
+            return;
+        }
+
+        System.Console.WriteLine("[app] auto-approval: approvals page card approvalId=" + card.ApprovalId
+            + " kind=" + card.Kind + " capability=" + (card.Capability ?? "-")
+            + " summaryJson=" + JsonSerializer.Serialize(card.Summary)
+            + " effects=" + (card.Effects ?? "-") + " permissions=" + card.Permissions.Count
+            + " requiresApproval=" + (card.RequiresApproval ? "true" : "false")
+            + " cardDigest=" + card.CardDigest
+            + " dtoHasNoInputField=" + (!JsonSerializer.Serialize(card).Contains("input", StringComparison.OrdinalIgnoreCase) ? "true" : "false"));
+
+        var approvalRow = _approvalRows.FirstOrDefault(r => r.ApprovalId == card.ApprovalId && r.CanResolve);
+        if (approvalRow is null)
+        {
+            System.Console.WriteLine("[app] auto-approval: ApprovalRow missing / not pending in the approvals ListBox");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-approval: selected ApprovalRow rows=" + _approvalRows.Count
+            + " card=" + approvalRow.ApprovalId);
+
+        _approvalsListBox.SelectedItem = approvalRow;
+        BeginApprovalConfirmation("deny");
+        System.Console.WriteLine("[app] auto-approval: after Deny click confirmPanel=" + _approvalConfirmPanel.IsVisible
+            + " pendingDecision=" + (_pendingApprovalDecision ?? "-")
+            + " digestMatches=" + (_pendingApprovalCardDigest == card.CardDigest ? "true" : "false")
+            + " rowStillPending=" + (_session.Approvals?.Approvals.FirstOrDefault(a => a.ApprovalId == card.ApprovalId)?.Status ?? "missing"));
+        if (!_approvalConfirmPanel.IsVisible)
+        {
+            System.Console.WriteLine("[app] auto-approval: deny confirmation panel did not open");
+            return;
+        }
+
+        OnConfirmApprovalClick(this, null!);
+        deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && (_approvalBusy || _session.LastApprovalResolution is null))
+            await Task.Delay(50);
+
+        var resolution = _session.LastApprovalResolution;
+        System.Console.WriteLine("[app] auto-approval: after confirm resolution="
+            + (resolution is null ? "null"
+                : "status=" + resolution.Status + " decision=" + (resolution.Decision ?? "-")
+                  + " alreadyResolved=" + (resolution.AlreadyResolved ? "true" : "false")
+                  + " resolvedBy=" + resolution.ResolvedBy));
+        if (resolution is null || resolution.Status != "denied")
+            return;
+
+        deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && !IsTerminalAgentRunStatus(_session.AgentRunStatus?.Status))
+            await Task.Delay(100);
+
+        System.Console.WriteLine("[app] auto-approval: run after deny status=" + (_session.AgentRunStatus?.Status ?? "null")
+            + " exitCode=" + (_session.AgentRunStatus?.ExitCode?.ToString() ?? "-")
+            + " pendingApprovals=" + (_session.AgentRunStatus?.PendingApprovals.ToString() ?? "-")
+            + " error=" + (_session.AgentRunStatus?.Error ?? "-"));
+
+        await _session.RefreshAuditAsync(200, 0);
+        await _session.RefreshInvocationsAsync(new NodeInvocationListQuery(Limit: 20));
+        System.Console.WriteLine("[app] auto-approval: after deny audit.total="
+            + (_session.Audit?.Total.ToString() ?? "null") + " invocations.total="
+            + (_session.Invocations?.Total.ToString() ?? "null")
+            + " (zero = system.info not executed; exitCode 0 alone is not tool success)");
+        System.Console.WriteLine("[app] auto-approval: PASS denied=" + (resolution.Status == "denied" ? "true" : "false")
+            + " terminal=" + (IsTerminalAgentRunStatus(_session.AgentRunStatus?.Status) ? "true" : "false")
+            + " auditTotal=" + (_session.Audit?.Total.ToString() ?? "null")
+            + " invocationsTotal=" + (_session.Invocations?.Total.ToString() ?? "null"));
+        await ShowPageAsync("startup");
     }
 
     private async Task DisconnectAsync()
