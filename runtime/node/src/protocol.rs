@@ -114,6 +114,9 @@ pub struct RunStartWire {
     pub run_id: Option<String>,
     /// kind=workflow：绝对 Unix 毫秒 deadline（缺省无 deadline）。
     pub deadline_ms: Option<u64>,
+    /// kind=workflow：用户对 workflow.validate 返回的 authorizationPlan.planDigest 的显式同意。
+    /// 唯一允许的客户端授权字段（不是 scope）；缺失则 run.start 不安装任何 plan grants（fail closed）。
+    pub authorization_plan_digest: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -938,6 +941,14 @@ fn parse_run_start(id: &str, params: Option<&JsonValue>) -> Result<RunStartWire,
         "candidatePackagePath",
         "candidatePackages",
         "providerRuntime",
+        // round27：workflow run 授权只接受 server-derived authorizationPlan 的 digest（下面单独读取）。
+        // 客户端不得自报 scope 数组；出现即 invalid_argument（绝不静默当授权）。
+        "authorizationScope",
+        "authorizationPlan",
+        "scope",
+        "capabilities",
+        "resources",
+        "grants",
     ] {
         if lookup(object, forbidden).is_some() {
             return Err(invalid_argument(
@@ -997,6 +1008,7 @@ fn parse_run_start(id: &str, params: Option<&JsonValue>) -> Result<RunStartWire,
         Some(value) => Some(value.clone()),
     };
     let run_id = read_optional_text("runId")?;
+    let authorization_plan_digest = read_optional_text("authorizationPlanDigest")?;
     let deadline_ms = match lookup(object, "deadline") {
         None | Some(JsonValue::Null) => None,
         Some(value) => match value.as_integer() {
@@ -1017,6 +1029,7 @@ fn parse_run_start(id: &str, params: Option<&JsonValue>) -> Result<RunStartWire,
                     "run.start kind=workflow does not accept agent fields goal/goalId/script",
                 ));
             }
+            // 有授权意愿的客户端必须明确传 digest；不带 digest 是允许的，但不会安装任何 plan grants。
             if workflow.is_none() {
                 return Err(invalid_argument(
                     id,
@@ -1033,10 +1046,15 @@ fn parse_run_start(id: &str, params: Option<&JsonValue>) -> Result<RunStartWire,
             }
         }
         "agent" => {
-            if workflow.is_some() || inputs.is_some() || run_id.is_some() || deadline_ms.is_some() {
+            if workflow.is_some()
+                || inputs.is_some()
+                || run_id.is_some()
+                || deadline_ms.is_some()
+                || authorization_plan_digest.is_some()
+            {
                 return Err(invalid_argument(
                     id,
-                    "run.start kind=agent does not accept workflow fields workflow/inputs/runId/deadline",
+                    "run.start kind=agent does not accept workflow fields workflow/inputs/runId/deadline/authorizationPlanDigest",
                 ));
             }
         }
@@ -1052,6 +1070,7 @@ fn parse_run_start(id: &str, params: Option<&JsonValue>) -> Result<RunStartWire,
         inputs,
         run_id,
         deadline_ms,
+        authorization_plan_digest,
     })
 }
 
@@ -1333,11 +1352,12 @@ mod tests {
                 assert_eq!(query.goal_id.as_deref(), Some("g-1"));
                 assert_eq!(query.trace_id.as_deref(), Some("t-1"));
                 assert!(matches!(query.script, Some(JsonValue::Array(_))));
+                assert!(query.authorization_plan_digest.is_none());
             }
             other => panic!("unexpected: {other:?}"),
         }
         let workflow = parse(
-            r#"{"protocol":1,"id":"r-2","method":"run.start","params":{"kind":"workflow","workflow":{"schema":"kitx.workflow/1","id":"wf-parse","nodes":[]},"inputs":{"flag":true},"runId":"run-wf-1","traceId":"trace-wf-1","deadline":1893456000000}}"#,
+            r#"{"protocol":1,"id":"r-2","method":"run.start","params":{"kind":"workflow","workflow":{"schema":"kitx.workflow/1","id":"wf-parse","nodes":[]},"inputs":{"flag":true},"runId":"run-wf-1","traceId":"trace-wf-1","deadline":1893456000000,"authorizationPlanDigest":"sha256:abc"}}"#,
         )
         .unwrap();
         match workflow.request {
@@ -1357,8 +1377,31 @@ mod tests {
                 assert_eq!(query.deadline_ms, Some(1_893_456_000_000));
                 assert!(query.script.is_none());
                 assert!(query.goal.is_none());
+                // 唯一允许的客户端授权字段是 server plan 的 digest；host 再做格式/重派生比对。
+                assert_eq!(
+                    query.authorization_plan_digest.as_deref(),
+                    Some("sha256:abc")
+                );
             }
             other => panic!("unexpected: {other:?}"),
+        }
+        // 客户端不能自报 scope 数组/authorizationPlan；只接受 digest。
+        for field in [
+            "authorizationScope",
+            "authorizationPlan",
+            "scope",
+            "capabilities",
+            "resources",
+            "grants",
+        ] {
+            let line = format!(
+                r#"{{"protocol":1,"id":"r-2-scope","method":"run.start","params":{{"kind":"workflow","workflow":{{}},"{field}":[]}}}}"#
+            );
+            let rejected = parse(&line).unwrap_err();
+            assert_eq!(
+                rejected.error.code, "invalid_argument",
+                "client scope field {field} must be rejected"
+            );
         }
         // kind=workflow 缺 workflow → invalid_argument；带 agent 字段也拒绝。
         for bad in [
@@ -1371,6 +1414,9 @@ mod tests {
             r#"{"protocol":1,"id":"r-2g","method":"run.start","params":{"kind":"agent","runId":"r","script":[]}}"#,
             r#"{"protocol":1,"id":"r-2h","method":"run.start","params":{"kind":"agent","deadline":1,"script":[]}}"#,
             r#"{"protocol":1,"id":"r-2i","method":"run.start","params":{"kind":"workflow","workflow":{},"deadline":-1}}"#,
+            r#"{"protocol":1,"id":"r-2j","method":"run.start","params":{"kind":"workflow","workflow":{},"authorizationPlanDigest":""}}"#,
+            r#"{"protocol":1,"id":"r-2k","method":"run.start","params":{"kind":"workflow","workflow":{},"authorizationPlanDigest":7}}"#,
+            r#"{"protocol":1,"id":"r-2l","method":"run.start","params":{"kind":"agent","authorizationPlanDigest":"sha256:abc","script":[]}}"#,
         ] {
             let rejected = parse(bad).unwrap_err();
             assert_eq!(rejected.error.code, "invalid_argument", "line: {bad}");

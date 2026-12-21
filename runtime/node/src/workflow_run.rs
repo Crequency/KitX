@@ -4,8 +4,9 @@
 //! - 入口 run.start kind=workflow，定义 JSON 直接放进请求（inline；受 4 MiB 帧上限约束），不做 workflow store；
 //! - workflow.validate 提供 Console 预检（校验 + availability，testOnly 默认视为不可用）；
 //! - trace 走独立 run.trace，返回既有 sanitized_workflow_trace_json 脱敏视图，不塞进 run.status；
-//! - 授权先用显式 dev-test identity（wildcard 测试 Grant）；u-local 无 Grant 时 fail closed。
-//!   本模块不签发 Grant，也不把审批当作授权。
+//! - production 授权：run.authorize 对 pending workflow 卡签发窄 Grant（capability 由卡派生、
+//!   resources 取契约、maxCalls=gates、expires=卡 TTL、requireApproval=true、delegable=false），
+//!   finish/cancel 撤销；审批与授权是两把钥匙，不把审批本身当作授权，也不继承 wildcard。
 //!
 //! 设计边界：
 //! - 引擎是确定性串行执行器，不拥有线程；worker 线程、run 表、取消与期限映射由本模块拥有；
@@ -16,23 +17,34 @@
 //!   拒绝/过期/取消/注册失败一律 Deny（fail-closed）；
 //! - run.trace 只返回脱敏视图；脱敏失败不落 raw（fail-closed）。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kitx_governance::kernel_adapter::permission_resources;
+use kitx_governance::{
+    Constraints, Grant, Principal as GovernancePrincipal, PrincipalKind as GovernancePrincipalKind,
+    ResourcePattern, RevokeOutcome,
+};
 use kitx_kernel::Kernel;
-use kitx_standard::json::JsonValue;
+use kitx_standard::json::{to_json_string, JsonValue};
+use kitx_standard::sha256::sha256_hex;
 use kitx_workflow::kernel_adapter::KernelInvoker;
 use kitx_workflow::{
     sanitized_workflow_trace_json, validate, ActorRef, ApprovalBroker, ApprovalDecision,
-    ApprovalReport, ApprovalRequest, CancelToken, Engine, InvokeContext, IrError, NodeStatus,
-    RunError, RunOptions, RunRecord, RunResult, SystemClock, ValidationReport, Workflow,
+    ApprovalReport, ApprovalRequest, CancelToken, CapabilityCatalog, Engine, InvokeContext,
+    IrError, Node, NodeKind, NodeStatus, RunError, RunOptions, RunRecord, RunResult, SystemClock,
+    ValidationReport, Workflow,
 };
 
-use crate::agent_run::RecorderRoute;
+use crate::agent_run::{AgentRunAuthorizeError, RecorderRoute};
 use crate::approval::{ApprovedCapability, RuntimeApprovalRecorder};
-use crate::approvals::{ApprovalRegistry, ApprovalView, WaitDecision, DEFAULT_APPROVAL_TTL_MS};
+use crate::approvals::{
+    ApprovalError, ApprovalRegistry, ApprovalView, AuthorizationScopeHint, WaitDecision,
+    DEFAULT_APPROVAL_TTL_MS,
+};
+use crate::console_api::{principal_to_json, resource_pattern_to_json};
 use crate::ulid::{now_unix_ms, ulid};
 use crate::wire::{self, WireError};
 use crate::workflow::{actor_from_principal, capability_index, IndexCatalog};
@@ -48,6 +60,9 @@ pub const MAX_TRACE_LIMIT: usize = 500;
 pub const MAX_WORKFLOW_RUN_ID_CHARS: usize = 63;
 /// traceId 上限（与 protocol 的 run.start 对齐）。
 pub const MAX_WORKFLOW_TRACE_ID_CHARS: usize = 128;
+/// authorizationPlan 的 schema 与 grant TTL（与卡 TTL 同量级；更短不延长）。
+const AUTHORIZATION_PLAN_SCHEMA: &str = "kitx.workflow-authorization-plan/1";
+const AUTHORIZATION_PLAN_TTL_MS: u64 = 300_000;
 
 /// 宿主配置。assembly 用 kernel + approval_registry + default principal 构造。
 #[derive(Clone)]
@@ -68,6 +83,10 @@ pub struct WorkflowRunHostConfig {
     /// 注入后 start 会按 **traceId** 注册 recorder，Approved 的审批会写成 governance challenge 可匹配的记录；
     /// 未注入时只做审批卡与执行，governance 的 approval=required 仍会拒绝（fail-closed）。
     pub recorder_route: Option<Arc<dyn RecorderRoute>>,
+    /// 与 Kernel/Governance 共享的 GrantStore；None 时 run.authorize 报 governance_missing（fail-closed）。
+    pub grant_store: Option<Arc<kitx_governance::GrantStore>>,
+    /// run.authorize 的签发者（必须是 local_user 或 account）；None 时 fail-closed。
+    pub grant_issuer: Option<GovernancePrincipal>,
 }
 
 impl WorkflowRunHostConfig {
@@ -85,6 +104,8 @@ impl WorkflowRunHostConfig {
             max_retained_runs: DEFAULT_MAX_RETAINED_RUNS,
             include_test_only: false,
             recorder_route: None,
+            grant_store: None,
+            grant_issuer: None,
         }
     }
 
@@ -112,6 +133,16 @@ impl WorkflowRunHostConfig {
         self.recorder_route = Some(recorder_route);
         self
     }
+
+    pub fn with_grant_store(mut self, grant_store: Arc<kitx_governance::GrantStore>) -> Self {
+        self.grant_store = Some(grant_store);
+        self
+    }
+
+    pub fn with_grant_issuer(mut self, grant_issuer: GovernancePrincipal) -> Self {
+        self.grant_issuer = Some(grant_issuer);
+        self
+    }
 }
 
 /// run.start(kind=workflow) 的输入（wire -> 本结构由 protocol/server 完成）。
@@ -124,11 +155,26 @@ pub struct WorkflowRunStartRequest {
     pub trace_id: Option<String>,
     /// 绝对 Unix 毫秒（wire 的 deadline）。
     pub deadline_ms: Option<u64>,
+    /// 用户显式同意的 server-derived authorizationPlan digest（可选；不接受客户端 scope）。
+    pub authorization_plan_digest: Option<String>,
 }
 
 struct WorkflowHostInner {
     config: WorkflowRunHostConfig,
     runs: Mutex<RunTable>,
+    /// runId -> 本 run 由 run.authorize / authorizationPlan 签发的 Grant（finish/cancel 时撤销）。
+    grants: Mutex<HashMap<String, Vec<WorkflowGrantBinding>>>,
+    /// grant.issued / grant.revoked 审计环（最多 256 条；不含输入原文）。
+    grant_audit: Mutex<VecDeque<JsonValue>>,
+}
+
+#[derive(Clone)]
+struct WorkflowGrantBinding {
+    grant_id: String,
+    approval_id: String,
+    expires_at_ms: u64,
+    capability: String,
+    max_calls: u64,
 }
 
 #[derive(Default)]
@@ -139,6 +185,10 @@ struct RunTable {
 
 struct RunEntry {
     trace_id: String,
+    /// run 的定义快照（authorize 用它校验 gates 是否为普通 capability 节点）。
+    workflow: Workflow,
+    /// 本 run 实际执行主体（grant subject 由此派生，只取 kind/id）。
+    principal: ActorRef,
     workflow_id: String,
     workflow_revision: u32,
     /// running | succeeded | partial_failure | failed | cancelled | deadline_exceeded |
@@ -158,9 +208,16 @@ struct RunEntry {
 }
 
 impl RunEntry {
-    fn new(workflow: &Workflow, trace_id: String, cancel: CancelToken) -> Self {
+    fn new(
+        workflow: &Workflow,
+        trace_id: String,
+        cancel: CancelToken,
+        principal: ActorRef,
+    ) -> Self {
         RunEntry {
             trace_id,
+            workflow: workflow.clone(),
+            principal,
             workflow_id: workflow.id.clone(),
             workflow_revision: workflow.revision,
             status: "running".to_string(),
@@ -223,6 +280,8 @@ impl WorkflowRunHost {
             inner: Arc::new(WorkflowHostInner {
                 config,
                 runs: Mutex::new(RunTable::default()),
+                grants: Mutex::new(HashMap::new()),
+                grant_audit: Mutex::new(VecDeque::new()),
             }),
         }
     }
@@ -260,6 +319,27 @@ impl WorkflowRunHost {
             Some(value) => check_trace_id(&value)?,
             None => run_id.clone(),
         };
+        let plan_digest = match request.authorization_plan_digest.as_deref() {
+            Some(raw) => Some(check_plan_digest(raw)?),
+            None => None,
+        };
+        let authorization_plan = match plan_digest.as_ref() {
+            Some(_) => Some(
+                authorization_plan(self.inner.config.kernel.as_ref(), &catalog, &workflow)
+                    .map_err(|reason| {
+                        invalid_with_reason(
+                            reason,
+                            "authorization plan could not be derived from the validated workflow",
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+        if let (Some(expected), Some(plan)) = (&plan_digest, &authorization_plan) {
+            if expected != &plan.digest {
+                return Err(plan_mismatch_error(&plan.digest));
+            }
+        }
         let cancel = CancelToken::new();
         // 按 traceId 注册 recorder：Node 的 GovernanceAuthorizer 通常没有 run_id，dispatcher 会
         // 以 challenge.trace_id() 作为 route_id / view.run_id。
@@ -297,8 +377,28 @@ impl WorkflowRunHost {
             }
             table.runs.insert(
                 run_id.clone(),
-                RunEntry::new(&workflow, trace_id.clone(), cancel.clone()),
+                RunEntry::new(&workflow, trace_id.clone(), cancel.clone(), actor.clone()),
             );
+        }
+        let mut plan_grants_installed = 0usize;
+        if let Some(plan) = &authorization_plan {
+            match install_plan_grants(
+                &self.inner,
+                plan,
+                &run_id,
+                &actor,
+                now_unix_ms(),
+                request.deadline_ms,
+            ) {
+                Ok(count) => plan_grants_installed = count,
+                Err(error) => {
+                    if let Ok(mut table) = self.inner.runs.lock() {
+                        table.runs.remove(&run_id);
+                    }
+                    self.unregister_recorder(&trace_id);
+                    return Err(error);
+                }
+            }
         }
         let inner = Arc::clone(&self.inner);
         let worker_run_id = run_id.clone();
@@ -332,6 +432,7 @@ impl WorkflowRunHost {
                 table.runs.remove(&run_id);
             }
             self.unregister_recorder(&trace_id);
+            revoke_run_grants(&self.inner, &run_id, now_unix_ms(), "run_start_failed");
             return Err(WireError::from_code(
                 "internal",
                 format!("workflow worker failed to start: {error}"),
@@ -341,6 +442,17 @@ impl WorkflowRunHost {
             ("runId", wire::string(&run_id)),
             ("traceId", wire::string(&trace_id)),
             ("status", wire::string("running")),
+            (
+                "authorizationPlanDigest",
+                plan_digest
+                    .as_deref()
+                    .map(|value| wire::string(value))
+                    .unwrap_or(JsonValue::Null),
+            ),
+            (
+                "authorizationGrants",
+                wire::number(plan_grants_installed as i64),
+            ),
             ("workflowId", wire::string(&workflow.id)),
             ("workflowRevision", wire::number(workflow.revision as i64)),
         ]))
@@ -392,6 +504,201 @@ impl WorkflowRunHost {
         ]))
     }
 
+    /// run.authorize（workflow 卡）：从 pending 卡派生窄 scope，签发 run 绑定、单次、窄范围 Grant。
+    /// 只读卡面（capability/gates/expires），不接受客户端 scope；与审批是两把钥匙（requireApproval=true）。
+    pub fn authorize(
+        &self,
+        request: &crate::agent_run::AgentRunAuthorizeRequest,
+    ) -> Result<JsonValue, AgentRunAuthorizeError> {
+        let now = now_unix_ms();
+        sweep_expired_grants(&self.inner, now);
+        let (principal, workflow) = {
+            let table = self
+                .inner
+                .runs
+                .lock()
+                .map_err(|_| AgentRunAuthorizeError::Governance {
+                    code: "internal",
+                    message: "run table lock poisoned".to_string(),
+                })?;
+            let Some(entry) = table.runs.get(&request.run_id) else {
+                return Err(AgentRunAuthorizeError::RunNotFound);
+            };
+            if entry.status != "running" || entry.cancel_requested {
+                return Err(AgentRunAuthorizeError::RunNotRunning {
+                    status: entry.status.clone(),
+                });
+            }
+            (entry.principal.clone(), entry.workflow.clone())
+        };
+        let Some(store) = self.inner.config.grant_store.as_ref() else {
+            return Err(AgentRunAuthorizeError::Governance {
+                code: "agent.governance_missing",
+                message: "没有注入 governance GrantStore".to_string(),
+            });
+        };
+        let Some(issuer) = self.inner.config.grant_issuer.clone() else {
+            return Err(AgentRunAuthorizeError::Governance {
+                code: "agent.governance_missing",
+                message: "没有注入 grant_issuer".to_string(),
+            });
+        };
+        if !matches!(
+            issuer.kind,
+            GovernancePrincipalKind::LocalUser | GovernancePrincipalKind::Account
+        ) {
+            return Err(AgentRunAuthorizeError::Governance {
+                code: "agent.authorization_failed",
+                message: "grant_issuer 必须是 local_user 或 account".to_string(),
+            });
+        }
+        let Some(subject) = governance_principal_from_actor(&principal) else {
+            return Err(AgentRunAuthorizeError::Invalid {
+                reason: "workflow_principal_invalid",
+                message: "workflow run 的 principal 不是可识别的 kind".to_string(),
+            });
+        };
+        let view = self
+            .inner
+            .config
+            .approvals
+            .pending_view_checked(&request.approval_id, now)
+            .map_err(AgentRunAuthorizeError::Approval)?;
+        if view.card_digest != request.expected_card_digest {
+            return Err(AgentRunAuthorizeError::Approval(ApprovalError::Stale));
+        }
+        if view.run_id != request.run_id {
+            return Err(AgentRunAuthorizeError::Invalid {
+                reason: "run_id_mismatch",
+                message: "approval card 不属于该 workflow run".to_string(),
+            });
+        }
+        let scope = workflow_scope(self.inner.config.kernel.as_ref(), &view, &workflow).map_err(
+            |reason| AgentRunAuthorizeError::Invalid {
+                reason,
+                message: match reason {
+                    "run.authorize_not_eligible" => "该卡不是可授权的 workflow 审批卡".to_string(),
+                    "contract_missing" => "找不到该 capability 的契约".to_string(),
+                    "resource_invalid" => "契约资源要求无效".to_string(),
+                    _ => "该卡按 capability/gates 不可派生唯一授权范围".to_string(),
+                },
+            },
+        )?;
+        if view.expires_at_ms <= now {
+            return Err(AgentRunAuthorizeError::Approval(ApprovalError::Expired));
+        }
+        let grant_id = format!("grant-workflow-{}", ulid());
+        let grant = Grant::new(
+            grant_id.clone(),
+            issuer.clone(),
+            subject.clone(),
+            vec![scope.capability.clone()],
+            scope.resources.clone(),
+        )
+        .with_constraints(Constraints {
+            expires_at: Some(view.expires_at_ms as i64),
+            max_calls: Some(scope.max_calls),
+            require_approval: true,
+            ..Default::default()
+        });
+        let expected_capability = scope.capability.clone();
+        let issue_store = Arc::clone(store);
+        let issue_grant = grant.clone();
+        let issue_grant_id = grant_id.clone();
+        let outcome = self
+            .inner
+            .config
+            .approvals
+            .authorize_pending(
+                &request.approval_id,
+                &request.expected_card_digest,
+                now,
+                move |card| {
+                    if card.capability.as_deref() != Some(expected_capability.as_str()) {
+                        return Err(ApprovalError::Stale);
+                    }
+                    issue_store
+                        .insert(issue_grant)
+                        .map_err(|error| ApprovalError::Invalid {
+                            message: format!("grant insert failed: {}", error.message()),
+                        })?;
+                    Ok(issue_grant_id)
+                },
+            )
+            .map_err(AgentRunAuthorizeError::Approval)?;
+        let Some(final_grant) = store.get(&outcome.grant_id) else {
+            return Err(AgentRunAuthorizeError::Governance {
+                code: "agent.authorization_failed",
+                message: "签发后无法从 GrantStore 读回 grant".to_string(),
+            });
+        };
+        if final_grant.revoked_at.is_some() {
+            return Err(AgentRunAuthorizeError::Governance {
+                code: "agent.authorization_revoked",
+                message: "该 run 的 grant 已撤销".to_string(),
+            });
+        }
+        if !outcome.reused {
+            let binding = WorkflowGrantBinding {
+                grant_id: final_grant.grant_id.clone(),
+                approval_id: outcome.approval_id.clone(),
+                expires_at_ms: view.expires_at_ms,
+                capability: scope.capability.clone(),
+                max_calls: scope.max_calls,
+            };
+            let audit = grant_audit_event(
+                "grant.issued",
+                &request.run_id,
+                Some(outcome.approval_id.as_str()),
+                &binding,
+                Some("run_authorize"),
+                now,
+            );
+            let tracked = self
+                .inner
+                .grants
+                .lock()
+                .map(|mut map| map.entry(request.run_id.clone()).or_default().push(binding));
+            if tracked.is_err() {
+                store.revoke(&final_grant.grant_id, now as i64);
+                return Err(AgentRunAuthorizeError::Governance {
+                    code: "internal",
+                    message: "authorization table lock poisoned".to_string(),
+                });
+            }
+            push_grant_audit(&self.inner, audit);
+        }
+        Ok(wire::object(vec![
+            ("runId", wire::string(&request.run_id)),
+            ("approvalId", wire::string(&outcome.approval_id)),
+            ("grantId", wire::string(&outcome.grant_id)),
+            ("reused", wire::boolean(outcome.reused)),
+            ("issuer", principal_to_json(&issuer)),
+            ("subject", principal_to_json(&subject)),
+            (
+                "capabilities",
+                JsonValue::Array(vec![wire::string(&scope.capability)]),
+            ),
+            (
+                "resources",
+                JsonValue::Array(
+                    scope
+                        .resources
+                        .iter()
+                        .map(resource_pattern_to_json)
+                        .collect(),
+                ),
+            ),
+            (
+                "constraints",
+                wire::object(vec![
+                    ("maxCalls", wire::number(scope.max_calls as i64)),
+                    ("expiresAtMs", wire::number(view.expires_at_ms as i64)),
+                    ("requireApproval", wire::boolean(true)),
+                ]),
+            ),
+        ]))
+    }
     /// run.trace：脱敏 trace 视图（分页）。未知 runId => Err(run.not_found)。
     pub fn trace(
         &self,
@@ -478,6 +785,19 @@ impl WorkflowRunHost {
         }
     }
 
+    /// grant.issued / grant.revoked 审计（最多 limit 条，按时间正序返回尾部；不含输入原文）。
+    pub fn grant_audit(&self, limit: usize) -> Vec<JsonValue> {
+        let limit = limit.max(1);
+        match self.inner.grant_audit.lock() {
+            Ok(ring) => {
+                let mut items: Vec<JsonValue> = ring.iter().cloned().collect();
+                let skip = items.len().saturating_sub(limit);
+                items.split_off(skip)
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
     fn unregister_recorder(&self, trace_id: &str) {
         if let Some(route) = &self.inner.config.recorder_route {
             route.unregister(trace_id);
@@ -506,6 +826,7 @@ pub fn validate_definition(
         &workflow,
         &report,
         kernel,
+        &catalog,
         include_test_only,
     ))
 }
@@ -523,6 +844,7 @@ fn validation_payload(
     workflow: &Workflow,
     report: &ValidationReport,
     kernel: &Kernel,
+    catalog: &dyn CapabilityCatalog,
     include_test_only: bool,
 ) -> JsonValue {
     let mut pairs: Vec<(String, JsonValue)> = vec![
@@ -576,11 +898,276 @@ fn validation_payload(
             ),
         ]));
     }
+    if report.is_valid() {
+        match authorization_plan(kernel, catalog, workflow) {
+            Ok(plan) => pairs.push(("authorizationPlan".to_string(), plan.to_json(workflow))),
+            Err(reason) => {
+                pairs.push(("authorizationPlan".to_string(), JsonValue::Null));
+                pairs.push(("authorizationPlanError".to_string(), wire::string(reason)));
+            }
+        }
+    } else {
+        pairs.push(("authorizationPlan".to_string(), JsonValue::Null));
+    }
     pairs.push(("availability".to_string(), JsonValue::Array(availability)));
     pairs.push(("runnable".to_string(), wire::boolean(runnable)));
     JsonValue::Object(pairs)
 }
 
+/// plan 里的一条 capability 授权（server 派生；digest 的 canonical 材料）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlanEntry {
+    capability: String,
+    /// 契约 permission resources 的 as_spec（排序去重）。
+    resources: Vec<String>,
+    /// 该 capability 在图中出现的最大调用次数（Capability=1，Map=max_items）。
+    max_calls: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuthorizationPlan {
+    entries: Vec<PlanEntry>,
+    /// 被预留为 gated、因此不进 plan 的 capability（仅供 UI 展示）。
+    gated: Vec<String>,
+    digest: String,
+}
+
+impl AuthorizationPlan {
+    fn to_json(&self, workflow: &Workflow) -> JsonValue {
+        let entries: Vec<JsonValue> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                wire::object(vec![
+                    ("capability", wire::string(&entry.capability)),
+                    (
+                        "resources",
+                        JsonValue::Array(
+                            entry
+                                .resources
+                                .iter()
+                                .map(|spec| wire::string(spec))
+                                .collect(),
+                        ),
+                    ),
+                    ("maxCalls", wire::number(entry.max_calls as i64)),
+                    ("requireApproval", wire::boolean(false)),
+                ])
+            })
+            .collect();
+        wire::object(vec![
+            ("schema", wire::string(AUTHORIZATION_PLAN_SCHEMA)),
+            ("planDigest", wire::string(&self.digest)),
+            ("workflowId", wire::string(&workflow.id)),
+            ("workflowRevision", wire::number(workflow.revision as i64)),
+            ("entries", JsonValue::Array(entries)),
+            (
+                "gated",
+                JsonValue::Array(self.gated.iter().map(|key| wire::string(key)).collect()),
+            ),
+            ("empty", wire::boolean(self.entries.is_empty())),
+        ])
+    }
+
+    fn canonical_material(&self, workflow: &Workflow) -> JsonValue {
+        let entries: Vec<JsonValue> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                wire::object(vec![
+                    ("capability", wire::string(&entry.capability)),
+                    (
+                        "resources",
+                        JsonValue::Array(
+                            entry
+                                .resources
+                                .iter()
+                                .map(|spec| wire::string(spec))
+                                .collect(),
+                        ),
+                    ),
+                    ("maxCalls", wire::number(entry.max_calls as i64)),
+                ])
+            })
+            .collect();
+        wire::object(vec![
+            ("schema", wire::string(AUTHORIZATION_PLAN_SCHEMA)),
+            ("workflowId", wire::string(&workflow.id)),
+            ("workflowRevision", wire::number(workflow.revision as i64)),
+            ("entries", JsonValue::Array(entries)),
+            (
+                "gated",
+                JsonValue::Array(self.gated.iter().map(|key| wire::string(key)).collect()),
+            ),
+        ])
+    }
+}
+
+/// 从 validated definition + contracts 派生 run 级授权计划（server-side only）。
+/// gated（契约 approval=required / Approval 下游 effectful）不进 plan；其余按 capability 聚合次数。
+fn authorization_plan(
+    kernel: &Kernel,
+    catalog: &dyn CapabilityCatalog,
+    workflow: &Workflow,
+) -> Result<AuthorizationPlan, &'static str> {
+    let mut prepared = workflow.clone();
+    prepared.normalize();
+    let mut present: HashSet<String> = HashSet::new();
+    let mut occurrences: BTreeMap<String, u64> = BTreeMap::new();
+    for node in prepared.nodes.iter() {
+        // retry.maxAttempts 是总尝试数（engine.invoke_capability 按它循环）；每次 invoke 都消耗 Grant maxCalls。
+        let attempts = u64::from(
+            node.retry
+                .map(|policy| policy.max_attempts.max(1))
+                .unwrap_or(1),
+        );
+        match &node.kind {
+            NodeKind::Capability { capability, .. } => {
+                present.insert(capability.key());
+                *occurrences.entry(capability.key()).or_insert(0) += attempts;
+            }
+            NodeKind::Map {
+                body_capability,
+                max_items,
+                ..
+            } => {
+                present.insert(body_capability.key());
+                *occurrences.entry(body_capability.key()).or_insert(0) +=
+                    u64::from((*max_items).max(1)) * attempts;
+            }
+            _ => {}
+        }
+    }
+    let mut gated: HashSet<String> = HashSet::new();
+    for node in prepared.nodes.iter() {
+        let Some(reference) = node.capability_ref() else {
+            continue;
+        };
+        match catalog.resolve(&reference.capability, reference.major) {
+            Some(signature) => {
+                if signature.requires_contract_approval() {
+                    gated.insert(reference.key());
+                }
+            }
+            None => {
+                gated.insert(reference.key());
+            }
+        }
+    }
+    for node in prepared.nodes.iter() {
+        if !matches!(&node.kind, NodeKind::Approval { .. }) {
+            continue;
+        }
+        for target in downstream_nodes(&prepared, &node.id) {
+            let Some(reference) = target.capability_ref() else {
+                continue;
+            };
+            let requires_gate = match catalog.resolve(&reference.capability, reference.major) {
+                Some(signature) => {
+                    signature.requires_contract_approval()
+                        || signature.effects.is_empty()
+                        || signature
+                            .effects
+                            .iter()
+                            .any(|effect| !matches!(effect.as_str(), "pure" | "reads"))
+                }
+                None => true,
+            };
+            if requires_gate {
+                gated.insert(reference.key());
+            }
+        }
+    }
+    let mut entries: Vec<PlanEntry> = Vec::new();
+    for (capability, max_calls) in occurrences.iter() {
+        if gated.contains(capability) {
+            continue;
+        }
+        let (id, major) =
+            split_capability_key(capability).ok_or("authorization_plan_unresolved")?;
+        let contract = kernel
+            .contract(&id, major)
+            .ok_or("authorization_plan_unresolved")?;
+        let mut resources: Vec<String> = permission_resources(&contract)
+            .map_err(|_| "authorization_plan_unresolved")?
+            .iter()
+            .map(|pattern| pattern.as_spec())
+            .collect();
+        resources.sort();
+        resources.dedup();
+        entries.push(PlanEntry {
+            capability: capability.clone(),
+            resources,
+            max_calls: *max_calls,
+        });
+    }
+    let mut gated_keys: Vec<String> = gated
+        .into_iter()
+        .filter(|key| present.contains(key))
+        .collect();
+    gated_keys.sort();
+    let mut plan = AuthorizationPlan {
+        entries,
+        gated: gated_keys,
+        digest: String::new(),
+    };
+    plan.digest = plan_digest(&plan.canonical_material(workflow));
+    Ok(plan)
+}
+
+fn plan_digest(material: &JsonValue) -> String {
+    format!("sha256:{}", sha256_hex(to_json_string(material).as_bytes()))
+}
+
+/// approval 节点沿规范化边可达的节点（与 engine.approval_gate_targets 同遍历）。
+fn downstream_nodes<'a>(workflow: &'a Workflow, approval_id: &str) -> Vec<&'a Node> {
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in workflow.edges.iter() {
+        children
+            .entry(edge.from_node.as_str())
+            .or_default()
+            .push(edge.to_node.as_str());
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = vec![approval_id];
+    while let Some(current) = stack.pop() {
+        if let Some(next_nodes) = children.get(current) {
+            for next in next_nodes.iter() {
+                if seen.insert(*next) {
+                    stack.push(*next);
+                }
+            }
+        }
+    }
+    workflow
+        .nodes
+        .iter()
+        .filter(|node| seen.contains(node.id.as_str()))
+        .collect()
+}
+
+fn check_plan_digest(raw: &str) -> Result<String, WireError> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or("");
+    if hex.len() != 64 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(invalid_with_reason(
+            "authorization_plan_digest_invalid",
+            "authorizationPlanDigest must have the form sha256:<64 hex chars>",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn plan_mismatch_error(expected: &str) -> WireError {
+    invalid_with_reason(
+        "authorization_plan_mismatch",
+        "authorizationPlanDigest does not match the server-derived authorization plan; re-run workflow.validate and confirm the new plan",
+    )
+    .with_details(wire::object(vec![
+        ("reason", wire::string("authorization_plan_mismatch")),
+        ("expectedPlanDigest", wire::string(expected)),
+    ]))
+}
 fn split_capability_key(key: &str) -> Option<(String, u32)> {
     let (name, major) = key.rsplit_once('@')?;
     let major = major.parse::<u32>().ok()?;
@@ -779,6 +1366,55 @@ struct WorkflowApprovalBroker {
     ttl_ms: u64,
     cancel: CancelToken,
     gate_profiles: HashMap<String, GateProfile>,
+    /// 卡面 authorizationScope hint 的派生上下文；None 时不附加 hint（CLI/旧装配）。
+    scope_hint: Option<ScopeHintContext>,
+}
+
+/// 卡面 authorizationScope hint 的派生材料（服务端持有；hint 不参与 cardDigest）。
+struct ScopeHintContext {
+    kernel: Arc<Kernel>,
+    workflow: Arc<Workflow>,
+    subject: JsonValue,
+    grants_available: bool,
+}
+
+impl ScopeHintContext {
+    fn for_view(&self, view: &ApprovalView) -> AuthorizationScopeHint {
+        let empty = AuthorizationScopeHint {
+            eligible: false,
+            reason: None,
+            subject: Some(self.subject.clone()),
+            capabilities: Vec::new(),
+            resources: Vec::new(),
+            max_calls: 0,
+            expires_at_ms: view.expires_at_ms,
+        };
+        if !self.grants_available {
+            return AuthorizationScopeHint {
+                reason: Some("grants_unavailable".to_string()),
+                ..empty
+            };
+        }
+        match workflow_scope(self.kernel.as_ref(), view, self.workflow.as_ref()) {
+            Ok(scope) => AuthorizationScopeHint {
+                eligible: true,
+                reason: None,
+                subject: Some(self.subject.clone()),
+                capabilities: vec![scope.capability],
+                resources: scope
+                    .resources
+                    .iter()
+                    .map(resource_pattern_to_json)
+                    .collect(),
+                max_calls: scope.max_calls,
+                expires_at_ms: view.expires_at_ms,
+            },
+            Err(reason) => AuthorizationScopeHint {
+                reason: Some(reason.to_string()),
+                ..empty
+            },
+        }
+    }
 }
 
 impl ApprovalBroker for WorkflowApprovalBroker {
@@ -793,7 +1429,11 @@ impl ApprovalBroker for WorkflowApprovalBroker {
         if let Some(deadline) = ctx.deadline_ms {
             expires_at_ms = expires_at_ms.min(deadline.max(now.saturating_add(1)));
         }
-        let view = ApprovalView::from_workflow_request(request, now, expires_at_ms);
+        let mut view = ApprovalView::from_workflow_request(request, now, expires_at_ms);
+        let scope = self.scope_hint.as_ref().map(|hint| hint.for_view(&view));
+        if let Some(scope) = scope {
+            view = view.with_authorization_scope(scope);
+        }
         let approval_id = view.approval_id.clone();
         let wait = match self.registry.register(view, now) {
             Ok(wait) => wait,
@@ -915,6 +1555,326 @@ fn record_workflow_approval(
     }
 }
 
+/// run.authorize 的派生结果（capability/resources/maxCalls 全部来自卡与契约）。
+struct WorkflowScope {
+    capability: String,
+    resources: Vec<ResourcePattern>,
+    max_calls: u64,
+}
+
+fn governance_principal_from_actor(actor: &ActorRef) -> Option<GovernancePrincipal> {
+    let kind = GovernancePrincipalKind::from_str(&actor.kind)?;
+    Some(GovernancePrincipal::new(kind, actor.id.clone()))
+}
+
+/// 从 pending workflow 卡派生唯一授权范围（fail-closed）：
+/// source/kind、单一 capability、契约存在、每个 gate 都是同 capability 的普通节点且无 retry。
+fn workflow_scope(
+    kernel: &Kernel,
+    view: &ApprovalView,
+    workflow: &Workflow,
+) -> Result<WorkflowScope, &'static str> {
+    if view.source != "workflow" || view.kind != "workflow_approval" {
+        return Err("run.authorize_not_eligible");
+    }
+    let capability = view
+        .capability
+        .as_deref()
+        .ok_or("run.authorize_not_eligible")?;
+    let (id, major_text) = capability
+        .rsplit_once('@')
+        .ok_or("run.authorize_not_eligible")?;
+    let major = major_text
+        .parse::<u32>()
+        .map_err(|_| "run.authorize_not_eligible")?;
+    let contract = kernel.contract(id, major).ok_or("contract_missing")?;
+    let resources = permission_resources(&contract).map_err(|_| "resource_invalid")?;
+    let gates = view
+        .workflow
+        .as_ref()
+        .and_then(|workflow| workflow.lookup("gates"))
+        .and_then(JsonValue::as_array)
+        .ok_or("workflow_scope_ambiguous")?;
+    let mut gate_count = 0u64;
+    for gate in gates {
+        let gate = gate.as_str().ok_or("workflow_scope_ambiguous")?;
+        let node = workflow.node(gate).ok_or("workflow_scope_ambiguous")?;
+        if !matches!(&node.kind, NodeKind::Capability { .. }) || node.retry.is_some() {
+            return Err("workflow_scope_ambiguous");
+        }
+        let reference = node.capability_ref().ok_or("workflow_scope_ambiguous")?;
+        if reference.key() != capability {
+            return Err("workflow_scope_ambiguous");
+        }
+        gate_count += 1;
+    }
+    if gate_count == 0 {
+        return Err("workflow_scope_ambiguous");
+    }
+    Ok(WorkflowScope {
+        capability: capability.to_string(),
+        resources,
+        max_calls: gate_count,
+    })
+}
+
+/// 撤销某 run 名下由 run.authorize 签发的 Grant；返回实际撤销数。
+fn revoke_run_grants(inner: &WorkflowHostInner, run_id: &str, now_ms: u64, reason: &str) -> usize {
+    let Some(store) = inner.config.grant_store.as_ref() else {
+        return 0;
+    };
+    let bindings = match inner.grants.lock() {
+        Ok(mut map) => map.remove(run_id).unwrap_or_default(),
+        Err(_) => return 0,
+    };
+    let mut revoked = 0usize;
+    for binding in bindings {
+        if store.revoke_with_outcome(&binding.grant_id, now_ms as i64)
+            == RevokeOutcome::NewlyRevoked
+        {
+            revoked += 1;
+            push_grant_audit(
+                inner,
+                grant_audit_event(
+                    "grant.revoked",
+                    run_id,
+                    Some(&binding.approval_id),
+                    &binding,
+                    Some(reason),
+                    now_ms,
+                ),
+            );
+        }
+    }
+    revoked
+}
+
+/// 清理已过期的 grant binding（到期即撤销，防止遗留可用 grant）。
+fn sweep_expired_grants(inner: &WorkflowHostInner, now_ms: u64) {
+    let Some(store) = inner.config.grant_store.as_ref() else {
+        return;
+    };
+    let mut expired: Vec<(String, WorkflowGrantBinding)> = Vec::new();
+    if let Ok(mut map) = inner.grants.lock() {
+        let run_ids: Vec<String> = map.keys().cloned().collect();
+        for run_id in run_ids {
+            let Some(bindings) = map.get_mut(&run_id) else {
+                continue;
+            };
+            let mut keep: Vec<WorkflowGrantBinding> = Vec::with_capacity(bindings.len());
+            for binding in bindings.drain(..) {
+                if binding.expires_at_ms <= now_ms {
+                    expired.push((run_id.clone(), binding));
+                } else {
+                    keep.push(binding);
+                }
+            }
+            let empty = keep.is_empty();
+            *bindings = keep;
+            if empty {
+                map.remove(&run_id);
+            }
+        }
+    }
+    for (run_id, binding) in expired {
+        if store.revoke_with_outcome(&binding.grant_id, now_ms as i64)
+            == RevokeOutcome::NewlyRevoked
+        {
+            push_grant_audit(
+                inner,
+                grant_audit_event(
+                    "grant.revoked",
+                    &run_id,
+                    Some(binding.approval_id.as_str()),
+                    &binding,
+                    Some("grant_expired"),
+                    now_ms,
+                ),
+            );
+        }
+    }
+}
+
+/// 安装 plan grants（ungated 能力）；失败时回滚已安装的，返回结构化错误。
+fn install_plan_grants(
+    inner: &WorkflowHostInner,
+    plan: &AuthorizationPlan,
+    run_id: &str,
+    actor: &ActorRef,
+    now_ms: u64,
+    deadline_ms: Option<u64>,
+) -> Result<usize, WireError> {
+    if plan.entries.is_empty() {
+        return Ok(0);
+    }
+    let Some(store) = inner.config.grant_store.as_ref() else {
+        return Err(plan_unavailable_error(
+            "authorizationPlan requires a governance GrantStore",
+        ));
+    };
+    let Some(issuer) = inner.config.grant_issuer.clone() else {
+        return Err(plan_unavailable_error(
+            "authorizationPlan requires a grant_issuer",
+        ));
+    };
+    if !matches!(
+        issuer.kind,
+        GovernancePrincipalKind::LocalUser | GovernancePrincipalKind::Account
+    ) {
+        return Err(WireError::from_code(
+            "agent.authorization_failed",
+            "grant_issuer must be local_user or account",
+        ));
+    }
+    let Some(subject) = governance_principal_from_actor(actor) else {
+        return Err(invalid_with_reason(
+            "workflow_principal_invalid",
+            "workflow run principal is not a recognizable kind",
+        ));
+    };
+    let mut expires_at_ms = now_ms.saturating_add(AUTHORIZATION_PLAN_TTL_MS);
+    if let Some(deadline) = deadline_ms {
+        expires_at_ms = expires_at_ms.min(deadline);
+    }
+    expires_at_ms = expires_at_ms.max(now_ms.saturating_add(1));
+    let mut installed: Vec<WorkflowGrantBinding> = Vec::new();
+    for entry in plan.entries.iter() {
+        let mut resources: Vec<ResourcePattern> = Vec::new();
+        for spec in entry.resources.iter() {
+            match ResourcePattern::parse(spec) {
+                Ok(pattern) => resources.push(pattern),
+                Err(_) => {
+                    revoke_bindings(store, &installed, now_ms);
+                    return Err(plan_install_failed_error());
+                }
+            }
+        }
+        let grant_id = format!("grant-workflow-plan-{}", ulid());
+        let grant = Grant::new(
+            grant_id.clone(),
+            issuer.clone(),
+            subject.clone(),
+            vec![entry.capability.clone()],
+            resources,
+        )
+        .with_constraints(Constraints {
+            expires_at: Some(expires_at_ms as i64),
+            max_calls: Some(entry.max_calls),
+            require_approval: false,
+            ..Default::default()
+        });
+        if store.insert(grant).is_err() {
+            revoke_bindings(store, &installed, now_ms);
+            return Err(plan_install_failed_error());
+        }
+        let binding = WorkflowGrantBinding {
+            grant_id,
+            approval_id: "plan".to_string(),
+            expires_at_ms,
+            capability: entry.capability.clone(),
+            max_calls: entry.max_calls,
+        };
+        push_grant_audit(
+            inner,
+            grant_audit_event(
+                "grant.issued",
+                run_id,
+                Some("plan"),
+                &binding,
+                Some("authorization_plan"),
+                now_ms,
+            ),
+        );
+        installed.push(binding);
+    }
+    let count = installed.len();
+    match inner.grants.lock() {
+        Ok(mut map) => {
+            map.entry(run_id.to_string()).or_default().extend(installed);
+        }
+        Err(_) => {
+            revoke_bindings(store, &installed, now_ms);
+            return Err(WireError::from_code(
+                "internal",
+                "authorization plan binding table lock poisoned",
+            ));
+        }
+    }
+    Ok(count)
+}
+
+fn plan_unavailable_error(message: &str) -> WireError {
+    WireError::from_code("agent.governance_missing", message).with_details(wire::object(vec![(
+        "reason",
+        wire::string("authorization_plan_unavailable"),
+    )]))
+}
+
+fn plan_install_failed_error() -> WireError {
+    WireError::from_code("internal", "failed to install authorization plan grants").with_details(
+        wire::object(vec![(
+            "reason",
+            wire::string("authorization_plan_install_failed"),
+        )]),
+    )
+}
+
+fn revoke_bindings(
+    store: &kitx_governance::GrantStore,
+    bindings: &[WorkflowGrantBinding],
+    now_ms: u64,
+) -> usize {
+    let mut revoked = 0usize;
+    for binding in bindings {
+        if store.revoke_with_outcome(&binding.grant_id, now_ms as i64)
+            == RevokeOutcome::NewlyRevoked
+        {
+            revoked += 1;
+        }
+    }
+    revoked
+}
+
+fn push_grant_audit(inner: &WorkflowHostInner, entry: JsonValue) {
+    if let Ok(mut ring) = inner.grant_audit.lock() {
+        ring.push_back(entry);
+        while ring.len() > 256 {
+            ring.pop_front();
+        }
+    }
+}
+
+fn grant_audit_event(
+    event: &str,
+    run_id: &str,
+    approval_id: Option<&str>,
+    binding: &WorkflowGrantBinding,
+    reason: Option<&str>,
+    now_ms: u64,
+) -> JsonValue {
+    wire::object(vec![
+        ("event", wire::string(event)),
+        ("runId", wire::string(run_id)),
+        (
+            "approvalId",
+            approval_id
+                .map(|value| wire::string(value))
+                .unwrap_or(JsonValue::Null),
+        ),
+        ("grantId", wire::string(&binding.grant_id)),
+        ("capability", wire::string(&binding.capability)),
+        ("maxCalls", wire::number(binding.max_calls as i64)),
+        ("expiresAtMs", wire::number(binding.expires_at_ms as i64)),
+        (
+            "reason",
+            reason
+                .map(|value| wire::string(value))
+                .unwrap_or(JsonValue::Null),
+        ),
+        ("atMs", wire::number(now_ms as i64)),
+    ])
+}
+
 fn run_worker(
     inner: Arc<WorkflowHostInner>,
     run_id: String,
@@ -955,11 +1915,29 @@ fn execute(
     let catalog = IndexCatalog::new(&index);
     let invoker = KernelInvoker::new(config.kernel.as_ref());
     let gate_profiles = gate_profiles(workflow, &catalog);
+    let grants_available = config.grant_store.is_some()
+        && config
+            .grant_issuer
+            .as_ref()
+            .map(|issuer| {
+                matches!(
+                    issuer.kind,
+                    GovernancePrincipalKind::LocalUser | GovernancePrincipalKind::Account
+                )
+            })
+            .unwrap_or(false);
+    let scope_hint = governance_principal_from_actor(actor).map(|subject| ScopeHintContext {
+        kernel: Arc::clone(&config.kernel),
+        workflow: Arc::new(workflow.clone()),
+        subject: principal_to_json(&subject),
+        grants_available,
+    });
     let inner_broker = WorkflowApprovalBroker {
         registry: Arc::clone(&config.approvals),
         ttl_ms: config.approval_ttl_ms,
         cancel: cancel.clone(),
         gate_profiles,
+        scope_hint,
     };
     // 有 recorder 时包一层：Approved 的审批写成 governance challenge 可匹配的记录。
     let broker: Box<dyn ApprovalBroker> = match recorder {
@@ -1071,6 +2049,8 @@ fn finish(
     if let Some(route) = &inner.config.recorder_route {
         route.unregister(&trace_id);
     }
+    // run.authorize 签发的窄 Grant 随 run 结束立即撤销（撤销是立即语义，不复活）。
+    revoke_run_grants(&inner, run_id, finished_at_ms, "run_finished");
     // 终态 run 不应留下 pending 审批（正常结束/失败都撤掉；worker 不会在 pending 时结束，
     // 除非审批等待因为取消/期限被拒，此时卡片也已被 broker expire）。
     inner
@@ -1219,7 +2199,7 @@ fn exit_code_for(status: &str, error: Option<&RunError>) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kitx_workflow::{approval_id_for, InputDecl, PortType};
+    use kitx_workflow::{approval_id_for, CapabilityRef, InputDecl, Node, PortType};
 
     fn json(text: &str) -> JsonValue {
         kitx_standard::json::parse_json(text).expect("valid json")
@@ -1397,6 +2377,7 @@ mod tests {
             ttl_ms: 5_000,
             cancel: CancelToken::new(),
             gate_profiles: HashMap::new(),
+            scope_hint: None,
         };
         let actor = ActorRef::local_user("tester");
         let cancel = CancelToken::new();
@@ -1446,6 +2427,7 @@ mod tests {
             ttl_ms: 5_000,
             cancel: CancelToken::new(),
             gate_profiles: HashMap::new(),
+            scope_hint: None,
         };
         let actor = ActorRef::local_user("tester");
         let cancel = CancelToken::new();
@@ -1481,6 +2463,7 @@ mod tests {
             ttl_ms: 5_000,
             cancel: cancel.clone(),
             gate_profiles: HashMap::new(),
+            scope_hint: None,
         };
         let actor = ActorRef::local_user("tester");
         let context = broker_context(&actor, &cancel);
@@ -1506,6 +2489,7 @@ mod tests {
             ttl_ms: 20,
             cancel: CancelToken::new(),
             gate_profiles: HashMap::new(),
+            scope_hint: None,
         };
         let actor = ActorRef::local_user("tester");
         let cancel = CancelToken::new();
@@ -1656,5 +2640,501 @@ mod tests {
             "run-wf-3.wallpaper",
         );
         assert!(recorder.approve_challenge(&view));
+    }
+
+    const PLAN_FIXTURE: &str = r#"
+    {
+      "schema": "kitx.workflow/1",
+      "id": "wf-plan",
+      "title": "plan fixture",
+      "revision": 1,
+      "nodes": [
+        {"id":"gallery","kind":"capability","capability":"kitx.gallery.latest-image@1"},
+        {"id":"style","kind":"capability","capability":"kitx.image.style-transfer@1","bindings":[{"port":"image","source":{"kind":"ref","node":"gallery","port":"image"}},{"port":"style","source":{"kind":"literal","value":"watercolor"}},{"port":"strength","source":{"kind":"literal","value":0.6}}]},
+        {"id":"style_ok","kind":"compare","op":"is_not_null","left":{"kind":"ref","node":"style","port":"image"}},
+        {"id":"approve","kind":"approval","prompt":"ok","approvalCapability":"kitx.desktop.set-wallpaper@1","when":{"kind":"ref","node":"style_ok","port":"result"}},
+        {"id":"wallpaper","kind":"capability","capability":"kitx.desktop.set-wallpaper@1","when":{"kind":"ref","node":"approve","port":"approved"},"bindings":[{"port":"image","source":{"kind":"ref","node":"style","port":"image"}}]}
+      ]
+    }
+    "#;
+
+    fn plan_fixture_workflow(id: &str) -> Workflow {
+        let text = PLAN_FIXTURE.replace("wf-plan", id);
+        let mut workflow = Workflow::from_json_text(&text).expect("plan fixture workflow");
+        workflow.normalize();
+        workflow
+    }
+
+    #[test]
+    fn authorization_plan_excludes_gated_capabilities() {
+        let kernel = grant_kernel();
+        let index = build_index(&kernel).expect("capability index");
+        let catalog = IndexCatalog::new(&index);
+        let workflow = plan_fixture_workflow("wf-plan");
+        let report = validate(&workflow, &catalog);
+        assert!(report.is_valid(), "plan fixture must validate: {report:?}");
+        let plan = authorization_plan(&kernel, &catalog, &workflow).expect("plan");
+        let capabilities: Vec<&str> = plan
+            .entries
+            .iter()
+            .map(|entry| entry.capability.as_str())
+            .collect();
+        assert_eq!(
+            capabilities,
+            vec!["kitx.gallery.latest-image@1", "kitx.image.style-transfer@1",]
+        );
+        assert!(plan.entries.iter().all(|entry| entry.max_calls == 1));
+        assert!(plan.entries.iter().all(|entry| !entry.resources.is_empty()));
+        assert!(plan
+            .gated
+            .contains(&"kitx.desktop.set-wallpaper@1".to_string()));
+        assert!(plan.digest.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn plan_digest_is_stable_and_validated() {
+        let kernel = grant_kernel();
+        let index = build_index(&kernel).expect("capability index");
+        let catalog = IndexCatalog::new(&index);
+        let workflow = plan_fixture_workflow("wf-plan");
+        let first = authorization_plan(&kernel, &catalog, &workflow).expect("plan");
+        let second = authorization_plan(&kernel, &catalog, &workflow).expect("plan");
+        assert_eq!(first.digest, second.digest);
+        assert_eq!(
+            check_plan_digest(&first.digest).expect("valid digest"),
+            first.digest
+        );
+        assert!(check_plan_digest("sha256:xyz").is_err());
+        assert!(check_plan_digest("").is_err());
+        let other = plan_fixture_workflow("wf-plan-2");
+        let third = authorization_plan(&kernel, &catalog, &other).expect("plan");
+        assert_ne!(first.digest, third.digest);
+        let mismatch = plan_mismatch_error(&first.digest);
+        assert_eq!(mismatch.code, "invalid_argument");
+    }
+
+    #[test]
+    fn install_plan_grants_is_narrow_and_revocable() {
+        let (host, store, _registry) = grant_host();
+        let kernel = grant_kernel();
+        let index = build_index(&kernel).expect("capability index");
+        let catalog = IndexCatalog::new(&index);
+        let workflow = plan_fixture_workflow("wf-plan");
+        let plan = authorization_plan(&kernel, &catalog, &workflow).expect("plan");
+        let actor = ActorRef::local_user("u-test");
+        let now = now_unix_ms();
+        let installed = install_plan_grants(&host.inner, &plan, "run-plan", &actor, now, None)
+            .expect("install plan grants");
+        assert_eq!(installed, plan.entries.len());
+        let bindings = host
+            .inner
+            .grants
+            .lock()
+            .expect("grants")
+            .get("run-plan")
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(bindings.len(), installed);
+        for binding in bindings {
+            let grant = store.get(&binding.grant_id).expect("grant stored");
+            assert_eq!(grant.capabilities, vec![binding.capability.clone()]);
+            assert!(!grant.resources.is_empty());
+            let constraints = grant.constraints.expect("constraints");
+            assert_eq!(constraints.max_calls, Some(binding.max_calls));
+            assert!(!constraints.require_approval);
+            assert_eq!(constraints.expires_at, Some(binding.expires_at_ms as i64));
+        }
+        assert_eq!(
+            revoke_run_grants(&host.inner, "run-plan", now, "test_finished"),
+            installed
+        );
+        assert!(host.grant_audit(32).len() >= installed + 1);
+    }
+    #[test]
+    fn start_rejects_plan_digest_mismatch_without_creating_run() {
+        let (host, _store, _registry) = grant_host();
+        let request = WorkflowRunStartRequest {
+            definition: json(PLAN_FIXTURE),
+            inputs: None,
+            run_id: Some("run-plan-mismatch".to_string()),
+            trace_id: None,
+            deadline_ms: None,
+            authorization_plan_digest: Some(format!("sha256:{}", "0".repeat(64))),
+        };
+        let error = host
+            .start(request)
+            .expect_err("digest mismatch must fail closed");
+        assert_eq!(error.code, "invalid_argument");
+        assert_eq!(
+            error
+                .details
+                .as_ref()
+                .and_then(|details| details.lookup("reason"))
+                .and_then(JsonValue::as_str),
+            Some("authorization_plan_mismatch")
+        );
+        assert!(
+            host.status("run-plan-mismatch").is_none(),
+            "no run may be created before the plan digest matches"
+        );
+    }
+    #[test]
+    fn authorization_plan_counts_retry_attempts() {
+        let kernel = grant_kernel();
+        let index = build_index(&kernel).expect("capability index");
+        let catalog = IndexCatalog::new(&index);
+        let text = PLAN_FIXTURE.replace(
+            "\"capability\":\"kitx.image.style-transfer@1\"",
+            "\"capability\":\"kitx.image.style-transfer@1\",\"retry\":{\"maxAttempts\":3,\"backoffMs\":100}",
+        );
+        let mut workflow = Workflow::from_json_text(&text).expect("retry workflow");
+        workflow.normalize();
+        let plan = authorization_plan(&kernel, &catalog, &workflow).expect("plan");
+        let style = plan
+            .entries
+            .iter()
+            .find(|entry| entry.capability == "kitx.image.style-transfer@1")
+            .expect("style entry");
+        assert_eq!(style.max_calls, 3);
+    }
+
+    fn grant_kernel() -> Kernel {
+        let standard = kitx_standard::contract::Standard::new(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../standard"),
+        );
+        let kernel = Kernel::new("node-workflow-grant-test");
+        kernel
+            .load_standard_contracts(&standard)
+            .expect("standard contracts");
+        kernel
+    }
+
+    fn wallpaper_workflow() -> Workflow {
+        let mut approve = Node::approval("approve", "允许把生成的水彩画设为桌面壁纸？");
+        if let NodeKind::Approval { capability, .. } = &mut approve.kind {
+            *capability = Some(CapabilityRef::new("kitx.desktop.set-wallpaper", 1));
+        }
+        Workflow::new("wf-grant", "grant")
+            .with_node(approve)
+            .with_node(Node::capability(
+                "wallpaper",
+                CapabilityRef::new("kitx.desktop.set-wallpaper", 1),
+            ))
+    }
+
+    fn grant_request(run_id: &str, capability: Option<&str>, gates: &[&str]) -> ApprovalRequest {
+        ApprovalRequest {
+            approval_id: approval_id_for(run_id, "approve"),
+            run_id: run_id.to_string(),
+            trace_id: run_id.to_string(),
+            node_id: "approve".to_string(),
+            prompt: "允许把生成的水彩画设为桌面壁纸？".to_string(),
+            capability: capability.map(str::to_string),
+            permissions: Vec::new(),
+            effects: vec!["writes".to_string()],
+            gates: gates.iter().map(|gate| gate.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn workflow_scope_requires_single_plain_capability() {
+        let kernel = grant_kernel();
+        let workflow = wallpaper_workflow();
+        let now = now_unix_ms();
+        let view = ApprovalView::from_workflow_request(
+            &grant_request(
+                "run-wf",
+                Some("kitx.desktop.set-wallpaper@1"),
+                &["wallpaper"],
+            ),
+            now,
+            now + 60_000,
+        );
+        let scope = workflow_scope(&kernel, &view, &workflow).expect("single capability scope");
+        assert_eq!(scope.capability, "kitx.desktop.set-wallpaper@1");
+        assert_eq!(scope.max_calls, 1);
+        assert!(!scope.resources.is_empty(), "contract permission resource");
+
+        let generic = ApprovalView::from_workflow_request(
+            &grant_request("run-wf", None, &["wallpaper"]),
+            now,
+            now + 60_000,
+        );
+        assert_eq!(
+            workflow_scope(&kernel, &generic, &workflow).err(),
+            Some("run.authorize_not_eligible")
+        );
+
+        let non_capability = ApprovalView::from_workflow_request(
+            &grant_request("run-wf", Some("kitx.desktop.set-wallpaper@1"), &["approve"]),
+            now,
+            now + 60_000,
+        );
+        assert_eq!(
+            workflow_scope(&kernel, &non_capability, &workflow).err(),
+            Some("workflow_scope_ambiguous")
+        );
+    }
+
+    #[test]
+    fn authorization_hint_is_server_derived_and_eligibility_aware() {
+        let now = now_unix_ms();
+        let view = ApprovalView::from_workflow_request(
+            &grant_request(
+                "run-wf-hint",
+                Some("kitx.desktop.set-wallpaper@1"),
+                &["wallpaper"],
+            ),
+            now,
+            now + 60_000,
+        );
+        let subject =
+            governance_principal_from_actor(&ActorRef::local_user("u-test")).expect("subject");
+        let subject_json = principal_to_json(&subject);
+        let context = ScopeHintContext {
+            kernel: Arc::new(grant_kernel()),
+            workflow: Arc::new(wallpaper_workflow()),
+            subject: subject_json.clone(),
+            grants_available: false,
+        };
+        let hint = context.for_view(&view);
+        assert!(!hint.eligible);
+        assert_eq!(hint.reason.as_deref(), Some("grants_unavailable"));
+        assert_eq!(hint.expires_at_ms, view.expires_at_ms);
+
+        let context = ScopeHintContext {
+            kernel: Arc::new(grant_kernel()),
+            workflow: Arc::new(wallpaper_workflow()),
+            subject: subject_json,
+            grants_available: true,
+        };
+        let hint = context.for_view(&view);
+        assert!(hint.eligible, "single capability card must be eligible");
+        assert_eq!(
+            hint.capabilities,
+            vec!["kitx.desktop.set-wallpaper@1".to_string()]
+        );
+        assert_eq!(hint.max_calls, 1);
+        assert!(
+            !hint.resources.is_empty(),
+            "resources derived from contract"
+        );
+    }
+
+    fn grant_host() -> (
+        WorkflowRunHost,
+        Arc<kitx_governance::GrantStore>,
+        Arc<ApprovalRegistry>,
+    ) {
+        let registry = ApprovalRegistry::new();
+        let store = Arc::new(kitx_governance::GrantStore::new());
+        let host = WorkflowRunHost::new(
+            WorkflowRunHostConfig::new(
+                Arc::new(grant_kernel()),
+                Arc::clone(&registry),
+                json(r#"{"kind":"local_user","id":"u-test"}"#),
+            )
+            .with_grant_store(Arc::clone(&store))
+            .with_grant_issuer(GovernancePrincipal::local_user("u-test")),
+        );
+        (host, store, registry)
+    }
+
+    fn insert_running_entry(host: &WorkflowRunHost, workflow: &Workflow, run_id: &str) {
+        let mut table = host.inner.runs.lock().expect("run table");
+        table.runs.insert(
+            run_id.to_string(),
+            RunEntry::new(
+                workflow,
+                run_id.to_string(),
+                CancelToken::new(),
+                ActorRef::local_user("u-test"),
+            ),
+        );
+    }
+
+    fn register_workflow_card(
+        registry: &Arc<ApprovalRegistry>,
+        request: &ApprovalRequest,
+    ) -> ApprovalView {
+        let now = now_unix_ms();
+        let view = ApprovalView::from_workflow_request(request, now, now + 60_000);
+        registry
+            .register(view.clone(), now)
+            .expect("register workflow card");
+        view
+    }
+
+    fn authorize_request(
+        view: &ApprovalView,
+        run_id: &str,
+    ) -> crate::agent_run::AgentRunAuthorizeRequest {
+        crate::agent_run::AgentRunAuthorizeRequest {
+            run_id: run_id.to_string(),
+            approval_id: view.approval_id.clone(),
+            expected_card_digest: view.card_digest.clone(),
+        }
+    }
+
+    #[test]
+    fn authorize_issues_narrow_run_bound_grant() {
+        let (host, store, registry) = grant_host();
+        let workflow = wallpaper_workflow();
+        insert_running_entry(&host, &workflow, "run-wf-1");
+        let request = grant_request(
+            "run-wf-1",
+            Some("kitx.desktop.set-wallpaper@1"),
+            &["wallpaper"],
+        );
+        let view = register_workflow_card(&registry, &request);
+        let payload = host
+            .authorize(&authorize_request(&view, "run-wf-1"))
+            .expect("authorize");
+        let grant_id = payload
+            .lookup("grantId")
+            .and_then(JsonValue::as_str)
+            .expect("grantId")
+            .to_string();
+        assert!(grant_id.starts_with("grant-workflow-"));
+        let grant = store.get(&grant_id).expect("grant stored");
+        assert_eq!(
+            grant.capabilities,
+            vec!["kitx.desktop.set-wallpaper@1".to_string()]
+        );
+        assert_eq!(grant.subject.kind, GovernancePrincipalKind::LocalUser);
+        assert_eq!(grant.subject.id, "u-test");
+        assert_eq!(grant.subject.account_id, None);
+        let constraints = grant.constraints.expect("constraints");
+        assert_eq!(constraints.max_calls, Some(1));
+        assert!(constraints.require_approval);
+        assert_eq!(constraints.expires_at, Some(view.expires_at_ms as i64));
+        assert!(!grant.resources.is_empty());
+
+        let again = host
+            .authorize(&authorize_request(&view, "run-wf-1"))
+            .expect("authorize reused");
+        assert_eq!(
+            again.lookup("grantId").and_then(JsonValue::as_str),
+            Some(grant_id.as_str())
+        );
+        assert_eq!(
+            again.lookup("reused").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn authorize_rejects_wrong_digest_cross_run_and_stopped_runs() {
+        let (host, _store, registry) = grant_host();
+        let workflow = wallpaper_workflow();
+        insert_running_entry(&host, &workflow, "run-wf-2");
+        insert_running_entry(&host, &workflow, "run-wf-3");
+        let request = grant_request(
+            "run-wf-2",
+            Some("kitx.desktop.set-wallpaper@1"),
+            &["wallpaper"],
+        );
+        let view = register_workflow_card(&registry, &request);
+
+        let wrong_digest = crate::agent_run::AgentRunAuthorizeRequest {
+            run_id: "run-wf-2".to_string(),
+            approval_id: view.approval_id.clone(),
+            expected_card_digest: "sha256:deadbeef".to_string(),
+        };
+        assert!(matches!(
+            host.authorize(&wrong_digest),
+            Err(AgentRunAuthorizeError::Approval(ApprovalError::Stale))
+        ));
+
+        let cross_run = authorize_request(&view, "run-wf-3");
+        assert!(matches!(
+            host.authorize(&cross_run),
+            Err(AgentRunAuthorizeError::Invalid {
+                reason: "run_id_mismatch",
+                ..
+            })
+        ));
+
+        let unknown_run = authorize_request(&view, "run-missing");
+        assert!(matches!(
+            host.authorize(&unknown_run),
+            Err(AgentRunAuthorizeError::RunNotFound)
+        ));
+
+        if let Some(entry) = host
+            .inner
+            .runs
+            .lock()
+            .expect("run table")
+            .runs
+            .get_mut("run-wf-2")
+        {
+            entry.status = "succeeded".to_string();
+        }
+        assert!(matches!(
+            host.authorize(&authorize_request(&view, "run-wf-2")),
+            Err(AgentRunAuthorizeError::RunNotRunning { .. })
+        ));
+    }
+
+    #[test]
+    fn finishing_revokes_and_expiry_sweeps_grants() {
+        let (host, store, registry) = grant_host();
+        let workflow = wallpaper_workflow();
+        insert_running_entry(&host, &workflow, "run-wf-4");
+        let request = grant_request(
+            "run-wf-4",
+            Some("kitx.desktop.set-wallpaper@1"),
+            &["wallpaper"],
+        );
+        let view = register_workflow_card(&registry, &request);
+        let grant_id = host
+            .authorize(&authorize_request(&view, "run-wf-4"))
+            .expect("authorize")
+            .lookup("grantId")
+            .and_then(JsonValue::as_str)
+            .expect("grantId")
+            .to_string();
+        assert_eq!(
+            revoke_run_grants(&host.inner, "run-wf-4", now_unix_ms(), "test_finished"),
+            1
+        );
+        assert!(store.get(&grant_id).expect("grant").revoked_at.is_some());
+
+        let expired = kitx_governance::Grant::new(
+            "grant-workflow-expired".to_string(),
+            GovernancePrincipal::local_user("u-test"),
+            GovernancePrincipal::local_user("u-test"),
+            vec!["kitx.system.info@1".to_string()],
+            Vec::new(),
+        );
+        store.insert(expired).expect("insert expired grant");
+        host.inner
+            .grants
+            .lock()
+            .expect("grants")
+            .entry("run-old".to_string())
+            .or_default()
+            .push(WorkflowGrantBinding {
+                grant_id: "grant-workflow-expired".to_string(),
+                approval_id: "ap-x".to_string(),
+                expires_at_ms: 0,
+                capability: "kitx.system.info@1".to_string(),
+                max_calls: 1,
+            });
+        sweep_expired_grants(&host.inner, now_unix_ms());
+        assert!(store
+            .get("grant-workflow-expired")
+            .expect("grant")
+            .revoked_at
+            .is_some());
+        assert!(!host
+            .inner
+            .grants
+            .lock()
+            .expect("grants")
+            .contains_key("run-old"));
     }
 }

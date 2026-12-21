@@ -26,6 +26,9 @@ const SYSTEM_INFO_PATTERN: &str = "kitx.system.info@1";
 const SYSTEM_INFO_WORKFLOW_JSON: &str = include_str!("fixtures/system-info-workflow.json");
 const SCENARIO_WALLPAPER_WORKFLOW_JSON: &str =
     include_str!("fixtures/scenario-wallpaper-workflow.json");
+// round27：同一 scenario，但 wallpaper gate 带 retry → workflow_scope 不可派生单卡授权（not eligible）。
+const SCENARIO_WALLPAPER_WORKFLOW_RETRY_JSON: &str =
+    include_str!("fixtures/scenario-wallpaper-workflow-retry.json");
 
 const ONE_CALL_SCRIPT: &str = r#"[
   {"kind":"search_capabilities","query":"system info 系统信息","reason":"find system info"},
@@ -359,6 +362,64 @@ fn workflow_dev_world(label: &str, with_scenario_providers: bool) -> World {
         identity,
         state_dir,
     }
+}
+
+/// round27：production 默认身份 u-local（不设 --identity；无测试 identity wildcard / grant_resource），
+/// 但显式 opt-in scenario testOnly Provider。GrantStore 初始为空：workflow plan/card 授权必须显式发生。
+fn workflow_production_world(label: &str) -> World {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let state_dir = std::env::temp_dir().join(format!(
+        "kitx-cli-console-workflow-production-stdio-e2e-{}-{label}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&state_dir).expect("create isolated state dir");
+
+    let mut options = HeadlessOptions::default();
+    // 不设置 identity/grant_patterns/grant_resources：默认 u-local，initial GrantStore 空。
+    options.with_scenario_providers = true;
+    options.state_dir = Some(state_dir.clone());
+
+    let assembled = build_assembled(&options).expect("build_assembled (production u-local wiring)");
+    let governance = Arc::clone(&assembled.governance);
+    let store = Arc::clone(governance.store());
+    let identity = GovernancePrincipal::local_user("u-local");
+    let mut node = assembled.node;
+    node.start().expect("start assembled node");
+    World {
+        node: Some(node),
+        governance,
+        store,
+        identity,
+        state_dir,
+    }
+}
+
+fn workflow_plan_digest(validation: &JsonValue) -> String {
+    validation
+        .lookup("authorizationPlan")
+        .and_then(|plan| plan.lookup("planDigest"))
+        .and_then(JsonValue::as_str)
+        .expect("workflow.validate authorizationPlan.planDigest")
+        .to_string()
+}
+
+fn find_grant<'a>(grants: &'a [JsonValue], grant_id: &str) -> &'a JsonValue {
+    grants
+        .iter()
+        .find(|grant| grant.lookup("grantId").and_then(JsonValue::as_str) == Some(grant_id))
+        .unwrap_or_else(|| panic!("grant {grant_id} in grants.list: {grants:?}"))
+}
+
+fn grants_list_stdio(server: &mut StdioServer) -> Vec<JsonValue> {
+    server
+        .request_ok("grants.list", None)
+        .lookup("grants")
+        .and_then(JsonValue::as_array)
+        .cloned()
+        .expect("grants.list grants array")
 }
 
 fn start_stdio_server(world: &mut World) -> StdioServer {
@@ -1576,7 +1637,27 @@ fn stdio_workflow_scenario_wallpaper_approve_executes_via_workflow_card() {
         card.lookup("capability").and_then(JsonValue::as_str),
         Some("kitx.desktop.set-wallpaper@1")
     );
-    assert_eq!(card.lookup("authorizationScope"), Some(&JsonValue::Null));
+    // round27：WorkflowRunHostConfig 已注入 shared grant_store/issuer，workflow 卡现在有 server-derived
+    // authorizationScope hint（eligible 时 Console 可复用「授权本次运行并批准」）。hint 不入 cardDigest。
+    let hint = card
+        .lookup("authorizationScope")
+        .expect("workflow authorizationScope hint");
+    assert_eq!(
+        hint.lookup("eligible").and_then(JsonValue::as_bool),
+        Some(true),
+        "workflow scope hint: {hint:?}"
+    );
+    assert_eq!(
+        hint.lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .and_then(|items| items.first())
+            .and_then(JsonValue::as_str),
+        Some("kitx.desktop.set-wallpaper@1")
+    );
+    assert_eq!(
+        hint.lookup("maxCalls").and_then(JsonValue::as_integer),
+        Some(1)
+    );
     let workflow_material = card
         .lookup("workflow")
         .and_then(JsonValue::as_object)
@@ -2178,5 +2259,1053 @@ fn stdio_workflow_invalid_definition_and_input_errors_are_structured() {
         );
     }
 
+    server.shutdown();
+}
+
+// round27：production u-local（GrantStore=0，无 dev-test identity）scenario 全链路。
+// workflow.validate→server-derived authorizationPlan(digest)→run.start(带 digest) 安装 ungated plan grants
+// (gallery/style)→pending workflow 卡 authorizationScope eligible→run.authorize 签 gated narrow grant
+// →approvals.resolve approve(ticket)→wallpaper Allow→succeeded→plan+card grants 全部 revoked。
+#[test]
+fn stdio_workflow_production_plan_digest_grants_scenario_success() {
+    let mut world = workflow_production_world("stdio-workflow-production-plan-success");
+    let mut server = start_stdio_server(&mut world);
+    let workflow =
+        parse_json(SCENARIO_WALLPAPER_WORKFLOW_JSON).expect("wallpaper workflow fixture");
+
+    assert!(
+        grants_list_stdio(&mut server).is_empty(),
+        "production u-local world must start with zero Grants (no wildcard, no test identity)"
+    );
+
+    let validation = server.request_ok(
+        "workflow.validate",
+        Some(wire::object(vec![("workflow", workflow.clone())])),
+    );
+    assert_eq!(
+        validation.lookup("valid").and_then(JsonValue::as_bool),
+        Some(true),
+        "production validate: {validation:?}"
+    );
+    assert_eq!(
+        validation.lookup("runnable").and_then(JsonValue::as_bool),
+        Some(true),
+        "scenario providers explicitly enabled => runnable with no Grants yet (Grant check is run.start)"
+    );
+    let plan = validation
+        .lookup("authorizationPlan")
+        .expect("workflow.validate authorizationPlan");
+    assert_eq!(
+        plan.lookup("schema").and_then(JsonValue::as_str),
+        Some("kitx.workflow-authorization-plan/1")
+    );
+    assert_eq!(
+        plan.lookup("workflowId").and_then(JsonValue::as_str),
+        Some("wf-cli-scenario-wallpaper")
+    );
+    assert_eq!(
+        plan.lookup("workflowRevision")
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        plan.lookup("empty").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let plan_digest = workflow_plan_digest(&validation);
+    assert!(plan_digest.starts_with("sha256:"));
+    assert_eq!(plan_digest.len(), 71);
+    let entries = plan
+        .lookup("entries")
+        .and_then(JsonValue::as_array)
+        .expect("authorizationPlan.entries");
+    let mut entry_caps: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| entry.lookup("capability").and_then(JsonValue::as_str))
+        .collect();
+    entry_caps.sort();
+    assert_eq!(
+        entry_caps,
+        vec!["kitx.gallery.latest-image@1", "kitx.image.style-transfer@1"],
+        "plan entries must be exactly the ungated gallery/style capabilities: {entries:?}"
+    );
+    for entry in entries {
+        let resources = entry
+            .lookup("resources")
+            .and_then(JsonValue::as_array)
+            .expect("plan entry resources");
+        assert_eq!(resources.len(), 1, "plan entry resources: {entry:?}");
+        assert_eq!(resources[0].as_str(), Some("media:image/*"));
+        assert_eq!(
+            entry.lookup("maxCalls").and_then(JsonValue::as_integer),
+            Some(1)
+        );
+        assert_eq!(
+            entry.lookup("requireApproval").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+    }
+    let gated: Vec<&str> = plan
+        .lookup("gated")
+        .and_then(JsonValue::as_array)
+        .expect("authorizationPlan.gated")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(gated, vec!["kitx.desktop.set-wallpaper@1"]);
+    assert!(
+        !entry_caps.contains(&"kitx.desktop.set-wallpaper@1"),
+        "contract approval=required capability must stay gated (not in plan grants)"
+    );
+
+    // 负例：无 digest 照常 run.start，但不安装 plan grants → gallery 处 permission.denied（审批卡到不了）。
+    let no_plan_run = "run-wf-production-no-plan";
+    let no_plan_started = server.request_ok(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", workflow.clone()),
+            ("runId", wire::string(no_plan_run)),
+        ])),
+    );
+    assert_eq!(
+        no_plan_started
+            .lookup("authorizationGrants")
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(
+        no_plan_started.lookup("authorizationPlanDigest"),
+        Some(&JsonValue::Null)
+    );
+    let no_plan_terminal = wait_for_terminal_stdio(&mut server, no_plan_run);
+    assert_eq!(
+        no_plan_terminal
+            .lookup("status")
+            .and_then(JsonValue::as_str),
+        Some("failed"),
+        "no-plan workflow terminal: {no_plan_terminal:?}"
+    );
+    assert_eq!(
+        no_plan_terminal
+            .lookup("error")
+            .and_then(|error| error.lookup("code"))
+            .and_then(JsonValue::as_str),
+        Some("permission.denied")
+    );
+    let no_plan_steps = no_plan_terminal
+        .lookup("steps")
+        .and_then(JsonValue::as_array)
+        .expect("no-plan steps");
+    let no_plan_gallery = no_plan_steps
+        .iter()
+        .find(|step| step.lookup("nodeId").and_then(JsonValue::as_str) == Some("gallery"))
+        .expect("no-plan gallery step");
+    assert_eq!(
+        no_plan_gallery.lookup("status").and_then(JsonValue::as_str),
+        Some("failed")
+    );
+    assert_eq!(
+        no_plan_gallery
+            .lookup("errorCode")
+            .and_then(JsonValue::as_str),
+        Some("permission.denied")
+    );
+    assert!(grants_list_stdio(&mut server).is_empty());
+
+    // 负例：digest 格式非法 / 与服务端重派生 plan 不匹配 → start 同步拒绝，不安装 grant。
+    let invalid_digest = server.request_error(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", workflow.clone()),
+            ("runId", wire::string("run-wf-production-digest-invalid")),
+            ("authorizationPlanDigest", wire::string("sha256:abc")),
+        ])),
+    );
+    assert_eq!(
+        invalid_digest.lookup("code").and_then(JsonValue::as_str),
+        Some("invalid_argument")
+    );
+    assert_eq!(
+        invalid_digest
+            .lookup("details")
+            .and_then(|details| details.lookup("reason"))
+            .and_then(JsonValue::as_str),
+        Some("authorization_plan_digest_invalid")
+    );
+    let wrong_digest = format!("sha256:{}", "0".repeat(64));
+    assert_ne!(wrong_digest, plan_digest);
+    let mismatch = server.request_error(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", workflow.clone()),
+            ("runId", wire::string("run-wf-production-plan-mismatch")),
+            ("authorizationPlanDigest", wire::string(&wrong_digest)),
+        ])),
+    );
+    assert_eq!(
+        mismatch.lookup("code").and_then(JsonValue::as_str),
+        Some("invalid_argument")
+    );
+    assert_eq!(
+        mismatch
+            .lookup("details")
+            .and_then(|details| details.lookup("reason"))
+            .and_then(JsonValue::as_str),
+        Some("authorization_plan_mismatch")
+    );
+    assert_eq!(
+        mismatch
+            .lookup("details")
+            .and_then(|details| details.lookup("expectedPlanDigest"))
+            .and_then(JsonValue::as_str),
+        Some(plan_digest.as_str())
+    );
+    assert!(grants_list_stdio(&mut server).is_empty());
+
+    // 显式同意正确 digest → start 安装 2 条 narrowly-scoped plan grant（仅 gallery/style，无 wildcard）。
+    let run_id = "run-wf-production-plan-success";
+    let started = server.request_ok(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", workflow),
+            ("runId", wire::string(run_id)),
+            ("authorizationPlanDigest", wire::string(&plan_digest)),
+        ])),
+    );
+    assert_eq!(
+        started.lookup("runId").and_then(JsonValue::as_str),
+        Some(run_id)
+    );
+    assert_eq!(
+        started.lookup("traceId").and_then(JsonValue::as_str),
+        Some(run_id)
+    );
+    assert_eq!(
+        started.lookup("status").and_then(JsonValue::as_str),
+        Some("running")
+    );
+    assert_eq!(
+        started
+            .lookup("authorizationPlanDigest")
+            .and_then(JsonValue::as_str),
+        Some(plan_digest.as_str())
+    );
+    assert_eq!(
+        started
+            .lookup("authorizationGrants")
+            .and_then(JsonValue::as_integer),
+        Some(2)
+    );
+
+    let card = wait_for_pending_stdio(&mut server, run_id);
+    let approval_id = card
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("workflow approvalId")
+        .to_string();
+    let card_digest = card
+        .lookup("cardDigest")
+        .and_then(JsonValue::as_str)
+        .expect("workflow cardDigest")
+        .to_string();
+    assert_eq!(
+        card.lookup("source").and_then(JsonValue::as_str),
+        Some("workflow")
+    );
+    assert_eq!(
+        card.lookup("status").and_then(JsonValue::as_str),
+        Some("pending")
+    );
+
+    // pending 时：只有 plan 发给 gallery/style 的 2 条；没有 wallpaper 的 grant。
+    let before_authorize = grants_list_stdio(&mut server);
+    assert_eq!(
+        before_authorize.len(),
+        2,
+        "only plan grants before run.authorize: {before_authorize:?}"
+    );
+    let mut plan_grant_ids: Vec<String> = Vec::new();
+    let mut gallery_grant_id: Option<String> = None;
+    let mut style_grant_id: Option<String> = None;
+    for grant in &before_authorize {
+        let grant_id = grant
+            .lookup("grantId")
+            .and_then(JsonValue::as_str)
+            .expect("plan grantId")
+            .to_string();
+        assert!(
+            grant_id.starts_with("grant-workflow-plan-"),
+            "plan grant id: {grant_id}"
+        );
+        plan_grant_ids.push(grant_id.clone());
+        let caps = grant
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .expect("plan grant capabilities");
+        assert_eq!(caps.len(), 1);
+        let cap = caps[0].as_str().expect("plan grant capability");
+        assert_ne!(cap, "kitx.desktop.set-wallpaper@1");
+        if cap == "kitx.gallery.latest-image@1" {
+            gallery_grant_id = Some(grant_id.clone());
+        } else if cap == "kitx.image.style-transfer@1" {
+            style_grant_id = Some(grant_id.clone());
+        } else {
+            panic!("unexpected plan grant capability: {cap}");
+        }
+        assert_eq!(
+            grant.lookup("delegable").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            grant
+                .lookup("subject")
+                .and_then(|s| s.lookup("kind"))
+                .and_then(JsonValue::as_str),
+            Some("local_user")
+        );
+        assert_eq!(
+            grant
+                .lookup("subject")
+                .and_then(|s| s.lookup("id"))
+                .and_then(JsonValue::as_str),
+            Some("u-local")
+        );
+        assert_eq!(
+            grant
+                .lookup("issuer")
+                .and_then(|s| s.lookup("id"))
+                .and_then(JsonValue::as_str),
+            Some("u-local")
+        );
+        let resources = grant
+            .lookup("resources")
+            .and_then(JsonValue::as_array)
+            .expect("plan grant resources");
+        assert_eq!(resources.len(), 1);
+        assert_eq!(
+            resources[0].lookup("spec").and_then(JsonValue::as_str),
+            Some("media:image/*")
+        );
+        assert_eq!(
+            grant
+                .lookup("constraints")
+                .and_then(|c| c.lookup("maxCalls"))
+                .and_then(JsonValue::as_integer),
+            Some(1)
+        );
+        assert_eq!(
+            grant
+                .lookup("constraints")
+                .and_then(|c| c.lookup("requireApproval"))
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(grant.lookup("revokedAt"), Some(&JsonValue::Null));
+        assert_eq!(
+            grant
+                .lookup("usage")
+                .and_then(|u| u.lookup("callsUsed"))
+                .and_then(JsonValue::as_integer),
+            Some(1),
+            "gallery/style each consumed exactly once before the approval pending card"
+        );
+    }
+    assert!(gallery_grant_id.is_some() && style_grant_id.is_some());
+    let gallery_grant_id = gallery_grant_id.expect("gallery plan grant");
+    let style_grant_id = style_grant_id.expect("style plan grant");
+
+    // workflow 卡的 server-derived authorizationScope hint：eligible + 仅 set-wallpaper（gated）窄 scope。
+    let scope = card
+        .lookup("authorizationScope")
+        .expect("workflow card authorizationScope hint");
+    assert_eq!(
+        scope.lookup("eligible").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        scope
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .map(|c| c.len()),
+        Some(1)
+    );
+    assert_eq!(
+        scope
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .and_then(|c| c.first())
+            .and_then(JsonValue::as_str),
+        Some("kitx.desktop.set-wallpaper@1")
+    );
+    assert_eq!(
+        scope.lookup("maxCalls").and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        scope.lookup("expiresAtMs").and_then(JsonValue::as_integer),
+        card.lookup("expiresAtMs").and_then(JsonValue::as_integer)
+    );
+    assert_eq!(
+        scope
+            .lookup("subject")
+            .and_then(|s| s.lookup("kind"))
+            .and_then(JsonValue::as_str),
+        Some("local_user")
+    );
+    assert_eq!(
+        scope
+            .lookup("subject")
+            .and_then(|s| s.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some("u-local")
+    );
+    let scope_resources = scope
+        .lookup("resources")
+        .and_then(JsonValue::as_array)
+        .expect("scope.resources");
+    assert_eq!(scope_resources.len(), 1);
+    assert_eq!(
+        scope_resources[0]
+            .lookup("spec")
+            .and_then(JsonValue::as_str),
+        Some("media:image/*")
+    );
+
+    // 负例：错误 expectedCardDigest → approval.stale，不新增 grant。
+    let wrong_card_digest = format!("sha256:{}", "f".repeat(64));
+    let stale = server.request_error(
+        "run.authorize",
+        Some(wire::object(vec![
+            ("runId", wire::string(run_id)),
+            ("approvalId", wire::string(&approval_id)),
+            ("expectedCardDigest", wire::string(&wrong_card_digest)),
+        ])),
+    );
+    assert_eq!(
+        stale.lookup("code").and_then(JsonValue::as_str),
+        Some("approval.stale")
+    );
+    assert_eq!(grants_list_stdio(&mut server).len(), 2);
+
+    // 正确 run.authorize：只签 gated set-wallpaper 的一张 run-bound 窄 grant（不是批准）。
+    let authorize_params = || {
+        wire::object(vec![
+            ("runId", wire::string(run_id)),
+            ("approvalId", wire::string(&approval_id)),
+            ("expectedCardDigest", wire::string(&card_digest)),
+        ])
+    };
+    let authorized = server.request_ok("run.authorize", Some(authorize_params()));
+    assert_eq!(
+        authorized.lookup("runId").and_then(JsonValue::as_str),
+        Some(run_id)
+    );
+    assert_eq!(
+        authorized.lookup("approvalId").and_then(JsonValue::as_str),
+        Some(approval_id.as_str())
+    );
+    let card_grant_id = authorized
+        .lookup("grantId")
+        .and_then(JsonValue::as_str)
+        .expect("workflow run.authorize grantId")
+        .to_string();
+    assert!(card_grant_id.starts_with("grant-workflow-"));
+    assert!(!card_grant_id.starts_with("grant-workflow-plan-"));
+    assert_eq!(
+        authorized.lookup("reused").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        authorized
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .and_then(|c| c.first())
+            .and_then(JsonValue::as_str),
+        Some("kitx.desktop.set-wallpaper@1")
+    );
+    assert_eq!(
+        authorized
+            .lookup("resources")
+            .and_then(JsonValue::as_array)
+            .and_then(|items| items.first())
+            .and_then(|item| item.lookup("spec"))
+            .and_then(JsonValue::as_str),
+        Some("media:image/*")
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|c| c.lookup("maxCalls"))
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|c| c.lookup("requireApproval"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|c| c.lookup("expiresAtMs"))
+            .and_then(JsonValue::as_integer),
+        card.lookup("expiresAtMs").and_then(JsonValue::as_integer)
+    );
+    assert_eq!(
+        authorized
+            .lookup("subject")
+            .and_then(|s| s.lookup("kind"))
+            .and_then(JsonValue::as_str),
+        Some("local_user")
+    );
+    assert_eq!(
+        authorized
+            .lookup("subject")
+            .and_then(|s| s.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some("u-local")
+    );
+    assert_eq!(
+        authorized
+            .lookup("issuer")
+            .and_then(|s| s.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some("u-local")
+    );
+
+    let authorized_again = server.request_ok("run.authorize", Some(authorize_params()));
+    assert_eq!(
+        authorized_again
+            .lookup("reused")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        authorized_again
+            .lookup("grantId")
+            .and_then(JsonValue::as_str),
+        Some(card_grant_id.as_str())
+    );
+
+    let after_authorize = grants_list_stdio(&mut server);
+    assert_eq!(
+        after_authorize.len(),
+        3,
+        "2 plan grants + 1 card grant: {after_authorize:?}"
+    );
+    let card_grant = find_grant(&after_authorize, &card_grant_id);
+    assert_eq!(
+        card_grant
+            .lookup("constraints")
+            .and_then(|c| c.lookup("requireApproval"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        card_grant
+            .lookup("constraints")
+            .and_then(|c| c.lookup("maxCalls"))
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(card_grant.lookup("revokedAt"), Some(&JsonValue::Null));
+    assert_eq!(
+        card_grant
+            .lookup("usage")
+            .and_then(|u| u.lookup("callsUsed"))
+            .and_then(JsonValue::as_integer),
+        Some(0),
+        "authorize is not approval: no wallpaper invocation before approvals.resolve"
+    );
+
+    // run.authorize 不是批准：卡仍 pending，run 仍 running；approve 之后才实际执行。
+    let still_running = server.request_ok(
+        "run.status",
+        Some(wire::object(vec![("runId", wire::string(run_id))])),
+    );
+    assert_eq!(
+        still_running.lookup("status").and_then(JsonValue::as_str),
+        Some("running")
+    );
+    assert_eq!(
+        still_running
+            .lookup("pendingApprovals")
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+
+    let resolved = server.request_ok(
+        "approvals.resolve",
+        Some(wire::object(vec![
+            ("approvalId", wire::string(&approval_id)),
+            ("decision", wire::string("approve")),
+            (
+                "reason",
+                wire::string("round27 production plan+card grant e2e"),
+            ),
+            ("expectedCardDigest", wire::string(&card_digest)),
+        ])),
+    );
+    assert_eq!(
+        resolved.lookup("status").and_then(JsonValue::as_str),
+        Some("approved")
+    );
+
+    let terminal = wait_for_terminal_stdio(&mut server, run_id);
+    assert_eq!(
+        terminal.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded"),
+        "production scenario workflow terminal: {terminal:?}"
+    );
+    assert_eq!(
+        terminal.lookup("exitCode").and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(terminal.lookup("error"), Some(&JsonValue::Null));
+    let steps = terminal
+        .lookup("steps")
+        .and_then(JsonValue::as_array)
+        .expect("production scenario steps");
+    for node_id in ["gallery", "style", "wallpaper"] {
+        let step = steps
+            .iter()
+            .find(|step| step.lookup("nodeId").and_then(JsonValue::as_str) == Some(node_id))
+            .unwrap_or_else(|| panic!("missing step {node_id}: {steps:?}"));
+        assert_eq!(
+            step.lookup("status").and_then(JsonValue::as_str),
+            Some("succeeded"),
+            "step {node_id}: {step:?}"
+        );
+    }
+    assert_eq!(
+        terminal
+            .lookup("usage")
+            .and_then(|u| u.lookup("calls"))
+            .and_then(JsonValue::as_integer),
+        Some(3),
+        "gallery + style + wallpaper = 3 capability calls"
+    );
+
+    // governance audit: gallery/style Allow 记录引用 plan grant；wallpaper Allow 引用 card grant。
+    for (capability, grant_id) in [
+        ("kitx.gallery.latest-image", gallery_grant_id.as_str()),
+        ("kitx.image.style-transfer", style_grant_id.as_str()),
+        ("kitx.desktop.set-wallpaper", card_grant_id.as_str()),
+    ] {
+        let audits = audit_records_for_capability_via_stdio(&mut server, capability);
+        assert!(
+            audits.iter().any(|record| {
+                record.lookup("decision").and_then(JsonValue::as_str) == Some("allow")
+                    && record.lookup("grantId").and_then(JsonValue::as_str) == Some(grant_id)
+            }),
+            "{capability} Allow should cite grant {grant_id}: {audits:?}"
+        );
+    }
+
+    // terminal：plan grants + card grant 全部 revoke（仍在 grants.list，revokedAt 非空）。
+    let after_terminal = grants_list_stdio(&mut server);
+    for grant_id in plan_grant_ids.iter().chain(std::iter::once(&card_grant_id)) {
+        let grant = find_grant(&after_terminal, grant_id);
+        assert!(
+            grant
+                .lookup("revokedAt")
+                .and_then(JsonValue::as_integer)
+                .is_some(),
+            "terminal run must revoke grant {grant_id}: {grant:?}"
+        );
+    }
+
+    // 终态后再次 run.authorize → run_not_running（workflow run 由 node 按 run 归属分发）。
+    let after_terminal_authorize = server.request_error(
+        "run.authorize",
+        Some(wire::object(vec![
+            ("runId", wire::string(run_id)),
+            ("approvalId", wire::string(&approval_id)),
+            ("expectedCardDigest", wire::string(&card_digest)),
+        ])),
+    );
+    assert_eq!(
+        after_terminal_authorize
+            .lookup("code")
+            .and_then(JsonValue::as_str),
+        Some("run.authorize.run_not_running")
+    );
+
+    server.shutdown();
+}
+
+// round27 负例：plan 覆盖 gallery/style 后，若对 gated wallpaper 不做 run.authorize（只 approve），
+// governance 缺匹配 Grant → permission.denied；不因卡已批准而放行。
+#[test]
+fn stdio_workflow_production_approve_without_card_grant_denies_wallpaper() {
+    let mut world = workflow_production_world("stdio-workflow-production-approve-without-grant");
+    let mut server = start_stdio_server(&mut world);
+    let workflow =
+        parse_json(SCENARIO_WALLPAPER_WORKFLOW_JSON).expect("wallpaper workflow fixture");
+    let validation = server.request_ok(
+        "workflow.validate",
+        Some(wire::object(vec![("workflow", workflow.clone())])),
+    );
+    let plan_digest = workflow_plan_digest(&validation);
+    let run_id = "run-wf-production-approve-without-card-grant";
+    let started = server.request_ok(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", workflow),
+            ("runId", wire::string(run_id)),
+            ("authorizationPlanDigest", wire::string(&plan_digest)),
+        ])),
+    );
+    assert_eq!(
+        started
+            .lookup("authorizationGrants")
+            .and_then(JsonValue::as_integer),
+        Some(2)
+    );
+    let card = wait_for_pending_stdio(&mut server, run_id);
+    let approval_id = card
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("approvalId")
+        .to_string();
+    let card_digest = card
+        .lookup("cardDigest")
+        .and_then(JsonValue::as_str)
+        .expect("cardDigest")
+        .to_string();
+    assert_eq!(
+        card.lookup("authorizationScope")
+            .and_then(|scope| scope.lookup("eligible"))
+            .and_then(JsonValue::as_bool),
+        Some(true),
+        "hint is still eligible (UI could authorize), but this test intentionally skips run.authorize"
+    );
+
+    // 故意不调用 run.authorize：仅 approvals.resolve approve。
+    let resolved = server.request_ok(
+        "approvals.resolve",
+        Some(wire::object(vec![
+            ("approvalId", wire::string(&approval_id)),
+            ("decision", wire::string("approve")),
+            ("reason", wire::string("round27 approve without card grant")),
+            ("expectedCardDigest", wire::string(&card_digest)),
+        ])),
+    );
+    assert_eq!(
+        resolved.lookup("status").and_then(JsonValue::as_str),
+        Some("approved")
+    );
+    let terminal = wait_for_terminal_stdio(&mut server, run_id);
+    assert_eq!(
+        terminal.lookup("status").and_then(JsonValue::as_str),
+        Some("failed"),
+        "approve without card grant must not run wallpaper: {terminal:?}"
+    );
+    assert_eq!(
+        terminal
+            .lookup("error")
+            .and_then(|error| error.lookup("code"))
+            .and_then(JsonValue::as_str),
+        Some("permission.denied")
+    );
+    let steps = terminal
+        .lookup("steps")
+        .and_then(JsonValue::as_array)
+        .expect("steps");
+    let wallpaper = steps
+        .iter()
+        .find(|step| step.lookup("nodeId").and_then(JsonValue::as_str) == Some("wallpaper"))
+        .expect("wallpaper step");
+    assert_eq!(
+        wallpaper.lookup("status").and_then(JsonValue::as_str),
+        Some("failed")
+    );
+    assert_eq!(
+        wallpaper.lookup("errorCode").and_then(JsonValue::as_str),
+        Some("permission.denied")
+    );
+    let audits = audit_records_for_capability_via_stdio(&mut server, "kitx.desktop.set-wallpaper");
+    assert!(
+        !audits
+            .iter()
+            .any(|record| record.lookup("decision").and_then(JsonValue::as_str) == Some("allow")),
+        "set-wallpaper must never be allowed without card grant: {audits:?}"
+    );
+    let final_grants = grants_list_stdio(&mut server);
+    assert_eq!(
+        final_grants.len(),
+        2,
+        "no card grant should have been issued: {final_grants:?}"
+    );
+    for grant in &final_grants {
+        assert!(
+            grant
+                .lookup("revokedAt")
+                .and_then(JsonValue::as_integer)
+                .is_some(),
+            "plan grants must be revoked when run ends: {grant:?}"
+        );
+    }
+    assert!(!final_grants.iter().any(|grant| {
+        grant
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .map(|caps| {
+                caps.iter()
+                    .any(|cap| cap.as_str() == Some("kitx.desktop.set-wallpaper@1"))
+            })
+            .unwrap_or(false)
+    }));
+
+    server.shutdown();
+}
+
+// round27 负例：run.authorize 只签 Grant、不是批准。先 authorize 不 resolve → 卡仍 pending、run 仍 running、
+// wallpaper 未调用（不能拿 grant 绕过 workflow Approval）；随后取消，所有 grant revoked（两把钥匙，缺一不放行）。
+#[test]
+fn stdio_workflow_production_card_authorize_is_not_approval_and_cancel_revokes() {
+    let mut world = workflow_production_world("stdio-workflow-production-authorize-not-approve");
+    let mut server = start_stdio_server(&mut world);
+    let workflow =
+        parse_json(SCENARIO_WALLPAPER_WORKFLOW_JSON).expect("wallpaper workflow fixture");
+    let validation = server.request_ok(
+        "workflow.validate",
+        Some(wire::object(vec![("workflow", workflow.clone())])),
+    );
+    let plan_digest = workflow_plan_digest(&validation);
+    let run_id = "run-wf-production-authorize-not-approve";
+    server.request_ok(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", workflow),
+            ("runId", wire::string(run_id)),
+            ("authorizationPlanDigest", wire::string(&plan_digest)),
+        ])),
+    );
+    let card = wait_for_pending_stdio(&mut server, run_id);
+    let approval_id = card
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("approvalId")
+        .to_string();
+    let card_digest = card
+        .lookup("cardDigest")
+        .and_then(JsonValue::as_str)
+        .expect("cardDigest")
+        .to_string();
+
+    let authorized = server.request_ok(
+        "run.authorize",
+        Some(wire::object(vec![
+            ("runId", wire::string(run_id)),
+            ("approvalId", wire::string(&approval_id)),
+            ("expectedCardDigest", wire::string(&card_digest)),
+        ])),
+    );
+    let card_grant_id = authorized
+        .lookup("grantId")
+        .and_then(JsonValue::as_str)
+        .expect("grantId")
+        .to_string();
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|c| c.lookup("requireApproval"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    // 给 worker/审批线一个调度窗口：没有 approvals.resolve，worker 只能阻塞在 Approval broker。
+    thread::sleep(Duration::from_millis(120));
+    let while_waiting = server.request_ok(
+        "run.status",
+        Some(wire::object(vec![("runId", wire::string(run_id))])),
+    );
+    assert_eq!(
+        while_waiting.lookup("status").and_then(JsonValue::as_str),
+        Some("running"),
+        "grant alone must not approve the workflow approval node: {while_waiting:?}"
+    );
+    assert_eq!(
+        while_waiting
+            .lookup("pendingApprovals")
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    // status.usage 只在 run finish 时写入（运行中为空），这里只断言 grant 尚未消耗（下）。
+    let audits = audit_records_for_capability_via_stdio(&mut server, "kitx.desktop.set-wallpaper");
+    assert!(
+        !audits
+            .iter()
+            .any(|record| record.lookup("decision").and_then(JsonValue::as_str) == Some("allow")),
+        "wallpaper must not execute before approvals.resolve: {audits:?}"
+    );
+    let grants_while_waiting = grants_list_stdio(&mut server);
+    assert_eq!(grants_while_waiting.len(), 3);
+    let card_grant = find_grant(&grants_while_waiting, &card_grant_id);
+    assert_eq!(
+        card_grant
+            .lookup("usage")
+            .and_then(|u| u.lookup("callsUsed"))
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(card_grant.lookup("revokedAt"), Some(&JsonValue::Null));
+
+    let cancelled = server.request_ok(
+        "run.cancel",
+        Some(wire::object(vec![("runId", wire::string(run_id))])),
+    );
+    assert_eq!(
+        cancelled.lookup("kind").and_then(JsonValue::as_str),
+        Some("workflow")
+    );
+    assert_eq!(
+        cancelled.lookup("cancelled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let terminal = wait_for_terminal_stdio(&mut server, run_id);
+    assert_eq!(
+        terminal.lookup("status").and_then(JsonValue::as_str),
+        Some("cancelled"),
+        "cancel while pending after authorize: {terminal:?}"
+    );
+    for grant in grants_list_stdio(&mut server) {
+        assert!(
+            grant
+                .lookup("revokedAt")
+                .and_then(JsonValue::as_integer)
+                .is_some(),
+            "all plan + card grants must be revoked after cancel: {grant:?}"
+        );
+    }
+    let audits_after =
+        audit_records_for_capability_via_stdio(&mut server, "kitx.desktop.set-wallpaper");
+    assert!(!audits_after
+        .iter()
+        .any(|record| record.lookup("decision").and_then(JsonValue::as_str) == Some("allow")));
+
+    server.shutdown();
+}
+
+// round27 负例：gated capability 的 gate 带 retry → workflow_scope 不能派生唯一简单 scope；
+// 卡面 hint eligible=false(reason=workflow_scope_ambiguous)，run.authorize 拒绝且不新增 Grant。
+#[test]
+fn stdio_workflow_production_retry_gate_card_is_not_authorize_eligible() {
+    let mut world = workflow_production_world("stdio-workflow-production-retry-ineligible");
+    let mut server = start_stdio_server(&mut world);
+    let workflow =
+        parse_json(SCENARIO_WALLPAPER_WORKFLOW_RETRY_JSON).expect("retry workflow fixture");
+    let validation = server.request_ok(
+        "workflow.validate",
+        Some(wire::object(vec![("workflow", workflow.clone())])),
+    );
+    assert_eq!(
+        validation.lookup("valid").and_then(JsonValue::as_bool),
+        Some(true),
+        "retry workflow must still be valid: {validation:?}"
+    );
+    let plan_digest = workflow_plan_digest(&validation);
+    let run_id = "run-wf-production-retry-gate";
+    server.request_ok(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", workflow),
+            ("runId", wire::string(run_id)),
+            ("authorizationPlanDigest", wire::string(&plan_digest)),
+        ])),
+    );
+    let card = wait_for_pending_stdio(&mut server, run_id);
+    let approval_id = card
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("approvalId")
+        .to_string();
+    let card_digest = card
+        .lookup("cardDigest")
+        .and_then(JsonValue::as_str)
+        .expect("cardDigest")
+        .to_string();
+    let scope = card
+        .lookup("authorizationScope")
+        .expect("authorizationScope hint (ineligible)");
+    assert_eq!(
+        scope.lookup("eligible").and_then(JsonValue::as_bool),
+        Some(false),
+        "retry gate must not be eligible for v1 workflow card authorize: {scope:?}"
+    );
+    assert_eq!(
+        scope.lookup("reason").and_then(JsonValue::as_str),
+        Some("workflow_scope_ambiguous")
+    );
+    assert_eq!(
+        scope
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.len()),
+        Some(0)
+    );
+
+    let error = server.request_error(
+        "run.authorize",
+        Some(wire::object(vec![
+            ("runId", wire::string(run_id)),
+            ("approvalId", wire::string(&approval_id)),
+            ("expectedCardDigest", wire::string(&card_digest)),
+        ])),
+    );
+    assert_eq!(
+        error.lookup("code").and_then(JsonValue::as_str),
+        Some("invalid_argument"),
+        "ineligible workflow card: {error:?}"
+    );
+    assert_eq!(
+        error
+            .lookup("details")
+            .and_then(|details| details.lookup("reason"))
+            .and_then(JsonValue::as_str),
+        Some("workflow_scope_ambiguous")
+    );
+    let grants = grants_list_stdio(&mut server);
+    assert_eq!(
+        grants.len(),
+        2,
+        "no card grant may be inserted for ineligible card: {grants:?}"
+    );
+    assert!(!grants.iter().any(|grant| {
+        grant
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .map(|caps| {
+                caps.iter()
+                    .any(|cap| cap.as_str() == Some("kitx.desktop.set-wallpaper@1"))
+            })
+            .unwrap_or(false)
+    }));
+
+    let _ = server.request_ok(
+        "run.cancel",
+        Some(wire::object(vec![("runId", wire::string(run_id))])),
+    );
+    let terminal = wait_for_terminal_stdio(&mut server, run_id);
+    assert_eq!(
+        terminal.lookup("status").and_then(JsonValue::as_str),
+        Some("cancelled")
+    );
+    for grant in grants_list_stdio(&mut server) {
+        assert!(grant
+            .lookup("revokedAt")
+            .and_then(JsonValue::as_integer)
+            .is_some());
+    }
     server.shutdown();
 }

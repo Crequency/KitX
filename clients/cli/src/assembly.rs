@@ -517,7 +517,11 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
         // 供 RecorderGovernanceApproval 满足 set-wallpaper 等契约的 approval=required challenge。
         .with_recorder_route(
             Arc::clone(&recorder_registry) as Arc<dyn kitx_node::agent_run::RecorderRoute>
-        ),
+        )
+        // round27：workflow production grant 与 AgentRunHost 共用同一个 GrantStore/issuer。
+        // grant_store 缺省 None 时 run.authorize 返回 agent.governance_missing（fail-closed）。
+        .with_grant_store(Arc::clone(&store))
+        .with_grant_issuer(default_principal.clone()),
     ));
     node.set_agent_run_host(agent_run_host, approval_registry);
     node.set_workflow_run_host(workflow_run_host);

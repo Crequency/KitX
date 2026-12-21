@@ -130,6 +130,7 @@ fn run_start(node: &Node, trace_id: &str, source: &str) -> String {
             inputs: None,
             run_id: None,
             deadline_ms: None,
+            authorization_plan_digest: None,
         })
         .expect("run.start should accept the script");
     assert_eq!(

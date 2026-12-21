@@ -1164,6 +1164,7 @@ impl Node {
                     run_id: query.run_id.clone(),
                     trace_id: query.trace_id.clone(),
                     deadline_ms: query.deadline_ms,
+                    authorization_plan_digest: query.authorization_plan_digest.clone(),
                 };
                 workflow_host.start(request)
             }
@@ -1238,8 +1239,8 @@ impl Node {
         host.trace(&query.run_id, query.after_seq, query.limit)
     }
 
-    /// run.authorize：对当前 pending 的 Agent 普通工具卡签发一条 run 绑定、单次、窄范围 Grant。
-    /// 不是批准（Ask 仍需另行 approvals.resolve）；scope 由 AgentRunHost 从 pending card + contract 派生。
+    /// run.authorize：按 pending card.source 分发到 AgentRunHost（Agent 普通工具卡）或
+    /// WorkflowRunHost（workflow approval 卡，scope 从服务器卡派生），均只签窄 Grant，不批准。
     pub fn run_authorize(
         &self,
         query: &crate::protocol::RunAuthorizeWire,
@@ -1250,6 +1251,40 @@ impl Node {
             approval_id: query.approval_id.clone(),
             expected_card_digest: query.expected_card_digest.clone(),
         };
+        let workflow_host = self.workflow_run_host_opt();
+        let pending_source = runtime
+            .approvals
+            .pending_view(&query.approval_id)
+            .map(|view| view.source.clone());
+        let dispatch_to_workflow = match pending_source.as_deref() {
+            Some("workflow") => true,
+            Some("agent") => false,
+            Some(other) => {
+                return Err(agent_run_authorize_error_to_wire(
+                    crate::agent_run::AgentRunAuthorizeError::Invalid {
+                        reason: "run.authorize_not_eligible",
+                        message: format!(
+                            "approval card source {other:?} is not eligible for run.authorize"
+                        ),
+                    },
+                    &request.run_id,
+                ));
+            }
+            None => workflow_host
+                .as_ref()
+                .map(|host| {
+                    host.has_run(&request.run_id) && runtime.runs.status(&request.run_id).is_none()
+                })
+                .unwrap_or(false),
+        };
+        if dispatch_to_workflow {
+            // dispatch_to_workflow 只可能在 workflow_host 存在且 run 归属 workflow 时为真。
+            // 用 fallible accessor（而非 expect）避免假想状态让请求路径 panic；缺失时仍是 unsupported。
+            let host = self.workflow_run_host()?;
+            return host
+                .authorize(&request)
+                .map_err(|error| agent_run_authorize_error_to_wire(error, &request.run_id));
+        }
         match runtime.runs.authorize(&request) {
             Ok(authorization) => Ok(authorization.to_json()),
             Err(error) => Err(agent_run_authorize_error_to_wire(error, &request.run_id)),

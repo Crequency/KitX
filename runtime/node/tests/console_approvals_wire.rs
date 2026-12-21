@@ -222,6 +222,7 @@ fn without_agent_run_host_approvals_and_runs_are_unsupported() {
             inputs: None,
             run_id: None,
             deadline_ms: None,
+            authorization_plan_digest: None,
         })
         .expect_err("workflow kind without workflow host");
     assert_eq!(error.code, "lifecycle.unsupported_operation");

@@ -1,0 +1,105 @@
+{
+  "schema": "kitx.workflow/1",
+  "id": "wf-cli-scenario-wallpaper",
+  "title": "M4 场景：照片 → 水彩 → 壁纸（testOnly 模拟 Provider）",
+  "revision": 1,
+  "nodes": [
+    {
+      "id": "gallery",
+      "kind": "capability",
+      "capability": "kitx.gallery.latest-image@1",
+      "label": "取最新照片（模拟）"
+    },
+    {
+      "id": "style",
+      "kind": "capability",
+      "capability": "kitx.image.style-transfer@1",
+      "label": "水彩风格（模拟）",
+      "bindings": [
+        {
+          "port": "image",
+          "source": {
+            "kind": "ref",
+            "node": "gallery",
+            "port": "image"
+          }
+        },
+        {
+          "port": "style",
+          "source": {
+            "kind": "literal",
+            "value": "watercolor"
+          }
+        },
+        {
+          "port": "strength",
+          "source": {
+            "kind": "literal",
+            "value": 0.6
+          }
+        }
+      ]
+    },
+    {
+      "id": "style_ok",
+      "kind": "compare",
+      "op": "is_not_null",
+      "left": {
+        "kind": "ref",
+        "node": "style",
+        "port": "image"
+      }
+    },
+    {
+      "id": "approve",
+      "kind": "approval",
+      "prompt": "允许把生成的水彩画设为桌面壁纸？（testOnly 模拟）",
+      "approvalCapability": "kitx.desktop.set-wallpaper@1",
+      "when": {
+        "kind": "ref",
+        "node": "style_ok",
+        "port": "result"
+      }
+    },
+    {
+      "id": "wallpaper",
+      "kind": "capability",
+      "capability": "kitx.desktop.set-wallpaper@1",
+      "label": "设为桌面壁纸（仅模拟，不修改真实桌面）",
+      "retry": { "maxAttempts": 2, "backoffMs": 0 },
+      "when": {
+        "kind": "ref",
+        "node": "approve",
+        "port": "approved"
+      },
+      "bindings": [
+        {
+          "port": "image",
+          "source": {
+            "kind": "ref",
+            "node": "style",
+            "port": "image"
+          }
+        }
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "name": "image",
+      "type": {
+        "kind": "json"
+      },
+      "fromNode": "style",
+      "fromPort": "image"
+    },
+    {
+      "name": "applied",
+      "type": {
+        "kind": "json"
+      },
+      "fromNode": "wallpaper",
+      "fromPort": "applied"
+    }
+  ]
+}
