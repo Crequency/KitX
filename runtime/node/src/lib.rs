@@ -31,6 +31,7 @@ pub mod ulid;
 pub mod wire;
 pub mod workflow;
 pub mod workflow_run;
+pub mod toolcall_bridge;
 
 pub use account::{AccountResolver, ReplicaAccountResolver};
 pub use lap::{LapStore, LAP_STATE_FILE, LAP_STATUS_SCHEMA};
@@ -40,6 +41,13 @@ pub use node::{
     ShutdownReport,
 };
 pub use package::{NoPackageHost, PackageHost};
+pub use toolcall_bridge::{
+    build_gateway_messages, decode_tool_name, encode_tool_name, enforce_gateway_context_budget,
+    evaluate_tool_failure, format_tool_observation, gateway_context_chars,
+    isolated_tool_to_gateway_schema, isolated_tools_to_gateway_definitions,
+    isolated_tools_to_gateway_schemas, BridgedToolCall, NativeToolCallGatewayModel,
+    RetryDisposition, SanitizedObservation, SanitizedToolFailure, ToolCallBatch, ToolRetryPolicy,
+};
 
 /// 本地 IPC 协议版本（与 `standard/spec/10-versioning.md` 的 protocol 一致）。
 pub const PROTOCOL_VERSION: u64 = wire::PROTOCOL_VERSION;

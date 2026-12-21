@@ -1073,6 +1073,35 @@ fn gateway_prompt_payload_with_tools(
         start += 1;
     }
 }
+/// 供 GatewayDecisionModel（JSON 决定协议）与 NativeToolCallGatewayModel（native tool_calls）
+/// 共用的候选卡片 → 隔离工具 schema 挂载逻辑；不复制信任来源判定或 ToolSet 预算语义。
+pub(crate) fn collect_isolated_tools(
+    index: &kitx_capability_index::CapabilityIndex,
+    cards: &[AgentCapabilityCard],
+    toolset_budget: ToolSetBudget,
+) -> AgentResult<Vec<IsolatedToolSchema>> {
+    if cards.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keys: Vec<CapabilityKey> = Vec::new();
+    let mut origins: BTreeMap<CapabilityKey, TrustOrigin> = BTreeMap::new();
+    for card in cards {
+        let key = CapabilityKey::new(card.capability.id.clone(), card.capability.major);
+        if !keys.contains(&key) {
+            origins.insert(key.clone(), trust_origin_for(index, &key));
+            keys.push(key);
+        }
+    }
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut toolset = ToolSet::new(toolset_budget);
+    toolset
+        .mount_from_index(index, &keys, &origins)
+        .map_err(|error| AgentError::model_failed(format!("toolset_error: {}", error)))?;
+    Ok(toolset.active_tools())
+}
+
 impl GatewayDecisionModel {
     fn new(
         node_id: &str,
@@ -1167,23 +1196,7 @@ impl GatewayDecisionModel {
                 "tool_schema_index_missing: include_tool_schemas=true 且存在候选卡片，但 capability_index 缺失",
             ));
         };
-        let mut keys: Vec<CapabilityKey> = Vec::new();
-        let mut origins: BTreeMap<CapabilityKey, TrustOrigin> = BTreeMap::new();
-        for card in request.cards {
-            let key = CapabilityKey::new(card.capability.id.clone(), card.capability.major);
-            if !keys.contains(&key) {
-                origins.insert(key.clone(), trust_origin_for(index, &key));
-                keys.push(key);
-            }
-        }
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut toolset = ToolSet::new(self.toolset_budget);
-        toolset
-            .mount_from_index(index, &keys, &origins)
-            .map_err(|error| AgentError::model_failed(format!("toolset_error: {}", error)))?;
-        Ok(toolset.active_tools())
+        collect_isolated_tools(index, request.cards, self.toolset_budget)
     }
 }
 
