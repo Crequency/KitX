@@ -20,14 +20,15 @@ use std::sync::{Arc, Mutex};
 use kitx_agent_runtime::{
     host_arch_for_manifest, host_os_for_manifest, provider_base_id, ActionRequest, AgentError,
     AgentErrorCode, AgentResult, AgentRuntime, AgentRuntimeConfig, ApprovalResolution,
-    ApprovalScope, BaselineFactSource, BaselineFacts, CancelToken,
+    ApprovalScope, BaselineFactSource, BaselineFacts, BudgetSnapshot, CancelToken,
     CapabilityCard as AgentCapabilityCard, CapabilityGap, CapabilityIndex as AgentCapabilityIndex,
     CapabilityQuery as AgentCapabilityQuery, CapabilityRef as AgentCapabilityRef,
     CapabilitySchema as AgentCapabilitySchema, EvaluatedBaselineGuard, Goal, GrantApproval,
     GrantOutcome, GrantRequest, HostBridge, InstallOutcome, InstallRequest, ModelClient,
-    ModelDecision, ModelLocation, ModelRequest as AgentModelRequest, ModelTurn, ModelUsage,
-    PermissionFacts, PlatformFacts, ProviderOrigin, RunOutcome, RunStatus, ToolBinding, ToolCall,
-    ToolFailure, ToolInvoker, ToolOutcome, ToolStatus, TraceEventKind,
+    ModelDecision, ModelLocation, ModelPurpose, ModelRequest as AgentModelRequest,
+    ModelRequirement, ModelTurn, ModelUsage, PermissionFacts, PlatformFacts, ProviderOrigin,
+    RunOutcome, RunStatus, ToolBinding, ToolCall, ToolFailure, ToolInvoker, ToolOutcome,
+    ToolStatus, TraceEventKind, TranscriptEntry,
 };
 pub use kitx_agent_runtime::{
     ActionClass, AutonomyLevel, AutonomyPolicy, RevocationFacts, RunLimits, SignatureFacts,
@@ -787,6 +788,10 @@ pub struct GatewayDecisionModelConfig {
     pub provider_id: String,
     pub api_key_env: Option<String>,
     pub timeout_ms: u64,
+    /// 传给模型的 system+user JSON 字符上限（确定性裁剪；默认保守值）。
+    pub max_context_chars: usize,
+    /// 最多保留多少条 transcript 历史（仍会受 max_context_chars 约束）。
+    pub max_messages: usize,
 }
 
 impl GatewayDecisionModelConfig {
@@ -797,6 +802,8 @@ impl GatewayDecisionModelConfig {
             provider_id: "kitx.openai-compat".to_string(),
             api_key_env: Some("KITX_OPENAI_API_KEY".to_string()),
             timeout_ms: 30_000,
+            max_context_chars: 48_000,
+            max_messages: 32,
         }
     }
 
@@ -821,6 +828,12 @@ impl GatewayDecisionModelConfig {
         self
     }
 
+    pub fn with_context_budget(mut self, max_context_chars: usize, max_messages: usize) -> Self {
+        self.max_context_chars = max_context_chars.max(1);
+        self.max_messages = max_messages.max(1);
+        self
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.base_url.trim().is_empty() {
             return Err("gateway model base_url 不能为空".to_string());
@@ -833,6 +846,12 @@ impl GatewayDecisionModelConfig {
         }
         if self.timeout_ms == 0 {
             return Err("gateway model timeout_ms 必须大于 0".to_string());
+        }
+        if self.max_context_chars == 0 {
+            return Err("gateway model max_context_chars 必须大于 0".to_string());
+        }
+        if self.max_messages == 0 {
+            return Err("gateway model max_messages 必须大于 0".to_string());
         }
         kitx_model_gateway::validate_loopback_base_url(&self.base_url)
             .map_err(|error| format!("gateway model base_url 无效：{}", error.message()))?;
@@ -851,8 +870,77 @@ struct GatewayDecisionModel {
     provider_id: String,
     trace_id: String,
     timeout_ms: u64,
+    max_context_chars: usize,
+    max_messages: usize,
 }
 
+/// Gateway JSON 决定协议的确定性上下文裁剪：保留 system + goal/cards + 最新 transcript；
+/// 只从最旧的 transcript 开始丢；标记只含计数/上限，不包含被丢内容。
+fn gateway_prompt_payload(
+    request: &AgentModelRequest<'_>,
+    max_context_chars: usize,
+    max_messages: usize,
+) -> JsonValue {
+    let total = request.transcript.len();
+    let max_messages = max_messages.max(1);
+    let system_chars = SCRIPT_SYSTEM_PROMPT.chars().count();
+    let mut start = total.saturating_sub(max_messages);
+    loop {
+        let included = total.saturating_sub(start);
+        let mut payload = wire::object(vec![
+            (
+                "purpose",
+                JsonValue::String(request.purpose.as_str().to_string()),
+            ),
+            ("goal", request.goal.to_json()),
+            ("requirements", request.requirements.to_json()),
+            (
+                "cards",
+                JsonValue::Array(request.cards.iter().map(|card| card.to_json()).collect()),
+            ),
+            (
+                "transcript",
+                JsonValue::Array(
+                    request.transcript[start..]
+                        .iter()
+                        .map(TranscriptEntry::to_json)
+                        .collect(),
+                ),
+            ),
+            ("budget", request.budget.to_json()),
+        ]);
+        let chars = system_chars + to_json_string(&payload).chars().count();
+        let over_budget = chars > max_context_chars;
+        let truncated = start > 0 || over_budget;
+        if !truncated {
+            return payload;
+        }
+        let marker = wire::object(vec![
+            ("maxContextChars", wire::number(max_context_chars as i64)),
+            ("maxMessages", wire::number(max_messages as i64)),
+            ("systemPromptChars", wire::number(system_chars as i64)),
+            ("includedMessages", wire::number(included as i64)),
+            ("omittedMessages", wire::number(start as i64)),
+            ("truncated", JsonValue::Bool(true)),
+            ("overBudget", JsonValue::Bool(over_budget)),
+            (
+                "reason",
+                wire::string(if over_budget {
+                    "context_budget_exceeded"
+                } else {
+                    "oldest_transcript_trimmed"
+                }),
+            ),
+        ]);
+        if let JsonValue::Object(pairs) = &mut payload {
+            pairs.push(("contextBudget".to_string(), marker));
+        }
+        if chars <= max_context_chars || start + 1 >= total {
+            return payload;
+        }
+        start += 1;
+    }
+}
 impl GatewayDecisionModel {
     fn new(
         node_id: &str,
@@ -916,13 +1004,15 @@ impl GatewayDecisionModel {
             provider_id: config.provider_id,
             trace_id: trace_id.to_string(),
             timeout_ms: config.timeout_ms,
+            max_context_chars: config.max_context_chars,
+            max_messages: config.max_messages,
         })
     }
 }
 
 impl ModelClient for GatewayDecisionModel {
     fn respond(&mut self, request: AgentModelRequest<'_>) -> AgentResult<ModelTurn> {
-        let payload = ScriptedGatewayModel::prompt_payload(&request);
+        let payload = gateway_prompt_payload(&request, self.max_context_chars, self.max_messages);
         let gateway_request = GatewayModelRequest::new(ModelTarget::Reference(
             ModelRef::new(self.model_id.clone()).with_provider_id(self.provider_id.clone()),
         ))
@@ -3592,5 +3682,79 @@ mod tests {
             Err(_) => true,
         };
         assert!(failed, "invalid model JSON must fail closed");
+    }
+
+    #[test]
+    fn gateway_prompt_payload_trims_oldest_transcript_and_keeps_latest() {
+        let goal = Goal::new(
+            "goal-context",
+            "context budget",
+            Principal::local_user("u-context"),
+        );
+        let requirements = ModelRequirement::default();
+        let budget = BudgetSnapshot {
+            limits: RunLimits::default(),
+            steps_used: 0,
+            tool_calls_used: 0,
+            model_calls_used: 0,
+            cost_units_used: 0,
+            elapsed_ms: 0,
+        };
+        let transcript: Vec<TranscriptEntry> = (0..40)
+            .map(|index| TranscriptEntry::Observation {
+                step: index,
+                succeeded: true,
+                summary: if index == 0 {
+                    "OLDEST-SHOULD-BE-DROPPED".to_string()
+                } else if index == 39 {
+                    "LATEST-USER-SENTINEL".to_string()
+                } else {
+                    format!("history-{index}-")
+                },
+                detail: None,
+            })
+            .collect();
+        // 让历史足够长，触发字符预算而不只是条数预算。
+        let mut transcript = transcript;
+        for entry in &mut transcript {
+            if let TranscriptEntry::Observation { summary, .. } = entry {
+                summary.push_str(&"x".repeat(500));
+            }
+        }
+        let request = AgentModelRequest {
+            purpose: ModelPurpose::Plan,
+            goal: &goal,
+            requirements: &requirements,
+            cards: &[],
+            transcript: &transcript,
+            budget: &budget,
+        };
+        let payload = gateway_prompt_payload(&request, 2_500, 8);
+        let text = to_json_string(&payload);
+        assert!(
+            text.len() <= 2_500,
+            "payload must fit char budget: {}",
+            text.len()
+        );
+        assert!(text.contains("LATEST-USER-SENTINEL"));
+        assert!(!text.contains("OLDEST-SHOULD-BE-DROPPED"));
+        assert!(text.contains("contextBudget"));
+        let marker = payload.lookup("contextBudget").expect("context marker");
+        assert_eq!(
+            marker.lookup("truncated").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert!(
+            marker
+                .lookup("omittedMessages")
+                .and_then(JsonValue::as_integer)
+                .unwrap_or(0)
+                > 0
+        );
+        assert!(payload
+            .lookup("transcript")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.len() <= 8)
+            .unwrap_or(false));
     }
 }
