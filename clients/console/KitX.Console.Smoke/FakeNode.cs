@@ -44,6 +44,11 @@ internal static class FakeNode
         var approvalReason = (string?)null;
         long approvalResolvedAt = 1700000100000L;
         var runCancelRequested = false;
+        // scenario "approvals-slow": first approvals.list is immediate; later list calls sleep
+        // so the Console timer tick is still awaiting when OnClosing fires (race test only).
+        var approvalsManyListCalls = 0;
+        // scenario "agentrun-polls": first two run.status polls = running, third+ = completed.
+        var runStatusPolls = 0;
 
         string? line;
         while ((line = System.Console.In.ReadLine()) is not null)
@@ -176,7 +181,7 @@ internal static class FakeNode
 
                 case "approvals.list":
                 {
-                    if (scenario == "approvals-many")
+                    if (scenario == "approvals-many" || scenario == "approvals-slow")
                     {
                         var manyStatus = "pending";
                         var manyIncludeResolved = false;
@@ -247,6 +252,13 @@ internal static class FakeNode
                                 },
                                 ["workflow"] = null,
                             });
+                        }
+
+                        if (scenario == "approvals-slow")
+                        {
+                            approvalsManyListCalls++;
+                            if (approvalsManyListCalls >= 2)
+                                Thread.Sleep(3000);
                         }
 
                         Write(output, new Dictionary<string, object?>
@@ -438,7 +450,7 @@ internal static class FakeNode
 
                 case "run.start":
                 {
-                    if (scenario != "approvals-run")
+                    if (scenario != "approvals-run" && scenario != "agentrun-polls")
                     {
                         WriteUnsupported(output, id, method);
                         break;
@@ -466,6 +478,7 @@ internal static class FakeNode
                         break;
                     }
                     runCancelRequested = false;
+                    runStatusPolls = 0;
                     Write(output, new Dictionary<string, object?>
                     {
                         ["protocol"] = 1,
@@ -482,7 +495,7 @@ internal static class FakeNode
 
                 case "run.status":
                 {
-                    if (scenario != "approvals-run")
+                    if (scenario != "approvals-run" && scenario != "agentrun-polls")
                     {
                         WriteUnsupported(output, id, method);
                         break;
@@ -495,6 +508,29 @@ internal static class FakeNode
                     {
                         WriteError(output, id, "run.not_found", "lifecycle", "run not found: " + runId,
                             new Dictionary<string, object?> { ["reason"] = "run.not_found", ["runId"] = runId });
+                        break;
+                    }
+                    if (scenario == "agentrun-polls")
+                    {
+                        runStatusPolls++;
+                        var pollDone = runStatusPolls >= 3;
+                        Write(output, new Dictionary<string, object?>
+                        {
+                            ["protocol"] = 1,
+                            ["id"] = id,
+                            ["result"] = new Dictionary<string, object?>
+                            {
+                                ["runId"] = "run-fake-0001",
+                                ["traceId"] = "tr-fake-run-1",
+                                ["status"] = pollDone ? "completed" : "running",
+                                ["startedAtMs"] = 1700000000100L,
+                                ["endedAtMs"] = pollDone ? 1700000000900L : null,
+                                ["exitCode"] = pollDone ? (object?)0 : null,
+                                ["error"] = null,
+                                ["pendingApprovals"] = 0,
+                                ["cancelRequested"] = false,
+                            },
+                        });
                         break;
                     }
                     Write(output, new Dictionary<string, object?>

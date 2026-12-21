@@ -85,9 +85,10 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
   | `--auto-close-ms <ms>` | 短 UI smoke：窗口到点自动关闭（会走 session Dispose / graceful shutdown） |
   | `--auto-invoke` | 短 UI smoke：连接成功后自动调用一次 `kitx.system.info@1` |
 | `--auto-pages` | 短 UI smoke：连接后按导航 handler 依次打开 grants → approvals → agentrun → audit → invocations → 返回启动页并打印各列表 total；审批页会额外等一次 2s timer tick（等 tick 计数最多 4s；有 populated 数据时再做 next page/filter/clear smoke） |
+  | `--auto-agent` | 短 UI smoke：打开 Agent 运行页 → 调真实 OnAgentStartClick handler（默认 goal + finish-only script）→ run.start 成功后 re-arm → 2s timer 轮询 run.status 到 terminal → stop。需 fake host `agentrun-polls`（run.status 前两次 running、第三次 completed/exit0）；配合 `--auto-close-ms 12000` |
   | `--help` | 用法 |
 
-  注：`--auto-close-ms` / `--auto-invoke` / `--auto-pages` 是 **仅测试 / 冒烟用 flags**，并受 **KITX_CONSOLE_SMOKE=1 gate** 保护：未设该环境变量（或值不是 `1`）时 AppCli.Parse 直接报错，进程 **exit 2**（不创建窗口、不连接 Node）。只有显式 `$env:KITX_CONSOLE_SMOKE = '1'` 才接受。`--probe` / `--probe-expect` 是 headless 自动检查，不在此 UI gate 内（它们不自动操作 UI）。
+  注：`--auto-close-ms` / `--auto-invoke` / `--auto-pages` / `--auto-agent` 是 **仅测试 / 冒烟用 flags**，并受 **KITX_CONSOLE_SMOKE=1 gate** 保护：未设该环境变量（或值不是 `1`）时 AppCli.Parse 直接报错，进程 **exit 2**（不创建窗口、不连接 Node）。只有显式 `$env:KITX_CONSOLE_SMOKE = '1'` 才接受。`--probe` / `--probe-expect` 是 headless 自动检查，不在此 UI gate 内（它们不自动操作 UI）。
 
   示例（仓库根；先构建）：
 
@@ -131,6 +132,8 @@ dotnet run --project 'clients/console/KitX.Console.Smoke/KitX.Console.Smoke.cspr
 3. Console 本地 API（dev-test 隔离身份的一次性 Node）：grants.list 看到 grant-test-console-ui；audit/invocations 初始为空；invoke 后 invocations 摘要/filters/offset 分页 + audit 的 allow 记录；grants.revoke → revokedAt → 幂等重复 → 后续 invoke 得 permission.revoked；未知 grant → invalid_argument/grant_not_found。
 4. approvals / Agent run（fake `approvals-run` 场景，stateful wire peer）：approvals.list pending DTO parse（含脱敏断言：序列化后的卡片不含 input 字段、未知字段被忽略）；status filter（approved 空 / all 含 pending）；approvals.resolve：wrong digest→approval.stale、approve→approved/scope=once/resolvedBy=local-stdio、同 decision 重复→alreadyResolved=true、不同 decision→approval.already_resolved(details.status=approved)、未知 id→approval.not_found、resolved 列表含 resolution；run.start→running→run.status→run.cancel→cancelled status + cancelRequested，run.not_found 与 agent.script_invalid。
 6. populated approvals UI smoke（test-only，可选）：把 App 的 --node 指向 KitX.Console.Smoke.exe，设 KITX_CONSOLE_FAKE_NODE=approvals-many + KITX_CONSOLE_SMOKE=1，运行 `--auto-pages --auto-close-ms 12000`。Smoke 的 Program 在 `--stdio` + 该 env 时进入 FakeNode.Run(scenario)。approvals-many 返回 120 条 pending（支持 limit/offset/runId/source 过滤）；App auto-pages 会在审批页等到至少一次 2s timer tick（最多等 4s），再跑下一页（offset 50→apr-many-051）、runId 过滤（40 条）、source 过滤（60 条）与清空恢复 120 条，并输出 `approvals populated smoke` 日志。
+7. `--auto-agent` + fake `agentrun-polls`（test-only）：`KITX_CONSOLE_FAKE_NODE=agentrun-polls KITX_CONSOLE_SMOKE=1`，`--node <Smoke.exe> --auto-agent --auto-close-ms 12000`。日志会出现 auto-agent start → run.start running → auto-refresh timer ON page=agentrun → auto-agent started status=running timer=ON ticks=0 → auto-refresh agentrun status=running → (2s later) status=completed → timer OFF → auto-agent final status=completed exitCode=0 ticks=2 timer=OFF。
+8. close-during-tick race（test-only）：`KITX_CONSOLE_FAKE_NODE=approvals-slow`，`--auto-pages --auto-close-ms 3000`。第一次 approvals.list 立即（timer ON），第二次（timer tick 的 await）fake 睡 3s；auto-close 在 tick await 中触发 OnClosing（wasEnabled=true Stop）；响应回来后的 tick 见 closing → 打 `auto-refresh tick: window closing/closed; skip Render`，不 Render、不 re-arm，进程 exit0。
 5. 脚本化 fake-node 的 pending 回归：重复 in-flight id 被拒且完成后同名 RequestId 可复用、响应乱序仍按 id 关联、shutdown ack 先于在途结果仍能交付、入站 >4 MiB 帧被拒（`KitX.Console.Smoke --fake-node duplicate|out-of-order|shutdown-race|oversized`，只用于测试，不是 Node 实现）。
 
 pending 表在收到响应帧（DispatchLine）时立即移除；SendRequestAsync 的 finally 再做一次按引用比对的移除，成功/失败/取消都不会留下条目。

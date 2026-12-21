@@ -36,6 +36,9 @@ public sealed record AppCli
     /// <summary>Short UI smoke: after connect, visit grants / approvals / agentrun / audit / invocations pages via the UI path.</summary>
     public bool AutoPages { get; init; }
 
+    /// <summary>Short UI smoke: after connect, open Agent run page and start a run through the UI handler, then wait for terminal.</summary>
+    public bool AutoAgent { get; init; }
+
     public bool ShowHelp { get; init; }
 
     public bool UsesDevTestIdentity => !string.IsNullOrWhiteSpace(DevTestIdentityLabel);
@@ -72,6 +75,7 @@ public sealed record AppCli
         int? autoCloseMs = null;
         var autoInvoke = false;
         var autoPages = false;
+        var autoAgent = false;
         var help = false;
         string? probeExpect = null;
 
@@ -99,6 +103,9 @@ public sealed record AppCli
                 case "--auto-pages":
                     autoPages = true;
                     break;
+                case "--auto-agent":
+                    autoAgent = true;
+                    break;
                 case "--auto-close-ms":
                     var value = NextValue(args, ref index, "--auto-close-ms");
                     if (!int.TryParse(value, out var milliseconds) || milliseconds < 100)
@@ -116,7 +123,7 @@ public sealed record AppCli
 
         if (probeExpect is not null && !probe)
             throw new ArgumentException("--probe-expect requires --probe.");
-        if ((autoCloseMs is not null || autoInvoke || autoPages) && !SmokeGateEnabled)
+        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent) && !SmokeGateEnabled)
             throw new ArgumentException("--auto-* flags require environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
 
         return new AppCli
@@ -128,6 +135,7 @@ public sealed record AppCli
             AutoCloseMs = autoCloseMs,
             AutoInvoke = autoInvoke,
             AutoPages = autoPages,
+            AutoAgent = autoAgent,
             ShowHelp = help,
         };
     }
@@ -174,6 +182,10 @@ public sealed record AppCli
           --auto-pages              Short UI smoke: after connect, visit the grants / approvals /
                                     agentrun / audit / invocations pages (same handlers as the
                                     nav buttons) and print their totals. Combine with --auto-close-ms.
+          --auto-agent              Short UI smoke: after connect, open the Agent run page, fill the
+                                    default goal/script and press Start through the UI handler; wait
+                                    for the run to reach a terminal status (fake host: agentrun-polls).
+                                    Combine with --auto-close-ms (recommended 12000).
           --probe                   Headless flow; with --dev-test-identity it also revokes the
                                     isolated test grant of the throwaway Node it spawned. Also
                                     checks approvals.list and a finish-only run.start/status/cancel.

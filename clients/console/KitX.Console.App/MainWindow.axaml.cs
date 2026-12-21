@@ -380,7 +380,7 @@ public partial class MainWindow : Window
     {
         Dispatcher.UIThread.Post(() =>
         {
-            if (!_closed)
+            if (!_closed && !_closing)
                 Render();
         });
     }
@@ -471,6 +471,9 @@ public partial class MainWindow : Window
 
         if (_cli.AutoPages && _session.State == NodeConnectionState.Connected)
             await RunAutoPagesSmokeAsync();
+
+        if (_cli.AutoAgent && _session.State == NodeConnectionState.Connected)
+            await RunAutoAgentRunSmokeAsync();
     }
 
     /// <summary>--auto-pages (short UI smoke): drive the same page handlers the nav buttons call.</summary>
@@ -478,6 +481,8 @@ public partial class MainWindow : Window
     {
         foreach (var page in new[] { "grants", "approvals", "agentrun", "audit", "invocations", "startup" })
         {
+            if (_closing || _closed)
+                break;
             await ShowPageAsync(page);
             switch (page)
             {
@@ -494,12 +499,15 @@ public partial class MainWindow : Window
                     // cannot make the smoke flaky.
                     var tickCountBefore = _autoRefreshTickCount;
                     var tickDeadline = DateTime.UtcNow.AddSeconds(4);
-                    while (_autoRefreshTickCount == tickCountBefore && DateTime.UtcNow < tickDeadline)
+                    while (_autoRefreshTickCount == tickCountBefore && DateTime.UtcNow < tickDeadline
+                        && !_closing && !_closed)
                         await Task.Delay(100);
                     System.Console.WriteLine("[app] auto-page approvals after wait: tickObserved="
                         + (_autoRefreshTickCount > tickCountBefore ? "true" : "false") + " total="
                         + (_session.Approvals?.Total.ToString() ?? "null") + " pending="
                         + (_session.Approvals?.Pending.ToString() ?? "null") + " error=" + (_session.ApprovalsErrorText ?? "-"));
+                    if (_closing || _closed)
+                        return;
                     await RunPopulatedApprovalsSmokeAsync();
                     break;
                 case "agentrun":
@@ -589,6 +597,47 @@ public partial class MainWindow : Window
         System.Console.WriteLine("[app] approvals populated smoke cleared: total="
             + (_session.Approvals?.Total.ToString() ?? "null") + " offset=" + _approvalsOffset
             + " shown=" + (_session.Approvals?.Approvals.Count.ToString() ?? "null"));
+    }
+
+    /// <summary>
+    /// --auto-agent (gated smoke): open the Agent run page, invoke the real Start button
+    /// handler with the default goal + finish-only script, then let the 2s timer poll a
+    /// nonterminal fake host run.status until terminal (fake scenario: agentrun-polls).
+    /// </summary>
+    private async Task RunAutoAgentRunSmokeAsync()
+    {
+        await ShowPageAsync("agentrun");
+        if (_session.State != NodeConnectionState.Connected)
+            return;
+
+        _agentGoalBox.Text = "console auto agent run";
+        _agentScriptBox.Text = DefaultAgentScript;
+        System.Console.WriteLine("[app] auto-agent: start via OnAgentStartClick handler");
+        OnAgentStartClick(this, null!);
+
+        var startDeadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < startDeadline && (_agentBusy || _session.AgentRunStarted is null))
+            await Task.Delay(50);
+
+        if (_session.AgentRunStarted is null)
+        {
+            System.Console.WriteLine("[app] auto-agent: run.start failed: " + (_session.AgentRunErrorText ?? "-"));
+            return;
+        }
+
+        System.Console.WriteLine("[app] auto-agent: started runId=" + _session.AgentRunStarted.RunId
+            + " status=" + (_session.AgentRunStatus?.Status ?? "-")
+            + " timer=" + (_autoRefreshTimer.IsEnabled ? "ON" : "OFF")
+            + " ticks=" + _autoRefreshTickCount);
+
+        var terminalDeadline = DateTime.UtcNow.AddSeconds(12);
+        while (DateTime.UtcNow < terminalDeadline && !IsTerminalAgentRunStatus(_session.AgentRunStatus?.Status))
+            await Task.Delay(100);
+
+        System.Console.WriteLine("[app] auto-agent: final status=" + (_session.AgentRunStatus?.Status ?? "null")
+            + " exitCode=" + (_session.AgentRunStatus?.ExitCode?.ToString() ?? "-")
+            + " ticks=" + _autoRefreshTickCount
+            + " timer=" + (_autoRefreshTimer.IsEnabled ? "ON" : "OFF"));
     }
 
     private async Task DisconnectAsync()
@@ -1349,8 +1398,13 @@ public partial class MainWindow : Window
 
     private async void OnAutoRefreshTimerTick(object? sender, EventArgs e)
     {
-        if (_autoRefreshBusy || _closed || _closing)
+        if (_autoRefreshBusy)
             return;
+        if (_closed || _closing)
+        {
+            _autoRefreshTimer.Stop();
+            return;
+        }
 
         if (_session.State != NodeConnectionState.Connected)
         {
@@ -1377,10 +1431,14 @@ public partial class MainWindow : Window
             if (_currentPage == "approvals")
             {
                 await _session.RefreshApprovalsAsync(BuildApprovalsQuery(), CancellationToken.None);
+                if (_closed || _closing)
+                    return;
                 if (_session.Approvals is { Total: > 0, Approvals.Count: 0 } && _approvalsOffset > 0)
                 {
                     _approvalsOffset = 0;
                     await _session.RefreshApprovalsAsync(BuildApprovalsQuery(), CancellationToken.None);
+                    if (_closed || _closing)
+                        return;
                 }
                 _autoRefreshTickCount++;
                 if (_session.Approvals is { } autoApprovals)
@@ -1391,6 +1449,9 @@ public partial class MainWindow : Window
             else if (_currentPage == "agentrun")
             {
                 await _session.RefreshAgentRunStatusAsync(CancellationToken.None);
+                if (_closed || _closing)
+                    return;
+                _autoRefreshTickCount++;
                 if (_session.AgentRunStatus is { } autoRunStatus)
                     System.Console.WriteLine("[app] auto-refresh agentrun: status=" + autoRunStatus.Status
                         + " runId=" + autoRunStatus.RunId);
@@ -1405,7 +1466,17 @@ public partial class MainWindow : Window
         finally
         {
             _autoRefreshBusy = false;
-            Render();
+            if (_closed || _closing)
+            {
+                // A close can land while a tick awaits. Do not Render (Render also calls
+                // UpdateAutoRefreshTimer) or re-arm after the window is closing/closed.
+                _autoRefreshTimer.Stop();
+                System.Console.WriteLine("[app] auto-refresh tick: window closing/closed; skip Render");
+            }
+            else
+            {
+                Render();
+            }
         }
     }
 
