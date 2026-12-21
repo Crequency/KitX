@@ -90,6 +90,9 @@ public sealed record AppCli
     /// <summary>Short UI smoke (gated): default u-local production plan consent + gated run.authorize scenario-wallpaper.</summary>
     public bool AutoWorkflowPlanApproval { get; init; }
 
+    /// <summary>Short UI smoke (gated): real Node wrong-planDigest negative through the Workflow Run handler.</summary>
+    public bool AutoWorkflowPlanBadDigest { get; init; }
+
     public bool ShowHelp { get; init; }
 
     public bool UsesDevTestIdentity => !string.IsNullOrWhiteSpace(DevTestIdentityLabel);
@@ -163,6 +166,7 @@ public sealed record AppCli
         var autoWorkflowApproval = false;
         var autoWorkflowPlan = false;
         var autoWorkflowPlanApproval = false;
+        var autoWorkflowPlanBadDigest = false;
         var help = false;
         string? probeExpect = null;
 
@@ -244,6 +248,9 @@ public sealed record AppCli
                 case "--auto-workflow-plan-approval":
                     autoWorkflowPlanApproval = true;
                     break;
+                case "--auto-workflow-plan-bad-digest":
+                    autoWorkflowPlanBadDigest = true;
+                    break;
                 case "--auto-close-ms":
                     var value = NextValue(args, ref index, "--auto-close-ms");
                     if (!int.TryParse(value, out var milliseconds) || milliseconds < 100)
@@ -319,6 +326,12 @@ public sealed record AppCli
             throw new ArgumentException("--auto-workflow-plan-approval requires default u-local identity (do not pass --dev-test-identity).");
         if (autoWorkflowPlanApproval && !withTestScenarios)
             throw new ArgumentException("--auto-workflow-plan-approval requires --with-test-scenarios (testOnly scenario providers, env-gated).");
+        if (autoWorkflowPlanBadDigest && !string.IsNullOrWhiteSpace(devLabel))
+            throw new ArgumentException("--auto-workflow-plan-bad-digest requires default u-local identity (do not pass --dev-test-identity).");
+        if (autoWorkflowPlanBadDigest && (probe || probeApproval || probeApprovalApprove || probeApprovalAuthorize || probeWorkflow || probeWorkflowApproval || probeWorkflowCancel || probeWorkflowPlan || probeWorkflowPlanApproval || probeWorkflowWrongDigest))
+            throw new ArgumentException("--auto-workflow-plan-bad-digest cannot be combined with a probe.");
+        if (autoWorkflowPlanBadDigest && (autoInvoke || autoPages || autoAgent || autoApproval || autoApprovalAuthorize || autoWorkflow || autoWorkflowApproval || autoWorkflowPlan || autoWorkflowPlanApproval))
+            throw new ArgumentException("--auto-workflow-plan-bad-digest cannot be combined with another auto action flag.");
         if (autoWorkflowApproval && (string.IsNullOrWhiteSpace(devLabel) || !devTestScenarios))
             throw new ArgumentException("--auto-workflow-approval requires --dev-test-identity <label> and --dev-test-scenarios.");
         if (probeApprovalAuthorize && !SmokeGateEnabled)
@@ -327,7 +340,7 @@ public sealed record AppCli
             throw new ArgumentException("--probe-approval-authorize cannot be combined with --probe, --probe-approval or --probe-approval-approve.");
         if (probeApprovalAuthorize && !string.IsNullOrWhiteSpace(devLabel))
             throw new ArgumentException("--probe-approval-authorize requires default u-local identity (do not pass --dev-test-identity).");
-        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval || autoApprovalAuthorize || autoWorkflow || autoWorkflowApproval || autoWorkflowPlan || autoWorkflowPlanApproval) && !SmokeGateEnabled)
+        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval || autoApprovalAuthorize || autoWorkflow || autoWorkflowApproval || autoWorkflowPlan || autoWorkflowPlanApproval || autoWorkflowPlanBadDigest) && !SmokeGateEnabled)
             throw new ArgumentException("--auto-* flags require environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
 
         return new AppCli
@@ -357,6 +370,7 @@ public sealed record AppCli
             AutoWorkflowApproval = autoWorkflowApproval,
             AutoWorkflowPlan = autoWorkflowPlan,
             AutoWorkflowPlanApproval = autoWorkflowPlanApproval,
+            AutoWorkflowPlanBadDigest = autoWorkflowPlanBadDigest,
             ShowHelp = help,
         };
     }
@@ -542,6 +556,19 @@ public sealed record AppCli
                                     authorize_approve -> run.authorize -> approve -> succeeded
                                     exit0 usage -> audit Allow set-wallpaper=1 -> 3 grants
                                     revoked -> trace14. Any mismatch -> exit1.
+          --auto-workflow-plan-bad-digest
+                                    GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1;
+                                    default u-local grants0, no --dev-test-identity; cannot
+                                    combine with probes or another auto action flag). Real
+                                    window Workflow page: load system-info -> validate plan ->
+                                    checkbox -> mutate ONLY the in-memory validation.
+                                    AuthorizationPlan.PlanDigest last digit (definition JSON
+                                    unchanged) -> press the real Run handler -> UI feedback
+                                    must show real Node ErrorFrame error.code=invalid_argument
+                                    / details reason=authorization_plan_mismatch +
+                                    expectedPlanDigest; UI run state null, session
+                                    AgentRunStarted null, run.status sentinel run.not_found,
+                                    grants total0, no succeeded state. Any mismatch -> exit1.
           --probe                   Headless flow; with --dev-test-identity it also revokes the
                                     isolated test grant of the throwaway Node it spawned. Also
                                     checks approvals.list and a finish-only run.start/status/cancel.

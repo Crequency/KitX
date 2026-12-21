@@ -564,6 +564,9 @@ public partial class MainWindow : Window
 
         if (_cli.AutoWorkflowPlanApproval && _session.State == NodeConnectionState.Connected)
             await RunAutoWorkflowApprovalSmokeAsync("auto-workflow-plan-approval", requireDevTestIdentity: false);
+
+        if (_cli.AutoWorkflowPlanBadDigest && _session.State == NodeConnectionState.Connected)
+            await RunAutoWorkflowPlanBadDigestSmokeAsync();
     }
 
     /// <summary>--auto-pages (short UI smoke): drive the same page handlers the nav buttons call.</summary>
@@ -3121,6 +3124,174 @@ public partial class MainWindow : Window
             + " workflowId=" + validation.WorkflowId + " status=succeeded exitCode=0"
             + " setWallpaperAllowCount=1 authorizationGrant=" + authorization.GrantId
             + " planAndCardGrantsRevoked=true");
+        await ShowPageAsync("startup");
+    }
+
+    /// <summary>
+    /// --auto-workflow-plan-bad-digest (gated real-window negative; env gate only; default
+    /// u-local grants0, no dev-test identity): load system-info -> validate plan -> consent
+    /// checkbox -> mutate ONLY the in-memory validation.AuthorizationPlan.PlanDigest last nibble
+    /// (definition JSON untouched) -> click the real Run handler. The handler sends the tampered
+    /// digest to real Node and must receive ErrorFrame invalid_argument / details.reason =
+    /// authorization_plan_mismatch + expectedPlanDigest = real planDigest (not a local
+    /// precondition block). Asserts no run created (UI run state null; session AgentRunStarted
+    /// null; run.status sentinel -> run.not_found), grants total0, no succeeded state. Failure -> exit1.
+    /// </summary>
+    private async Task RunAutoWorkflowPlanBadDigestSmokeAsync()
+    {
+        const string tag = "auto-workflow-plan-bad-digest";
+        void Fail(string message)
+        {
+            Program.SmokeExitCode = 1;
+            System.Console.WriteLine("[app] " + tag + ": FAIL " + message);
+        }
+
+        await ShowPageAsync("workflow");
+        if (_session.State != NodeConnectionState.Connected)
+        {
+            Fail("not connected");
+            return;
+        }
+        if (_cli.UsesDevTestIdentity)
+        {
+            Fail("--auto-workflow-plan-bad-digest requires default u-local identity (no --dev-test-identity)");
+            return;
+        }
+        var ready = _session.ReadyInfo;
+        if (ready?.IsolatedTestIdentity == true || (ready?.GrantCount ?? 0) != 0)
+        {
+            Fail("--auto-workflow-plan-bad-digest requires default u-local grants=0");
+            return;
+        }
+        if (_workflowRunStarted is not null || _workflowRunStatus is not null || _workflowTraceResult is not null)
+        {
+            Fail("expected no prior workflow run state before bad-digest negative");
+            return;
+        }
+
+        _workflowDefinitionBox.Text = WorkflowExamples.SystemInfoJson;
+        _workflowInputsBox.Text = WorkflowExamples.SystemInfoInputsJson;
+        Render();
+        System.Console.WriteLine("[app] " + tag + ": loaded system-info fixture page=workflow");
+
+        var validated = await ValidateWorkflowFromUiAsync();
+        var validation = _workflowValidation;
+        if (!validated || validation is null || validation.AuthorizationPlan is not { } plan
+            || string.IsNullOrEmpty(plan.PlanDigest)
+            || validation.WorkflowId != "wf-cli-system-info" || validation.WorkflowRevision != 1
+            || !validation.Valid || !validation.Runnable || validation.ErrorCount != 0)
+        {
+            Fail("workflow.validate must return valid/runnable system-info plan for bad-digest negative");
+            return;
+        }
+        var originalDigest = plan.PlanDigest;
+        System.Console.WriteLine("[app] " + tag + ": validate planDigest=" + originalDigest
+            + " entries=" + plan.Entries.Count + " gated=[" + string.Join(",", plan.Gated) + "]");
+        if (!originalDigest.StartsWith("sha256:", StringComparison.Ordinal) || originalDigest.Length != 71)
+        {
+            Fail("server planDigest format unexpected");
+            return;
+        }
+        if (_workflowPlanConsentCheckBox.IsEnabled != true || _workflowPlanConsentCheckBox.IsChecked == true)
+        {
+            Fail("plan consent checkbox must be enabled and unchecked right after validate");
+            return;
+        }
+        _workflowPlanConsentCheckBox.IsChecked = true;
+
+        var tamperedDigest = originalDigest[..^1] + (originalDigest[^1] == '0' ? '1' : '0');
+        if (tamperedDigest == originalDigest || tamperedDigest.Length != originalDigest.Length)
+        {
+            Fail("failed to derive tampered planDigest");
+            return;
+        }
+        // In-memory display/consent object only: do not touch the definition JSON text.
+        _workflowValidation = validation with { AuthorizationPlan = plan with { PlanDigest = tamperedDigest } };
+        Render();
+        var displayed = _workflowValidationText.Text ?? string.Empty;
+        if (!displayed.Contains(tamperedDigest, StringComparison.Ordinal)
+            || !string.Equals(_workflowDefinitionBox.Text, WorkflowExamples.SystemInfoJson, StringComparison.Ordinal))
+        {
+            Fail("tampered validation digest not displayed or definition JSON was modified");
+            return;
+        }
+        System.Console.WriteLine("[app] " + tag + ": tampered validation.AuthorizationPlan.PlanDigest in memory only: "
+            + originalDigest + " -> " + tamperedDigest + "; definition JSON unchanged; checkbox=true");
+
+        var startedOk = await StartWorkflowFromUiAsync();
+        var feedback = _workflowFeedbackText.Text ?? string.Empty;
+        System.Console.WriteLine("[app] " + tag + ": Run handler returned=" + (startedOk ? "true" : "false")
+            + " feedback=" + feedback.Replace('\n', ' '));
+        if (startedOk)
+        {
+            Fail("Run with tampered planDigest unexpectedly started");
+            return;
+        }
+        if (_workflowRunStarted is not null || _workflowRunStatus is not null || _workflowTraceResult is not null
+            || _workflowTraceEvents.Count != 0)
+        {
+            Fail("tampered digest start must not produce UI run state");
+            return;
+        }
+        if (_session.AgentRunStarted is not null || _session.AgentRunStatus is not null)
+        {
+            Fail("session run state must remain unset after rejected wrong-digest start");
+            return;
+        }
+        if (!feedback.Contains("run.start(kind=workflow) 失败", StringComparison.Ordinal)
+            || !feedback.Contains("error.code=invalid_argument", StringComparison.Ordinal)
+            || !feedback.Contains("authorization_plan_mismatch", StringComparison.Ordinal)
+            || !feedback.Contains("expectedPlanDigest", StringComparison.Ordinal)
+            || !feedback.Contains(originalDigest, StringComparison.Ordinal))
+        {
+            Fail("UI feedback missing real Node ErrorFrame invalid_argument/authorization_plan_mismatch/expectedPlanDigest");
+            return;
+        }
+        if (feedback.Contains("未启动", StringComparison.Ordinal))
+        {
+            Fail("feedback looks like a local precondition block, expected real Node ErrorFrame");
+            return;
+        }
+        System.Console.WriteLine("[app] " + tag + ": Run handler returned false from real Node ErrorFrame; UI feedback has invalid_argument / authorization_plan_mismatch / expectedPlanDigest=" + originalDigest);
+
+        await _session.RefreshGrantsAsync();
+        if (_session.Grants is null)
+        {
+            Fail("grants.list failed after rejected wrong-digest start");
+            return;
+        }
+        System.Console.WriteLine("[app] " + tag + ": grants after rejected start total=" + _session.Grants.Total
+            + " count=" + _session.Grants.Grants.Count);
+        if (_session.Grants.Total != 0 || _session.Grants.Grants.Count != 0)
+        {
+            Fail("rejected wrong-digest start must not install any Grant (grants total must be 0)");
+            return;
+        }
+
+        var unknownRunId = "run-workflow-ui-bad-digest-unknown";
+        try
+        {
+            var unexpected = await _session.GetWorkflowRunStatusAsync(unknownRunId);
+            Fail("run.status for never-created run unexpectedly returned status=" + unexpected.Status);
+            return;
+        }
+        catch (NodeIpcException exception)
+        {
+            System.Console.WriteLine("[app] " + tag + ": run.status " + unknownRunId + " -> " + exception.Code
+                + " (no run id was returned, UI LastStarted/run state is null)");
+            if (exception.Code != "run.not_found")
+            {
+                Fail("run.status unknown must return run.not_found, got " + exception.Code);
+                return;
+            }
+        }
+        if (_workflowRunStarted is not null || _workflowRunStatus is not null)
+        {
+            Fail("run state changed unexpectedly after run.status unknown check");
+            return;
+        }
+
+        System.Console.WriteLine("[app] " + tag + ": PASS real Node invalid_argument/authorization_plan_mismatch/expectedPlanDigest; UI run state null; session AgentRunStarted=null; run.status unknown->run.not_found; grants total0; no succeeded state");
         await ShowPageAsync("startup");
     }
 
