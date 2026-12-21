@@ -176,6 +176,96 @@ internal static class FakeNode
 
                 case "approvals.list":
                 {
+                    if (scenario == "approvals-many")
+                    {
+                        var manyStatus = "pending";
+                        var manyIncludeResolved = false;
+                        var manyRunId = (string?)null;
+                        var manySource = (string?)null;
+                        var manyLimit = 50;
+                        var manyOffset = 0;
+                        if (hasParams)
+                        {
+                            if (paramsProperty.TryGetProperty("status", out var manyStatusProperty) && manyStatusProperty.ValueKind == JsonValueKind.String)
+                                manyStatus = manyStatusProperty.GetString() ?? "pending";
+                            if (paramsProperty.TryGetProperty("includeResolved", out var manyIncludeProperty) && manyIncludeProperty.ValueKind == JsonValueKind.True)
+                                manyIncludeResolved = true;
+                            if (paramsProperty.TryGetProperty("runId", out var manyRunProperty) && manyRunProperty.ValueKind == JsonValueKind.String)
+                                manyRunId = manyRunProperty.GetString();
+                            if (paramsProperty.TryGetProperty("source", out var manySourceProperty) && manySourceProperty.ValueKind == JsonValueKind.String)
+                                manySource = manySourceProperty.GetString();
+                            if (paramsProperty.TryGetProperty("limit", out var manyLimitProperty) && manyLimitProperty.ValueKind == JsonValueKind.Number && manyLimitProperty.TryGetInt32(out var manyLimitValue) && manyLimitValue > 0)
+                                manyLimit = Math.Min(manyLimitValue, 200);
+                            if (paramsProperty.TryGetProperty("offset", out var manyOffsetProperty) && manyOffsetProperty.ValueKind == JsonValueKind.Number && manyOffsetProperty.TryGetInt32(out var manyOffsetValue) && manyOffsetValue >= 0)
+                                manyOffset = manyOffsetValue;
+                        }
+
+                        var manyAll = new List<(int Index, string RunId, string Source)>();
+                        for (var i = 1; i <= 120; i++)
+                        {
+                            var runId = "run-many-" + (i % 3);
+                            var source = i % 2 == 0 ? "workflow" : "agent";
+                            if (manyRunId is not null && runId != manyRunId)
+                                continue;
+                            if (manySource is not null && source != manySource)
+                                continue;
+                            manyAll.Add((i, runId, source));
+                        }
+                        if (manyStatus != "pending" && manyStatus != "all" && !manyIncludeResolved)
+                            manyAll.Clear();
+
+                        var manyPage = manyAll.Skip(manyOffset).Take(manyLimit).ToList();
+                        var manyCards = new List<object>();
+                        foreach (var entry in manyPage)
+                        {
+                            var i = entry.Index;
+                            manyCards.Add(new Dictionary<string, object?>
+                            {
+                                ["approvalId"] = "apr-many-" + i.ToString("D3"),
+                                ["requestId"] = "apr-many-" + i.ToString("D3"),
+                                ["source"] = entry.Source,
+                                ["kind"] = "tool",
+                                ["status"] = "pending",
+                                ["runId"] = entry.RunId,
+                                ["traceId"] = "tr-many-" + i.ToString("D4"),
+                                ["nodeId"] = null,
+                                ["capability"] = "kitx.system.info@1",
+                                ["provider"] = "kitx.fake",
+                                ["summary"] = "many approval " + i,
+                                ["reason"] = "fake many reason",
+                                ["permissions"] = new List<string> { "desktop.wallpaper.write" },
+                                ["effects"] = "writes",
+                                ["requiresApproval"] = true,
+                                ["createdAtMs"] = 1700000000000L + i * 1000L,
+                                ["expiresAtMs"] = 1700003000000L + i * 1000L,
+                                ["resolvedAtMs"] = null,
+                                ["resolution"] = null,
+                                ["cardDigest"] = "sha256:many-" + i.ToString("D4"),
+                                ["action"] = new Dictionary<string, object?>
+                                {
+                                    ["inputDigest"] = "sha256:many-input-" + i.ToString("D4"),
+                                },
+                                ["workflow"] = null,
+                            });
+                        }
+
+                        Write(output, new Dictionary<string, object?>
+                        {
+                            ["protocol"] = 1,
+                            ["id"] = id,
+                            ["result"] = new Dictionary<string, object?>
+                            {
+                                ["approvals"] = manyCards,
+                                ["total"] = manyAll.Count,
+                                ["pending"] = manyAll.Count,
+                                ["nowUnixMs"] = 1700000200000L,
+                                ["hasMore"] = manyOffset + manyCards.Count < manyAll.Count,
+                                ["retention"] = new Dictionary<string, object?> { ["terminal"] = 256, ["maxPending"] = 64 },
+                            },
+                        });
+                        break;
+                    }
+
                     if (scenario != "approvals-run")
                     {
                         WriteUnsupported(output, id, method);

@@ -129,9 +129,10 @@ public partial class MainWindow : Window
     private TextBlock _agentRunStatusDetailsText = null!;
     private bool _agentBusy;
 
-    // Lightweight UI-thread auto-refresh: 2s approvals (pending>0) / agentrun (non-terminal).
+    // Lightweight UI-thread auto-refresh: 2s approvals (always while connected on page) / agentrun (non-terminal).
     private readonly DispatcherTimer _autoRefreshTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private bool _autoRefreshBusy;
+    private int _autoRefreshTickCount;
     private string _currentPage = "startup";
 
     private static readonly string DefaultAgentScript = string.Join("\n", new[]
@@ -336,6 +337,11 @@ public partial class MainWindow : Window
 
     protected override void OnClosing(WindowClosingEventArgs e)
     {
+        // Stop polling before any close/dispose work starts (OnClosed is too late).
+        var autoRefreshWasEnabled = _autoRefreshTimer.IsEnabled;
+        _autoRefreshTimer.Stop();
+        System.Console.WriteLine("[app] OnClosing: auto-refresh timer stopped (wasEnabled="
+            + (autoRefreshWasEnabled ? "true" : "false") + ") page=" + _currentPage);
         base.OnClosing(e);
         if (_closeAllowed)
             return;
@@ -356,6 +362,7 @@ public partial class MainWindow : Window
 
     private async Task CloseAfterCleanupAsync()
     {
+        _autoRefreshTimer.Stop();
         try
         {
             await _session.DisposeAsync();
@@ -482,6 +489,18 @@ public partial class MainWindow : Window
                     System.Console.WriteLine("[app] auto-page approvals: total="
                         + (_session.Approvals?.Total.ToString() ?? "null") + " pending="
                         + (_session.Approvals?.Pending.ToString() ?? "null") + " error=" + (_session.ApprovalsErrorText ?? "-"));
+                    // Let one 2s timer tick fire while still on the approvals page (always-poll policy).
+                    // Wait for the tick counter up to 4s instead of a fixed sleep so list layout jitter
+                    // cannot make the smoke flaky.
+                    var tickCountBefore = _autoRefreshTickCount;
+                    var tickDeadline = DateTime.UtcNow.AddSeconds(4);
+                    while (_autoRefreshTickCount == tickCountBefore && DateTime.UtcNow < tickDeadline)
+                        await Task.Delay(100);
+                    System.Console.WriteLine("[app] auto-page approvals after wait: tickObserved="
+                        + (_autoRefreshTickCount > tickCountBefore ? "true" : "false") + " total="
+                        + (_session.Approvals?.Total.ToString() ?? "null") + " pending="
+                        + (_session.Approvals?.Pending.ToString() ?? "null") + " error=" + (_session.ApprovalsErrorText ?? "-"));
+                    await RunPopulatedApprovalsSmokeAsync();
                     break;
                 case "agentrun":
                     System.Console.WriteLine("[app] auto-page agentrun: started=" + (_session.AgentRunStarted?.RunId ?? "null")
@@ -497,6 +516,79 @@ public partial class MainWindow : Window
                     break;
             }
         }
+    }
+
+    /// <summary>
+    /// --auto-pages extra coverage when the connected host returns a populated approvals dataset
+    /// (e.g. the Smoke exe as fake Node, scenario approvals-many): timer tick, next page, runId
+    /// and source filters, clear. It does nothing for the real empty Node.
+    /// </summary>
+    private async Task RunPopulatedApprovalsSmokeAsync()
+    {
+        if (_session.Approvals is not { Total: > ApprovalsPageSize, HasMore: true } firstPage)
+        {
+            System.Console.WriteLine("[app] approvals populated smoke: skipped (total="
+                + (_session.Approvals?.Total.ToString() ?? "null") + ")");
+            return;
+        }
+
+        System.Console.WriteLine("[app] approvals populated smoke: first page total=" + firstPage.Total
+            + " pending=" + firstPage.Pending + " shown=" + firstPage.Approvals.Count
+            + " hasMore=" + firstPage.HasMore);
+        System.Console.WriteLine("[app] approvals populated smoke: pageTextJson=" + JsonSerializer.Serialize(_approvalsPageText.Text));
+
+        _approvalsOffset += ApprovalsPageSize;
+        await RefreshApprovalsAsync();
+        var nextPage = _session.Approvals;
+        System.Console.WriteLine("[app] approvals populated smoke next: offset=" + _approvalsOffset
+            + " shown=" + (nextPage?.Approvals.Count.ToString() ?? "null")
+            + " total=" + (nextPage?.Total.ToString() ?? "null")
+            + " hasMore=" + (nextPage?.HasMore.ToString() ?? "null")
+            + " first=" + (nextPage?.Approvals.FirstOrDefault()?.ApprovalId ?? "null"));
+        if (nextPage is not null && nextPage.Approvals.Count > 0)
+            System.Console.WriteLine("[app] approvals populated smoke next page ok="
+                + (_approvalsOffset == ApprovalsPageSize && nextPage.Approvals.Count == ApprovalsPageSize
+                    && nextPage.Approvals[0].ApprovalId != firstPage.Approvals[0].ApprovalId ? "true" : "false"));
+
+        var filterRunId = firstPage.Approvals.Count > 0 ? firstPage.Approvals[0].RunId : null;
+        if (!string.IsNullOrEmpty(filterRunId))
+        {
+            _approvalsRunIdFilterBox.Text = filterRunId;
+            ApplyApprovalFiltersFromBoxes();
+            await RefreshApprovalsAsync(resetOffset: true);
+            if (_session.Approvals is { } filtered)
+            {
+                var allMatch = filtered.Approvals.All(a => a.RunId == filterRunId);
+                System.Console.WriteLine("[app] approvals populated smoke filter runId=" + filterRunId
+                    + ": total=" + filtered.Total + " shown=" + filtered.Approvals.Count
+                    + " allMatch=" + (allMatch ? "true" : "false") + " offset=" + _approvalsOffset);
+            }
+        }
+
+        var filterSource = firstPage.Approvals.Count > 0 ? firstPage.Approvals[0].Source : null;
+        if (!string.IsNullOrEmpty(filterSource))
+        {
+            _approvalsRunIdFilterBox.Text = string.Empty;
+            _approvalsSourceFilterBox.Text = filterSource;
+            ApplyApprovalFiltersFromBoxes();
+            await RefreshApprovalsAsync(resetOffset: true);
+            if (_session.Approvals is { } filteredSource)
+            {
+                var allSourceMatch = filteredSource.Approvals.All(a => a.Source == filterSource);
+                System.Console.WriteLine("[app] approvals populated smoke filter source=" + filterSource
+                    + ": total=" + filteredSource.Total + " shown=" + filteredSource.Approvals.Count
+                    + " allSourceMatch=" + (allSourceMatch ? "true" : "false"));
+            }
+        }
+
+        _approvalsRunIdFilterBox.Text = string.Empty;
+        _approvalsSourceFilterBox.Text = string.Empty;
+        _appliedApprovalsRunId = null;
+        _appliedApprovalsSource = null;
+        await RefreshApprovalsAsync(resetOffset: true);
+        System.Console.WriteLine("[app] approvals populated smoke cleared: total="
+            + (_session.Approvals?.Total.ToString() ?? "null") + " offset=" + _approvalsOffset
+            + " shown=" + (_session.Approvals?.Approvals.Count.ToString() ?? "null"));
     }
 
     private async Task DisconnectAsync()
@@ -1154,6 +1246,7 @@ public partial class MainWindow : Window
             await _session.RefreshApprovalsAsync(BuildApprovalsQuery());
         }
         Render();
+        UpdateAutoRefreshTimer();
     }
 
     private async void OnApprovalsRefreshClick(object? sender, RoutedEventArgs e) => await RefreshApprovalsAsync();
@@ -1210,15 +1303,18 @@ public partial class MainWindow : Window
 
     private bool IsAutoRefreshWanted()
     {
-        if (_closed || _session.State != NodeConnectionState.Connected)
+        if (_closed || _closing || _session.State != NodeConnectionState.Connected)
             return false;
 
         if (_currentPage == "approvals")
         {
+            // Policy: poll approvals on its page regardless of Pending count (2s), so new pending
+            // cards appear without a manual action. Null = not loaded yet; ErrorText stops polling
+            // until a manual refresh succeeds. Selection / confirmation pauses the tick handler.
             return !_approvalBusy
                 && _pendingApprovalId is null
                 && string.IsNullOrEmpty(_session.ApprovalsErrorText)
-                && _session.Approvals is { Pending: > 0 };
+                && _session.Approvals is not null;
         }
 
         if (_currentPage == "agentrun")
@@ -1234,6 +1330,7 @@ public partial class MainWindow : Window
 
     private void UpdateAutoRefreshTimer()
     {
+        var wasEnabled = _autoRefreshTimer.IsEnabled;
         var wanted = IsAutoRefreshWanted();
         if (wanted)
         {
@@ -1244,11 +1341,15 @@ public partial class MainWindow : Window
         {
             _autoRefreshTimer.Stop();
         }
+
+        if (wasEnabled != _autoRefreshTimer.IsEnabled)
+            System.Console.WriteLine("[app] auto-refresh timer " + (_autoRefreshTimer.IsEnabled ? "ON" : "OFF")
+                + " page=" + _currentPage);
     }
 
     private async void OnAutoRefreshTimerTick(object? sender, EventArgs e)
     {
-        if (_autoRefreshBusy || _closed)
+        if (_autoRefreshBusy || _closed || _closing)
             return;
 
         if (_session.State != NodeConnectionState.Connected)
@@ -1281,10 +1382,18 @@ public partial class MainWindow : Window
                     _approvalsOffset = 0;
                     await _session.RefreshApprovalsAsync(BuildApprovalsQuery(), CancellationToken.None);
                 }
+                _autoRefreshTickCount++;
+                if (_session.Approvals is { } autoApprovals)
+                    System.Console.WriteLine("[app] auto-refresh approvals: total=" + autoApprovals.Total
+                        + " pending=" + autoApprovals.Pending + " shown=" + autoApprovals.Approvals.Count
+                        + " offset=" + _approvalsOffset + " error=" + (_session.ApprovalsErrorText ?? "-"));
             }
             else if (_currentPage == "agentrun")
             {
                 await _session.RefreshAgentRunStatusAsync(CancellationToken.None);
+                if (_session.AgentRunStatus is { } autoRunStatus)
+                    System.Console.WriteLine("[app] auto-refresh agentrun: status=" + autoRunStatus.Status
+                        + " runId=" + autoRunStatus.RunId);
             }
         }
         catch (Exception exception)
@@ -1423,6 +1532,7 @@ public partial class MainWindow : Window
             _approvalBusy = false;
             _confirmApprovalButton.IsEnabled = true;
             Render();
+            UpdateAutoRefreshTimer();
         }
     }
 
@@ -1544,9 +1654,9 @@ public partial class MainWindow : Window
             + (string.IsNullOrEmpty(_appliedApprovalsSource) ? "" : " · source=" + _appliedApprovalsSource)
             + " · 卡片不含 input 原文"
             + (result.Approvals.Count == 0 ? " · 当前没有符合条件的审批卡。" : "")
-            + (result.Pending > 0 && _approvalsListBox.SelectedItem is null
-                ? " · 自动刷新：每 2 秒（pending>0）"
-                : "");
+            + (_approvalsListBox.SelectedItem is not null
+                ? " · 自动刷新暂停（已选中卡）"
+                : " · 自动刷新：每 2 秒（审批页）");
 
         RenderApprovalsSelection();
     }
@@ -1563,6 +1673,7 @@ public partial class MainWindow : Window
 
         await _session.RefreshAgentRunStatusAsync();
         Render();
+        UpdateAutoRefreshTimer();
     }
 
     private void SetAgentRunFeedback(string text, string color)
@@ -1620,6 +1731,8 @@ public partial class MainWindow : Window
         {
             _agentBusy = false;
             Render();
+            // Explicit re-arm: run.start / run.cancel just ended a busy section.
+            UpdateAutoRefreshTimer();
         }
     }
 
@@ -1655,6 +1768,8 @@ public partial class MainWindow : Window
         {
             _agentBusy = false;
             Render();
+            // Explicit re-arm: run.start / run.cancel just ended a busy section.
+            UpdateAutoRefreshTimer();
         }
     }
 

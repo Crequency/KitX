@@ -21,6 +21,12 @@ internal static class Program
         if (args.Length > 0 && args[0] == "--fake-node")
             return FakeNode.Run(args.Skip(1).ToArray());
 
+        // Optional fake-host mode for Console App UI smoke: the App starts this executable with
+        // "--stdio". KITX_CONSOLE_FAKE_NODE selects the scenario (test only).
+        if (args.Contains("--stdio")
+            && Environment.GetEnvironmentVariable("KITX_CONSOLE_FAKE_NODE") is { Length: > 0 } fakeScenario)
+            return FakeNode.Run(new[] { fakeScenario });
+
         string? nodePath = null;
         var identity = "console-ui";
 
