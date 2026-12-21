@@ -507,6 +507,9 @@ fn parse_chat_completion(body: &[u8]) -> Result<ModelOutput, GatewayError> {
         .lookup("choices")
         .and_then(JsonValue::as_array)
         .ok_or_else(|| response_error("provider response has no choices"))?;
+    if choices.len() > 1 {
+        return Err(provider_multiple_choices_error());
+    }
     let first = choices
         .first()
         .ok_or_else(|| response_error("provider response has an empty choices array"))?;
@@ -610,6 +613,13 @@ fn apply_sse_data(
     let Some(choices) = value.lookup("choices").and_then(JsonValue::as_array) else {
         return Ok(());
     };
+    if choices.len() > 1 {
+        return Err(provider_multiple_choices_error());
+    }
+    if choices.is_empty() {
+        // 标准 usage-only final chunk 会带 choices: []；只更新 usage，不产出事件。
+        return Ok(());
+    }
     for choice in choices {
         if let Some(delta) = choice.lookup("delta") {
             if !delta.is_object() {
@@ -833,6 +843,14 @@ fn map_http_status(response: &crate::http_transport::HttpResponse) -> GatewayErr
 
 fn response_error(message: &'static str) -> GatewayError {
     GatewayError::new(ErrorCode::ProtocolError, message).with_reason("provider_response_invalid")
+}
+
+fn provider_multiple_choices_error() -> GatewayError {
+    GatewayError::new(
+        ErrorCode::ProtocolError,
+        "provider response must contain exactly one choice",
+    )
+    .with_reason("provider_multiple_choices")
 }
 
 fn cancelled_error() -> GatewayError {

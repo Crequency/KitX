@@ -417,7 +417,7 @@ M4 验收句是「把手机最新照片用电脑本地模型处理成水彩画�
 | --- | --- |
 | `src/http_transport.rs` | 窄 `HttpTransport` seam、`HttpRequest`/`HttpResponse`、`LoopbackHttpTransport`（std HTTP/1.1）、loopback URL 校验、请求/响应 Debug 脱敏 |
 | `src/openai_compat.rs` | `OpenAiCompatConfig`、`OpenAiCompatBackend`（`ModelBackend`）、Chat Completions 请求/响应映射、HTTP 错误映射 |
-| `tests/openai_compat.rs` | 16 个普通测试 + 1 个 `#[ignore]` live smoke：mock transport + 真实 127.0.0.1 loopback mock server（含 SSE 聚合） |
+| `tests/openai_compat.rs` | 19 个普通测试 + 1 个 `#[ignore]` live smoke：mock transport + 真实 127.0.0.1 loopback mock server（含 SSE 聚合与 choice 基数校验） |
 
 `lib.rs` 新增导出：`HttpRequest`、`HttpResponse`、`HttpTransport`、`LoopbackHttpTransport`、`validate_loopback_base_url`、`DEFAULT_HTTP_TIMEOUT_MS`、`MAX_HTTP_RESPONSE_BYTES`、`OpenAiCompatBackend`、`OpenAiCompatConfig`。
 
@@ -443,7 +443,7 @@ M4 验收句是「把手机最新照片用电脑本地模型处理成水彩画�
 
 - `choices[0].message.content` 文本（支持 string 或 text part 数组）；`tool_calls` 解析 `id/name/arguments`；`usage.prompt_tokens/completion_tokens`；`finish_reason` 映射 Stop/Length/ToolCalls/ContentFilter/Unknown。
 - `usage` 缺失时返回 0（与旧 mock 一致），本地成本 0；预算仍由 gateway 事后复核。
-- 401/403 → `capability_unavailable / provider_auth_failed`；429 → `execution_failed / provider_rate_limited` + `Retry-After` 毫秒；5xx → `execution_failed / provider_server_error`；其它非 2xx → `execution_failed / provider_http_error`；非法 JSON/缺 choices → `protocol.error / provider_response_invalid`。
+- 401/403 → `capability_unavailable / provider_auth_failed`；429 → `execution_failed / provider_rate_limited` + `Retry-After` 毫秒；5xx → `execution_failed / provider_server_error`；其它非 2xx → `execution_failed / provider_http_error`；非法 JSON/缺 choices → `protocol.error / provider_response_invalid`；`choices.len()>1` → `protocol.error / provider_multiple_choices`（空 choices 仍按原错误）。
 - 未检测到 `permission.denied` 码，按审计口径不新增，避免把 provider 认证失败误报为调用方权限。
 
 AI-G1 新增 `details.reason`：
@@ -451,7 +451,7 @@ AI-G1 新增 `details.reason`：
 - `invalid_argument`：`invalid_base_url`、`backend_provider_mismatch`、`backend_model_mismatch`、`image_unsupported`、`tool_schema_invalid`、`tool_call_id_missing`、`invalid_api_key`。
 - `capability_unavailable`：`locality_unsupported`、`provider_auth_failed`。
 - `transport.*`：`connect_failed`、`read_timeout`、`write_timeout`、`read_failed`、`write_failed`。
-- `protocol.error`：`provider_response_invalid`、`provider_stream_invalid`、`provider_stream_incomplete`、`provider_stream_tool_call_incomplete`、`http_response_invalid`、`http_response_too_large`。
+- `protocol.error`：`provider_response_invalid`、`provider_multiple_choices`、`provider_stream_invalid`、`provider_stream_incomplete`、`provider_stream_tool_call_incomplete`、`http_response_invalid`、`http_response_too_large`。
 - `execution_failed`：`provider_rate_limited`、`provider_server_error`、`provider_http_error`、`provider_error`。
 
 ### 17.5 限制（本轮明确不做）
@@ -464,7 +464,7 @@ AI-G1 新增 `details.reason`：
 
 ### 17.6 测试（已写，未运行）
 
-`tests/openai_compat.rs` 16 个普通测试 + 1 个 `#[ignore]` live smoke：
+`tests/openai_compat.rs` 19 个普通测试 + 1 个 `#[ignore]` live smoke：
 
 1. `request_shape_auth_tools_response_format_and_response_are_mapped`：路径、model/messages/tools/parameters/tool_choice/response_format/max_tokens、Bearer、响应/usage、Debug 脱敏。
 2. `response_tool_calls_and_usage_are_parsed`：content=null + tool_calls + finish_reason + usage。
@@ -482,7 +482,10 @@ AI-G1 新增 `details.reason`：
 14. `sse_stream_failures_are_fail_closed`：SSE 500、非法 data、缺少 `[DONE]`。
 15. `sse_stream_pre_cancel_does_not_touch_transport`：预取消。
 16. `sse_stream_timeout_maps_to_transport_timeout`：SSE 慢响应 + read timeout。
-17. `live_loopback_smoke_is_opt_in`（`#[ignore]`）：仅手动设置 `KITX_OPENAI_SMOKE_BASE_URL` / `KITX_OPENAI_SMOKE_MODEL`（可选 `KITX_OPENAI_SMOKE_API_KEY`）时跑；只允许 loopback，不进 CI。
+17. `sse_stream_multiple_choices_are_rejected`：SSE chunk `choices` n=2 → `provider_multiple_choices`，不合并。
+18. `sse_stream_usage_only_final_chunk_is_allowed`：`choices: []` + `usage` + `[DONE]` 成功。
+19. `invoke_multiple_choices_is_rejected`：非流式响应 n=2 拒绝。
+20. `live_loopback_smoke_is_opt_in`（`#[ignore]`）：仅手动设置 `KITX_OPENAI_SMOKE_BASE_URL` / `KITX_OPENAI_SMOKE_MODEL`（可选 `KITX_OPENAI_SMOKE_API_KEY`）时跑；只允许 loopback，不进 CI。
 
 推荐排期命令（本轮未运行）：
 
@@ -508,7 +511,7 @@ cargo test -j 4 -p kitx-model-gateway -- --test-threads=4
 ### 17.8 SSE `stream=true` 聚合（AI-G3）
 
 - `OpenAiCompatBackend::stream()` 发送 `stream=true` + `stream_options.include_usage=true`；只接受返回文本 SSE（`data: {...}\n\n` + `data: [DONE]`）。
-- 聚合：`choices[].delta.content` → `StreamEvent::TextDelta`；`choices[].delta.tool_calls[]` 的 `index/id/name/arguments` → `StreamEvent::ToolCallDelta`；`choices[].finish_reason` → finish；末尾 `usage` → `Usage`。
+- 聚合：`choices[].delta.content` → `StreamEvent::TextDelta`；`choices[].delta.tool_calls[]` 的 `index/id/name/arguments` → `StreamEvent::ToolCallDelta`；`choices[].finish_reason` → finish；末尾 `usage` → `Usage`。`choices` 必须 0 或 1：0 仅允许 usage-only final chunk（`choices: []`），1 正常处理；>1 直接拒绝，不合并。
 - 最终形态：`ModelStreamOutput::aggregate()` / `ModelStreamResponse::aggregate()` 返回 `ModelOutput`；`ModelStreamResponse::to_model_response()` 返回与 invoke 同形的 `ModelResponse`（保留 binding/call_id/duration/location_evidence）。free function `aggregate_stream_events` 也可直接用。
 - 门控：descriptor 必须 `with_streaming(true)`；Gateway 在调用 backend 前检查；Agent 默认仍用 non-stream `invoke()`。
 - 错误：HTTP 非 2xx 按 §17.4；invalid JSON data → `protocol.error / provider_stream_invalid`；缺少 `[DONE]`/断开 → `protocol.error / provider_stream_incomplete`；tool_call 聚合缺 id/name → `protocol.error / provider_stream_tool_call_incomplete`；timeout/取消沿用 transport/gateway 语义。

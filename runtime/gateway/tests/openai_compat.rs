@@ -143,6 +143,48 @@ fn http_error(status: u16, headers: Vec<(String, String)>) -> HttpResponse {
     }
 }
 
+fn chat_response_two_choices() -> HttpResponse {
+    let body = object(vec![
+        (
+            "choices",
+            JsonValue::Array(vec![
+                object(vec![
+                    (
+                        "message",
+                        object(vec![
+                            ("role", string("assistant")),
+                            ("content", string("a")),
+                        ]),
+                    ),
+                    ("finish_reason", string("stop")),
+                ]),
+                object(vec![
+                    (
+                        "message",
+                        object(vec![
+                            ("role", string("assistant")),
+                            ("content", string("b")),
+                        ]),
+                    ),
+                    ("finish_reason", string("stop")),
+                ]),
+            ]),
+        ),
+        (
+            "usage",
+            object(vec![
+                ("prompt_tokens", number(1)),
+                ("completion_tokens", number(2)),
+            ]),
+        ),
+    ]);
+    HttpResponse {
+        status: 200,
+        headers: Vec::new(),
+        body: to_json_string(&body).into_bytes(),
+    }
+}
+
 fn sse_response(chunks: &[&str], done: bool) -> HttpResponse {
     let mut body = String::new();
     for chunk in chunks {
@@ -167,6 +209,22 @@ fn sse_content_chunk(text: &str) -> JsonValue {
             ("index", number(0)),
             ("delta", object(vec![("content", string(text))])),
         ])]),
+    )])
+}
+
+fn sse_two_choices_chunk() -> JsonValue {
+    object(vec![(
+        "choices",
+        JsonValue::Array(vec![
+            object(vec![
+                ("index", number(0)),
+                ("delta", object(vec![("content", string("a"))])),
+            ]),
+            object(vec![
+                ("index", number(1)),
+                ("delta", object(vec![("content", string("b"))])),
+            ]),
+        ]),
     )])
 }
 
@@ -965,4 +1023,67 @@ fn sse_stream_timeout_maps_to_transport_timeout() {
     assert_eq!(error.code(), ErrorCode::TransportTimeout);
     assert_eq!(error.details().reason, Some("read_timeout"));
     let _ = handle.join();
+}
+
+#[test]
+fn sse_stream_multiple_choices_are_rejected() {
+    let chunk = to_json_string(&sse_two_choices_chunk());
+    let transport = Arc::new(MockTransport::new(vec![Ok(sse_response(
+        &[chunk.as_str()],
+        true,
+    ))]));
+    let backend = backend_with(transport, "secret", false);
+    let error = backend
+        .stream(
+            &request(),
+            &streaming_binding("qwen-test", ModelLocality::Local),
+            &CallControl::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ProtocolError);
+    assert_eq!(error.details().reason, Some("provider_multiple_choices"));
+}
+
+#[test]
+fn sse_stream_usage_only_final_chunk_is_allowed() {
+    let chunk = to_json_string(&object(vec![
+        ("choices", JsonValue::Array(Vec::new())),
+        (
+            "usage",
+            object(vec![
+                ("prompt_tokens", number(9)),
+                ("completion_tokens", number(4)),
+            ]),
+        ),
+    ]));
+    let transport = Arc::new(MockTransport::new(vec![Ok(sse_response(
+        &[chunk.as_str()],
+        true,
+    ))]));
+    let backend = backend_with(transport, "secret", false);
+    let output = backend
+        .stream(
+            &request(),
+            &streaming_binding("qwen-test", ModelLocality::Local),
+            &CallControl::new(),
+        )
+        .unwrap();
+    assert!(output.events.is_empty());
+    assert_eq!(output.usage, Usage::new(9, 4, 0));
+    assert_eq!(output.finish_reason, FinishReason::Stop);
+}
+
+#[test]
+fn invoke_multiple_choices_is_rejected() {
+    let transport = Arc::new(MockTransport::new(vec![Ok(chat_response_two_choices())]));
+    let backend = backend_with(transport, "secret", false);
+    let error = backend
+        .invoke(
+            &request(),
+            &binding("qwen-test", ModelLocality::Local),
+            &CallControl::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ProtocolError);
+    assert_eq!(error.details().reason, Some("provider_multiple_choices"));
 }
