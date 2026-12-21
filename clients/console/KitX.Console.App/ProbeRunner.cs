@@ -2470,4 +2470,118 @@ internal static class ProbeRunner
         await session.DisconnectAsync(timeout.Token);
         return 0;
     }
+
+    // ------------------------------------------------------------------ --probe-workflow-wrong-digest (real Node mismatch negative)
+
+    /// <summary>
+    /// --probe-workflow-wrong-digest (requires KITX_CONSOLE_SMOKE=1; default u-local, no
+    /// dev-test identity): real Node system-info plan. validate -> tamper planDigest ->
+    /// StartWorkflowRunAsync with explicit runId -> invalid_argument
+    /// details.reason=authorization_plan_mismatch + expectedPlanDigest == real planDigest;
+    /// no run was created (run.not_found) and no grant installed. Failure exit1.
+    /// </summary>
+    public static async Task<int> RunWorkflowWrongDigestProbeAsync(AppCli cli)
+    {
+        var nodePath = cli.ResolveNodePath();
+        if (string.IsNullOrWhiteSpace(nodePath))
+        {
+            System.Console.Error.WriteLine("[probe-workflow-wrong-digest] no node path: pass --node <path> or set KITX_NODE_PATH.");
+            return 2;
+        }
+        System.Console.WriteLine("[probe-workflow-wrong-digest] node=" + nodePath);
+        System.Console.WriteLine("[probe-workflow-wrong-digest] identity=default u-local (no dev-test identity; real Node negative)");
+
+        await using var session = new ConsoleStartupSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        if (!await session.ConnectAsync(cli.CreateNodeOptions(nodePath), timeout.Token))
+        {
+            System.Console.Error.WriteLine("[probe-workflow-wrong-digest] connect failed: " + (session.LastErrorText ?? "unknown"));
+            return 1;
+        }
+        var ready = session.ReadyInfo;
+        System.Console.WriteLine("[probe-workflow-wrong-digest] ready principal=" + (ready?.Principal?.Kind ?? "?") + "/" + (ready?.Principal?.Id ?? "?")
+            + " grants=" + (ready?.GrantCount?.ToString() ?? "?") + " isolatedTestIdentity=" + (ready?.IsolatedTestIdentity ?? false));
+
+        async Task<int> FailAsync(string message)
+        {
+            System.Console.WriteLine("[probe-workflow-wrong-digest][FAIL] " + message);
+            await session.DisconnectAsync(timeout.Token);
+            return 1;
+        }
+
+        if (cli.UsesDevTestIdentity)
+            return await FailAsync("probe-workflow-wrong-digest requires default u-local identity (do not pass --dev-test-identity)");
+        if (ready?.Principal?.Id != "u-local" || ready.IsolatedTestIdentity == true || (ready.GrantCount ?? 0) != 0)
+            return await FailAsync("expected default u-local with grants=0 and isolatedTestIdentity=false");
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null || session.Grants.Total != 0 || session.Grants.Grants.Count != 0)
+            return await FailAsync("baseline must have zero Grants before wrong-digest attempt");
+
+        using var definitionDocument = JsonDocument.Parse(WorkflowExamples.SystemInfoJson);
+        var definition = definitionDocument.RootElement.Clone();
+        NodeWorkflowValidateResult validation;
+        try { validation = await session.ValidateWorkflowAsync(definition, timeout.Token); }
+        catch (Exception exception) { return await FailAsync("workflow.validate failed: " + ConsoleStartupSession.DescribeError(exception)); }
+        var plan = validation.AuthorizationPlan;
+        if (!validation.Valid || !validation.Runnable || plan is null || string.IsNullOrWhiteSpace(plan.PlanDigest))
+            return await FailAsync("system-info validate must return valid/runnable authorizationPlan for wrong-digest test");
+        System.Console.WriteLine("[probe-workflow-wrong-digest] validate workflowId=" + validation.WorkflowId
+            + " planDigest=" + plan.PlanDigest + " entries=" + plan.Entries.Count);
+
+        var wrongDigest = plan.PlanDigest[..^1] + (plan.PlanDigest[^1] == '0' ? '1' : '0');
+        if (wrongDigest == plan.PlanDigest || wrongDigest.Length != 71)
+            return await FailAsync("could not derive a tampered planDigest");
+        System.Console.WriteLine("[probe-workflow-wrong-digest] wrongDigest=" + wrongDigest + " (server planDigest=" + plan.PlanDigest + ")");
+
+        using var inputsDocument = JsonDocument.Parse(WorkflowExamples.SystemInfoInputsJson);
+        var runId = "run-wf-wrong-digest-probe-" + Guid.NewGuid().ToString("N")[..12];
+        NodeWorkflowRunStartResult? badStart = null;
+        NodeIpcException? wrongDigestError = null;
+        try
+        {
+            badStart = await session.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(
+                definition, inputsDocument.RootElement.Clone(), RunId: runId, AuthorizationPlanDigest: wrongDigest), timeout.Token);
+        }
+        catch (NodeIpcException exception)
+        {
+            wrongDigestError = exception;
+        }
+        catch (Exception exception)
+        {
+            return await FailAsync("wrong digest run.start unexpected failure: " + ConsoleStartupSession.DescribeError(exception));
+        }
+
+        if (badStart is not null || wrongDigestError is null)
+            return await FailAsync("tampered authorizationPlanDigest unexpectedly started run " + (badStart?.RunId ?? "(unknown)"));
+        var details = wrongDigestError.Error?.Details;
+        var reason = details is { ValueKind: JsonValueKind.Object } dt && dt.TryGetProperty("reason", out var reasonProp)
+            && reasonProp.ValueKind == JsonValueKind.String ? reasonProp.GetString() : null;
+        var expectedDigest = details is { ValueKind: JsonValueKind.Object } de && de.TryGetProperty("expectedPlanDigest", out var expectedProp)
+            && expectedProp.ValueKind == JsonValueKind.String ? expectedProp.GetString() : null;
+        System.Console.WriteLine("[probe-workflow-wrong-digest] run.start error code=" + wrongDigestError.Code
+            + " message=" + wrongDigestError.Message + " details=" + (details?.GetRawText() ?? "-"));
+        if (wrongDigestError.Code != "invalid_argument" || reason != "authorization_plan_mismatch" || expectedDigest != plan.PlanDigest)
+            return await FailAsync("expected invalid_argument reason=authorization_plan_mismatch expectedPlanDigest==real planDigest");
+
+        try
+        {
+            var status = await session.GetWorkflowRunStatusAsync(runId, timeout.Token);
+            return await FailAsync("rejected wrong-digest run unexpectedly exists with status=" + status.Status);
+        }
+        catch (NodeIpcException exception)
+        {
+            System.Console.WriteLine("[probe-workflow-wrong-digest] run.status after rejected start: code=" + exception.Code);
+            if (exception.Code != "run.not_found")
+                return await FailAsync("rejected wrong-digest run should be run.not_found, got " + exception.Code);
+        }
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null || session.Grants.Total != 0 || session.Grants.Grants.Count != 0)
+            return await FailAsync("wrong-digest rejected start must not install any Grant");
+        System.Console.WriteLine("[probe-workflow-wrong-digest] grants after rejected start total=" + session.Grants.Total);
+
+        System.Console.WriteLine("[probe-workflow-wrong-digest] PASS: real Node validate plan -> tampered digest -> invalid_argument details.reason=authorization_plan_mismatch + expectedPlanDigest=real planDigest; no run (run.not_found), zero grants");
+        await session.DisconnectAsync(timeout.Token);
+        return 0;
+    }
 }

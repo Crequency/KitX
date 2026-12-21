@@ -558,6 +558,12 @@ public partial class MainWindow : Window
 
         if (_cli.AutoWorkflowApproval && _session.State == NodeConnectionState.Connected)
             await RunAutoWorkflowApprovalSmokeAsync();
+
+        if (_cli.AutoWorkflowPlan && _session.State == NodeConnectionState.Connected)
+            await RunAutoWorkflowSmokeAsync("auto-workflow-plan", requireDevTestIdentity: false);
+
+        if (_cli.AutoWorkflowPlanApproval && _session.State == NodeConnectionState.Connected)
+            await RunAutoWorkflowApprovalSmokeAsync("auto-workflow-plan-approval", requireDevTestIdentity: false);
     }
 
     /// <summary>--auto-pages (short UI smoke): drive the same page handlers the nav buttons call.</summary>
@@ -2524,17 +2530,19 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// --auto-workflow (gated smoke; run with --dev-test-identity for the success path):
-    /// loads the built-in system-info workflow fixture into the Workflow page, then drives the
-    /// real page handlers: validate -> run.start kind=workflow -> refresh status to succeeded
-    /// -> steps -> run.trace. Any assertion mismatch sets Program.SmokeExitCode=1 (exit1).
+    /// --auto-workflow (dev-test identity) / --auto-workflow-plan (default u-local grants=0)
+    /// (both gated smoke): loads the built-in system-info workflow fixture into the Workflow
+    /// page, then drives the real page handlers: validate authorizationPlan -> consent checkbox
+    /// (default unchecked; pre-validate/unchecked/definition or inputs change fail-closed) ->
+    /// run.start kind=workflow with planDigest -> refresh status to succeeded -> steps ->
+    /// plan grants revoked -> run.trace. Any assertion mismatch sets Program.SmokeExitCode=1.
     /// </summary>
-    private async Task RunAutoWorkflowSmokeAsync()
+    private async Task RunAutoWorkflowSmokeAsync(string tag = "auto-workflow", bool requireDevTestIdentity = true)
     {
         void Fail(string message)
         {
             Program.SmokeExitCode = 1;
-            System.Console.WriteLine("[app] auto-workflow: FAIL " + message);
+            System.Console.WriteLine("[app] " + tag + ": FAIL " + message);
         }
 
         await ShowPageAsync("workflow");
@@ -2543,16 +2551,32 @@ public partial class MainWindow : Window
             Fail("not connected");
             return;
         }
-        if (!_cli.UsesDevTestIdentity)
+        if (requireDevTestIdentity)
         {
-            Fail("--auto-workflow success smoke requires --dev-test-identity (dev-test wildcard grant); default u-local is expected to fail with permission.denied");
-            return;
+            if (!_cli.UsesDevTestIdentity)
+            {
+                Fail("--auto-workflow success smoke requires --dev-test-identity (dev-test wildcard grant); default u-local is expected to fail with permission.denied");
+                return;
+            }
+        }
+        else
+        {
+            if (_cli.UsesDevTestIdentity)
+            {
+                Fail("--auto-workflow-plan requires default u-local identity (no --dev-test-identity)");
+                return;
+            }
+            if (_session.ReadyInfo?.IsolatedTestIdentity == true || (_session.ReadyInfo?.GrantCount ?? 0) != 0)
+            {
+                Fail("--auto-workflow-plan requires default u-local grants=0");
+                return;
+            }
         }
 
         _workflowDefinitionBox.Text = WorkflowExamples.SystemInfoJson;
         _workflowInputsBox.Text = WorkflowExamples.SystemInfoInputsJson;
         Render();
-        System.Console.WriteLine("[app] auto-workflow: loaded system-info fixture page=workflow");
+        System.Console.WriteLine("[app] " + tag + ": loaded system-info fixture page=workflow");
         var preValidateStartOk = await StartWorkflowFromUiAsync();
         if (preValidateStartOk || _workflowRunStarted is not null
             || !(_workflowFeedbackText.Text ?? string.Empty).Contains("请先对当前 definition", StringComparison.Ordinal))
@@ -2560,7 +2584,7 @@ public partial class MainWindow : Window
             Fail("Run must fail closed before workflow.validate (no current authorizationPlan digest)");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow: pre-validate Run blocked (fail-closed)");
+        System.Console.WriteLine("[app] " + tag + ": pre-validate Run blocked (fail-closed)");
 
         var validated = await ValidateWorkflowFromUiAsync();
         var validation = _workflowValidation;
@@ -2571,7 +2595,7 @@ public partial class MainWindow : Window
             Fail("workflow.validate result invalid (valid/runnable/order/requirements)");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow: validate workflowId=" + validation.WorkflowId
+        System.Console.WriteLine("[app] " + tag + ": validate workflowId=" + validation.WorkflowId
             + " workflowRevision=" + validation.WorkflowRevision + " valid=true runnable=true errorCount=0"
             + " normalizedEdges=" + validation.NormalizedEdges + " issues=" + validation.Issues.Count
             + " order=[" + string.Join(",", validation.Order) + "] availability=" + validation.Availability.Count);
@@ -2582,7 +2606,7 @@ public partial class MainWindow : Window
             Fail("validate missing expected authorizationPlan (kitx.system.info@1 entry + planDigest)");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow: authorizationPlan planDigest=" + authorizationPlan.PlanDigest
+        System.Console.WriteLine("[app] " + tag + ": authorizationPlan planDigest=" + authorizationPlan.PlanDigest
             + " entries=" + authorizationPlan.Entries.Count + " gated=[" + string.Join(",", authorizationPlan.Gated) + "]");
         var validationDisplay = _workflowValidationText.Text ?? string.Empty;
         if (!validationDisplay.Contains("authorizationPlan:", StringComparison.Ordinal)
@@ -2596,7 +2620,7 @@ public partial class MainWindow : Window
             Fail("Workflow validation text does not display authorizationPlan entries/gated/planDigest/empty");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow: validation text displays authorizationPlan entries/gated/planDigest/empty");
+        System.Console.WriteLine("[app] " + tag + ": validation text displays authorizationPlan entries/gated/planDigest/empty");
         if (_workflowPlanConsentCheckBox.IsEnabled != true || _workflowPlanConsentCheckBox.IsChecked == true)
         {
             Fail("plan consent checkbox must be enabled and unchecked right after validate");
@@ -2608,7 +2632,29 @@ public partial class MainWindow : Window
             Fail("Run must fail closed when authorizationPlan consent checkbox is unchecked");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow: unchecked Run blocked (fail-closed); checking plan consent checkbox");
+        System.Console.WriteLine("[app] " + tag + ": unchecked Run blocked (fail-closed); checking plan consent checkbox");
+        _workflowPlanConsentCheckBox.IsChecked = true;
+        var originalDefinitionText = _workflowDefinitionBox.Text ?? string.Empty;
+        _workflowDefinitionBox.Text = originalDefinitionText + " ";
+        await Task.Delay(50);
+        if (_workflowValidation is not null || _workflowPlanConsentCheckBox.IsChecked == true
+            || _workflowPlanConsentCheckBox.IsEnabled)
+        {
+            Fail("definition change must clear validation, authorizationPlan and consent checkbox");
+            return;
+        }
+        System.Console.WriteLine("[app] " + tag + ": definition change cleared validation+authorizationPlan consent (fail-closed)");
+        _workflowDefinitionBox.Text = originalDefinitionText;
+        await Task.Delay(50);
+        validated = await ValidateWorkflowFromUiAsync();
+        validation = _workflowValidation;
+        if (!validated || validation is null || validation.AuthorizationPlan is not { } definitionRevalidatedPlan
+            || _workflowPlanConsentCheckBox.IsChecked == true)
+        {
+            Fail("revalidate after definition change must succeed and keep consent unchecked");
+            return;
+        }
+        authorizationPlan = definitionRevalidatedPlan;
         _workflowPlanConsentCheckBox.IsChecked = true;
         var originalInputsText = _workflowInputsBox.Text ?? string.Empty;
         _workflowInputsBox.Text = originalInputsText + " ";
@@ -2619,7 +2665,7 @@ public partial class MainWindow : Window
             Fail("definition/inputs change must clear validation, authorizationPlan and consent checkbox");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow: inputs change cleared validation+authorizationPlan consent (fail-closed)");
+        System.Console.WriteLine("[app] " + tag + ": inputs change cleared validation+authorizationPlan consent (fail-closed)");
         _workflowInputsBox.Text = originalInputsText;
         await Task.Delay(50);
         validated = await ValidateWorkflowFromUiAsync();
@@ -2653,8 +2699,8 @@ public partial class MainWindow : Window
             Fail("Run summary text does not display start authorizationPlanDigest/authorizationGrants");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow: run summary displays authorizationPlanDigest/authorizationGrants");
-        System.Console.WriteLine("[app] auto-workflow: run.start runId=" + started.RunId + " traceId=" + started.TraceId
+        System.Console.WriteLine("[app] " + tag + ": run summary displays authorizationPlanDigest/authorizationGrants");
+        System.Console.WriteLine("[app] " + tag + ": run.start runId=" + started.RunId + " traceId=" + started.TraceId
             + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
             + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-")
             + " authorizationPlanDigest=" + (started.AuthorizationPlanDigest ?? "-")
@@ -2673,7 +2719,7 @@ public partial class MainWindow : Window
             Fail("workflow run.status did not reach kind=workflow status=succeeded exitCode=0 with steps");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow: run.status status=" + status.Status + " exitCode=" + status.ExitCode
+        System.Console.WriteLine("[app] " + tag + ": run.status status=" + status.Status + " exitCode=" + status.ExitCode
             + " kind=" + status.Kind + " stepCount=" + status.Steps.Count
             + " steps=" + string.Join(",", status.Steps.Select(s => s.NodeId + ":" + s.Status)));
         if (!status.Steps.Any(s => s.NodeId == "info" && s.Status == "succeeded"))
@@ -2688,7 +2734,7 @@ public partial class MainWindow : Window
             return;
         }
         var planGrantsAfter = _session.Grants.Grants.Where(g => g.GrantId.StartsWith("grant-workflow-plan-", StringComparison.Ordinal)).ToList();
-        System.Console.WriteLine("[app] auto-workflow: plan grants after terminal=" + planGrantsAfter.Count
+        System.Console.WriteLine("[app] " + tag + ": plan grants after terminal=" + planGrantsAfter.Count
             + " revoked=" + planGrantsAfter.Count(g => g.RevokedAtUnixMs is not null) + "/" + planGrantsAfter.Count);
         if (planGrantsAfter.Count != started.AuthorizationGrants || planGrantsAfter.Any(g => g.RevokedAtUnixMs is null))
         {
@@ -2703,7 +2749,7 @@ public partial class MainWindow : Window
             Fail("run.trace not available/redaction missing after succeeded workflow");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow: run.trace available=true total=" + trace.Total
+        System.Console.WriteLine("[app] " + tag + ": run.trace available=true total=" + trace.Total
             + " returned=" + trace.Returned + " truncated=" + (trace.Truncated ? "true" : "false")
             + " redactionPolicy=" + (trace.RedactionInfo?.Policy ?? "-")
             + " events=" + _workflowTraceEvents.Count);
@@ -2718,7 +2764,7 @@ public partial class MainWindow : Window
             var before = _workflowTraceEvents.Count;
             var lastSeq = _workflowTraceEvents[^1].Seq;
             var moreOk = await LoadWorkflowTraceFromUiAsync(append: true);
-            System.Console.WriteLine("[app] auto-workflow: load more afterSeq=" + lastSeq
+            System.Console.WriteLine("[app] " + tag + ": load more afterSeq=" + lastSeq
                 + " ok=" + (moreOk ? "true" : "false") + " loadedBefore=" + before
                 + " loadedAfter=" + _workflowTraceEvents.Count);
             if (!moreOk || _workflowTraceEvents.Count <= before
@@ -2729,15 +2775,16 @@ public partial class MainWindow : Window
             }
         }
 
-        System.Console.WriteLine("[app] auto-workflow: PASS workflowId=" + validation.WorkflowId
+        System.Console.WriteLine("[app] " + tag + ": PASS workflowId=" + validation.WorkflowId
             + " runId=" + started.RunId + " status=succeeded exitCode=0 steps=" + status.Steps.Count
             + " traceEvents=" + _workflowTraceEvents.Count + " redaction=present");
         await ShowPageAsync("startup");
     }
 
     /// <summary>
-    /// --auto-workflow-approval (gated test-only smoke; needs dev-test identity + dev scenarios):
-    /// round28 real window scenario-wallpaper. validate authorizationPlan -> check consent
+    /// --auto-workflow-approval (dev-test identity + dev scenarios) / --auto-workflow-plan-approval
+    /// (default u-local grants=0 + --with-test-scenarios) (both gated test-only smoke):
+    /// real window scenario-wallpaper. validate authorizationPlan -> check consent
     /// checkbox -> run.start with planDigest -> wait for the workflow approval card and its
     /// sanitized material on the Approvals page (eligible authorizationScope) -> select row ->
     /// BeginApprovalConfirmation("authorize_approve") -> OnConfirmApprovalClick (run.authorize
@@ -2747,12 +2794,12 @@ public partial class MainWindow : Window
     /// approval.decided, wallpaper node.succeeded and run.finished. Any mismatch sets
     /// Program.SmokeExitCode=1 (exit1).
     /// </summary>
-    private async Task RunAutoWorkflowApprovalSmokeAsync()
+    private async Task RunAutoWorkflowApprovalSmokeAsync(string tag = "auto-workflow-approval", bool requireDevTestIdentity = true)
     {
         void Fail(string message)
         {
             Program.SmokeExitCode = 1;
-            System.Console.WriteLine("[app] auto-workflow-approval: FAIL " + message);
+            System.Console.WriteLine("[app] " + tag + ": FAIL " + message);
         }
 
         await ShowPageAsync("workflow");
@@ -2761,16 +2808,37 @@ public partial class MainWindow : Window
             Fail("not connected");
             return;
         }
-        if (!_cli.UsesDevTestIdentity || !_cli.DevTestScenarios)
+        if (requireDevTestIdentity)
         {
-            Fail("--auto-workflow-approval requires --dev-test-identity and --dev-test-scenarios");
-            return;
+            if (!_cli.UsesDevTestIdentity || !_cli.DevTestScenarios)
+            {
+                Fail("--auto-workflow-approval requires --dev-test-identity and --dev-test-scenarios");
+                return;
+            }
+        }
+        else
+        {
+            if (_cli.UsesDevTestIdentity)
+            {
+                Fail("--auto-workflow-plan-approval requires default u-local identity (no --dev-test-identity)");
+                return;
+            }
+            if (!_cli.WithTestScenarios)
+            {
+                Fail("--auto-workflow-plan-approval requires --with-test-scenarios");
+                return;
+            }
+            if (_session.ReadyInfo?.IsolatedTestIdentity == true || (_session.ReadyInfo?.GrantCount ?? 0) != 0)
+            {
+                Fail("--auto-workflow-plan-approval requires default u-local grants=0");
+                return;
+            }
         }
 
         _workflowDefinitionBox.Text = WorkflowExamples.ScenarioWallpaperJson;
         _workflowInputsBox.Text = string.Empty;
         Render();
-        System.Console.WriteLine("[app] auto-workflow-approval: loaded scenario-wallpaper fixture page=workflow");
+        System.Console.WriteLine("[app] " + tag + ": loaded scenario-wallpaper fixture page=workflow");
 
         var validated = await ValidateWorkflowFromUiAsync();
         var validation = _workflowValidation;
@@ -2781,7 +2849,7 @@ public partial class MainWindow : Window
             Fail("workflow.validate scenario-wallpaper was not valid/runnable with an available testOnly set-wallpaper provider");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow-approval: validate workflowId=" + validation.WorkflowId
+        System.Console.WriteLine("[app] " + tag + ": validate workflowId=" + validation.WorkflowId
             + " workflowRevision=" + validation.WorkflowRevision + " valid=true runnable=true"
             + " availability=" + validation.Availability.Count + " (set-wallpaper available/testOnly=true)"
             + " order=[" + string.Join(",", validation.Order) + "]");
@@ -2793,7 +2861,7 @@ public partial class MainWindow : Window
             Fail("validate missing expected scenario authorizationPlan (gallery/style entries, gated set-wallpaper)");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow-approval: authorizationPlan planDigest=" + authorizationPlan.PlanDigest
+        System.Console.WriteLine("[app] " + tag + ": authorizationPlan planDigest=" + authorizationPlan.PlanDigest
             + " entries=[" + string.Join(",", authorizationPlan.Entries.Select(e => e.Capability))
             + "] gated=[" + string.Join(",", authorizationPlan.Gated) + "]");
         var scenarioValidationDisplay = _workflowValidationText.Text ?? string.Empty;
@@ -2807,7 +2875,7 @@ public partial class MainWindow : Window
             Fail("Workflow validation text does not display scenario authorizationPlan entries/gated");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow-approval: validation text displays authorizationPlan entries/gated/planDigest/empty");
+        System.Console.WriteLine("[app] " + tag + ": validation text displays authorizationPlan entries/gated/planDigest/empty");
         if (_workflowPlanConsentCheckBox.IsEnabled != true || _workflowPlanConsentCheckBox.IsChecked == true)
         {
             Fail("plan consent checkbox must be enabled and unchecked right after validate");
@@ -2835,8 +2903,8 @@ public partial class MainWindow : Window
             Fail("Run summary text does not display scenario authorizationPlanDigest/authorizationGrants");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow-approval: run summary displays authorizationPlanDigest/authorizationGrants");
-        System.Console.WriteLine("[app] auto-workflow-approval: run.start runId=" + started.RunId
+        System.Console.WriteLine("[app] " + tag + ": run summary displays authorizationPlanDigest/authorizationGrants");
+        System.Console.WriteLine("[app] " + tag + ": run.start runId=" + started.RunId
             + " traceId=" + started.TraceId + " workflowId=" + (started.WorkflowId ?? "-")
             + " authorizationPlanDigest=" + (started.AuthorizationPlanDigest ?? "-")
             + " authorizationGrants=" + started.AuthorizationGrants);
@@ -2853,7 +2921,7 @@ public partial class MainWindow : Window
             }
         }
         var pendingStatus = _workflowRunStatus;
-        System.Console.WriteLine("[app] auto-workflow-approval: pending status=" + (pendingStatus?.Status ?? "-")
+        System.Console.WriteLine("[app] " + tag + ": pending status=" + (pendingStatus?.Status ?? "-")
             + " pendingApprovals=" + (pendingStatus?.PendingApprovals.ToString() ?? "-") + " steps="
             + (pendingStatus?.Steps?.Count.ToString() ?? "-"));
         if (pendingStatus is null || pendingStatus.PendingApprovals < 1)
@@ -2900,7 +2968,7 @@ public partial class MainWindow : Window
             Fail("ApprovalRow not pending workflow material/authorizationScope representation");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow-approval: approval card approvalId=" + card.ApprovalId
+        System.Console.WriteLine("[app] " + tag + ": approval card approvalId=" + card.ApprovalId
             + " source=" + card.Source + " kind=" + card.Kind + " capability=" + (card.Capability ?? "-")
             + " authorizationScope=eligible workflowMaterial promptLen=" + (material.Prompt?.Length ?? 0)
             + " gates=[" + string.Join(",", material.Gates) + "] inputs=" + material.Inputs.Count
@@ -2909,7 +2977,7 @@ public partial class MainWindow : Window
         _approvalsListBox.SelectedItem = row;
         BeginApprovalConfirmation("authorize_approve");
         var confirmText = _approvalConfirmText.Text ?? string.Empty;
-        System.Console.WriteLine("[app] auto-workflow-approval: after authorize-approve choice click confirmPanel="
+        System.Console.WriteLine("[app] " + tag + ": after authorize-approve choice click confirmPanel="
             + _approvalConfirmPanel.IsVisible + " pendingDecision=" + (_pendingApprovalDecision ?? "-")
             + " digestMatches=" + (_pendingApprovalCardDigest == card.CardDigest ? "true" : "false")
             + " workflowConfirmText=" + (confirmText.Contains("workflow 分支", StringComparison.Ordinal) ? "true" : "false"));
@@ -2950,7 +3018,7 @@ public partial class MainWindow : Window
             return;
         }
         var feedbackAfterConfirm = _approvalsFeedbackText.Text ?? string.Empty;
-        System.Console.WriteLine("[app] auto-workflow-approval: after confirm resolution=" + resolution.Status
+        System.Console.WriteLine("[app] " + tag + ": after confirm resolution=" + resolution.Status
             + "/" + (resolution.Decision ?? "-") + " grantId=" + authorization.GrantId
             + " workflowFeedback=" + (feedbackAfterConfirm.Contains("授权本次运行", StringComparison.Ordinal) ? "true" : "false"));
 
@@ -2979,7 +3047,7 @@ public partial class MainWindow : Window
             Fail("workflow steps.wallpaper was not succeeded with kitx.desktop.set-wallpaper@1");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow-approval: terminal status=succeeded exitCode=0 steps="
+        System.Console.WriteLine("[app] " + tag + ": terminal status=succeeded exitCode=0 steps="
             + terminal.Steps.Count + " " + string.Join(",", terminal.Steps.Select(s => s.NodeId + ":" + s.Status)));
 
         await _session.RefreshAuditAsync(200, 0);
@@ -2990,7 +3058,7 @@ public partial class MainWindow : Window
         }
         var setWallpaperAllows = _session.Audit.Records.Where(r =>
             r.Decision == "allow" && r.Capability == "kitx.desktop.set-wallpaper").ToList();
-        System.Console.WriteLine("[app] auto-workflow-approval: audit.total=" + _session.Audit.Total
+        System.Console.WriteLine("[app] " + tag + ": audit.total=" + _session.Audit.Total
             + " setWallpaperAllowCount=" + setWallpaperAllows.Count);
         if (setWallpaperAllows.Count != 1)
         {
@@ -3004,7 +3072,7 @@ public partial class MainWindow : Window
             return;
         }
         var workflowGrantsAfter = _session.Grants.Grants.Where(g => g.GrantId.StartsWith("grant-workflow-", StringComparison.Ordinal)).ToList();
-        System.Console.WriteLine("[app] auto-workflow-approval: workflow grants after terminal=" + workflowGrantsAfter.Count
+        System.Console.WriteLine("[app] " + tag + ": workflow grants after terminal=" + workflowGrantsAfter.Count
             + " revoked=" + workflowGrantsAfter.Count(g => g.RevokedAtUnixMs is not null) + "/" + workflowGrantsAfter.Count
             + " includesAuthorized=" + workflowGrantsAfter.Any(g => g.GrantId == authorization.GrantId));
         if (workflowGrantsAfter.Count != started.AuthorizationGrants + 1
@@ -3045,11 +3113,11 @@ public partial class MainWindow : Window
             Fail("workflow trace missing approval.decided / wallpaper node.succeeded / run.finished");
             return;
         }
-        System.Console.WriteLine("[app] auto-workflow-approval: trace events=" + _workflowTraceEvents.Count
+        System.Console.WriteLine("[app] " + tag + ": trace events=" + _workflowTraceEvents.Count
             + " pagesLoaded=" + (pages + 1) + " redactionPolicy=" + (_workflowTraceResult.RedactionInfo?.Policy ?? "-")
             + " approvalDecided=true wallpaperSucceeded=true runFinished=true");
 
-        System.Console.WriteLine("[app] auto-workflow-approval: PASS approvalId=" + card.ApprovalId
+        System.Console.WriteLine("[app] " + tag + ": PASS approvalId=" + card.ApprovalId
             + " workflowId=" + validation.WorkflowId + " status=succeeded exitCode=0"
             + " setWallpaperAllowCount=1 authorizationGrant=" + authorization.GrantId
             + " planAndCardGrantsRevoked=true");

@@ -48,6 +48,9 @@ public sealed record AppCli
     /// <summary>Headless real-Node default u-local scenario-wallpaper plan-consent + gated run.authorize probe (KITX_CONSOLE_SMOKE=1 + --with-test-scenarios).</summary>
     public bool ProbeWorkflowPlanApproval { get; init; }
 
+    /// <summary>Headless real-Node default u-local negative: tampered planDigest must be authorization_plan_mismatch.</summary>
+    public bool ProbeWorkflowWrongDigest { get; init; }
+
     /// <summary>--probe-expect denied|succeeded: explicitly assert the system.info invoke outcome (optional).</summary>
     public string? ProbeExpect { get; init; }
 
@@ -80,6 +83,12 @@ public sealed record AppCli
 
     /// <summary>Short UI smoke (gated): real scenario-wallpaper workflow approval via Workflow + Approvals handlers.</summary>
     public bool AutoWorkflowApproval { get; init; }
+
+    /// <summary>Short UI smoke (gated): default u-local production plan consent on the Workflow page (system-info).</summary>
+    public bool AutoWorkflowPlan { get; init; }
+
+    /// <summary>Short UI smoke (gated): default u-local production plan consent + gated run.authorize scenario-wallpaper.</summary>
+    public bool AutoWorkflowPlanApproval { get; init; }
 
     public bool ShowHelp { get; init; }
 
@@ -143,6 +152,7 @@ public sealed record AppCli
         var probeWorkflowCancel = false;
         var probeWorkflowPlan = false;
         var probeWorkflowPlanApproval = false;
+        var probeWorkflowWrongDigest = false;
         int? autoCloseMs = null;
         var autoInvoke = false;
         var autoPages = false;
@@ -151,6 +161,8 @@ public sealed record AppCli
         var autoApprovalAuthorize = false;
         var autoWorkflow = false;
         var autoWorkflowApproval = false;
+        var autoWorkflowPlan = false;
+        var autoWorkflowPlanApproval = false;
         var help = false;
         string? probeExpect = null;
 
@@ -197,6 +209,9 @@ public sealed record AppCli
                 case "--probe-workflow-plan-approval":
                     probeWorkflowPlanApproval = true;
                     break;
+                case "--probe-workflow-wrong-digest":
+                    probeWorkflowWrongDigest = true;
+                    break;
                 case "--probe-expect":
                     probeExpect = NextValue(args, ref index, "--probe-expect");
                     if (probeExpect is not ("denied" or "succeeded"))
@@ -222,6 +237,12 @@ public sealed record AppCli
                     break;
                 case "--auto-workflow-approval":
                     autoWorkflowApproval = true;
+                    break;
+                case "--auto-workflow-plan":
+                    autoWorkflowPlan = true;
+                    break;
+                case "--auto-workflow-plan-approval":
+                    autoWorkflowPlanApproval = true;
                     break;
                 case "--auto-close-ms":
                     var value = NextValue(args, ref index, "--auto-close-ms");
@@ -286,6 +307,18 @@ public sealed record AppCli
             throw new ArgumentException("--probe-workflow-plan-approval requires default u-local identity (do not pass --dev-test-identity).");
         if (probeWorkflowPlanApproval && !withTestScenarios)
             throw new ArgumentException("--probe-workflow-plan-approval requires --with-test-scenarios (testOnly scenario providers, env-gated).");
+        if (probeWorkflowWrongDigest && !SmokeGateEnabled)
+            throw new ArgumentException("--probe-workflow-wrong-digest requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+        if (probeWorkflowWrongDigest && (probe || probeApproval || probeApprovalApprove || probeApprovalAuthorize || probeWorkflow || probeWorkflowApproval || probeWorkflowCancel || probeWorkflowPlan || probeWorkflowPlanApproval))
+            throw new ArgumentException("--probe-workflow-wrong-digest cannot be combined with another probe.");
+        if (probeWorkflowWrongDigest && !string.IsNullOrWhiteSpace(devLabel))
+            throw new ArgumentException("--probe-workflow-wrong-digest requires default u-local identity (do not pass --dev-test-identity).");
+        if (autoWorkflowPlan && !string.IsNullOrWhiteSpace(devLabel))
+            throw new ArgumentException("--auto-workflow-plan requires default u-local identity (do not pass --dev-test-identity).");
+        if (autoWorkflowPlanApproval && !string.IsNullOrWhiteSpace(devLabel))
+            throw new ArgumentException("--auto-workflow-plan-approval requires default u-local identity (do not pass --dev-test-identity).");
+        if (autoWorkflowPlanApproval && !withTestScenarios)
+            throw new ArgumentException("--auto-workflow-plan-approval requires --with-test-scenarios (testOnly scenario providers, env-gated).");
         if (autoWorkflowApproval && (string.IsNullOrWhiteSpace(devLabel) || !devTestScenarios))
             throw new ArgumentException("--auto-workflow-approval requires --dev-test-identity <label> and --dev-test-scenarios.");
         if (probeApprovalAuthorize && !SmokeGateEnabled)
@@ -294,7 +327,7 @@ public sealed record AppCli
             throw new ArgumentException("--probe-approval-authorize cannot be combined with --probe, --probe-approval or --probe-approval-approve.");
         if (probeApprovalAuthorize && !string.IsNullOrWhiteSpace(devLabel))
             throw new ArgumentException("--probe-approval-authorize requires default u-local identity (do not pass --dev-test-identity).");
-        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval || autoApprovalAuthorize || autoWorkflow || autoWorkflowApproval) && !SmokeGateEnabled)
+        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval || autoApprovalAuthorize || autoWorkflow || autoWorkflowApproval || autoWorkflowPlan || autoWorkflowPlanApproval) && !SmokeGateEnabled)
             throw new ArgumentException("--auto-* flags require environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
 
         return new AppCli
@@ -312,6 +345,7 @@ public sealed record AppCli
             ProbeWorkflowCancel = probeWorkflowCancel,
             ProbeWorkflowPlan = probeWorkflowPlan,
             ProbeWorkflowPlanApproval = probeWorkflowPlanApproval,
+            ProbeWorkflowWrongDigest = probeWorkflowWrongDigest,
             ProbeExpect = probeExpect,
             AutoCloseMs = autoCloseMs,
             AutoInvoke = autoInvoke,
@@ -321,6 +355,8 @@ public sealed record AppCli
             AutoApprovalAuthorize = autoApprovalAuthorize,
             AutoWorkflow = autoWorkflow,
             AutoWorkflowApproval = autoWorkflowApproval,
+            AutoWorkflowPlan = autoWorkflowPlan,
+            AutoWorkflowPlanApproval = autoWorkflowPlanApproval,
             ShowHelp = help,
         };
     }
@@ -437,6 +473,15 @@ public sealed record AppCli
                                     grant-workflow-* -> approvals.resolve approve -> succeeded
                                     exit0 usage -> audit Allow set-wallpaper=1 -> all 3 grants
                                     revoked. The real u-local grants0 authorization path.
+          --probe-workflow-wrong-digest
+                                    GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1;
+                                    default u-local, no --dev-test-identity; not combinable
+                                    with other probes). Real Node system-info validate plan
+                                    -> tampered planDigest -> StartWorkflowRunAsync with an
+                                    explicit runId -> invalid_argument details.reason=
+                                    authorization_plan_mismatch with expectedPlanDigest=real
+                                    planDigest; run.status is run.not_found and zero grants
+                                    remain. It is the real Node wrong-digest negative.
           --help                    Show this help.
 
         TEST / SMOKE-ONLY flags (--auto-* require KITX_CONSOLE_SMOKE=1; otherwise exit 2):
@@ -464,22 +509,39 @@ public sealed record AppCli
                                     approved, completed exitCode=0, Allow exactly 1 with that
                                     grantId, usage.callsUsed=1, revokedAt non-null. Any mismatch
                                     sets process exit 1. No auto-authorize and no scope override.
-          --auto-workflow           Short UI smoke (real Node, use --dev-test-identity for a
-                                    success): drive the Workflow page handlers — load the built-in
-                                    system-info fixture + inputs {includeProcess:true}, validate,
-                                    run.start kind=workflow, refresh status to succeeded, fetch
-                                    run.trace (incl. afterSeq paging). Hard-asserts and exits 1 on
-                                    any mismatch; no mouse/screenshot.
+          --auto-workflow           GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1 +
+                                    --dev-test-identity for its dev-test success smoke):
+                                    system-info Workflow page validate authorizationPlan ->
+                                    consent checkbox (default unchecked; definition or inputs
+                                    change clears; pre-validate/unchecked fail-closed) -> run
+                                    with planDigest -> succeeded exit0 -> plan grant revoked ->
+                                    trace/afterSeq. Any mismatch exit1.
           --auto-workflow-approval  GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1,
                                     --dev-test-identity console-ui, --dev-test-scenarios): real
-                                    window scenario-wallpaper: Workflow page validate/run ->
-                                    wait for the workflow approval card on the approvals page
-                                    (material shown; authorizationScope null) -> select card ->
-                                    BeginConfirm approve (NOT authorize) -> OnConfirm
-                                    approvals.resolve -> terminal succeeded exit0, steps
-                                    (wallpaper succeeded), trace, audit Allow set-wallpaper
-                                    exactly 1; then second run deny -> failed exit != 0 with
-                                    workflow.approval_denied, no Allow. Any mismatch -> exit 1.
+                                    window scenario-wallpaper: validate authorizationPlan ->
+                                    checkbox -> run with planDigest/grants2 -> pending workflow
+                                    card (eligible authorizationScope) -> select row ->
+                                    BeginApprovalConfirmation("authorize_approve") -> confirm
+                                    run.authorize then approvals.resolve approve -> terminal
+                                    succeeded exit0, steps/wallpaper, audit Allow=1, all grants
+                                    revoked, trace14. Any mismatch -> exit1.
+          --auto-workflow-plan      GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1;
+                                    default u-local grants=0, no --dev-test-identity; may
+                                    include --with-test-scenarios though system-info needs no
+                                    provider). Real window Workflow page: load system-info ->
+                                    validate/display plan -> checkbox -> Run with digest ->
+                                    succeeded exit0 -> plan grant revoked -> trace/afterSeq.
+                                    Also asserts pre-validate/unchecked/definition-change/
+                                    inputs-change fail-closed. Any mismatch -> exit1.
+          --auto-workflow-plan-approval
+                                    GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1 +
+                                    --with-test-scenarios; default u-local grants0, no
+                                    --dev-test-identity). Real window production path
+                                    scenario-wallpaper: validate plan -> checkbox -> run digest
+                                    grants2 -> pending eligible authorizationScope ->
+                                    authorize_approve -> run.authorize -> approve -> succeeded
+                                    exit0 usage -> audit Allow set-wallpaper=1 -> 3 grants
+                                    revoked -> trace14. Any mismatch -> exit1.
           --probe                   Headless flow; with --dev-test-identity it also revokes the
                                     isolated test grant of the throwaway Node it spawned. Also
                                     checks approvals.list and a finish-only run.start/status/cancel.
