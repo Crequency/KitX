@@ -1013,6 +1013,18 @@ impl GatewayDecisionModel {
 impl ModelClient for GatewayDecisionModel {
     fn respond(&mut self, request: AgentModelRequest<'_>) -> AgentResult<ModelTurn> {
         let payload = gateway_prompt_payload(&request, self.max_context_chars, self.max_messages);
+        if payload
+            .lookup("contextBudget")
+            .and_then(|marker| marker.lookup("overBudget"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+        {
+            // 最新 transcript 是必须保留的；若它本身 + system/goal 等仍超预算，
+            // 在调用 transport 前 fail closed，绝不把超大 user 发给 provider。
+            return Err(AgentError::model_failed(
+                "context_budget_exceeded: latest transcript exceeds max_context_chars",
+            ));
+        }
         let gateway_request = GatewayModelRequest::new(ModelTarget::Reference(
             ModelRef::new(self.model_id.clone()).with_provider_id(self.provider_id.clone()),
         ))
@@ -3756,5 +3768,52 @@ mod tests {
             .and_then(JsonValue::as_array)
             .map(|items| items.len() <= 8)
             .unwrap_or(false));
+    }
+
+    #[test]
+    fn gateway_prompt_over_budget_fails_before_transport() {
+        use kitx_agent_runtime::TranscriptEntry;
+
+        let server = spawn_chat_server(Vec::new());
+        let config =
+            openai_compat_config(format!("http://{}/v1", server.addr)).with_context_budget(500, 8);
+        let mut model =
+            GatewayDecisionModel::new("node-context-over", "trace-context-over", config)
+                .expect("gateway model");
+        let goal = Goal::new(
+            "goal-over",
+            "oversize context",
+            Principal::local_user("u-over"),
+        );
+        let requirements = ModelRequirement::default();
+        let budget = BudgetSnapshot {
+            limits: RunLimits::default(),
+            steps_used: 0,
+            tool_calls_used: 0,
+            model_calls_used: 0,
+            cost_units_used: 0,
+            elapsed_ms: 0,
+        };
+        let transcript = vec![TranscriptEntry::Observation {
+            step: 1,
+            succeeded: true,
+            summary: format!("SECRET-OVERSIZE-{}", "x".repeat(2_000)),
+            detail: None,
+        }];
+        let request = AgentModelRequest {
+            purpose: ModelPurpose::Plan,
+            goal: &goal,
+            requirements: &requirements,
+            cards: &[],
+            transcript: &transcript,
+            budget: &budget,
+        };
+        let error = model
+            .respond(request)
+            .expect_err("must fail closed before HTTP");
+        assert_eq!(error.code, AgentErrorCode::ModelFailed);
+        assert!(error.message.contains("context_budget_exceeded"));
+        assert!(!error.message.contains("SECRET-OVERSIZE"));
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0);
     }
 }
