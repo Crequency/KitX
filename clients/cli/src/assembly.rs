@@ -158,6 +158,9 @@ pub struct HeadlessOptions {
     /// 仅 kitx agent run：为这个 AgentSession 主体（onBehalfOf 测试身份）追加同等范围的测试 Grant。
     /// 它是 CLI 宿主显式预置的测试身份权限，不是 Agent 自己签发。
     pub agent_session: Option<String>,
+    /// AI-G2：显式 opt-in 真实 OpenAI-compatible 决策模型；None 默认 ScriptedGatewayModel。
+    /// base_url/model_id 必须由 CLI/宿主显式给出；api key 只给 env 名（默认 KITX_OPENAI_API_KEY）。
+    pub gateway_model: Option<kitx_node::agent::GatewayDecisionModelConfig>,
     /// 不注册任何内置/示例 Provider（M0 `--without-provider` 迁移；验证 capability_unavailable）。
     pub without_providers: bool,
     /// 隔离状态目录（可选；包存储默认放 `<state-dir>/kxp-store`）。
@@ -504,6 +507,13 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
             approval_ttl_ms: kitx_node::approvals::DEFAULT_APPROVAL_TTL_MS,
         },
     ));
+    // AI-G2：只有显式 opt-in（HeadlessOptions.gateway_model=Some）才切真实 gateway 模型；
+    // 默认 None 保持 scripted（run_agent）。必须在 set_agent_run_host/start 之前装。
+    if let Some(config) = &options.gateway_model {
+        agent_run_host
+            .set_gateway_model(Some(config.clone()))
+            .map_err(|message| AssemblyError::new("invalid_argument", message))?;
+    }
     // WP-A：workflow run 控制面（与 AgentRunHost 共用 ApprovalRegistry；dev/test identity 的成功路径
     // 依赖宿主显式预置的测试 Grant，不是生产授权。testOnly availability 只随显式 scenario/camera opt-in 打开）。
     let workflow_run_host = Arc::new(kitx_node::workflow_run::WorkflowRunHost::new(

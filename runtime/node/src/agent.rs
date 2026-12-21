@@ -36,7 +36,8 @@ use kitx_capability_index::{CapabilityKey, ContractRecord, OfferOrigin};
 use kitx_kernel::{BindingRequest, Kernel, Principal};
 use kitx_model_gateway::{
     CallControl, DeterministicMockBackend, Message, ModelDescriptor, ModelGateway, ModelLocality,
-    ModelOutput, ModelRef, ModelRequest as GatewayModelRequest, ModelTarget, PrivacyClass, Usage,
+    ModelOutput, ModelRef, ModelRequest as GatewayModelRequest, ModelTarget, OpenAiCompatBackend,
+    OpenAiCompatConfig, PrivacyClass, Usage,
 };
 use kitx_standard::json::{parse_json, to_json_string, JsonValue};
 use std::path::PathBuf;
@@ -777,6 +778,201 @@ impl ModelClient for ScriptedGatewayModel {
     }
 }
 
+/// 显式 opt-in 的真实 OpenAI-compatible 模型配置。
+/// api key 只从 env 读取；base_url/model_id 必须由宿主显式给出。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatewayDecisionModelConfig {
+    pub base_url: String,
+    pub model_id: String,
+    pub provider_id: String,
+    pub api_key_env: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl GatewayDecisionModelConfig {
+    pub fn new(base_url: impl Into<String>, model_id: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            model_id: model_id.into(),
+            provider_id: "kitx.openai-compat".to_string(),
+            api_key_env: Some("KITX_OPENAI_API_KEY".to_string()),
+            timeout_ms: 30_000,
+        }
+    }
+
+    pub fn with_provider_id(mut self, provider_id: impl Into<String>) -> Self {
+        self.provider_id = provider_id.into();
+        self
+    }
+
+    /// 传空字符串关闭 env 读取；api key 永远不通过 CLI/JSON/struct 字段传入。
+    pub fn with_api_key_env(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        self.api_key_env = if name.trim().is_empty() {
+            None
+        } else {
+            Some(name)
+        };
+        self
+    }
+
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms.max(1);
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.base_url.trim().is_empty() {
+            return Err("gateway model base_url 不能为空".to_string());
+        }
+        if self.model_id.trim().is_empty() {
+            return Err("gateway model model_id 不能为空".to_string());
+        }
+        if self.provider_id.trim().is_empty() {
+            return Err("gateway model provider_id 不能为空".to_string());
+        }
+        if self.timeout_ms == 0 {
+            return Err("gateway model timeout_ms 必须大于 0".to_string());
+        }
+        kitx_model_gateway::validate_loopback_base_url(&self.base_url)
+            .map_err(|error| format!("gateway model base_url 无效：{}", error.message()))?;
+        Ok(())
+    }
+}
+
+const GATEWAY_DECISION_GATEWAY_ID: &str = "kitx.agent.gateway-decision";
+const GATEWAY_DECISION_FAMILY: &str = "openai-compat";
+const GATEWAY_DECISION_PROMPT_VERSION: &str = "1";
+
+/// 真实 OpenAI-compatible ModelClient：仍走 Agent 的 JSON 决定协议，不启用 native tools。
+struct GatewayDecisionModel {
+    gateway: ModelGateway,
+    model_id: String,
+    provider_id: String,
+    trace_id: String,
+    timeout_ms: u64,
+}
+
+impl GatewayDecisionModel {
+    fn new(
+        node_id: &str,
+        trace_id: &str,
+        config: GatewayDecisionModelConfig,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let mut gateway = ModelGateway::new(Arc::new(kitx_model_gateway::SystemClock));
+        let descriptor = ModelDescriptor::new(
+            config.model_id.clone(),
+            config.provider_id.clone(),
+            ModelLocality::Local,
+            Some(node_id),
+            GATEWAY_DECISION_FAMILY,
+        )
+        .with_gateway_id(GATEWAY_DECISION_GATEWAY_ID)
+        .with_input_modalities(vec![kitx_model_gateway::Modality::Text])
+        .with_output_modalities(vec![kitx_model_gateway::Modality::Text])
+        .with_context_window(32_768)
+        .with_tools(false)
+        .with_privacy(PrivacyClass::LocalOnly)
+        .with_prompt_template(
+            "kitx.agent.gateway-decision",
+            GATEWAY_DECISION_PROMPT_VERSION,
+        );
+        gateway.register_model(descriptor).map_err(|error| {
+            format!(
+                "model gateway 注册真实模型失败：{}: {}",
+                error.code_str(),
+                error.message()
+            )
+        })?;
+        let mut backend_config =
+            OpenAiCompatConfig::new(config.base_url.clone(), config.model_id.clone())
+                .with_timeout_ms(config.timeout_ms)
+                .with_response_format_json(true);
+        backend_config = match config.api_key_env.as_deref() {
+            Some(name) => backend_config.with_api_key_env(name),
+            None => backend_config.with_api_key_env(""),
+        };
+        let backend = OpenAiCompatBackend::new(config.provider_id.clone(), backend_config)
+            .map_err(|error| {
+                format!(
+                    "OpenAI-compatible backend 配置无效：{}: {}",
+                    error.code_str(),
+                    error.message()
+                )
+            })?;
+        gateway
+            .register_backend(Arc::new(backend))
+            .map_err(|error| {
+                format!(
+                    "model gateway 注册 OpenAI-compatible backend 失败：{}: {}",
+                    error.code_str(),
+                    error.message()
+                )
+            })?;
+        Ok(Self {
+            gateway,
+            model_id: config.model_id,
+            provider_id: config.provider_id,
+            trace_id: trace_id.to_string(),
+            timeout_ms: config.timeout_ms,
+        })
+    }
+}
+
+impl ModelClient for GatewayDecisionModel {
+    fn respond(&mut self, request: AgentModelRequest<'_>) -> AgentResult<ModelTurn> {
+        let payload = ScriptedGatewayModel::prompt_payload(&request);
+        let gateway_request = GatewayModelRequest::new(ModelTarget::Reference(
+            ModelRef::new(self.model_id.clone()).with_provider_id(self.provider_id.clone()),
+        ))
+        .with_system(SCRIPT_SYSTEM_PROMPT)
+        .with_message(Message::user(to_json_string(&payload)));
+        let control = CallControl::new()
+            .with_trace_id(self.trace_id.clone())
+            .with_timeout_ms(self.timeout_ms);
+        let response = self
+            .gateway
+            .invoke(&gateway_request, &control)
+            .map_err(|error| {
+                AgentError::model_failed(format!(
+                    "model gateway {}: {}",
+                    error.code_str(),
+                    error.message()
+                ))
+            })?;
+        let content = response.text_content();
+        let text = content.trim();
+        if text.is_empty() {
+            return Err(AgentError::model_failed("gateway decision 为空"));
+        }
+        let decision_value = parse_json(text)
+            .map_err(|_| AgentError::model_failed("gateway decision 不是合法 JSON"))?;
+        let decision = parse_scripted_decision(&decision_value)
+            .map_err(|message| AgentError::model_failed(message))?;
+        let gateway_id = response
+            .binding
+            .gateway_id()
+            .unwrap_or(GATEWAY_DECISION_GATEWAY_ID)
+            .to_string();
+        let node = response.binding.device_id().unwrap_or("local").to_string();
+        let local = response.binding.locality() == ModelLocality::Local;
+        let location = ModelLocation::new(
+            gateway_id,
+            node,
+            response.binding.model_id().to_string(),
+            local,
+        );
+        let usage = ModelUsage {
+            input_tokens: response.usage.prompt_tokens,
+            output_tokens: response.usage.completion_tokens,
+            cost_units: response.usage.cost_micros,
+        };
+        Ok(ModelTurn::new(decision, location)
+            .with_usage(usage)
+            .with_evidence(response.location_evidence.clone()))
+    }
+}
 // ---------------------------------------------------------------------------
 // Host / Baseline（最小、受控）
 // ---------------------------------------------------------------------------
@@ -1761,7 +1957,7 @@ fn approval_card_json(request: &kitx_agent_runtime::ApprovalRequest, kernel: &Ke
 pub fn run_agent<F>(
     kernel: &Arc<Kernel>,
     options: AgentRunOptions,
-    mut decide: F,
+    decide: F,
 ) -> Result<AgentRunReport, AgentRunError>
 where
     F: FnMut(&JsonValue) -> AgentApprovalChoice,
@@ -1774,6 +1970,41 @@ where
     for entry in &script {
         parse_scripted_decision(entry).map_err(AgentRunError::invalid_argument)?;
     }
+    let trace_id = options.trace_id.clone();
+    let model = ScriptedGatewayModel::new(kernel.node_id(), &trace_id, &script)
+        .map_err(AgentRunError::internal)?;
+    run_agent_inner(kernel, options, decide, Box::new(model))
+}
+
+/// 真实 OpenAI-compatible 模型入口：显式 opt-in，script 必须为空；默认入口仍是 run_agent。
+pub fn run_agent_with_gateway_model<F>(
+    kernel: &Arc<Kernel>,
+    options: AgentRunOptions,
+    decide: F,
+    config: GatewayDecisionModelConfig,
+) -> Result<AgentRunReport, AgentRunError>
+where
+    F: FnMut(&JsonValue) -> AgentApprovalChoice,
+{
+    if !options.script.is_empty() {
+        return Err(AgentRunError::invalid_argument(
+            "真实 gateway 模型模式不接受 script；请显式 opt-in 并留空",
+        ));
+    }
+    let model = GatewayDecisionModel::new(kernel.node_id(), &options.trace_id, config)
+        .map_err(AgentRunError::internal)?;
+    run_agent_inner(kernel, options, decide, Box::new(model))
+}
+
+fn run_agent_inner<F>(
+    kernel: &Arc<Kernel>,
+    options: AgentRunOptions,
+    mut decide: F,
+    model: Box<dyn ModelClient>,
+) -> Result<AgentRunReport, AgentRunError>
+where
+    F: FnMut(&JsonValue) -> AgentApprovalChoice,
+{
     let trace_id = options.trace_id.clone();
     let principal_kind = options.principal.kind.as_str().to_string();
     let principal_id = options.principal.id.clone();
@@ -1803,8 +2034,6 @@ where
             })?;
     }
     let baseline_index = index.index.clone();
-    let model = ScriptedGatewayModel::new(kernel.node_id(), &trace_id, &script)
-        .map_err(AgentRunError::internal)?;
     let call_context = KernelCallContext::new();
     let tools = KernelToolInvoker::new(
         Arc::clone(kernel),
@@ -1814,7 +2043,7 @@ where
     );
     let config = AgentRuntimeConfig::new(
         trace_id.clone(),
-        Box::new(model),
+        model,
         Box::new(index),
         Box::new(tools),
         Box::new(EvaluatedBaselineGuard::new(
@@ -1986,6 +2215,7 @@ where
 mod tests {
     use super::*;
     use kitx_agent_runtime::{BaselineCheck, BaselineGuard};
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn default_script_parses_to_search_call_finish() {
@@ -3042,5 +3272,276 @@ mod tests {
         binding.provider_version = "0.1.0-m2".to_string();
         binding.package_digest = Some("sha256:package".to_string());
         assert!(!provider_pin_matches_binding(&pin, &binding));
+    }
+
+    // ---- AI-G2: real OpenAI-compatible ModelClient over loopback HTTP ----
+
+    struct MockChatServer {
+        addr: std::net::SocketAddr,
+        requests: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockChatServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn spawn_chat_server(contents: Vec<String>) -> MockChatServer {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        fn read_request(stream: &mut std::net::TcpStream) {
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(_) => break,
+                };
+                bytes.extend_from_slice(&buffer[..read]);
+                if let Some(position) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..position]).to_ascii_lowercase();
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if bytes.len() >= position + 4 + content_length {
+                        break;
+                    }
+                }
+                if bytes.len() > 1_048_576 {
+                    break;
+                }
+            }
+        }
+
+        fn response(content: &str) -> Vec<u8> {
+            let body = wire::object(vec![
+                ("id", wire::string("chatcmpl-g2-test")),
+                ("object", wire::string("chat.completion")),
+                ("model", wire::string("test-gateway-model")),
+                (
+                    "choices",
+                    JsonValue::Array(vec![wire::object(vec![
+                        ("index", wire::number(0)),
+                        (
+                            "message",
+                            wire::object(vec![
+                                ("role", wire::string("assistant")),
+                                ("content", wire::string(content)),
+                            ]),
+                        ),
+                        ("finish_reason", wire::string("stop")),
+                    ])]),
+                ),
+                (
+                    "usage",
+                    wire::object(vec![
+                        ("prompt_tokens", wire::number(3)),
+                        ("completion_tokens", wire::number(4)),
+                        ("total_tokens", wire::number(7)),
+                    ]),
+                ),
+            ]);
+            let text = to_json_string(&body);
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                text.len(),
+                text
+            )
+            .into_bytes()
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock chat server");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let addr = listener.local_addr().expect("mock server addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let request_counter = Arc::clone(&requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut index = 0usize;
+            while index < contents.len()
+                && !stop_flag.load(Ordering::SeqCst)
+                && Instant::now() < deadline
+            {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        read_request(&mut stream);
+                        request_counter.fetch_add(1, Ordering::SeqCst);
+                        let body = response(&contents[index]);
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                        index += 1;
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        MockChatServer {
+            addr,
+            requests,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn gateway_run_options(
+        subject: Principal,
+        store: Arc<kitx_governance::GrantStore>,
+        issuer: kitx_governance::Principal,
+    ) -> AgentRunOptions {
+        AgentRunOptions {
+            goal: "用真实 gateway 模型读取系统信息".to_string(),
+            goal_id: "goal-gateway-unit".to_string(),
+            trace_id: "trace-gateway-unit".to_string(),
+            principal: subject,
+            script: Vec::new(),
+            include_test_only: false,
+            policy: AutonomyPolicy::default(),
+            limits: RunLimits::default(),
+            approval_recorder: None,
+            trace_out: None,
+            provider_manifests: vec![baseline_system_info_manifest()],
+            package_signatures: Vec::new(),
+            package_revocations: Vec::new(),
+            candidate_packages: Vec::new(),
+            candidate_store: None,
+            grant_store: Some(store),
+            grant_issuer: Some(issuer),
+        }
+    }
+
+    fn openai_compat_config(base_url: String) -> GatewayDecisionModelConfig {
+        GatewayDecisionModelConfig::new(base_url, "test-gateway-model")
+            .with_provider_id("kitx.test.openai-compat")
+            .with_api_key_env("")
+            .with_timeout_ms(5_000)
+    }
+
+    #[test]
+    fn gateway_decision_model_executes_search_call_finish_over_loopback() {
+        use kitx_governance::kernel_adapter::GovernanceAuthorizer;
+        use kitx_governance::{Authorizer, Grant, Principal as GovernancePrincipal};
+
+        let decisions = vec![
+            to_json_string(&wire::object(vec![
+                ("kind", wire::string("search_capabilities")),
+                ("query", wire::string("system info")),
+                ("reason", wire::string("需要检索能力")),
+            ])),
+            to_json_string(&wire::object(vec![
+                ("kind", wire::string("call_tool")),
+                ("capability", wire::string("kitx.system.info")),
+                ("major", wire::number(1)),
+                ("input", wire::object(Vec::new())),
+                ("reason", wire::string("真实模型决定调用系统信息")),
+            ])),
+            to_json_string(&wire::object(vec![
+                ("kind", wire::string("finish")),
+                ("summary", wire::string("真实模型完成")),
+                ("result", wire::object(Vec::new())),
+            ])),
+        ];
+        let server = spawn_chat_server(decisions);
+        let base_url = format!("http://{}/v1", server.addr);
+        let kernel = baseline_system_info_kernel();
+        let subject = Principal::agent_session("as-gateway-unit")
+            .with_on_behalf_of(Principal::local_user("u-gateway-unit"));
+        let issuer = GovernancePrincipal::local_user("u-gateway-unit");
+        let store = Arc::new(kitx_governance::GrantStore::new());
+        let grant_subject = kitx_governance::kernel_adapter::principal_from_kernel(&subject);
+        store
+            .insert(Grant::new(
+                "grant-gateway-unit",
+                issuer.clone(),
+                grant_subject,
+                vec!["kitx.system.info@1".to_string()],
+                Vec::new(),
+            ))
+            .expect("insert gateway grant");
+        let governance = Arc::new(Authorizer::new(Arc::clone(&store)));
+        kernel.set_authorizer(Arc::new(GovernanceAuthorizer::new(governance)));
+        let options = gateway_run_options(subject, Arc::clone(&store), issuer);
+        let report = run_agent_with_gateway_model(
+            &kernel,
+            options,
+            |_card| AgentApprovalChoice::ApproveOnce,
+            openai_compat_config(base_url),
+        )
+        .expect("real gateway model run");
+        assert_eq!(
+            report.exit_code,
+            0,
+            "payload: {}",
+            to_json_string(&report.payload)
+        );
+        assert_eq!(
+            report.payload.lookup("status").and_then(JsonValue::as_str),
+            Some("completed")
+        );
+        assert!(server.requests.load(Ordering::SeqCst) >= 3);
+        let trace = to_json_string(&report.payload);
+        assert!(trace.contains("kitx.agent.gateway-decision"));
+        assert!(trace.contains("test-gateway-model"));
+        assert!(store
+            .usage("grant-gateway-unit")
+            .map(|usage| usage.calls_used >= 1)
+            .unwrap_or(false));
+    }
+
+    #[test]
+    fn gateway_decision_model_invalid_json_fails_closed() {
+        let kernel = baseline_system_info_kernel();
+        kernel.set_authorizer(Arc::new(AllowAllAuthorizer));
+        let options = AgentRunOptions {
+            goal: "invalid model output".to_string(),
+            goal_id: "goal-gateway-invalid".to_string(),
+            trace_id: "trace-gateway-invalid".to_string(),
+            principal: Principal::agent_session("as-gateway-invalid")
+                .with_on_behalf_of(Principal::local_user("u-gateway-invalid")),
+            script: Vec::new(),
+            include_test_only: false,
+            policy: AutonomyPolicy::default(),
+            limits: RunLimits::default(),
+            approval_recorder: None,
+            trace_out: None,
+            provider_manifests: vec![baseline_system_info_manifest()],
+            package_signatures: Vec::new(),
+            package_revocations: Vec::new(),
+            candidate_packages: Vec::new(),
+            candidate_store: None,
+            grant_store: None,
+            grant_issuer: None,
+        };
+        let server = spawn_chat_server(vec!["not-json".to_string()]);
+        let result = run_agent_with_gateway_model(
+            &kernel,
+            options,
+            |_card| AgentApprovalChoice::Deny,
+            openai_compat_config(format!("http://{}/v1", server.addr)),
+        );
+        let failed = match result {
+            Ok(report) => report.exit_code != 0,
+            Err(_) => true,
+        };
+        assert!(failed, "invalid model JSON must fail closed");
     }
 }

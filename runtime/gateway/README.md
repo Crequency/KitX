@@ -417,7 +417,7 @@ M4 验收句是「把手机最新照片用电脑本地模型处理成水彩画�
 | --- | --- |
 | `src/http_transport.rs` | 窄 `HttpTransport` seam、`HttpRequest`/`HttpResponse`、`LoopbackHttpTransport`（std HTTP/1.1）、loopback URL 校验、请求/响应 Debug 脱敏 |
 | `src/openai_compat.rs` | `OpenAiCompatConfig`、`OpenAiCompatBackend`（`ModelBackend`）、Chat Completions 请求/响应映射、HTTP 错误映射 |
-| `tests/openai_compat.rs` | 11 个普通测试 + 1 个 `#[ignore]` live smoke：mock transport + 真实 127.0.0.1 loopback mock server |
+| `tests/openai_compat.rs` | 12 个普通测试 + 1 个 `#[ignore]` live smoke：mock transport + 真实 127.0.0.1 loopback mock server |
 
 `lib.rs` 新增导出：`HttpRequest`、`HttpResponse`、`HttpTransport`、`LoopbackHttpTransport`、`validate_loopback_base_url`、`DEFAULT_HTTP_TIMEOUT_MS`、`MAX_HTTP_RESPONSE_BYTES`、`OpenAiCompatBackend`、`OpenAiCompatConfig`。
 
@@ -464,7 +464,7 @@ AI-G1 新增 `details.reason`：
 
 ### 17.6 测试（已写，未运行）
 
-`tests/openai_compat.rs` 11 个普通测试 + 1 个 `#[ignore]` live smoke：
+`tests/openai_compat.rs` 12 个普通测试 + 1 个 `#[ignore]` live smoke：
 
 1. `request_shape_auth_tools_response_format_and_response_are_mapped`：路径、model/messages/tools/parameters/tool_choice/response_format/max_tokens、Bearer、响应/usage、Debug 脱敏。
 2. `response_tool_calls_and_usage_are_parsed`：content=null + tool_calls + finish_reason + usage。
@@ -474,10 +474,11 @@ AI-G1 新增 `details.reason`：
 6. `cancelled_call_does_not_reach_transport`：预取消。
 7. `non_loopback_and_https_base_urls_are_rejected`：非 loopback、https、URL 规范化。
 8. `secret_is_not_in_error_or_gateway_trace`：Gateway 集成 + token 不出现于 error/Trace。
-9. `default_gateway_does_not_auto_register_openai_backend`：默认无目录/无 backend，不联网。
-10. `loopback_http_transport_round_trip_with_bearer`：真实 127.0.0.1 mock server 验证请求行/Bearer/响应。
-11. `loopback_timeout_maps_to_transport_timeout`：mock server 延迟 + read timeout。
-12. `live_loopback_smoke_is_opt_in`（`#[ignore]`）：仅手动设置 `KITX_OPENAI_SMOKE_BASE_URL` / `KITX_OPENAI_SMOKE_MODEL`（可选 `KITX_OPENAI_SMOKE_API_KEY`）时跑；只允许 loopback，不进 CI。
+9. `gateway_round_trip_with_openai_backend_traces_location_and_usage`：ModelGateway + 真实 loopback backend，成功响应、usage、binding/位置证据/Trace。
+10. `default_gateway_does_not_auto_register_openai_backend`：默认无目录/无 backend，不联网。
+11. `loopback_http_transport_round_trip_with_bearer`：真实 127.0.0.1 mock server 验证请求行/Bearer/响应。
+12. `loopback_timeout_maps_to_transport_timeout`：mock server 延迟 + read timeout。
+13. `live_loopback_smoke_is_opt_in`（`#[ignore]`）：仅手动设置 `KITX_OPENAI_SMOKE_BASE_URL` / `KITX_OPENAI_SMOKE_MODEL`（可选 `KITX_OPENAI_SMOKE_API_KEY`）时跑；只允许 loopback，不进 CI。
 
 推荐排期命令（本轮未运行）：
 
@@ -497,3 +498,5 @@ cargo test -j 4 -p kitx-model-gateway -- --test-threads=4
 - AgentRuntime 仍用 `ModelClient`；后续 `GatewayDecisionModel` 可以直接持有 `ModelGateway` + `OpenAiCompatBackend`，不需要改 AgentRuntime。
 - 需要显式配置 base URL/model/env 名；默认 scripted 不动；token 不走 CLI/stdio。
 - `response_format_json=true` 可用于 JSON 决定协议，但本轮没有 Agent prompt 适配。
+- 构造顺序：`ModelGateway::new(clock)` → `register_model(descriptor)` → `register_backend(Arc::new(OpenAiCompatBackend::new(provider_id, config)?))`；`descriptor` 的 provider/model/locality 必须与 backend/config 一致。
+- `gateway_round_trip_with_openai_backend_traces_location_and_usage` 已证明 ModelGateway + loopback backend 成功路径可产出 usage/binding/location evidence/Trace；G2 的 Agent 全链路测试仍由 `m4-agent-runtime` 负责。

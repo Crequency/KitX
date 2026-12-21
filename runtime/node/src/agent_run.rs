@@ -23,7 +23,7 @@ use kitx_governance::{
 use kitx_kernel::{Kernel, Principal};
 use kitx_standard::json::{JsonValue, Number};
 
-use crate::agent::{run_agent, AgentApprovalChoice, AgentRunOptions};
+use crate::agent::{run_agent, run_agent_with_gateway_model, AgentApprovalChoice, AgentRunOptions};
 use crate::approval::RuntimeApprovalRecorder;
 use crate::approvals::{
     ApprovalError, ApprovalRegistry, ApprovalStatus, ApprovalView, AuthorizationScopeHint,
@@ -422,6 +422,8 @@ struct HostInner {
     authorizations: Mutex<HashMap<String, Vec<RunGrantBinding>>>,
     grant_audit: Mutex<VecDeque<AgentGrantAuditEvent>>,
     invocation_observer: Mutex<Option<Arc<dyn AgentInvocationObserver>>>,
+    /// 显式 opt-in 的真实 gateway 模型；None 时保持 scripted 默认。
+    gateway_model: Mutex<Option<crate::agent::GatewayDecisionModelConfig>>,
     /// 串行化「检查 run running + 发 grant/记 binding」与「mark terminal + revoke」；不得等待 worker。
     lifecycle: Mutex<()>,
 }
@@ -654,6 +656,7 @@ impl AgentRunHost {
                 authorizations: Mutex::new(HashMap::new()),
                 grant_audit: Mutex::new(VecDeque::new()),
                 invocation_observer: Mutex::new(None),
+                gateway_model: Mutex::new(None),
                 lifecycle: Mutex::new(()),
             }),
         }
@@ -673,6 +676,12 @@ impl AgentRunHost {
                 "没有注入 governance GrantStore/issuer；拒绝起 Agent run",
             ));
         }
+        let gateway_model = self
+            .inner
+            .gateway_model
+            .lock()
+            .map_err(|_| AgentRunError::new("internal", "gateway model lock poisoned"))?
+            .clone();
         let goal = request.goal.trim().to_string();
         if goal.is_empty() {
             return Err(AgentRunError::new("agent.script_invalid", "goal 不能为空"));
@@ -683,29 +692,38 @@ impl AgentRunHost {
                 format!("goal 超过 {MAX_AGENT_GOAL_CHARS} 字符"),
             ));
         }
-        if request.script.is_empty() {
-            return Err(AgentRunError::new(
-                "agent.script_invalid",
-                "script 不能为空（Console 必须显式给出要执行的决定）",
-            ));
-        }
-        if request.script.len() > MAX_AGENT_SCRIPT_STEPS {
-            return Err(AgentRunError::new(
-                "agent.script_invalid",
-                format!("script 超过 {MAX_AGENT_SCRIPT_STEPS} 条"),
-            ));
-        }
-        for (index, decision) in request.script.iter().enumerate() {
-            let shape_ok = decision
-                .lookup("kind")
-                .and_then(JsonValue::as_str)
-                .map(|kind| !kind.is_empty())
-                .unwrap_or(false);
-            if !shape_ok {
+        if let Some(_config) = &gateway_model {
+            if !request.script.is_empty() {
                 return Err(AgentRunError::new(
                     "agent.script_invalid",
-                    format!("script[{index}] 缺少非空 kind"),
+                    "真实 gateway 模型模式不接受 script；必须显式 opt-in 并留空",
                 ));
+            }
+        } else {
+            if request.script.is_empty() {
+                return Err(AgentRunError::new(
+                    "agent.script_invalid",
+                    "script 不能为空（Console 必须显式给出要执行的决定）",
+                ));
+            }
+            if request.script.len() > MAX_AGENT_SCRIPT_STEPS {
+                return Err(AgentRunError::new(
+                    "agent.script_invalid",
+                    format!("script 超过 {MAX_AGENT_SCRIPT_STEPS} 条"),
+                ));
+            }
+            for (index, decision) in request.script.iter().enumerate() {
+                let shape_ok = decision
+                    .lookup("kind")
+                    .and_then(JsonValue::as_str)
+                    .map(|kind| !kind.is_empty())
+                    .unwrap_or(false);
+                if !shape_ok {
+                    return Err(AgentRunError::new(
+                        "agent.script_invalid",
+                        format!("script[{index}] 缺少非空 kind"),
+                    ));
+                }
             }
         }
         let run_id = format!("run-{}", ulid());
@@ -766,6 +784,7 @@ impl AgentRunHost {
         let worker_goal = goal;
         let worker_goal_id = goal_id;
         let worker_script = request.script;
+        let worker_gateway_model = gateway_model;
         if let Err(error) = thread::Builder::new()
             .name(format!("kitx-agent-run-{worker_run_id}"))
             .spawn(move || {
@@ -776,6 +795,7 @@ impl AgentRunHost {
                     worker_goal,
                     worker_goal_id,
                     worker_script,
+                    worker_gateway_model,
                 );
             })
         {
@@ -805,6 +825,23 @@ impl AgentRunHost {
             pending_approvals,
             cancel_requested: entry.cancel_requested,
         })
+    }
+
+    /// 显式 opt-in 真实 gateway 模型；必须在 start 前调用。传 None 恢复默认 scripted。
+    pub fn set_gateway_model(
+        &self,
+        config: Option<crate::agent::GatewayDecisionModelConfig>,
+    ) -> Result<(), String> {
+        if let Some(config) = &config {
+            config.validate()?;
+        }
+        let mut slot = self
+            .inner
+            .gateway_model
+            .lock()
+            .map_err(|_| "gateway model lock poisoned".to_string())?;
+        *slot = config;
+        Ok(())
     }
 
     /// 安装 Node 的 invocations observer（由 host 组合根在 set_agent_run_host 时注入；Weak core 避免环）。
@@ -1110,6 +1147,7 @@ fn run_worker(
     goal: String,
     goal_id: String,
     script: Vec<JsonValue>,
+    gateway_model: Option<crate::agent::GatewayDecisionModelConfig>,
 ) {
     let config = inner.config.clone();
     let hint_subject = GovernancePrincipal::agent_session(run_id.clone())
@@ -1224,7 +1262,10 @@ fn run_worker(
         grant_store,
         grant_issuer,
     };
-    let result = run_agent(&kernel, options, &mut decide);
+    let result = match gateway_model {
+        Some(config) => run_agent_with_gateway_model(&kernel, options, &mut decide, config),
+        None => run_agent(&kernel, options, &mut decide),
+    };
     let now = now_ms();
     if let Ok(report) = &result {
         if let Some(observer) = inner
@@ -1995,5 +2036,16 @@ mod authorize_tests {
             .expect_err("invalid contract resource");
         assert_eq!(error.code(), "invalid_argument");
         assert_eq!(error.reason(), Some("resource_invalid"));
+    }
+
+    #[test]
+    fn gateway_model_is_explicit_opt_in_and_config_is_validated() {
+        let run_id = "run-gateway-optin";
+        let (host, _store, _registry) = host_with_run(run_id);
+        let invalid = crate::agent::GatewayDecisionModelConfig::new("", "m");
+        assert!(host.set_gateway_model(Some(invalid)).is_err());
+        let valid = crate::agent::GatewayDecisionModelConfig::new("http://127.0.0.1:1/v1", "m");
+        assert!(host.set_gateway_model(Some(valid)).is_ok());
+        assert!(host.set_gateway_model(None).is_ok());
     }
 }

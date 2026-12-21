@@ -174,6 +174,12 @@ workflow 选项:
                                 model_decides；缺省全 ask）。审批仍由 AgentRuntime::gate 决定。
                                 警告：显式 provider_install=model_decides 可让模型自主批准安装而不弹审批卡
                                 （保留原策略；如要每次人工确认请保持 ask）；grant_request 始终强制逐次用户批准。
+   --gateway-base-url <url>     显式 opt-in 真实 OpenAI-compatible 模型（仅 loopback；默认不启用仍 scripted）
+   --gateway-model <model-id>   模型 id（必须与 --gateway-base-url 同时显式给出；不从 env 自动取）
+   --gateway-provider-id <id>   可选 providerId（缺省 kitx.openai-compat）
+   --gateway-api-key-env <VAR>  可选 api key 的 env 名（缺省 KITX_OPENAI_API_KEY；空串关闭；不接受 CLI token）
+   --gateway-timeout-ms <ms>    可选模型请求超时毫秒（正整数；缺省 30000）
+   真实 gateway 模式要求 --script 为空；未给 gateway flags 时下面 scripted 模型是默认。
    scripted 模型经 kitx-model-gateway 的 DeterministicMockBackend 运行，simulated，不是真实 LLM。
    agent run 仅支持进程内 Node，且需要 --identity（宿主预置测试身份 Grant；--grant/--grant-resource 同 invoke）。
    governance 拒绝/工具失败使最终状态虽为 completed 时，CLI 仍非零退出并写 completedWithFailures/toolFailures。
@@ -439,6 +445,8 @@ struct CommonOptions {
     revocation_list: Option<kitx_packages::RevocationList>,
     /// Wave11：用户显式 --candidate-package <path>（可多次）；只供 agent 安装候选，模型不能写路径。
     candidate_packages: Vec<PathBuf>,
+    /// AI-G2：仅 `kitx agent run` 显式 gateway model flags 构造；None = 默认 scripted。
+    gateway_model: Option<kitx_node::agent::GatewayDecisionModelConfig>,
 }
 
 fn headless_options(common: &CommonOptions) -> HeadlessOptions {
@@ -459,6 +467,7 @@ fn headless_options(common: &CommonOptions) -> HeadlessOptions {
         operator_grant_files: Vec::new(),
         listen_e2e_grants: Vec::new(),
         listen_e2e_resource: None,
+        gateway_model: common.gateway_model.clone(),
     }
 }
 
@@ -4079,6 +4088,12 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
     let mut approve_approvals: Vec<String> = Vec::new();
     let mut approval_interactive = false;
     let mut trace_out: Option<String> = None;
+    // AI-G2：仅 kitx agent run 的显式 gateway model opt-in；全部缺省 None 时仍 scripted。
+    let mut gateway_base_url: Option<String> = None;
+    let mut gateway_model_id: Option<String> = None;
+    let mut gateway_provider_id: Option<String> = None;
+    let mut gateway_api_key_env: Option<String> = None;
+    let mut gateway_timeout_ms: Option<u64> = None;
     let mut policy = kitx_node::agent::AutonomyPolicy::default();
     let mut index = 0usize;
     let mut as_json = args.iter().any(|flag| flag == "--json");
@@ -4100,6 +4115,36 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
             },
             "--agent-session" => match next_value(args, &mut index, flag) {
                 Ok(value) => agent_session = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--gateway-base-url" => match next_value(args, &mut index, flag) {
+                Ok(value) => gateway_base_url = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--gateway-model" => match next_value(args, &mut index, flag) {
+                Ok(value) => gateway_model_id = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--gateway-provider-id" => match next_value(args, &mut index, flag) {
+                Ok(value) => gateway_provider_id = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--gateway-api-key-env" => match next_value(args, &mut index, flag) {
+                Ok(value) => gateway_api_key_env = Some(value),
+                Err(failure) => return render_failure(failure, as_json),
+            },
+            "--gateway-timeout-ms" => match next_value(args, &mut index, flag) {
+                Ok(value) => match value.parse::<u64>() {
+                    Ok(parsed) if parsed > 0 => gateway_timeout_ms = Some(parsed),
+                    _ => {
+                        return render_failure(
+                            Failure::invalid_argument(
+                                "--gateway-timeout-ms 必须是正整数（单位毫秒）",
+                            ),
+                            as_json,
+                        )
+                    }
+                },
                 Err(failure) => return render_failure(failure, as_json),
             },
             "--script" => match next_value(args, &mut index, flag) {
@@ -4213,6 +4258,42 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
         };
         let trace_id = trace_id.unwrap_or_else(|| "agent-trace-1".to_string());
         let goal_id = goal_id.unwrap_or_else(|| "agent-goal-1".to_string());
+        // AI-G2：只有 --gateway-base-url 与 --gateway-model 同时显式给出才启用真实 OpenAI-compatible
+        // 决策模型；二者都不给时 gateway_model=None（默认 ScriptedGatewayModel，不读网络）。
+        // api key 永远不从 CLI 读：--gateway-api-key-env 只是 env 名（默认 KITX_OPENAI_API_KEY；空串关闭）。
+        let gateway_model = match (gateway_base_url, gateway_model_id) {
+            (None, None) => {
+                if gateway_provider_id.is_some()
+                    || gateway_api_key_env.is_some()
+                    || gateway_timeout_ms.is_some()
+                {
+                    return Err(Failure::invalid_argument(
+                        "--gateway-provider-id/--gateway-api-key-env/--gateway-timeout-ms 需要同时给出 --gateway-base-url 与 --gateway-model",
+                    ));
+                }
+                None
+            }
+            (Some(base_url), Some(model_id)) => {
+                let mut config = kitx_node::agent::GatewayDecisionModelConfig::new(base_url, model_id);
+                if let Some(provider_id) = gateway_provider_id {
+                    config = config.with_provider_id(provider_id);
+                }
+                if let Some(api_key_env) = gateway_api_key_env {
+                    config = config.with_api_key_env(api_key_env);
+                }
+                if let Some(timeout_ms) = gateway_timeout_ms {
+                    config = config.with_timeout_ms(timeout_ms);
+                }
+                config.validate().map_err(Failure::invalid_argument)?;
+                Some(config)
+            }
+            _ => {
+                return Err(Failure::invalid_argument(
+                    "--gateway-base-url 与 --gateway-model 必须同时显式给出（真实模型 opt-in）或都不给（默认 scripted）",
+                ))
+            }
+        };
+        common.gateway_model = gateway_model;
         // 只有这一条 CLI 命令会设置它：assembly 为 agent_session 预置与 --identity 同范围的
         // 宿主测试 Grant（subject = agent_session + on_behalf_of 用户；issuer 是测试身份）。
         common.agent_session = Some(session_id.clone());

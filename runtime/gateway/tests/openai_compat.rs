@@ -516,6 +516,48 @@ fn secret_is_not_in_error_or_gateway_trace() {
 }
 
 #[test]
+fn gateway_round_trip_with_openai_backend_traces_location_and_usage() {
+    let secret = "sk-gateway-success-secret";
+    let response_body = chat_response(Some("decided"), Vec::new(), "stop", 5, 2);
+    let (address, captured, handle) = spawn_server(http_bytes(&response_body), Duration::ZERO);
+    let backend = OpenAiCompatBackend::new(
+        "p-local",
+        OpenAiCompatConfig::new(format!("http://{address}/v1"), "qwen-test")
+            .with_api_key(secret)
+            .with_timeout_ms(2_000),
+    )
+    .unwrap();
+    let trace = Arc::new(InMemoryTraceSink::new());
+    let mut gateway =
+        ModelGateway::new(Arc::new(ManualClock::new(1_000))).with_trace_sink(trace.clone());
+    gateway.register_model(descriptor()).unwrap();
+    gateway.register_backend(Arc::new(backend)).unwrap();
+
+    let response = gateway
+        .invoke(&request(), &CallControl::new().with_trace_id("trace-g2"))
+        .unwrap();
+    assert_eq!(response.text_content(), "decided");
+    assert_eq!(response.usage, Usage::new(5, 2, 0));
+    assert_eq!(response.binding.locality(), ModelLocality::Local);
+    assert_eq!(response.binding.device_id(), Some("pc-test"));
+    assert_eq!(
+        response.location_evidence.source,
+        LocationEvidenceSource::Execution
+    );
+    let record = trace.last().expect("trace record");
+    assert_eq!(record.trace_id.as_deref(), Some("trace-g2"));
+    assert_eq!(record.locality, ModelLocality::Local);
+    assert_eq!(record.usage, Usage::new(5, 2, 0));
+    assert!(!record.to_json_string().contains(secret));
+
+    let captured = captured.recv_timeout(Duration::from_secs(2)).unwrap();
+    let text = std::str::from_utf8(&captured).unwrap();
+    assert!(text.starts_with("POST /v1/chat/completions HTTP/1.1"));
+    let expected_header = format!("authorization: bearer {}", secret).to_ascii_lowercase();
+    assert!(text.to_ascii_lowercase().contains(expected_header.as_str()));
+    let _ = handle.join();
+}
+#[test]
 fn default_gateway_does_not_auto_register_openai_backend() {
     let gateway = ModelGateway::new(Arc::new(ManualClock::new(1_000)));
     let error = gateway.invoke(&request(), &CallControl::new()).unwrap_err();
