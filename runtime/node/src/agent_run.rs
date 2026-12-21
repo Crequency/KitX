@@ -422,6 +422,8 @@ struct HostInner {
     authorizations: Mutex<HashMap<String, Vec<RunGrantBinding>>>,
     grant_audit: Mutex<VecDeque<AgentGrantAuditEvent>>,
     invocation_observer: Mutex<Option<Arc<dyn AgentInvocationObserver>>>,
+    /// 串行化「检查 run running + 发 grant/记 binding」与「mark terminal + revoke」；不得等待 worker。
+    lifecycle: Mutex<()>,
 }
 
 /// Agent run 管理器；clone 共享同一张 run 表与 registry。
@@ -652,6 +654,7 @@ impl AgentRunHost {
                 authorizations: Mutex::new(HashMap::new()),
                 grant_audit: Mutex::new(VecDeque::new()),
                 invocation_observer: Mutex::new(None),
+                lifecycle: Mutex::new(()),
             }),
         }
     }
@@ -819,6 +822,13 @@ impl AgentRunHost {
     ) -> Result<AgentRunAuthorization, AgentRunAuthorizeError> {
         let now = now_ms();
         self.inner.sweep_expired_grants(now);
+        // 与 worker 的 terminal+revoke 同一把生命周期锁：authorize 返回前 worker 不能完成收尾；
+        // authorize 释放后 worker 才能 terminal+revoke，或在 terminal 后 authorize 直接拒绝。
+        let _lifecycle = self
+            .inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         {
             let table = self
                 .inner
@@ -1026,6 +1036,7 @@ impl AgentRunHost {
     /// Phase 2 的 cancel 只取消该 run 的 pending approval；正在执行的模型/工具不在本函数内
     /// 强制中断（`run_agent` 尚无外部 cooperative cancel handle）。
     pub fn cancel(&self, run_id: &str) -> Option<AgentRunCancel> {
+        let _lifecycle = self.inner.lifecycle.lock().ok()?;
         let pending_before = self.inner.config.registry.pending_count_for_run(run_id);
         let status;
         {
@@ -1057,6 +1068,11 @@ impl AgentRunHost {
     }
 
     fn mark_failed(&self, run_id: &str, error: String) {
+        let _lifecycle = self
+            .inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Ok(mut table) = self.inner.runs.lock() {
             if let Some(entry) = table.runs.get_mut(run_id) {
                 entry.status = "failed".to_string();
@@ -1227,6 +1243,10 @@ fn run_worker(
             );
         }
     }
+    let _finish = inner
+        .lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     inner.revoke_run_grants(&run_id, "run_finished");
     if let Ok(mut table) = inner.runs.lock() {
         if let Some(entry) = table.runs.get_mut(&run_id) {
@@ -1811,5 +1831,169 @@ mod authorize_tests {
             summaries[1].error_code.as_deref(),
             Some("permission.denied")
         );
+    }
+
+    #[test]
+    fn authorize_and_terminal_finish_race_never_leaves_active_grant() {
+        use std::sync::Barrier;
+
+        let run_id = "run-authorize-race";
+        let (host, store, registry) = host_with_run(run_id);
+        let now = now_ms();
+        let mut card = ApprovalView::for_test(
+            "apr-race",
+            run_id,
+            "apr-race",
+            now,
+            now.saturating_add(300_000),
+        );
+        card.kind = "side_effect_tool".to_string();
+        card.capability = Some("kitx.system.info@1".to_string());
+        let digest = card.card_digest.clone();
+        let _wait = registry.register(card, now).expect("register");
+
+        let barrier = Arc::new(Barrier::new(3));
+        let authorize_host = host.clone();
+        let finish_host = host.clone();
+        let authorize_barrier = Arc::clone(&barrier);
+        let finish_barrier = Arc::clone(&barrier);
+        let authorize_run = run_id.to_string();
+        let finish_run = run_id.to_string();
+        let authorize = std::thread::spawn(move || {
+            authorize_barrier.wait();
+            authorize_host.authorize(&AgentRunAuthorizeRequest {
+                run_id: authorize_run,
+                approval_id: "apr-race".to_string(),
+                expected_card_digest: digest,
+            })
+        });
+        let finish = std::thread::spawn(move || {
+            finish_barrier.wait();
+            finish_host.mark_failed(&finish_run, "race terminal".to_string());
+        });
+        barrier.wait();
+        let result = authorize.join().expect("authorize thread");
+        finish.join().expect("finish thread");
+
+        let mut authorized_grant = None;
+        match result {
+            Ok(authorization) => authorized_grant = Some(authorization.grant_id),
+            Err(error) => assert!(
+                matches!(
+                    error.code(),
+                    "run.authorize.run_not_running" | "approval.not_pending"
+                ),
+                "unexpected race error: {:?}",
+                error
+            ),
+        }
+        if let Some(grant_id) = authorized_grant {
+            assert!(
+                store
+                    .get(&grant_id)
+                    .expect("authorized grant")
+                    .revoked_at
+                    .is_some(),
+                "terminal finish must revoke a concurrently authorized grant"
+            );
+        }
+        assert!(
+            store
+                .list()
+                .into_iter()
+                .all(|grant| grant.subject.id != run_id || grant.revoked_at.is_some()),
+            "race must not leave an active run grant"
+        );
+        assert!(
+            host.inner
+                .authorizations
+                .lock()
+                .expect("authorizations")
+                .get(run_id)
+                .is_none(),
+            "terminal finish must clear run authorization bindings"
+        );
+    }
+
+    #[test]
+    fn authorize_rejects_missing_contract_and_invalid_resource() {
+        use kitx_standard::json::parse_json;
+
+        let run_id = "run-authorize-contract-errors";
+        let (host, _store, registry) = host_with_run(run_id);
+        let now = now_ms();
+
+        let mut missing = ApprovalView::for_test(
+            "apr-missing-contract",
+            run_id,
+            "apr-missing-contract",
+            now,
+            now.saturating_add(300_000),
+        );
+        missing.kind = "side_effect_tool".to_string();
+        missing.capability = Some("kitx.missing.contract@1".to_string());
+        let missing_digest = missing.card_digest.clone();
+        let _wait = registry.register(missing, now).expect("register missing");
+        let error = host
+            .authorize(&AgentRunAuthorizeRequest {
+                run_id: run_id.to_string(),
+                approval_id: "apr-missing-contract".to_string(),
+                expected_card_digest: missing_digest,
+            })
+            .expect_err("missing contract");
+        assert_eq!(error.code(), "invalid_argument");
+        assert_eq!(error.reason(), Some("contract_missing"));
+
+        let contract_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../standard/samples/contracts/kitx.system.info@1.contract.json");
+        let contract_text = std::fs::read_to_string(contract_path).expect("contract fixture");
+        let mut document = parse_json(&contract_text).expect("parse contract");
+        if let JsonValue::Object(pairs) = &mut document {
+            for (key, value) in pairs.iter_mut() {
+                if key == "capability" {
+                    *value = text("kitx.test.badresource");
+                }
+                if key == "permissions" {
+                    *value = JsonValue::Array(vec![object(vec![
+                        ("scope", text("test.bad")),
+                        ("resource", text("not-a-kind:any")),
+                    ])]);
+                }
+            }
+        }
+        let digest = kitx_standard::kcj::document_digest(&document).expect("contract digest");
+        if let JsonValue::Object(pairs) = &mut document {
+            for (key, value) in pairs.iter_mut() {
+                if key == "digest" {
+                    *value = text(&digest);
+                }
+            }
+        }
+        host.inner
+            .config
+            .kernel
+            .register_contract(document)
+            .expect("register invalid-resource contract");
+
+        let mut invalid = ApprovalView::for_test(
+            "apr-invalid-resource",
+            run_id,
+            "apr-invalid-resource",
+            now,
+            now.saturating_add(300_000),
+        );
+        invalid.kind = "side_effect_tool".to_string();
+        invalid.capability = Some("kitx.test.badresource@1".to_string());
+        let invalid_digest = invalid.card_digest.clone();
+        let _wait = registry.register(invalid, now).expect("register invalid");
+        let error = host
+            .authorize(&AgentRunAuthorizeRequest {
+                run_id: run_id.to_string(),
+                approval_id: "apr-invalid-resource".to_string(),
+                expected_card_digest: invalid_digest,
+            })
+            .expect_err("invalid contract resource");
+        assert_eq!(error.code(), "invalid_argument");
+        assert_eq!(error.reason(), Some("resource_invalid"));
     }
 }

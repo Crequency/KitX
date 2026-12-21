@@ -49,6 +49,14 @@ const CALL_TWICE_SCRIPT: &str = r#"[
   {"kind":"finish","summary":"should not execute","result":{"ok":false}}
 ]"#;
 
+const SET_WALLPAPER: &str = "kitx.desktop.set-wallpaper";
+const SET_WALLPAPER_PATTERN: &str = "kitx.desktop.set-wallpaper@1";
+const SET_WALLPAPER_RESOURCE_SPEC: &str = "media:image/*";
+
+// round23：testOnly scenario provider 的 side_effect_tool + contract permission resource。
+// input 为合法 ResourceRef（contract samples 的结构）；simulated provider 只返回 applied=true，不碰真实桌面。
+const SET_WALLPAPER_SCRIPT: &str = r#"[{"kind":"search_capabilities","query":"kitx.desktop.set-wallpaper","reason":"find desktop wallpaper capability"},{"kind":"call_tool","capability":"kitx.desktop.set-wallpaper","major":1,"input":{"image":{"owner":{"account":"acct-console-e2e","device":"dev-console-e2e"},"fileId":"6f0c6f8e-2b6e-4b61-9e0a-2f4a4f5c0002","revision":"1","digest":"sha256:17d494241bfc964d5d1961cb16978959475714f53f078dd1c152b78fd2443d8c","size":"49152","mediaType":"image/png","immutable":true,"uploadedAt":"2030-01-01T00:00:05Z","expiresAt":"2030-01-01T00:10:05Z"}},"reason":"console side-effect approval e2e"},{"kind":"finish","summary":"side effect e2e done","result":{"ok":true}}]"#;
+
 struct Harness {
     node: Node,
     governance: Arc<Authorizer>,
@@ -65,6 +73,14 @@ impl Drop for Harness {
 }
 
 fn harness(label: &str) -> Harness {
+    harness_with_scenario_providers(label, false)
+}
+
+fn scenario_harness(label: &str) -> Harness {
+    harness_with_scenario_providers(label, true)
+}
+
+fn harness_with_scenario_providers(label: &str, with_scenario_providers: bool) -> Harness {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -77,6 +93,8 @@ fn harness(label: &str) -> Harness {
 
     let mut options = HeadlessOptions::default();
     options.identity = Some(label.to_string());
+    // 仅本测试显式 opt-in testOnly scenario provider（set-wallpaper 的确定性模拟实现，不改真实桌面）。
+    options.with_scenario_providers = with_scenario_providers;
     // 不给默认 identity wildcard Grant：这个 run 的唯一 Grant 是 pending 后由真实 run.authorize 从 card+contract 派生的窄 grant。
     options.grant_patterns = vec!["none".to_string()];
     options.state_dir = Some(state_dir.clone());
@@ -1148,4 +1166,272 @@ fn run_cancel_after_authorize_revokes_grant_and_never_executes_tool() {
         view.lookup("status").and_then(JsonValue::as_str),
         Some("cancelled")
     );
+}
+
+fn audit_records_for_capability(
+    governance: &Authorizer,
+    capability: &str,
+) -> Vec<kitx_governance::AuditRecord> {
+    governance
+        .audit_records()
+        .into_iter()
+        .filter(|record| record.capability.as_str() == capability)
+        .collect()
+}
+
+/// round23：testOnly scenario provider 的真实 side_effect_tool + 非空 contract resource permission。
+/// 证明 run.authorize 从 contract 派生窄 resource Grant，approve 后走真实 governance Allow、usage=1。
+#[test]
+fn console_agent_run_side_effect_tool_authorization_uses_contract_resource_scope() {
+    let h = scenario_harness("authorize-side-effect");
+    let trace_id = "trace-authorize-side-effect";
+    let run_id = run_start(&h.node, trace_id, SET_WALLPAPER_SCRIPT);
+    let card = wait_for_pending(&h.node, &run_id);
+    assert_eq!(
+        card.lookup("kind").and_then(JsonValue::as_str),
+        Some("side_effect_tool"),
+        "set-wallpaper (effects=writes) must be classified as side_effect_tool: {card:?}"
+    );
+    assert_eq!(
+        card.lookup("capability").and_then(JsonValue::as_str),
+        Some(SET_WALLPAPER_PATTERN)
+    );
+    let approval_id = card
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("approvalId")
+        .to_string();
+    let digest = card
+        .lookup("cardDigest")
+        .and_then(JsonValue::as_str)
+        .expect("cardDigest")
+        .to_string();
+    let card_expires = card
+        .lookup("expiresAtMs")
+        .and_then(JsonValue::as_integer)
+        .expect("card expiresAtMs");
+    assert!(h.store.list().is_empty(), "no Grant before run.authorize");
+
+    // authorizationScope 的 capabilities/resources 必须来自 kernel.contract（不是客户端或默认 wildcard）。
+    let scope = card
+        .lookup("authorizationScope")
+        .expect("pending eligible side_effect_tool card has authorizationScope hint");
+    assert_eq!(
+        scope.lookup("eligible").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        scope
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.len()),
+        Some(1)
+    );
+    assert_eq!(
+        scope
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .and_then(|items| items.first())
+            .and_then(JsonValue::as_str),
+        Some(SET_WALLPAPER_PATTERN)
+    );
+    let hint_resources = scope
+        .lookup("resources")
+        .and_then(JsonValue::as_array)
+        .expect("authorizationScope.resources");
+    assert_eq!(hint_resources.len(), 1);
+    let hint_resource = &hint_resources[0];
+    assert_eq!(
+        hint_resource.lookup("kind").and_then(JsonValue::as_str),
+        Some("media")
+    );
+    assert_eq!(
+        hint_resource.lookup("pattern").and_then(JsonValue::as_str),
+        Some("image/*")
+    );
+    assert_eq!(
+        hint_resource.lookup("spec").and_then(JsonValue::as_str),
+        Some(SET_WALLPAPER_RESOURCE_SPEC)
+    );
+    assert_eq!(
+        scope.lookup("maxCalls").and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        scope.lookup("expiresAtMs").and_then(JsonValue::as_integer),
+        Some(card_expires)
+    );
+
+    // run.authorize：scope 由 host 重新从 card+kernel.contract 派生，resources 精确为 media:image/*。
+    let authorized = h
+        .node
+        .run_authorize(&RunAuthorizeWire {
+            run_id: run_id.clone(),
+            approval_id: approval_id.clone(),
+            expected_card_digest: digest.clone(),
+        })
+        .expect("run.authorize for set-wallpaper");
+    let grant_id = authorized
+        .lookup("grantId")
+        .and_then(JsonValue::as_str)
+        .expect("grantId")
+        .to_string();
+    assert_eq!(
+        authorized.lookup("reused").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        authorized
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .and_then(|items| items.first())
+            .and_then(JsonValue::as_str),
+        Some(SET_WALLPAPER_PATTERN)
+    );
+    assert_eq!(
+        authorized.lookup("resources").and_then(JsonValue::as_array),
+        Some(hint_resources),
+        "authorize result resources must match the authorizationScope hint derived from contract"
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("maxCalls"))
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("requireApproval"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("expiresAtMs"))
+            .and_then(JsonValue::as_integer),
+        Some(card_expires)
+    );
+
+    // 直接看共享 GrantStore 里刚签出的那条：窄资源、单次、仍需本次 Ask approval、不可委派。
+    let stored = h.store.list();
+    assert_eq!(stored.len(), 1, "run.authorize issues exactly one Grant");
+    let grant = &stored[0];
+    assert_eq!(grant.grant_id, grant_id);
+    assert_eq!(grant.capabilities, vec![SET_WALLPAPER_PATTERN.to_string()]);
+    assert_eq!(
+        grant.resources.len(),
+        1,
+        "scope-only grants not invented as resources"
+    );
+    let grant_resource = &grant.resources[0];
+    assert_eq!(grant_resource.kind.as_str(), "media");
+    assert_eq!(grant_resource.pattern, "image/*");
+    assert_eq!(grant_resource.as_spec(), SET_WALLPAPER_RESOURCE_SPEC);
+    let constraints = grant.constraints.as_ref().expect("grant constraints");
+    assert_eq!(constraints.max_calls, Some(1));
+    assert!(constraints.require_approval);
+    assert_eq!(constraints.expires_at.map(i128::from), Some(card_expires));
+    assert!(!grant.delegable);
+    assert_eq!(grant.issuer.id, h.identity.id);
+    assert_eq!(grant.subject.id, run_id);
+    assert_eq!(grant.subject.kind.as_str(), "agent_session");
+
+    let resolved = h
+        .node
+        .approvals_resolve(&ApprovalsResolveWire {
+            approval_id: approval_id.clone(),
+            decision: "approve".to_string(),
+            reason: Some("round23 side-effect resource e2e".to_string()),
+            expected_card_digest: Some(digest.clone()),
+        })
+        .expect("approvals.resolve approve for set-wallpaper");
+    assert_eq!(
+        resolved.lookup("status").and_then(JsonValue::as_str),
+        Some("approved")
+    );
+
+    let terminal = wait_for_run_terminal(&h.node, &run_id);
+    assert_eq!(
+        terminal.lookup("status").and_then(JsonValue::as_str),
+        Some("completed"),
+        "set-wallpaper run.status: {terminal:?}"
+    );
+    assert_eq!(
+        terminal.lookup("exitCode").and_then(JsonValue::as_integer),
+        Some(0),
+        "set-wallpaper run.status: {terminal:?}"
+    );
+    assert_eq!(terminal.lookup("error"), Some(&JsonValue::Null));
+    assert_eq!(
+        terminal
+            .lookup("pendingApprovals")
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+
+    // governance 真实 Allow 恰 1 条，grantId 与资源匹配证据来自此 run.authorize 的窄 grant。
+    let audits = audit_records_for_capability(&h.governance, SET_WALLPAPER);
+    let allowed: Vec<&kitx_governance::AuditRecord> = audits
+        .iter()
+        .filter(|record| record.decision == AuditDecision::Allow)
+        .collect();
+    assert_eq!(allowed.len(), 1, "set-wallpaper audit records: {audits:?}");
+    assert_eq!(allowed[0].grant_id.as_deref(), Some(grant_id.as_str()));
+    assert_eq!(
+        allowed[0].matched_resources,
+        vec![SET_WALLPAPER_RESOURCE_SPEC.to_string()]
+    );
+    assert_eq!(
+        allowed[0].requested_resources,
+        vec![SET_WALLPAPER_RESOURCE_SPEC.to_string()]
+    );
+    assert!(
+        audits
+            .iter()
+            .all(|record| record.decision != AuditDecision::Deny),
+        "set-wallpaper must not produce a governance Deny: {audits:?}"
+    );
+
+    let usage = h
+        .store
+        .usage(&grant_id)
+        .expect("set-wallpaper grant usage after success");
+    assert_eq!(
+        usage.calls_used, 1,
+        "one-call run.authorize grant must be consumed exactly once: {usage:?}"
+    );
+    let grants_after = h.node.grants_list().expect("grants.list after completion");
+    let revoked_view = find_grant(&grants_after, &grant_id);
+    assert!(
+        revoked_view
+            .lookup("revokedAt")
+            .and_then(JsonValue::as_integer)
+            .is_some(),
+        "run terminal must revoke the set-wallpaper run.authorize grant: {revoked_view:?}"
+    );
+
+    // observer 的 agent tool invocation 摘要也应看到这次 side-effect 调用（真实执行，无 input）。
+    let agent_invocations = invocations_for_run(&h.node, &run_id);
+    assert_eq!(
+        agent_invocations.len(),
+        1,
+        "expected one set-wallpaper invocation: {agent_invocations:?}"
+    );
+    assert_eq!(
+        agent_invocations[0]
+            .lookup("capability")
+            .and_then(JsonValue::as_str),
+        Some(SET_WALLPAPER)
+    );
+    assert_eq!(
+        agent_invocations[0]
+            .lookup("status")
+            .and_then(JsonValue::as_str),
+        Some("succeeded")
+    );
+    assert!(agent_invocations[0].lookup("input").is_none());
+    assert!(agent_invocations[0].lookup("output").is_none());
 }
