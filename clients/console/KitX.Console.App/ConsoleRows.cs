@@ -297,7 +297,13 @@ public sealed class ApprovalRow
 
     public required string ApprovalId { get; init; }
 
+    public required string RunId { get; init; }
+
     public required string CardDigest { get; init; }
+
+    public NodeAuthorizationScope? AuthorizationScope { get; init; }
+
+    public bool IsAuthorizationEligible => AuthorizationScope is { Eligible: true };
 
     public required string Status { get; init; }
 
@@ -337,6 +343,7 @@ public sealed class ApprovalRow
         builder.Append("status: ").Append(ConsoleText.Optional(item.Status))
             .Append(" · requiresApproval: ").Append(item.RequiresApproval ? "true" : "false").Append('\n');
         builder.Append("cardDigest: ").Append(ConsoleText.Optional(item.CardDigest)).Append('\n');
+        builder.Append(DescribeAuthorizationScope(item.AuthorizationScope)).Append('\n');
 
         if (item.Resolution is { } resolution)
         {
@@ -357,7 +364,9 @@ public sealed class ApprovalRow
         return new ApprovalRow
         {
             ApprovalId = item.ApprovalId,
+            RunId = item.RunId,
             CardDigest = item.CardDigest,
+            AuthorizationScope = item.AuthorizationScope,
             Status = item.Status,
             CanResolve = item.Status == "pending",
             StatusText = item.Status,
@@ -366,5 +375,47 @@ public sealed class ApprovalRow
             TitleText = item.Capability ?? item.Kind,
             Details = builder.ToString(),
         };
+    }
+
+    public static string DescribePrincipal(NodePrincipalInfo? principal)
+    {
+        if (principal is null)
+            return "—";
+        var text = ConsoleText.Optional(principal.Kind) + "/" + ConsoleText.Optional(principal.Id);
+        if (principal.OnBehalfOf is { } parent)
+            text += " onBehalfOf " + DescribePrincipal(parent);
+        return text;
+    }
+
+    /// <summary>
+    /// Display-only rendering of the server-derived authorizationScope hint. The hint is not part
+    /// of cardDigest and must never be sent to run.authorize; only the three ids/digest are sent.
+    /// </summary>
+    public static string DescribeAuthorizationScope(NodeAuthorizationScope? scope)
+    {
+        if (scope is null)
+            return "authorizationScope: —（Node 未返回该 hint）";
+
+        var text = new StringBuilder();
+        text.Append("authorizationScope（server-derived hint；只是提示，不参与 cardDigest，不能用来覆盖签发 scope）:");
+        text.Append("\n  eligible: ").Append(scope.Eligible ? "true" : "false");
+        if (!string.IsNullOrEmpty(scope.Reason))
+            text.Append(" · reason: ").Append(scope.Reason);
+        text.Append("\n  subject: ").Append(DescribePrincipal(scope.Subject));
+        text.Append(" · capabilities: ");
+        if (scope.Capabilities.Count == 0)
+            text.Append("—");
+        else
+            text.Append(string.Join(", ", scope.Capabilities));
+        text.Append("\n  resources: ");
+        if (scope.Resources.Count == 0)
+            text.Append("[]");
+        else
+            text.Append(string.Join("; ", scope.Resources.Select(resource =>
+                ConsoleText.Optional(resource.Kind) + ":" + ConsoleText.Optional(resource.Pattern)
+                + (string.IsNullOrEmpty(resource.Spec) ? "" : " [" + resource.Spec + "]"))));
+        text.Append("\n  maxCalls: ").Append(scope.MaxCalls.ToString(CultureInfo.InvariantCulture))
+            .Append(" · expiresAt: ").Append(ConsoleText.Time(scope.ExpiresAtMs));
+        return text.ToString();
     }
 }

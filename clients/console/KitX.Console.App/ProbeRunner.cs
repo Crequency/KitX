@@ -803,4 +803,336 @@ internal static class ProbeRunner
         await session.DisconnectAsync(timeout.Token);
         return 1;
     }
+
+    // ------------------------------------------------------------------ --probe-approval-authorize (real u-local success path)
+
+    /// <summary>
+    /// --probe-approval-authorize (requires KITX_CONSOLE_SMOKE=1; default u-local only, not combinable
+    /// with the other probes): real Node run.start search -> call_tool system.info -> finish, then
+    /// run.authorize -> approvals.resolve approve. Asserts the pending authorizationScope hint,
+    /// stale-digest refusal (no grant), the run-bound narrow agent_session grant in grants.list
+    /// (no wildcard), then the real outcome: live grant usage callsUsed=1 and revoked after terminal,
+    /// audit Allow exactly 1 with that grantId, invocation present, run completed exitCode 0.
+    /// </summary>
+    public static async Task<int> RunApprovalAuthorizeProbeAsync(AppCli cli)
+    {
+        var nodePath = cli.ResolveNodePath();
+        if (string.IsNullOrWhiteSpace(nodePath))
+        {
+            System.Console.Error.WriteLine("[probe-approval-authorize] no node path: pass --node <path> or set KITX_NODE_PATH.");
+            return 2;
+        }
+
+        System.Console.WriteLine("[probe-approval-authorize] node=" + nodePath);
+        System.Console.WriteLine("[probe-approval-authorize] identity=default u-local (no --identity, expects grants:0)");
+
+        await using var session = new ConsoleStartupSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        if (!await session.ConnectAsync(cli.CreateNodeOptions(nodePath), timeout.Token))
+        {
+            System.Console.Error.WriteLine("[probe-approval-authorize] connect failed: " + (session.LastErrorText ?? "unknown"));
+            return 1;
+        }
+
+        var ready = session.ReadyInfo;
+        System.Console.WriteLine("[probe-approval-authorize] ready principal=" + (ready?.Principal?.Kind ?? "?") + "/" + (ready?.Principal?.Id ?? "?")
+            + " grants=" + (ready?.GrantCount?.ToString() ?? "?")
+            + " isolatedTestIdentity=" + (ready?.IsolatedTestIdentity ?? false));
+
+        async Task<int> FailAsync(string message)
+        {
+            System.Console.WriteLine("[probe-approval-authorize][FAIL] " + message);
+            await session.DisconnectAsync(timeout.Token);
+            return 1;
+        }
+
+        if (ready?.GrantCount != 0 || ready?.IsolatedTestIdentity != false)
+            return await FailAsync("expected default u-local with grants:0 and isolatedTestIdentity=false (no wildcard inheritance)");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null)
+            return await FailAsync("initial grants.list failed: " + (session.GrantsErrorText ?? "unknown"));
+        System.Console.WriteLine("[probe-approval-authorize] grants before: total=" + session.Grants.Total
+            + " (expect 0 = no wildcard grant)");
+        if (session.Grants.Total != 0)
+            return await FailAsync("expected zero grants before run.authorize (default u-local)");
+
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", Limit: 20), timeout.Token);
+        if (session.Approvals is null)
+            return await FailAsync("initial approvals.list failed: " + (session.ApprovalsErrorText ?? "unknown"));
+        System.Console.WriteLine("[probe-approval-authorize] approvals.list before run: total=" + session.Approvals.Total
+            + " pending=" + session.Approvals.Pending);
+        if (session.Approvals.Pending != 0)
+            return await FailAsync("expected no pending approval before starting the run");
+
+        using var scriptDocument = JsonDocument.Parse(string.Join("\n", new[]
+        {
+            "[",
+            "  {\"kind\":\"search_capabilities\",\"query\":\"system info\",\"reason\":\"console approval authorize probe\"},",
+            "  {\"kind\":\"call_tool\",\"capability\":\"kitx.system.info\",\"major\":1,\"input\":{\"includeProcess\":true},\"reason\":\"console approval authorize probe call\"},",
+            "  {\"kind\":\"finish\",\"summary\":\"console approval authorize probe finish\",\"result\":{\"ok\":true}}",
+            "]",
+        }));
+        var started = await session.StartAgentRunAsync(
+            new NodeAgentRunStartRequest("console approval authorize probe (search -> system.info -> finish)", scriptDocument.RootElement.Clone()),
+            timeout.Token);
+        if (started is null)
+            return await FailAsync("run.start failed: " + (session.AgentRunErrorText ?? "unknown"));
+        System.Console.WriteLine("[probe-approval-authorize] run.start runId=" + started.RunId + " traceId=" + started.TraceId
+            + " status=" + started.Status);
+
+        NodeAgentRunStatus? pendingStatus = null;
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            await Task.Delay(100, timeout.Token);
+            if (!await session.RefreshAgentRunStatusAsync(timeout.Token))
+                return await FailAsync("run.status failed before approval: " + (session.AgentRunErrorText ?? "unknown"));
+            var status = session.AgentRunStatus;
+            if (status is null)
+                continue;
+            if (status.PendingApprovals > 0)
+            {
+                pendingStatus = status;
+                break;
+            }
+            if (status.Status is "completed" or "failed" or "cancelled" or "blocked")
+                break;
+        }
+        if (pendingStatus is null)
+            return await FailAsync("no pending approval was observed");
+        System.Console.WriteLine("[probe-approval-authorize] run.status pendingApprovals=" + pendingStatus.PendingApprovals
+            + " status=" + pendingStatus.Status + " exitCode=" + (pendingStatus.ExitCode?.ToString() ?? "-"));
+
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", Limit: 20), timeout.Token);
+        var card = session.Approvals?.Approvals.FirstOrDefault(a => a.RunId == started.RunId && a.Status == "pending");
+        if (card is null)
+            return await FailAsync("approvals.list pending has no card for the started run");
+        if (JsonSerializer.Serialize(card).Contains("input", StringComparison.OrdinalIgnoreCase))
+            return await FailAsync("approval DTO unexpectedly contains an input field");
+
+        var scope = card.AuthorizationScope;
+        if (scope is null)
+            return await FailAsync("pending card has no authorizationScope hint");
+        System.Console.WriteLine("[probe-approval-authorize] authorizationScope: eligible=" + (scope.Eligible ? "true" : "false")
+            + " reason=" + (scope.Reason ?? "-")
+            + " subject=" + DescribePrincipalForProbe(scope.Subject)
+            + " capabilities=[" + string.Join(",", scope.Capabilities) + "]"
+            + " resources=[" + DescribeResourcesForProbe(scope.Resources) + "]"
+            + " maxCalls=" + scope.MaxCalls + " expiresAtMs=" + scope.ExpiresAtMs);
+
+        if (!scope.Eligible)
+            return await FailAsync("authorizationScope.eligible is false");
+        if (scope.Capabilities.Count != 1 || scope.Capabilities[0] != "kitx.system.info@1")
+            return await FailAsync("authorizationScope.capabilities must be exactly [kitx.system.info@1]");
+        if (scope.Resources.Count != 0)
+            return await FailAsync("authorizationScope.resources must be empty for system.info");
+        if (scope.MaxCalls != 1)
+            return await FailAsync("authorizationScope.maxCalls must be 1");
+        if (scope.ExpiresAtMs != card.ExpiresAtMs)
+            return await FailAsync("authorizationScope.expiresAtMs must equal card.expiresAtMs");
+        if (scope.Subject is null || scope.Subject.Kind != "agent_session" || scope.Subject.Id != started.RunId
+            || scope.Subject.OnBehalfOf is null || scope.Subject.OnBehalfOf.Kind != "local_user"
+            || scope.Subject.OnBehalfOf.Id != (ready?.Principal?.Id ?? string.Empty))
+            return await FailAsync("authorizationScope.subject must be agent_session(runId).onBehalfOf(local_user " + (ready?.Principal?.Id ?? "?") + ")");
+
+        // Stale digest must NOT request authorization and must NOT create a grant.
+        NodeIpcException? staleError = null;
+        try
+        {
+            await session.AuthorizeRunAsync(started.RunId, card.ApprovalId, "sha256:definitely-not-the-card-digest", timeout.Token);
+        }
+        catch (NodeIpcException exception)
+        {
+            staleError = exception;
+        }
+        if (staleError is null || staleError.Code != "approval.stale")
+            return await FailAsync("wrong-digest run.authorize must fail with approval.stale, got " + (staleError?.Code ?? "no error"));
+        System.Console.WriteLine("[probe-approval-authorize] stale digest: run.authorize failed code=" + staleError.Code + " -> no grant, card untouched");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null)
+            return await FailAsync("grants.list failed after stale attempt");
+        if (session.Grants.Total != 0)
+            return await FailAsync("stale digest attempt must not create any grant (total=" + session.Grants.Total + ")");
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", Limit: 20), timeout.Token);
+        var stillPending = session.Approvals?.Approvals.FirstOrDefault(a => a.ApprovalId == card.ApprovalId);
+        if (stillPending?.Status != "pending")
+            return await FailAsync("stale digest attempt must not resolve the approval card");
+        System.Console.WriteLine("[probe-approval-authorize] after stale attempt: grants.total=0, card still pending");
+
+        var authorization = await session.AuthorizeRunAsync(started.RunId, card.ApprovalId, card.CardDigest, timeout.Token);
+        System.Console.WriteLine("[probe-approval-authorize] run.authorize: runId=" + authorization.RunId + " approvalId=" + authorization.ApprovalId
+            + " grantId=" + authorization.GrantId + " reused=" + (authorization.Reused ? "true" : "false")
+            + " issuer=" + DescribePrincipalForProbe(authorization.Issuer)
+            + " subject=" + DescribePrincipalForProbe(authorization.Subject)
+            + " capabilities=[" + string.Join(",", authorization.Capabilities) + "]"
+            + " resources=[" + DescribeResourcesForProbe(authorization.Resources) + "]"
+            + " maxCalls=" + authorization.Constraints.MaxCalls
+            + " expiresAtMs=" + authorization.Constraints.ExpiresAtMs
+            + " requireApproval=" + (authorization.Constraints.RequireApproval ? "true" : "false"));
+
+        if (authorization.RunId != started.RunId || authorization.ApprovalId != card.ApprovalId)
+            return await FailAsync("run.authorize response runId/approvalId mismatch");
+        if (string.IsNullOrEmpty(authorization.GrantId) || authorization.Reused)
+            return await FailAsync("first run.authorize must return a fresh non-empty grantId");
+        if (authorization.Issuer is null || authorization.Issuer.Kind != "local_user" || authorization.Issuer.Id != (ready?.Principal?.Id ?? string.Empty))
+            return await FailAsync("run.authorize issuer must be local_user/" + (ready?.Principal?.Id ?? "?"));
+        if (authorization.Subject is null || authorization.Subject.Kind != "agent_session" || authorization.Subject.Id != started.RunId
+            || authorization.Subject.OnBehalfOf is null || authorization.Subject.OnBehalfOf.Kind != "local_user"
+            || authorization.Subject.OnBehalfOf.Id != (ready?.Principal?.Id ?? string.Empty))
+            return await FailAsync("run.authorize subject must be agent_session(runId).onBehalfOf(local_user)");
+        if (authorization.Capabilities.Count != 1 || authorization.Capabilities[0] != "kitx.system.info@1")
+            return await FailAsync("run.authorize capabilities must be exactly [kitx.system.info@1]");
+        if (authorization.Resources.Count != 0)
+            return await FailAsync("run.authorize resources must be empty for system.info");
+        if (authorization.Constraints.MaxCalls != 1 || !authorization.Constraints.RequireApproval
+            || authorization.Constraints.ExpiresAtMs != card.ExpiresAtMs)
+            return await FailAsync("run.authorize constraints must be maxCalls=1 requireApproval=true expiresAtMs=card.expiresAtMs");
+
+        var again = await session.AuthorizeRunAsync(started.RunId, card.ApprovalId, card.CardDigest, timeout.Token);
+        System.Console.WriteLine("[probe-approval-authorize] repeat run.authorize: reused=" + (again.Reused ? "true" : "false")
+            + " grantId=" + again.GrantId + " sameGrant=" + (again.GrantId == authorization.GrantId ? "true" : "false"));
+        if (!again.Reused || again.GrantId != authorization.GrantId)
+            return await FailAsync("repeat run.authorize for the same pending card must return the same grantId with reused=true");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null)
+            return await FailAsync("grants.list failed after run.authorize");
+        System.Console.WriteLine("[probe-approval-authorize] grants.list after authorize: total=" + session.Grants.Total
+            + " nowUnixMs=" + session.Grants.NowUnixMs);
+        var grant = session.Grants.Grants.FirstOrDefault(g => g.GrantId == authorization.GrantId);
+        if (grant is null)
+            return await FailAsync("grants.list does not contain the grantId returned by run.authorize");
+        System.Console.WriteLine("[probe-approval-authorize] narrow grant: grantId=" + grant.GrantId
+            + " issuer=" + DescribePrincipalForProbe(grant.Issuer)
+            + " subject=" + DescribePrincipalForProbe(grant.Subject)
+            + " capabilities=[" + string.Join(",", grant.Capabilities) + "]"
+            + " resources=" + grant.Resources.Count
+            + " maxCalls=" + (grant.Constraints.MaxCalls?.ToString() ?? "-")
+            + " expiresAtMs=" + (grant.Constraints.ExpiresAtUnixMs?.ToString() ?? "-")
+            + " requireApproval=" + (grant.Constraints.RequireApproval ? "true" : "false")
+            + " delegable=" + (grant.Delegable ? "true" : "false")
+            + " revokedAtMs=" + (grant.RevokedAtUnixMs?.ToString() ?? "-")
+            + " callsUsed=" + grant.Usage.CallsUsed);
+
+        if (session.Grants.Total != 1)
+            return await FailAsync("after run.authorize grants.list must have exactly 1 narrow grant (no wildcard)");
+        if (grant.Capabilities.Count != 1 || grant.Capabilities[0] != "kitx.system.info@1")
+            return await FailAsync("narrow grant capabilities must be exactly [kitx.system.info@1] (no wildcard)");
+        if (grant.Constraints.MaxCalls != 1 || !grant.Constraints.RequireApproval)
+            return await FailAsync("narrow grant constraints must have maxCalls=1 requireApproval=true");
+        if (grant.Delegable || grant.RevokedAtUnixMs is not null || grant.Usage.CallsUsed != 0)
+            return await FailAsync("narrow grant before approval must be non-delegable, unrevoked and unused");
+        if (grant.Subject is null || grant.Subject.Kind != "agent_session" || grant.Subject.Id != started.RunId)
+            return await FailAsync("grants.list grant subject must be agent_session(runId)");
+        if (grant.Subject.OnBehalfOf is null || grant.Subject.OnBehalfOf.Kind != "local_user"
+            || grant.Subject.OnBehalfOf.Id != (ready?.Principal?.Id ?? string.Empty))
+            return await FailAsync("grants.list grant subject onBehalfOf must be the local_user principal");
+        if (session.Grants.Grants.Any(g => g.Capabilities.Contains("*")))
+            return await FailAsync("wildcard capability grant unexpectedly exists after run.authorize");
+
+        var approved = await session.ResolveApprovalAsync(card.ApprovalId, "approve", "console approval authorize probe", card.CardDigest, timeout.Token);
+        System.Console.WriteLine("[probe-approval-authorize] approvals.resolve: approvalId=" + approved.ApprovalId
+            + " status=" + approved.Status + " decision=" + (approved.Decision ?? "-")
+            + " scope=" + approved.Scope + " resolvedBy=" + approved.ResolvedBy
+            + " alreadyResolved=" + (approved.AlreadyResolved ? "true" : "false"));
+        if (approved.Status != "approved" || approved.Decision != "approve" || approved.AlreadyResolved)
+            return await FailAsync("approvals.resolve approve did not return approved/approve/alreadyResolved=false");
+
+        NodeAgentRunStatus? terminal = null;
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            await Task.Delay(100, timeout.Token);
+            if (!await session.RefreshAgentRunStatusAsync(timeout.Token))
+                return await FailAsync("run.status failed after approve: " + (session.AgentRunErrorText ?? "unknown"));
+            var status = session.AgentRunStatus;
+            if (status is null)
+                continue;
+            if (status.Status is "completed" or "failed" or "cancelled" or "blocked")
+            {
+                terminal = status;
+                break;
+            }
+        }
+        if (terminal is null)
+            return await FailAsync("run did not reach terminal after authorize+approve");
+        System.Console.WriteLine("[probe-approval-authorize] run terminal: status=" + terminal.Status
+            + " exitCode=" + (terminal.ExitCode?.ToString() ?? "-")
+            + " pendingApprovals=" + terminal.PendingApprovals
+            + " cancelRequested=" + (terminal.CancelRequested ? "true" : "false")
+            + " error=" + (terminal.Error ?? "-"));
+        if (terminal.Status != "completed" || terminal.ExitCode != 0 || terminal.PendingApprovals != 0)
+            return await FailAsync("run after authorize+approve must be completed/exitCode=0/pendingApprovals=0");
+
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "all", Limit: 20), timeout.Token);
+        var resolved = session.Approvals?.Approvals.FirstOrDefault(a => a.ApprovalId == card.ApprovalId);
+        if (resolved is null || resolved.Status != "approved" || resolved.Resolution is null
+            || resolved.Resolution.Decision != "approve")
+            return await FailAsync("approvals.list(all) did not show approved + resolution approve");
+
+        await session.RefreshAuditAsync(200, 0, timeout.Token);
+        await session.RefreshInvocationsAsync(new NodeInvocationListQuery(Limit: 20), timeout.Token);
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Audit is null || session.Invocations is null || session.Grants is null)
+            return await FailAsync("audit/invocations/grants list failed after terminal");
+
+        System.Console.WriteLine("[probe-approval-authorize] after terminal: audit.total=" + session.Audit.Total
+            + " invocations.total=" + session.Invocations.Total + " grants.total=" + session.Grants.Total);
+        foreach (var record in session.Audit.Records)
+        {
+            System.Console.WriteLine("  audit decision=" + record.Decision
+                + " errorCode=" + (record.ErrorCode ?? "-")
+                + " capability=" + record.Capability + "@" + record.Major
+                + " grantId=" + (record.GrantId ?? "-")
+                + " inputDigest=" + (record.InputDigest ?? "-")
+                + " principal=" + record.Principal.Kind + "/" + record.Principal.Id);
+        }
+        foreach (var invocation in session.Invocations.Invocations)
+            System.Console.WriteLine("  invocation " + invocation.InvocationId + " status=" + invocation.Status
+                + " capability=" + invocation.Capability + "@" + invocation.Major + " traceId=" + (invocation.TraceId ?? "-"));
+
+        var allowRecords = session.Audit.Records.Where(r => r.Decision == "allow").ToList();
+        if (allowRecords.Count != 1)
+            return await FailAsync("expected exactly 1 audit Allow record after authorize+approve, allowCount=" + allowRecords.Count + " total=" + session.Audit.Total);
+        var allowRecord = allowRecords[0];
+        if (allowRecord.ErrorCode is not null
+            || allowRecord.Capability != "kitx.system.info" || allowRecord.Major != 1
+            || allowRecord.GrantId != authorization.GrantId)
+            return await FailAsync("audit Allow record is not for kitx.system.info@1 with the authorized grantId");
+        System.Console.WriteLine("[probe-approval-authorize] audit Allow records exactly=1 (other records: " + (session.Audit.Total - allowRecords.Count)
+            + " e.g. waiting_for_approval); invocations.total=" + session.Invocations.Total
+            + " (Node invocations ring does not count this agent path; evidence is the Allow record + usage)");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        var usedGrant = session.Grants?.Grants.FirstOrDefault(g => g.GrantId == authorization.GrantId);
+        if (usedGrant is null)
+            return await FailAsync("grant disappeared from grants.list after terminal");
+        System.Console.WriteLine("[probe-approval-authorize] grant after terminal: grantId=" + usedGrant.GrantId
+            + " callsUsed=" + usedGrant.Usage.CallsUsed
+            + " revokedAtMs=" + (usedGrant.RevokedAtUnixMs?.ToString() ?? "-")
+            + " remaining.calls=" + (usedGrant.Remaining.Calls?.ToString() ?? "-"));
+        if (usedGrant.Usage.CallsUsed != 1)
+            return await FailAsync("expected grant usage.callsUsed=1 after authorized execution, actual=" + usedGrant.Usage.CallsUsed);
+        if (usedGrant.RevokedAtUnixMs is null)
+            return await FailAsync("expected run-bound grant revokedAt non-null after run terminal");
+
+        System.Console.WriteLine("[probe-approval-authorize] PASS: pending scope eligible (system.info@1, maxCalls=1) -> stale digest no grant -> run.authorize narrow agent_session grant -> approve -> completed exitCode=0 -> audit Allow=1 grantId matches -> callsUsed=1 -> revokedAt non-null");
+        await session.DisconnectAsync(timeout.Token);
+        return 0;
+    }
+
+    private static string DescribePrincipalForProbe(NodePrincipalInfo? principal)
+    {
+        if (principal is null)
+            return "—";
+        return principal.Kind + "/" + principal.Id
+            + (principal.OnBehalfOf is null ? "" : " onBehalfOf " + DescribePrincipalForProbe(principal.OnBehalfOf));
+    }
+
+    private static string DescribeResourcesForProbe(IReadOnlyList<NodeGrantResource> resources)
+    {
+        if (resources.Count == 0)
+            return string.Empty;
+        return string.Join("; ", resources.Select(r => r.Kind + ":" + r.Pattern + (string.IsNullOrEmpty(r.Spec) ? "" : " spec=" + r.Spec)));
+    }
 }

@@ -91,6 +91,7 @@ public partial class MainWindow : Window
     private TextBlock _approvalsSummaryText = null!;
     private TextBlock _approvalsErrorText = null!;
     private Button _approvalApproveSelectedButton = null!;
+    private Button _approvalApproveOnlySelectedButton = null!;
     private Button _approvalDenySelectedButton = null!;
     private TextBox _approvalReasonBox = null!;
     private Border _approvalConfirmPanel = null!;
@@ -102,6 +103,7 @@ public partial class MainWindow : Window
     private string? _pendingApprovalId;
     private string? _pendingApprovalDecision;
     private string? _pendingApprovalCardDigest;
+    private string? _pendingApprovalRunId;
     private bool _approvalBusy;
     private TextBox _approvalsRunIdFilterBox = null!;
     private TextBox _approvalsSourceFilterBox = null!;
@@ -245,6 +247,7 @@ public partial class MainWindow : Window
         _approvalsSummaryText = FindRequired<TextBlock>("ApprovalsSummaryText");
         _approvalsErrorText = FindRequired<TextBlock>("ApprovalsErrorText");
         _approvalApproveSelectedButton = FindRequired<Button>("ApprovalApproveSelectedButton");
+        _approvalApproveOnlySelectedButton = FindRequired<Button>("ApprovalApproveOnlySelectedButton");
         _approvalDenySelectedButton = FindRequired<Button>("ApprovalDenySelectedButton");
         _approvalReasonBox = FindRequired<TextBox>("ApprovalReasonBox");
         _approvalConfirmPanel = FindRequired<Border>("ApprovalConfirmPanel");
@@ -298,6 +301,7 @@ public partial class MainWindow : Window
         _approvalsIncludeResolvedCheckBox.IsCheckedChanged += OnApprovalsIncludeResolvedChanged;
         _approvalsListBox.SelectionChanged += OnApprovalSelectionChanged;
         _approvalApproveSelectedButton.Click += OnApprovalApproveSelectedClick;
+        _approvalApproveOnlySelectedButton.Click += OnApprovalApproveOnlySelectedClick;
         _approvalDenySelectedButton.Click += OnApprovalDenySelectedClick;
         _confirmApprovalButton.Click += OnConfirmApprovalClick;
         _cancelApprovalButton.Click += OnCancelApprovalClick;
@@ -486,6 +490,9 @@ public partial class MainWindow : Window
 
         if (_cli.AutoApproval && _session.State == NodeConnectionState.Connected)
             await RunAutoApprovalSmokeAsync();
+
+        if (_cli.AutoApprovalAuthorize && _session.State == NodeConnectionState.Connected)
+            await RunAutoApprovalAuthorizeSmokeAsync();
     }
 
     /// <summary>--auto-pages (short UI smoke): drive the same page handlers the nav buttons call.</summary>
@@ -811,6 +818,245 @@ public partial class MainWindow : Window
         }
 
         System.Console.WriteLine("[app] auto-approval: PASS denied=true terminal=true auditTotal=0 invocationsTotal=0");
+        await ShowPageAsync("startup");
+    }
+
+    /// <summary>
+    /// --auto-approval-authorize (gated smoke, real Node default u-local): starts the approval probe
+    /// script through the Agent run UI handler, waits for the real pending card and its server-derived
+    /// authorizationScope hint, selects the ApprovalRow, opens the two-step confirmation with the
+    /// primary action (authorize_approve), verifies nothing was authorized before confirm, invokes the
+    /// existing confirm handler (run.authorize then approvals.resolve approve), then hard-asserts the
+    /// narrow grant / Allow / usage=1 / revoked / completed exitCode 0 evidence. Failures set
+    /// Program.SmokeExitCode=1 (process exit1). No scope client override and no auto authorization.
+    /// </summary>
+    private async Task RunAutoApprovalAuthorizeSmokeAsync()
+    {
+        void Fail(string message)
+        {
+            Program.SmokeExitCode = 1;
+            System.Console.WriteLine("[app] auto-approval-authorize: FAIL " + message);
+        }
+
+        await ShowPageAsync("agentrun");
+        if (_session.State != NodeConnectionState.Connected)
+        {
+            Fail("not connected");
+            return;
+        }
+
+        _agentGoalBox.Text = "console auto authorization run";
+        _agentScriptBox.Text = ApprovalProbeScript;
+        System.Console.WriteLine("[app] auto-approval-authorize: start via OnAgentStartClick handler (search -> call_tool system.info -> finish)");
+        OnAgentStartClick(this, null!);
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && (_agentBusy || _session.AgentRunStarted is null))
+            await Task.Delay(50);
+        if (_session.AgentRunStarted is null)
+        {
+            Fail("run.start failed: " + (_session.AgentRunErrorText ?? "-"));
+            return;
+        }
+
+        deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline
+               && (_session.AgentRunStatus?.PendingApprovals ?? 0) == 0
+               && !IsTerminalAgentRunStatus(_session.AgentRunStatus?.Status))
+            await Task.Delay(100);
+        System.Console.WriteLine("[app] auto-approval-authorize: after run.start status=" + (_session.AgentRunStatus?.Status ?? "-")
+            + " pendingApprovals=" + (_session.AgentRunStatus?.PendingApprovals.ToString() ?? "-")
+            + " exitCode=" + (_session.AgentRunStatus?.ExitCode?.ToString() ?? "-"));
+        if (_session.AgentRunStatus?.PendingApprovals != 1)
+        {
+            Fail("expected pendingApprovals=1 after run.start, actual=" + (_session.AgentRunStatus?.PendingApprovals.ToString() ?? "null"));
+            return;
+        }
+
+        await ShowPageAsync("approvals");
+        var card = _session.Approvals?.Approvals.FirstOrDefault(a =>
+            a.RunId == _session.AgentRunStarted.RunId && a.Status == "pending");
+        if (card is null)
+        {
+            Fail("approvals page has no pending card for the run");
+            return;
+        }
+
+        var scope = card.AuthorizationScope;
+        if (scope is null || !scope.Eligible || scope.Capabilities.Count != 1
+            || scope.Capabilities[0] != "kitx.system.info@1" || scope.Resources.Count != 0
+            || scope.MaxCalls != 1 || scope.ExpiresAtMs != card.ExpiresAtMs
+            || scope.Subject is null || scope.Subject.Kind != "agent_session" || scope.Subject.Id != _session.AgentRunStarted.RunId)
+        {
+            Fail("pending card authorizationScope hint is missing/ineligible/unexpected");
+            return;
+        }
+        if (JsonSerializer.Serialize(card).Contains("input", StringComparison.OrdinalIgnoreCase))
+        {
+            Fail("approval DTO contains an input field");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-approval-authorize: pending card id=" + card.ApprovalId
+            + " scope.eligible=true scope.capabilities=" + string.Join(",", scope.Capabilities)
+            + " scope.resources=" + scope.Resources.Count + " scope.maxCalls=" + scope.MaxCalls
+            + " scope.expiresAtMs=" + scope.ExpiresAtMs
+            + " scope.subject=" + ApprovalRow.DescribePrincipal(scope.Subject)
+            + " dtoHasNoInputField=true");
+
+        var approvalRow = _approvalRows.FirstOrDefault(r => r.ApprovalId == card.ApprovalId && r.CanResolve);
+        if (approvalRow is null || !approvalRow.IsAuthorizationEligible)
+        {
+            Fail("ApprovalRow missing / not pending / authorizationScope not eligible in the approvals ListBox");
+            return;
+        }
+
+        _approvalsListBox.SelectedItem = approvalRow;
+        BeginApprovalConfirmation("authorize_approve");
+        var confirmText = _approvalConfirmText.Text ?? string.Empty;
+        var confirmHasScope = confirmText.Contains("authorizationScope", StringComparison.Ordinal)
+            && confirmText.Contains("run.authorize", StringComparison.Ordinal)
+            && confirmText.Contains("expectedCardDigest", StringComparison.Ordinal)
+            && confirmText.Contains(scope.ExpiresAtMs.ToString(), StringComparison.Ordinal);
+        System.Console.WriteLine("[app] auto-approval-authorize: after primary action click confirmPanel=" + _approvalConfirmPanel.IsVisible
+            + " pendingDecision=" + (_pendingApprovalDecision ?? "-")
+            + " pendingRunIdMatches=" + (_pendingApprovalRunId == card.RunId ? "true" : "false")
+            + " digestMatches=" + (_pendingApprovalCardDigest == card.CardDigest ? "true" : "false")
+            + " rowStillPending=" + (_session.Approvals?.Approvals.FirstOrDefault(a => a.ApprovalId == card.ApprovalId)?.Status ?? "missing")
+            + " confirmHasScopeAndOrder=" + (confirmHasScope ? "true" : "false"));
+        if (!_approvalConfirmPanel.IsVisible || _pendingApprovalDecision != "authorize_approve"
+            || _pendingApprovalRunId != card.RunId || _pendingApprovalCardDigest != card.CardDigest
+            || !confirmHasScope)
+        {
+            Fail("authorize-approve confirmation state is invalid before confirm");
+            return;
+        }
+        var stillPending = _session.Approvals?.Approvals.FirstOrDefault(a => a.ApprovalId == card.ApprovalId)?.Status;
+        if (stillPending != "pending")
+        {
+            Fail("card is no longer pending before confirm");
+            return;
+        }
+
+        // Opening the confirmation panel must not call run.authorize: grants still total 0.
+        await _session.RefreshGrantsAsync();
+        if (_session.Grants is null || _session.Grants.Total != 0)
+        {
+            Fail("opening the confirm panel already created grants (no auto-authorize allowed)");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-approval-authorize: before confirm grants.total=0 (no auto-authorize, no scope override)");
+
+        OnConfirmApprovalClick(this, null!);
+        deadline = DateTime.UtcNow.AddSeconds(12);
+        while (DateTime.UtcNow < deadline
+               && (_approvalBusy || _session.LastRunAuthorization is null || _session.LastApprovalResolution is null))
+            await Task.Delay(50);
+
+        var authorization = _session.LastRunAuthorization;
+        var resolution = _session.LastApprovalResolution;
+        System.Console.WriteLine("[app] auto-approval-authorize: after confirm authorization="
+            + (authorization is null ? "null"
+                : "grantId=" + authorization.GrantId + " reused=" + (authorization.Reused ? "true" : "false")
+                  + " issuer=" + ApprovalRow.DescribePrincipal(authorization.Issuer)
+                  + " subject=" + ApprovalRow.DescribePrincipal(authorization.Subject)
+                  + " capabilities=" + string.Join(",", authorization.Capabilities)
+                  + " maxCalls=" + authorization.Constraints.MaxCalls
+                  + " expiresAtMs=" + authorization.Constraints.ExpiresAtMs
+                  + " requireApproval=" + (authorization.Constraints.RequireApproval ? "true" : "false"))
+            + " resolution=" + (resolution is null ? "null" : resolution.Status + "/" + (resolution.Decision ?? "-")));
+        if (authorization is null || authorization.RunId != card.RunId || authorization.ApprovalId != card.ApprovalId
+            || string.IsNullOrEmpty(authorization.GrantId) || authorization.Reused
+            || authorization.Capabilities.Count != 1 || authorization.Capabilities[0] != "kitx.system.info@1"
+            || authorization.Resources.Count != 0
+            || authorization.Constraints.MaxCalls != 1 || !authorization.Constraints.RequireApproval
+            || authorization.Constraints.ExpiresAtMs != card.ExpiresAtMs
+            || authorization.Subject is null || authorization.Subject.Kind != "agent_session"
+            || authorization.Subject.Id != card.RunId)
+        {
+            Fail("run.authorize result from the real confirm handler is missing or not narrow");
+            return;
+        }
+        if (resolution is null || resolution.Status != "approved" || resolution.Decision != "approve"
+            || resolution.AlreadyResolved)
+        {
+            Fail("approvals.resolve approve result from the confirm handler is missing/invalid");
+            return;
+        }
+
+        var feedbackAfterConfirm = _approvalsFeedbackText.Text ?? string.Empty;
+        System.Console.WriteLine("[app] auto-approval-authorize: feedback has grantId="
+            + (feedbackAfterConfirm.Contains(authorization.GrantId, StringComparison.Ordinal) ? "true" : "false")
+            + " issuer=" + (feedbackAfterConfirm.Contains("issuer=", StringComparison.Ordinal) ? "true" : "false")
+            + " constraints=" + (feedbackAfterConfirm.Contains("maxCalls=", StringComparison.Ordinal) ? "true" : "false"));
+        if (!feedbackAfterConfirm.Contains(authorization.GrantId, StringComparison.Ordinal)
+            || !feedbackAfterConfirm.Contains("issuer=", StringComparison.Ordinal)
+            || !feedbackAfterConfirm.Contains("maxCalls=", StringComparison.Ordinal))
+        {
+            Fail("success feedback does not show grantId/issuer/constraints");
+            return;
+        }
+
+        deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && !IsTerminalAgentRunStatus(_session.AgentRunStatus?.Status))
+            await Task.Delay(100);
+        System.Console.WriteLine("[app] auto-approval-authorize: run after authorize+approve status="
+            + (_session.AgentRunStatus?.Status ?? "null")
+            + " exitCode=" + (_session.AgentRunStatus?.ExitCode?.ToString() ?? "-")
+            + " pendingApprovals=" + (_session.AgentRunStatus?.PendingApprovals.ToString() ?? "-")
+            + " error=" + (_session.AgentRunStatus?.Error ?? "-"));
+        if (!IsTerminalAgentRunStatus(_session.AgentRunStatus?.Status) || _session.AgentRunStatus?.PendingApprovals != 0
+            || _session.AgentRunStatus?.Status != "completed" || _session.AgentRunStatus?.ExitCode != 0)
+        {
+            Fail("run did not reach completed exitCode=0 pendingApprovals=0 after authorize+approve");
+            return;
+        }
+
+        await _session.RefreshAuditAsync(200, 0);
+        await _session.RefreshInvocationsAsync(new NodeInvocationListQuery(Limit: 20));
+        await _session.RefreshGrantsAsync();
+        if (_session.Audit is null || _session.Invocations is null || _session.Grants is null)
+        {
+            Fail("audit/invocations/grants list failed to load after terminal");
+            return;
+        }
+        var allowRecords = _session.Audit.Records.Where(r => r.Decision == "allow").ToList();
+        var grantAfter = _session.Grants.Grants.FirstOrDefault(g => g.GrantId == authorization.GrantId);
+        System.Console.WriteLine("[app] auto-approval-authorize: after terminal audit.total=" + _session.Audit.Total
+            + " allowCount=" + allowRecords.Count + " invocations.total=" + _session.Invocations.Total
+            + " grants.total=" + _session.Grants.Total
+            + " usage.callsUsed=" + (grantAfter?.Usage.CallsUsed.ToString() ?? "null")
+            + " revokedAtMs=" + (grantAfter?.RevokedAtUnixMs?.ToString() ?? "-"));
+        foreach (var record in _session.Audit.Records)
+            System.Console.WriteLine("  audit decision=" + record.Decision + " errorCode=" + (record.ErrorCode ?? "-")
+                + " capability=" + record.Capability + "@" + record.Major + " grantId=" + (record.GrantId ?? "-"));
+
+        if (allowRecords.Count != 1)
+        {
+            Fail("expected exactly 1 audit Allow record after authorize+approve, actual=" + allowRecords.Count);
+            return;
+        }
+        var allow = allowRecords[0];
+        if (allow.ErrorCode is not null || allow.Capability != "kitx.system.info" || allow.Major != 1
+            || allow.GrantId != authorization.GrantId)
+        {
+            Fail("audit Allow is not for kitx.system.info@1 with the authorized grantId");
+            return;
+        }
+        if (grantAfter is null || grantAfter.Usage.CallsUsed != 1 || grantAfter.RevokedAtUnixMs is null)
+        {
+            Fail("narrow grant after terminal must have usage.callsUsed=1 and revokedAt non-null");
+            return;
+        }
+        if (_session.Grants.Total != 1 || _session.Grants.Grants.Any(g => g.Capabilities.Contains("*")))
+        {
+            Fail("grants after terminal must be exactly the one narrow grant with no wildcard");
+            return;
+        }
+
+        System.Console.WriteLine("[app] auto-approval-authorize: PASS grantId=" + authorization.GrantId
+            + " reused=false issuer=" + ApprovalRow.DescribePrincipal(authorization.Issuer)
+            + " maxCalls=" + authorization.Constraints.MaxCalls
+            + " approve=approved terminal=completed exitCode=0 allowCount=1 usage.callsUsed=1 revokedAt=non-null");
         await ShowPageAsync("startup");
     }
 
@@ -1664,6 +1910,7 @@ public partial class MainWindow : Window
                 _pendingApprovalId = null;
                 _pendingApprovalDecision = null;
                 _pendingApprovalCardDigest = null;
+                _pendingApprovalRunId = null;
                 _approvalConfirmPanel.IsVisible = false;
             }
         }
@@ -1671,7 +1918,9 @@ public partial class MainWindow : Window
         RenderApprovalsSelection();
     }
 
-    private void OnApprovalApproveSelectedClick(object? sender, RoutedEventArgs e) => BeginApprovalConfirmation("approve");
+    private void OnApprovalApproveSelectedClick(object? sender, RoutedEventArgs e) => BeginApprovalConfirmation("authorize_approve");
+
+    private void OnApprovalApproveOnlySelectedClick(object? sender, RoutedEventArgs e) => BeginApprovalConfirmation("approve");
 
     private void OnApprovalDenySelectedClick(object? sender, RoutedEventArgs e) => BeginApprovalConfirmation("deny");
 
@@ -1680,17 +1929,49 @@ public partial class MainWindow : Window
         if (_approvalsListBox.SelectedItem is not ApprovalRow row || !row.CanResolve)
             return;
 
+        if (decision == "authorize_approve" && !row.IsAuthorizationEligible)
+        {
+            _approvalsFeedbackText.IsVisible = true;
+            _approvalsFeedbackText.Foreground = new SolidColorBrush(Color.Parse("#FF9AA2"));
+            _approvalsFeedbackText.Text = "该 pending 卡没有 eligible 的 authorizationScope（server-derived hint 不可用）；不能走「授权本次运行并批准」。可改用「仅批准（不授权）」（无匹配 grant 时 governance 会 permission.denied）或 Deny。";
+            return;
+        }
+
         _pendingApprovalId = row.ApprovalId;
         _pendingApprovalDecision = decision;
         _pendingApprovalCardDigest = row.CardDigest;
+        _pendingApprovalRunId = row.RunId;
 
-        var verb = decision == "approve" ? "Approve（批准，一次性）" : "Deny（拒绝，一次性）";
-        _approvalConfirmText.Text =
-            "确认 " + verb + " 审批卡 " + row.ApprovalId + " 吗？\n"
-            + "kind: " + row.TitleText + "\n"
-            + "expectedCardDigest: " + row.CardDigest + "\n"
-            + "点击「确认」后才会调用 approvals.resolve（携带 expectedCardDigest 与上面的 reason）；"
-            + "scope=once，决定不可更改；只落定审批状态，不代表工具/run 已执行完成。";
+        if (decision == "authorize_approve")
+        {
+            _approvalConfirmText.Text =
+                "确认「授权本次运行并批准」审批卡 " + row.ApprovalId + " 吗？\n"
+                + "runId: " + row.RunId + "\n"
+                + "kind: " + row.TitleText + "\n"
+                + "expectedCardDigest: " + row.CardDigest + "\n"
+                + ApprovalRow.DescribeAuthorizationScope(row.AuthorizationScope) + "\n"
+                + "点击「确认」后顺序：1) run.authorize(runId, approvalId, expectedCardDigest) → 2) approvals.resolve approve（同一 expectedCardDigest）。\n"
+                + "authorizationScope 只是 server-derived 提示：确认时只发送 runId / approvalId / expectedCardDigest，scope 由 Node 重新派生；客户端不会也不能用该 hint 覆盖 scope。\n"
+                + "run.authorize 只签发本 run、一次（maxCalls=1）、到期自动 revoke 的窄 agent_session grant；成功后还要 approvals.resolve approve；两者都成功后才可能执行工具。";
+        }
+        else if (decision == "approve")
+        {
+            _approvalConfirmText.Text =
+                "确认「仅批准（不授权）」审批卡 " + row.ApprovalId + " 吗？\n"
+                + "kind: " + row.TitleText + "\n"
+                + "expectedCardDigest: " + row.CardDigest + "\n"
+                + "仅调用 approvals.resolve approve，不调用 run.authorize（不签发本轮窄 grant）。没有匹配 grant 时 governance 仍会 permission.denied：run 可能 terminal 但 exitCode 非 0、无 Allow audit / invocation。\n"
+                + "这是高级/负例路径；scope=once，决定不可更改。";
+        }
+        else
+        {
+            _approvalConfirmText.Text =
+                "确认 Deny（拒绝，一次性）审批卡 " + row.ApprovalId + " 吗？\n"
+                + "kind: " + row.TitleText + "\n"
+                + "expectedCardDigest: " + row.CardDigest + "\n"
+                + "点击「确认」后只会调用 approvals.resolve deny（携带 expectedCardDigest 与上面的 reason）；scope=once，决定不可更改；只落定审批状态。";
+        }
+
         _approvalConfirmPanel.IsVisible = true;
         _approvalsFeedbackText.IsVisible = false;
         RenderApprovalsSelection();
@@ -1701,6 +1982,7 @@ public partial class MainWindow : Window
         _pendingApprovalId = null;
         _pendingApprovalDecision = null;
         _pendingApprovalCardDigest = null;
+        _pendingApprovalRunId = null;
         _approvalConfirmPanel.IsVisible = false;
         _approvalsFeedbackText.IsVisible = true;
         _approvalsFeedbackText.Foreground = new SolidColorBrush(Color.Parse("#9FB0C3"));
@@ -1713,8 +1995,13 @@ public partial class MainWindow : Window
         var approvalId = _pendingApprovalId;
         var decision = _pendingApprovalDecision;
         var digest = _pendingApprovalCardDigest;
+        var runId = _pendingApprovalRunId;
         if (approvalId is null || decision is null)
             return;
+
+        var authorizing = decision == "authorize_approve";
+        var resolveDecision = decision == "deny" ? "deny" : "approve";
+        var stage = authorizing ? "run.authorize" : "approvals.resolve";
 
         _approvalBusy = true;
         _confirmApprovalButton.IsEnabled = false;
@@ -1722,9 +2009,33 @@ public partial class MainWindow : Window
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var reason = BlankToNull(_approvalReasonBox.Text);
-            var result = await _session.ResolveApprovalAsync(approvalId, decision, reason, digest, timeout.Token);
+            NodeRunAuthorizeResult? authorization = null;
+
+            if (authorizing)
+            {
+                if (string.IsNullOrEmpty(runId) || string.IsNullOrEmpty(digest))
+                    throw new InvalidOperationException("authorize flow requires runId and expectedCardDigest from the selected pending card.");
+
+                authorization = await _session.AuthorizeRunAsync(runId!, approvalId, digest!, timeout.Token);
+                System.Console.WriteLine(
+                    "[app] run.authorize runId=" + authorization.RunId + " approvalId=" + authorization.ApprovalId
+                    + " grantId=" + authorization.GrantId + " reused=" + (authorization.Reused ? "true" : "false")
+                    + " issuer=" + ApprovalRow.DescribePrincipal(authorization.Issuer)
+                    + " subject=" + ApprovalRow.DescribePrincipal(authorization.Subject)
+                    + " capabilities=" + string.Join(",", authorization.Capabilities)
+                    + " resources=" + authorization.Resources.Count
+                    + " maxCalls=" + authorization.Constraints.MaxCalls
+                    + " expiresAtMs=" + authorization.Constraints.ExpiresAtMs
+                    + " requireApproval=" + (authorization.Constraints.RequireApproval ? "true" : "false"));
+                if (string.IsNullOrEmpty(authorization.GrantId))
+                    throw new InvalidOperationException("run.authorize returned no grantId; refusing to approve.");
+
+                stage = "approvals.resolve";
+            }
+
+            var result = await _session.ResolveApprovalAsync(approvalId, resolveDecision, reason, digest, timeout.Token);
             System.Console.WriteLine(
-                "[app] approvals.resolve approvalId=" + result.ApprovalId + " decision=" + decision
+                "[app] approvals.resolve approvalId=" + result.ApprovalId + " decision=" + resolveDecision
                 + " status=" + result.Status + " alreadyResolved=" + result.AlreadyResolved
                 + " resolvedBy=" + result.ResolvedBy
             );
@@ -1732,11 +2043,12 @@ public partial class MainWindow : Window
             _pendingApprovalId = null;
             _pendingApprovalDecision = null;
             _pendingApprovalCardDigest = null;
+            _pendingApprovalRunId = null;
             _approvalConfirmPanel.IsVisible = false;
             _approvalsFeedbackText.IsVisible = true;
             _approvalsFeedbackText.Foreground = new SolidColorBrush(Color.Parse(result.AlreadyResolved ? "#F1C56A" : "#BFE3C9"));
             var prefix = result.AlreadyResolved ? "该审批此前已处理（幂等重复）：" : "已落定：";
-            _approvalsFeedbackText.Text = prefix
+            var feedback = prefix
                 + result.ApprovalId + " · status=" + result.Status
                 + " · decision=" + (result.Decision ?? "—")
                 + " · scope=" + result.Scope
@@ -1745,27 +2057,50 @@ public partial class MainWindow : Window
                 + " · resolvedAt=" + ConsoleText.Time(result.ResolvedAtMs)
                 + (string.IsNullOrEmpty(result.Reason) ? "" : " · reason=" + result.Reason);
 
+            if (authorization is not null)
+                feedback += "\n授权本次运行：grantId=" + authorization.GrantId
+                    + " · reused=" + (authorization.Reused ? "true" : "false")
+                    + " · issuer=" + ApprovalRow.DescribePrincipal(authorization.Issuer)
+                    + " · subject=" + ApprovalRow.DescribePrincipal(authorization.Subject)
+                    + " · capabilities=" + string.Join(", ", authorization.Capabilities)
+                    + " · resources=" + authorization.Resources.Count
+                    + " · maxCalls=" + authorization.Constraints.MaxCalls
+                    + " · expiresAtMs=" + authorization.Constraints.ExpiresAtMs
+                    + " · requireApproval=" + (authorization.Constraints.RequireApproval ? "true" : "false");
+            else if (decision == "approve")
+                feedback += "\n注意：仅批准（不授权）— 未调用 run.authorize；没有匹配 grant 时 governance 会 permission.denied（无 Allow audit / invocation）。";
+            else
+                feedback += "\n未调用 run.authorize（Deny）。";
+
+            _approvalsFeedbackText.Text = feedback;
+
             _approvalsOffset = 0;
             await _session.RefreshApprovalsAsync(BuildApprovalsQuery(), timeout.Token);
             if (_session.AgentRunStarted is not null)
+            {
                 await _session.RefreshAgentRunStatusAsync(timeout.Token);
+                _approvalsFeedbackText.Text = feedback + "\nrun: " + DescribeRunStatusForFeedback(_session.AgentRunStatus);
+            }
         }
         catch (Exception exception)
         {
             _pendingApprovalId = null;
             _pendingApprovalDecision = null;
             _pendingApprovalCardDigest = null;
+            _pendingApprovalRunId = null;
             _approvalConfirmPanel.IsVisible = false;
             _approvalsFeedbackText.IsVisible = true;
             _approvalsFeedbackText.Foreground = new SolidColorBrush(Color.Parse("#FF9AA2"));
-            _approvalsFeedbackText.Text = "approvals.resolve 失败：" + DescribeApprovalError(exception);
-            System.Console.WriteLine("[app] approvals.resolve failed: " + ConsoleStartupSession.DescribeError(exception));
+            _approvalsFeedbackText.Text = stage + " 失败：" + DescribeApprovalError(exception);
+            System.Console.WriteLine("[app] " + stage + " failed: " + ConsoleStartupSession.DescribeError(exception));
 
             try
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                 _approvalsOffset = 0;
                 await _session.RefreshApprovalsAsync(BuildApprovalsQuery(), timeout.Token);
+                if (_session.AgentRunStarted is not null)
+                    await _session.RefreshAgentRunStatusAsync(timeout.Token);
             }
             catch
             {
@@ -1781,6 +2116,17 @@ public partial class MainWindow : Window
         }
     }
 
+    private static string DescribeRunStatusForFeedback(NodeAgentRunStatus? status)
+    {
+        if (status is null)
+            return "status=—";
+        return "status=" + status.Status
+            + " · exitCode=" + (status.ExitCode?.ToString() ?? "—")
+            + " · pendingApprovals=" + status.PendingApprovals
+            + " · cancelRequested=" + (status.CancelRequested ? "true" : "false")
+            + " · error=" + (status.Error ?? "—");
+    }
+
     private static string DescribeApprovalError(Exception exception)
     {
         var text = ConsoleStartupSession.DescribeError(exception);
@@ -1793,13 +2139,29 @@ public partial class MainWindow : Window
             text += " · details=" + details.GetRawText();
 
         string? status = null;
-        if (error.Details is { ValueKind: JsonValueKind.Object } detailsObject
-            && detailsObject.TryGetProperty("status", out var statusProperty)
-            && statusProperty.ValueKind == JsonValueKind.String)
-            status = statusProperty.GetString();
+        string? reasonCode = null;
+        if (error.Details is { ValueKind: JsonValueKind.Object } detailsObject)
+        {
+            if (detailsObject.TryGetProperty("status", out var statusProperty)
+                && statusProperty.ValueKind == JsonValueKind.String)
+                status = statusProperty.GetString();
+            if (detailsObject.TryGetProperty("reason", out var reasonProperty)
+                && reasonProperty.ValueKind == JsonValueKind.String)
+                reasonCode = reasonProperty.GetString();
+        }
+
+        if (reasonCode is not null && error.Code == "invalid_argument")
+            text += "\n说明：参数或授权资格错误 details.reason=" + reasonCode
+                + "（例如 run.authorize_not_eligible / contract_missing / resource_invalid；不满足时不会签发 grant）。";
 
         switch (error.Code)
         {
+            case "run.authorize.run_not_running":
+                text += "\n说明：run 已不是 running，不能再授权（run.authorize 不会复用已 terminal 的卡）。";
+                break;
+            case "run.not_found":
+                text += "\n说明：run 不存在或已清理，无法授权。";
+                break;
             case "approval.already_resolved":
                 text += "\n说明：该审批已经有结论（可能已批准 / 已拒绝 / 已过期 / 已取消）；不同决定会 conflict。"
                     + (status is null ? "" : " details.status=" + status) + " 已刷新列表。";
@@ -1836,7 +2198,8 @@ public partial class MainWindow : Window
         var connected = _session.State == NodeConnectionState.Connected;
         var selected = _approvalsListBox.SelectedItem as ApprovalRow;
         var canAct = connected && !_approvalBusy && _pendingApprovalId is null && selected is { CanResolve: true };
-        _approvalApproveSelectedButton.IsEnabled = canAct;
+        _approvalApproveSelectedButton.IsEnabled = canAct && selected is { IsAuthorizationEligible: true };
+        _approvalApproveOnlySelectedButton.IsEnabled = canAct;
         _approvalDenySelectedButton.IsEnabled = canAct;
     }
 
@@ -1856,6 +2219,7 @@ public partial class MainWindow : Window
             _pendingApprovalId = null;
             _pendingApprovalDecision = null;
             _pendingApprovalCardDigest = null;
+        _pendingApprovalRunId = null;
             _approvalConfirmPanel.IsVisible = false;
         }
 

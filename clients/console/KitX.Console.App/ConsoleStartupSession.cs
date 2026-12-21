@@ -41,6 +41,8 @@ public sealed class ConsoleStartupSession : IAsyncDisposable
 
     public NodeApprovalResolution? LastApprovalResolution { get; private set; }
 
+    public NodeRunAuthorizeResult? LastRunAuthorization { get; private set; }
+
     public NodeAgentRunStartResult? AgentRunStarted { get; private set; }
 
     public NodeAgentRunStatus? AgentRunStatus { get; private set; }
@@ -76,6 +78,7 @@ public sealed class ConsoleStartupSession : IAsyncDisposable
         Approvals = null;
         ApprovalsErrorText = null;
         LastApprovalResolution = null;
+        LastRunAuthorization = null;
         AgentRunStarted = null;
         AgentRunStatus = null;
         AgentRunCancel = null;
@@ -298,6 +301,30 @@ public sealed class ConsoleStartupSession : IAsyncDisposable
         return result;
     }
 
+    /// <summary>
+    /// run.authorize — explicit run-bound narrow grant. Throws NodeIpcException for Node
+    /// ErrorFrames (approval.stale / approval.not_pending / run.authorize.* ...) so the approval
+    /// page can show the structured error. This does NOT resolve the approval card.
+    /// </summary>
+    public async Task<NodeRunAuthorizeResult> AuthorizeRunAsync(
+        string runId,
+        string approvalId,
+        string expectedCardDigest,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var client = _client;
+        if (client is null || State != NodeConnectionState.Connected)
+            throw new NodeIpcException("transport.closed", "尚未连接 Node，无法授权本次运行。");
+
+        var result = await client
+            .AuthorizeRunAsync(runId, approvalId, expectedCardDigest, cancellationToken)
+            .ConfigureAwait(false);
+        LastRunAuthorization = result;
+        RaiseChanged();
+        return result;
+    }
+
     public async Task<NodeAgentRunStartResult?> StartAgentRunAsync(
         NodeAgentRunStartRequest request,
         CancellationToken cancellationToken = default
@@ -317,6 +344,7 @@ public sealed class ConsoleStartupSession : IAsyncDisposable
             AgentRunStarted = started;
             AgentRunStatus = null;
             AgentRunCancel = null;
+            LastRunAuthorization = null;
             AgentRunErrorText = null;
             RaiseChanged();
             return started;
@@ -409,6 +437,7 @@ public sealed class ConsoleStartupSession : IAsyncDisposable
         Approvals = null;
         ApprovalsErrorText = null;
         LastApprovalResolution = null;
+        LastRunAuthorization = null;
         AgentRunStarted = null;
         AgentRunStatus = null;
         AgentRunCancel = null;

@@ -670,6 +670,43 @@ public sealed class NodeIpcClient : IAsyncDisposable
         );
     }
 
+    /// <summary>
+    /// run.authorize — explicit run-bound narrow authorization for the pending card.
+    /// Request params are strictly exactly the three non-empty strings below (no scope overrides).
+    /// This does NOT approve the card; call ResolveApprovalAsync approve with the same digest after it.
+    /// </summary>
+    public async Task<NodeRunAuthorizeResult> AuthorizeRunAsync(
+        string runId,
+        string approvalId,
+        string expectedCardDigest,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+            throw new ArgumentException("runId must be non-empty.", nameof(runId));
+        if (string.IsNullOrWhiteSpace(approvalId))
+            throw new ArgumentException("approvalId must be non-empty.", nameof(approvalId));
+        if (string.IsNullOrWhiteSpace(expectedCardDigest))
+            throw new ArgumentException("expectedCardDigest must be non-empty.", nameof(expectedCardDigest));
+
+        var parameters = new Dictionary<string, object?>
+        {
+            ["runId"] = runId,
+            ["approvalId"] = approvalId,
+            ["expectedCardDigest"] = expectedCardDigest,
+        };
+
+        var frame = await SendRequestAsync(
+                NewRequestId("console-run-authorize"),
+                "run.authorize",
+                JsonSerializer.SerializeToElement(parameters),
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "run.authorize");
+        return ParseRunAuthorization(result);
+    }
+
     // ------------------------------------------------------------------ transport internals
 
     private async Task<JsonElement> SendRequestAsync(
@@ -1495,7 +1532,84 @@ public sealed class NodeIpcClient : IAsyncDisposable
             GetLong(item, "expiresAtMs") ?? 0,
             GetLong(item, "resolvedAtMs"),
             resolution,
-            ReadString(item, "cardDigest") ?? string.Empty
+            ReadString(item, "cardDigest") ?? string.Empty,
+            ParseAuthorizationScope(item)
+        );
+    }
+
+    private static NodeAuthorizationScope? ParseAuthorizationScope(JsonElement item)
+    {
+        if (!item.TryGetProperty("authorizationScope", out var scopeProperty)
+            || scopeProperty.ValueKind != JsonValueKind.Object)
+            return null;
+
+        NodePrincipalInfo? subject = null;
+        if (scopeProperty.TryGetProperty("subject", out var subjectProperty)
+            && subjectProperty.ValueKind == JsonValueKind.Object)
+            subject = ParsePrincipal(subjectProperty);
+
+        return new NodeAuthorizationScope(
+            GetBool(scopeProperty, "eligible"),
+            ReadString(scopeProperty, "reason"),
+            subject,
+            ReadStringArray(scopeProperty, "capabilities"),
+            ParseGrantResources(scopeProperty),
+            GetLong(scopeProperty, "maxCalls") ?? 0,
+            GetLong(scopeProperty, "expiresAtMs") ?? 0
+        );
+    }
+
+    private static IReadOnlyList<NodeGrantResource> ParseGrantResources(JsonElement container)
+    {
+        var resources = new List<NodeGrantResource>();
+        if (!container.TryGetProperty("resources", out var resourcesProperty)
+            || resourcesProperty.ValueKind != JsonValueKind.Array)
+            return resources;
+
+        foreach (var resource in resourcesProperty.EnumerateArray())
+        {
+            if (resource.ValueKind != JsonValueKind.Object)
+                continue;
+            resources.Add(new NodeGrantResource(
+                ReadString(resource, "kind") ?? string.Empty,
+                ReadString(resource, "pattern") ?? string.Empty,
+                ReadString(resource, "spec")
+            ));
+        }
+        return resources;
+    }
+
+    private static NodeRunAuthorizeResult ParseRunAuthorization(JsonElement item)
+    {
+        NodePrincipalInfo? issuer = null;
+        if (item.TryGetProperty("issuer", out var issuerProperty) && issuerProperty.ValueKind == JsonValueKind.Object)
+            issuer = ParsePrincipal(issuerProperty);
+
+        NodePrincipalInfo? subject = null;
+        if (item.TryGetProperty("subject", out var subjectProperty) && subjectProperty.ValueKind == JsonValueKind.Object)
+            subject = ParsePrincipal(subjectProperty);
+
+        var constraints = new NodeRunAuthorizeConstraints(0, 0, false);
+        if (item.TryGetProperty("constraints", out var constraintsProperty)
+            && constraintsProperty.ValueKind == JsonValueKind.Object)
+        {
+            constraints = new NodeRunAuthorizeConstraints(
+                GetLong(constraintsProperty, "maxCalls") ?? 0,
+                GetLong(constraintsProperty, "expiresAtMs") ?? 0,
+                GetBool(constraintsProperty, "requireApproval")
+            );
+        }
+
+        return new NodeRunAuthorizeResult(
+            ReadString(item, "runId") ?? string.Empty,
+            ReadString(item, "approvalId") ?? string.Empty,
+            ReadString(item, "grantId") ?? string.Empty,
+            GetBool(item, "reused"),
+            issuer,
+            subject,
+            ReadStringArray(item, "capabilities"),
+            ParseGrantResources(item),
+            constraints
         );
     }
 }

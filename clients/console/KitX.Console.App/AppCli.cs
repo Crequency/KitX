@@ -24,6 +24,9 @@ public sealed record AppCli
     /// <summary>Headless real-Node approval APPROVE flow (dev-test identity + KITX_CONSOLE_SMOKE=1): records the actual outcome.</summary>
     public bool ProbeApprovalApprove { get; init; }
 
+    /// <summary>Headless real-Node run.authorize → approve → success probe (default u-local, KITX_CONSOLE_SMOKE=1).</summary>
+    public bool ProbeApprovalAuthorize { get; init; }
+
     /// <summary>--probe-expect denied|succeeded: explicitly assert the system.info invoke outcome (optional).</summary>
     public string? ProbeExpect { get; init; }
 
@@ -47,6 +50,9 @@ public sealed record AppCli
 
     /// <summary>Short UI smoke (real Node, default u-local): approval card through the existing approvals page handlers, then deny.</summary>
     public bool AutoApproval { get; init; }
+
+    /// <summary>Short UI smoke (real Node, default u-local): authorize-this-run-and-approve via the approval page handlers.</summary>
+    public bool AutoApprovalAuthorize { get; init; }
 
     public bool ShowHelp { get; init; }
 
@@ -83,11 +89,13 @@ public sealed record AppCli
         var probe = false;
         var probeApproval = false;
         var probeApprovalApprove = false;
+        var probeApprovalAuthorize = false;
         int? autoCloseMs = null;
         var autoInvoke = false;
         var autoPages = false;
         var autoAgent = false;
         var autoApproval = false;
+        var autoApprovalAuthorize = false;
         var help = false;
         string? probeExpect = null;
 
@@ -110,6 +118,9 @@ public sealed record AppCli
                 case "--probe-approval-approve":
                     probeApprovalApprove = true;
                     break;
+                case "--probe-approval-authorize":
+                    probeApprovalAuthorize = true;
+                    break;
                 case "--probe-expect":
                     probeExpect = NextValue(args, ref index, "--probe-expect");
                     if (probeExpect is not ("denied" or "succeeded"))
@@ -126,6 +137,9 @@ public sealed record AppCli
                     break;
                 case "--auto-approval":
                     autoApproval = true;
+                    break;
+                case "--auto-approval-authorize":
+                    autoApprovalAuthorize = true;
                     break;
                 case "--auto-close-ms":
                     var value = NextValue(args, ref index, "--auto-close-ms");
@@ -154,7 +168,13 @@ public sealed record AppCli
             throw new ArgumentException("--probe-approval-approve cannot be combined with --probe or --probe-approval.");
         if (probeApprovalApprove && string.IsNullOrWhiteSpace(devLabel))
             throw new ArgumentException("--probe-approval-approve requires --dev-test-identity <label>.");
-        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval) && !SmokeGateEnabled)
+        if (probeApprovalAuthorize && !SmokeGateEnabled)
+            throw new ArgumentException("--probe-approval-authorize requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+        if (probeApprovalAuthorize && (probe || probeApproval || probeApprovalApprove))
+            throw new ArgumentException("--probe-approval-authorize cannot be combined with --probe, --probe-approval or --probe-approval-approve.");
+        if (probeApprovalAuthorize && !string.IsNullOrWhiteSpace(devLabel))
+            throw new ArgumentException("--probe-approval-authorize requires default u-local identity (do not pass --dev-test-identity).");
+        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval || autoApprovalAuthorize) && !SmokeGateEnabled)
             throw new ArgumentException("--auto-* flags require environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
 
         return new AppCli
@@ -164,12 +184,14 @@ public sealed record AppCli
             Probe = probe,
             ProbeApproval = probeApproval,
             ProbeApprovalApprove = probeApprovalApprove,
+            ProbeApprovalAuthorize = probeApprovalAuthorize,
             ProbeExpect = probeExpect,
             AutoCloseMs = autoCloseMs,
             AutoInvoke = autoInvoke,
             AutoPages = autoPages,
             AutoAgent = autoAgent,
             AutoApproval = autoApproval,
+            AutoApprovalAuthorize = autoApprovalAuthorize,
             ShowHelp = help,
         };
     }
@@ -221,6 +243,16 @@ public sealed record AppCli
                                     governance still permission.denied (audit deny 1, invocations 0,
                                     grant usage unchanged) -> prints outcome=governance_denied.
                                     A real success (Allow audit + invocation) prints outcome=success.
+          --probe-approval-authorize
+                                    TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1; default u-local
+                                    only, not combinable with other probes): real Node pending
+                                    card -> assert authorizationScope (eligible, system.info@1,
+                                    resources=[], maxCalls=1) -> wrong digest approval.stale with
+                                    no grant -> run.authorize narrow agent_session grant ->
+                                    repeat reused=true -> approvals.resolve approve -> assert
+                                    completed exitCode=0, exactly 1 Allow with grantId,
+                                    usage.callsUsed=1, revokedAt non-null. This is the real
+                                    (not FakeNode) Console authorization + execution path.
           --help                    Show this help.
 
         TEST / SMOKE-ONLY flags (--auto-* require KITX_CONSOLE_SMOKE=1; otherwise exit 2):
@@ -239,6 +271,15 @@ public sealed record AppCli
                                     page, press Deny through the UI (two-step confirm), and print
                                     the denied/run/audit/invocation evidence. Requires
                                     KITX_CONSOLE_SMOKE=1; no grant is created; nothing auto-approves.
+          --auto-approval-authorize Short UI smoke (real Node, default u-local, needs env gate):
+                                    start the approval script via the Agent run page; wait for the
+                                    real pending card + authorizationScope; select the card and
+                                    open the primary "authorize this run and approve" two-step
+                                    confirmation; call the real confirm handler = run.authorize
+                                    -> approvals.resolve approve; hard-assert scope, grant,
+                                    approved, completed exitCode=0, Allow exactly 1 with that
+                                    grantId, usage.callsUsed=1, revokedAt non-null. Any mismatch
+                                    sets process exit 1. No auto-authorize and no scope override.
           --probe                   Headless flow; with --dev-test-identity it also revokes the
                                     isolated test grant of the throwaway Node it spawned. Also
                                     checks approvals.list and a finish-only run.start/status/cancel.

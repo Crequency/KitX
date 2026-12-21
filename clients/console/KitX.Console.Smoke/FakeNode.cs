@@ -49,6 +49,8 @@ internal static class FakeNode
         var approvalsManyListCalls = 0;
         // scenario "agentrun-polls": first two run.status polls = running, third+ = completed.
         var runStatusPolls = 0;
+        // scenario "approvals-run": fake run.authorize grant state (test only).
+        var fakeAuthorizeGrantIssued = false;
 
         string? line;
         while ((line = System.Console.In.ReadLine()) is not null)
@@ -341,6 +343,36 @@ internal static class FakeNode
                             ["workflow"] = null,
                             ["extraCardNoise"] = "ignored-by-dto",
                         };
+                        if (cardStatus == "pending")
+                        {
+                            card["authorizationScope"] = new Dictionary<string, object?>
+                            {
+                                ["eligible"] = true,
+                                ["reason"] = null,
+                                ["subject"] = new Dictionary<string, object?>
+                                {
+                                    ["kind"] = "agent_session",
+                                    ["id"] = "run-fake-0001",
+                                    ["onBehalfOf"] = new Dictionary<string, object?>
+                                    {
+                                        ["kind"] = "local_user",
+                                        ["id"] = "u-fake",
+                                    },
+                                },
+                                ["capabilities"] = new List<string> { "kitx.desktop.setWallpaper@1" },
+                                ["resources"] = new List<object>
+                                {
+                                    new Dictionary<string, object?>
+                                    {
+                                        ["kind"] = "desktop",
+                                        ["pattern"] = "wallpaper",
+                                        ["spec"] = "desktop:wallpaper",
+                                    },
+                                },
+                                ["maxCalls"] = 1,
+                                ["expiresAtMs"] = 1700000300000L,
+                            };
+                        }
                         cards.Add(card);
                     }
 
@@ -443,6 +475,110 @@ internal static class FakeNode
                             ["resolvedBy"] = "local-stdio",
                             ["reason"] = approvalReason,
                             ["alreadyResolved"] = already,
+                        },
+                    });
+                    break;
+                }
+
+                case "run.authorize":
+                {
+                    if (scenario != "approvals-run")
+                    {
+                        WriteUnsupported(output, id, method);
+                        break;
+                    }
+                    if (!hasParams || paramsProperty.ValueKind != JsonValueKind.Object)
+                    {
+                        WriteError(output, id, "invalid_argument", "protocol", "run.authorize params must be an object",
+                            new Dictionary<string, object?> { ["reason"] = "run.authorize.invalid_params" });
+                        break;
+                    }
+                    var authorizeKeys = new List<string>();
+                    foreach (var key in paramsProperty.EnumerateObject())
+                        authorizeKeys.Add(key.Name);
+                    authorizeKeys.Sort(StringComparer.Ordinal);
+                    if (authorizeKeys.Count != 3 || authorizeKeys[0] != "approvalId"
+                        || authorizeKeys[1] != "expectedCardDigest" || authorizeKeys[2] != "runId")
+                    {
+                        WriteError(output, id, "invalid_argument", "protocol", "run.authorize accepts exactly runId, approvalId, expectedCardDigest",
+                            new Dictionary<string, object?> { ["reason"] = "run.authorize.invalid_params" });
+                        break;
+                    }
+                    var authorizeRunId = paramsProperty.TryGetProperty("runId", out var authorizeRunProperty)
+                        && authorizeRunProperty.ValueKind == JsonValueKind.String ? authorizeRunProperty.GetString() ?? string.Empty : string.Empty;
+                    var authorizeApprovalId = paramsProperty.TryGetProperty("approvalId", out var authorizeApprovalProperty)
+                        && authorizeApprovalProperty.ValueKind == JsonValueKind.String ? authorizeApprovalProperty.GetString() ?? string.Empty : string.Empty;
+                    var authorizeDigest = paramsProperty.TryGetProperty("expectedCardDigest", out var authorizeDigestProperty)
+                        && authorizeDigestProperty.ValueKind == JsonValueKind.String ? authorizeDigestProperty.GetString() ?? string.Empty : string.Empty;
+                    if (authorizeRunId.Length == 0 || authorizeApprovalId.Length == 0 || authorizeDigest.Length == 0)
+                    {
+                        WriteError(output, id, "invalid_argument", "protocol", "run.authorize requires three non-empty strings",
+                            new Dictionary<string, object?> { ["reason"] = "run.authorize.invalid_params" });
+                        break;
+                    }
+                    if (authorizeRunId != "run-fake-0001")
+                    {
+                        WriteError(output, id, "run.not_found", "lifecycle", "run not found: " + authorizeRunId,
+                            new Dictionary<string, object?> { ["reason"] = "run.not_found" });
+                        break;
+                    }
+                    if (authorizeApprovalId != "apr-fake-0001")
+                    {
+                        WriteError(output, id, "approval.not_found", "permission", "approval not found: " + authorizeApprovalId,
+                            new Dictionary<string, object?> { ["reason"] = "approval.not_found" });
+                        break;
+                    }
+                    if (authorizeDigest != "sha256:fake-digest-0001")
+                    {
+                        WriteError(output, id, "approval.stale", "permission", "approval card digest mismatch",
+                            new Dictionary<string, object?> { ["reason"] = "approval.stale" });
+                        break;
+                    }
+                    if (approvalResolved)
+                    {
+                        WriteError(output, id, "approval.not_pending", "permission", "approval is not pending",
+                            new Dictionary<string, object?>
+                            {
+                                ["reason"] = "approval.not_pending",
+                                ["status"] = approvalDecision == "approve" ? "approved" : "denied",
+                            });
+                        break;
+                    }
+                    var authorizeReused = fakeAuthorizeGrantIssued;
+                    fakeAuthorizeGrantIssued = true;
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = new Dictionary<string, object?>
+                        {
+                            ["runId"] = "run-fake-0001",
+                            ["approvalId"] = "apr-fake-0001",
+                            ["grantId"] = "grant-fake-authorize-0001",
+                            ["reused"] = authorizeReused,
+                            ["issuer"] = new Dictionary<string, object?> { ["kind"] = "local_user", ["id"] = "u-fake" },
+                            ["subject"] = new Dictionary<string, object?>
+                            {
+                                ["kind"] = "agent_session",
+                                ["id"] = "run-fake-0001",
+                                ["onBehalfOf"] = new Dictionary<string, object?> { ["kind"] = "local_user", ["id"] = "u-fake" },
+                            },
+                            ["capabilities"] = new List<string> { "kitx.desktop.setWallpaper@1" },
+                            ["resources"] = new List<object>
+                            {
+                                new Dictionary<string, object?>
+                                {
+                                    ["kind"] = "desktop",
+                                    ["pattern"] = "wallpaper",
+                                    ["spec"] = "desktop:wallpaper",
+                                },
+                            },
+                            ["constraints"] = new Dictionary<string, object?>
+                            {
+                                ["maxCalls"] = 1,
+                                ["expiresAtMs"] = 1700000300000L,
+                                ["requireApproval"] = true,
+                            },
                         },
                     });
                     break;

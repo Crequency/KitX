@@ -347,9 +347,10 @@
                         <TextBlock x:Name="ApprovalsPageText" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Spacing="8">
-                        <Button x:Name="ApprovalApproveSelectedButton" Content="Approve…" IsEnabled="False"/>
+                        <Button x:Name="ApprovalApproveSelectedButton" Content="授权本次运行并批准…" IsEnabled="False"/>
+                        <Button x:Name="ApprovalApproveOnlySelectedButton" Content="仅批准（不授权）…" IsEnabled="False"/>
                         <Button x:Name="ApprovalDenySelectedButton" Content="Deny…" IsEnabled="False"/>
-                        <TextBlock Text="选中 pending 的审批卡后，Approve / Deny 都还要在下方二次确认。" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
+                        <TextBlock Text="主行动 = run.authorize → approvals.resolve approve（下方二次确认）；仅批准（不授权）是高级负例：无匹配 grant 时 governance 会 permission.denied。" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
                     </StackPanel>
                     <TextBox x:Name="ApprovalReasonBox" FontSize="12" Watermark="reason（可选，≤512；仅审计/展示）" MaxLength="512"/>
                     <Border x:Name="ApprovalConfirmPanel" IsVisible="False" Background="#3A2318" BorderBrush="#C9823B" BorderThickness="1" CornerRadius="6" Padding="12,10">

@@ -257,6 +257,20 @@ public sealed record NodeApprovalsListQuery(
 
 public sealed record NodeApprovalRetention(int Terminal, int MaxPending);
 
+/// <summary>
+/// Server-derived read-only hint from approvals.list (only pending eligible Agent tool cards).
+/// Not part of cardDigest; never trusted for issuance (run.authorize re-derives scope server-side).
+/// </summary>
+public sealed record NodeAuthorizationScope(
+    bool Eligible,
+    string? Reason,
+    NodePrincipalInfo? Subject,
+    IReadOnlyList<string> Capabilities,
+    IReadOnlyList<NodeGrantResource> Resources,
+    long MaxCalls,
+    long ExpiresAtMs
+);
+
 /// <summary>A sanitized approval card projection. No input plaintext is modeled or exposed.</summary>
 public sealed record NodeApprovalView(
     string ApprovalId,
@@ -278,7 +292,27 @@ public sealed record NodeApprovalView(
     long ExpiresAtMs,
     long? ResolvedAtMs,
     NodeApprovalResolution? Resolution,
-    string CardDigest
+    string CardDigest,
+    NodeAuthorizationScope? AuthorizationScope = null
+);
+
+/// <summary>run.authorize response constraints (narrow: maxCalls, expiresAtMs, requireApproval).</summary>
+public sealed record NodeRunAuthorizeConstraints(long MaxCalls, long ExpiresAtMs, bool RequireApproval);
+
+/// <summary>
+/// Result of run.authorize: a run-bound narrow grant issued from the pending card + kernel contract.
+/// This is not approvals.resolve: the caller must still approve the approval card separately.
+/// </summary>
+public sealed record NodeRunAuthorizeResult(
+    string RunId,
+    string ApprovalId,
+    string GrantId,
+    bool Reused,
+    NodePrincipalInfo? Issuer,
+    NodePrincipalInfo? Subject,
+    IReadOnlyList<string> Capabilities,
+    IReadOnlyList<NodeGrantResource> Resources,
+    NodeRunAuthorizeConstraints Constraints
 );
 
 /// <summary>approvals.resolve result (also embedded as a resolved card's Resolution).</summary>

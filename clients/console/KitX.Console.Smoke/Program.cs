@@ -507,9 +507,28 @@ internal static class Program
                 Require(card.ResolvedAtMs is null && card.Resolution is null, "pending card has no resolution");
                 Require(card.CardDigest == "sha256:fake-digest-0001", "cardDigest");
 
+                var scope = card.AuthorizationScope
+                    ?? throw new InvalidOperationException("authorizationScope hint missing on pending card");
+                System.Console.WriteLine("[approval.scope] eligible=" + scope.Eligible
+                    + " subject=" + (scope.Subject?.Kind ?? "-") + "/" + (scope.Subject?.Id ?? "-")
+                    + " capabilities=" + string.Join(",", scope.Capabilities)
+                    + " resources=" + scope.Resources.Count + " maxCalls=" + scope.MaxCalls
+                    + " expiresAtMs=" + scope.ExpiresAtMs);
+                Require(scope.Eligible && scope.Reason is null, "authorizationScope eligible=true, reason=null");
+                Require(scope.Subject is { Kind: "agent_session", Id: "run-fake-0001" }, "authorizationScope subject agent_session/run");
+                Require(scope.Subject?.OnBehalfOf is { Kind: "local_user", Id: "u-fake" }, "authorizationScope subject onBehalfOf local_user/u-fake");
+                Require(scope.Capabilities.Count == 1 && scope.Capabilities[0] == "kitx.desktop.setWallpaper@1", "authorizationScope capabilities");
+                Require(scope.Resources.Count == 1 && scope.Resources[0].Kind == "desktop"
+                    && scope.Resources[0].Pattern == "wallpaper" && scope.Resources[0].Spec == "desktop:wallpaper",
+                    "authorizationScope resources kind/pattern/spec");
+                Require(scope.MaxCalls == 1 && scope.ExpiresAtMs == 1700000300000, "authorizationScope maxCalls/expiresAtMs");
+
                 var serialized = JsonSerializer.Serialize(card);
+                Require(serialized.Contains("authorizationScope", StringComparison.OrdinalIgnoreCase), "authorizationScope is serialized in the DTO");
                 Require(!serialized.Contains("input", StringComparison.OrdinalIgnoreCase),
                     "sanitized approval DTO exposes no input field");
+                Require(!serialized.Contains("extraScopeNoise", StringComparison.Ordinal),
+                    "unknown authorizationScope fields are ignored by the DTO whitelist");
                 Require(!serialized.Contains("extraCardNoise", StringComparison.Ordinal),
                     "unknown extra fields from the wire are ignored by the DTO whitelist");
 
@@ -517,6 +536,53 @@ internal static class Program
                 Require(approvedEmpty.Total == 0 && approvedEmpty.Approvals.Count == 0, "status filter approved -> empty page before resolve");
                 var allPage = await client.GetApprovalsAsync(new NodeApprovalsListQuery(Status: "all"), Seconds(20));
                 Require(allPage.Total == 1 && allPage.Approvals.Count == 1, "status=all includes pending card");
+            }
+        );
+
+        await Case(
+            "run.authorize (fake): rejects stale digest / bad args, grants narrow scope, repeat reused",
+            async () =>
+            {
+                var stale = await RequireThrowsAsync<NodeIpcException>(() =>
+                    client.AuthorizeRunAsync("run-fake-0001", "apr-fake-0001", "sha256:wrong-digest", Seconds(20)));
+                Require(stale.Code == "approval.stale" && stale.Error?.Layer == "permission", "wrong digest -> approval.stale");
+
+                var badRun = await RequireThrowsAsync<ArgumentException>(() =>
+                    client.AuthorizeRunAsync("", "apr-fake-0001", "sha256:fake-digest-0001", Seconds(20)));
+                Require(badRun.ParamName == "runId", "empty runId must be rejected client-side");
+                var badDigest = await RequireThrowsAsync<ArgumentException>(() =>
+                    client.AuthorizeRunAsync("run-fake-0001", "apr-fake-0001", "", Seconds(20)));
+                Require(badDigest.ParamName == "expectedCardDigest", "empty digest must be rejected client-side");
+
+                var missingRun = await RequireThrowsAsync<NodeIpcException>(() =>
+                    client.AuthorizeRunAsync("run-other", "apr-fake-0001", "sha256:fake-digest-0001", Seconds(20)));
+                Require(missingRun.Code == "run.not_found", "unknown run -> run.not_found");
+                var missingApproval = await RequireThrowsAsync<NodeIpcException>(() =>
+                    client.AuthorizeRunAsync("run-fake-0001", "apr-other", "sha256:fake-digest-0001", Seconds(20)));
+                Require(missingApproval.Code == "approval.not_found", "unknown approval -> approval.not_found");
+
+                var first = await client.AuthorizeRunAsync(
+                    "run-fake-0001", "apr-fake-0001", "sha256:fake-digest-0001", Seconds(20));
+                System.Console.WriteLine("[run.authorize] grantId=" + first.GrantId + " reused=" + first.Reused
+                    + " issuer=" + (first.Issuer?.Kind ?? "-") + "/" + (first.Issuer?.Id ?? "-")
+                    + " subject=" + (first.Subject?.Kind ?? "-") + "/" + (first.Subject?.Id ?? "-")
+                    + " capabilities=" + string.Join(",", first.Capabilities)
+                    + " resources=" + first.Resources.Count + " maxCalls=" + first.Constraints.MaxCalls
+                    + " expiresAtMs=" + first.Constraints.ExpiresAtMs + " requireApproval=" + first.Constraints.RequireApproval);
+                Require(first.RunId == "run-fake-0001" && first.ApprovalId == "apr-fake-0001", "run.authorize runId/approvalId");
+                Require(first.GrantId == "grant-fake-authorize-0001" && !first.Reused, "first run.authorize grantId/reused=false");
+                Require(first.Issuer is { Kind: "local_user", Id: "u-fake" }, "issuer local_user/u-fake");
+                Require(first.Subject is { Kind: "agent_session", Id: "run-fake-0001" }
+                    && first.Subject?.OnBehalfOf is { Kind: "local_user", Id: "u-fake" }, "subject agent_session onBehalfOf local_user");
+                Require(first.Capabilities.Count == 1 && first.Capabilities[0] == "kitx.desktop.setWallpaper@1", "capabilities parsed");
+                Require(first.Resources.Count == 1 && first.Resources[0].Kind == "desktop"
+                    && first.Resources[0].Pattern == "wallpaper" && first.Resources[0].Spec == "desktop:wallpaper", "resources parsed");
+                Require(first.Constraints.MaxCalls == 1 && first.Constraints.ExpiresAtMs == 1700000300000
+                    && first.Constraints.RequireApproval, "constraints parsed");
+
+                var repeat = await client.AuthorizeRunAsync(
+                    "run-fake-0001", "apr-fake-0001", "sha256:fake-digest-0001", Seconds(20));
+                Require(repeat.Reused && repeat.GrantId == first.GrantId, "repeat run.authorize -> reused=true same grantId");
             }
         );
 
@@ -567,6 +633,11 @@ internal static class Program
                     && resolution.Scope == "once" && !resolution.AlreadyResolved, "resolution fields");
                 Require(resolved.ResolvedAtMs == first.ResolvedAtMs, "resolvedAtMs on resolved card");
                 Require(resolved.CardDigest == "sha256:fake-digest-0001", "resolved card keeps cardDigest");
+                Require(resolved.AuthorizationScope is null, "resolved card has no pending authorizationScope hint");
+
+                var notPending = await RequireThrowsAsync<NodeIpcException>(() =>
+                    client.AuthorizeRunAsync("run-fake-0001", "apr-fake-0001", "sha256:fake-digest-0001", Seconds(20)));
+                Require(notPending.Code == "approval.not_pending", "run.authorize after approval -> approval.not_pending");
             }
         );
 
