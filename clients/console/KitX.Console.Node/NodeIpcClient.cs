@@ -702,7 +702,8 @@ public sealed class NodeIpcClient : IAsyncDisposable
             GetBool(result, "cancelRequested"),
             GetInt(result, "pendingApprovalsCancelled") ?? 0,
             ReadString(result, "status") ?? "unknown",
-            ReadString(result, "note") ?? string.Empty
+            ReadString(result, "note") ?? string.Empty,
+            ReadString(result, "kind")
         );
     }
 

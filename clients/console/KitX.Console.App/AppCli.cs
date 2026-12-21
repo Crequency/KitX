@@ -36,6 +36,9 @@ public sealed record AppCli
     /// <summary>Headless real-Node scenario-wallpaper workflow approval probe (needs dev-test identity + scenarios).</summary>
     public bool ProbeWorkflowApproval { get; init; }
 
+    /// <summary>Headless real-Node scenario-wallpaper workflow pending-cancel probe (needs dev-test identity + scenarios).</summary>
+    public bool ProbeWorkflowCancel { get; init; }
+
     /// <summary>--probe-expect denied|succeeded: explicitly assert the system.info invoke outcome (optional).</summary>
     public string? ProbeExpect { get; init; }
 
@@ -123,6 +126,7 @@ public sealed record AppCli
         var probeApprovalAuthorize = false;
         var probeWorkflow = false;
         var probeWorkflowApproval = false;
+        var probeWorkflowCancel = false;
         int? autoCloseMs = null;
         var autoInvoke = false;
         var autoPages = false;
@@ -164,6 +168,9 @@ public sealed record AppCli
                     break;
                 case "--probe-workflow-approval":
                     probeWorkflowApproval = true;
+                    break;
+                case "--probe-workflow-cancel":
+                    probeWorkflowCancel = true;
                     break;
                 case "--probe-expect":
                     probeExpect = NextValue(args, ref index, "--probe-expect");
@@ -232,6 +239,12 @@ public sealed record AppCli
             throw new ArgumentException("--probe-workflow-approval cannot be combined with another probe.");
         if (probeWorkflowApproval && (string.IsNullOrWhiteSpace(devLabel) || !devTestScenarios))
             throw new ArgumentException("--probe-workflow-approval requires --dev-test-identity <label> and --dev-test-scenarios.");
+        if (probeWorkflowCancel && !SmokeGateEnabled)
+            throw new ArgumentException("--probe-workflow-cancel requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+        if (probeWorkflowCancel && (probe || probeApproval || probeApprovalApprove || probeApprovalAuthorize || probeWorkflow || probeWorkflowApproval))
+            throw new ArgumentException("--probe-workflow-cancel cannot be combined with another probe.");
+        if (probeWorkflowCancel && (string.IsNullOrWhiteSpace(devLabel) || !devTestScenarios))
+            throw new ArgumentException("--probe-workflow-cancel requires --dev-test-identity <label> and --dev-test-scenarios.");
         if (autoWorkflowApproval && (string.IsNullOrWhiteSpace(devLabel) || !devTestScenarios))
             throw new ArgumentException("--auto-workflow-approval requires --dev-test-identity <label> and --dev-test-scenarios.");
         if (probeApprovalAuthorize && !SmokeGateEnabled)
@@ -254,6 +267,7 @@ public sealed record AppCli
             ProbeApprovalAuthorize = probeApprovalAuthorize,
             ProbeWorkflow = probeWorkflow,
             ProbeWorkflowApproval = probeWorkflowApproval,
+            ProbeWorkflowCancel = probeWorkflowCancel,
             ProbeExpect = probeExpect,
             AutoCloseMs = autoCloseMs,
             AutoInvoke = autoInvoke,
@@ -345,6 +359,16 @@ public sealed record AppCli
                                     node.succeeded / run.finished, audit Allow set-wallpaper
                                     exactly 1. Then a second run is denied: terminal failed,
                                     error workflow.approval_denied, no set-wallpaper execution.
+          --probe-workflow-cancel   GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1,
+                                    --dev-test-identity console-ui, --dev-test-scenarios; not
+                                    combinable with other probes). Real scenario-wallpaper
+                                    pending workflow: validate -> run.start -> pending card
+                                    -> run.cancel (never approvals.resolve) -> assert cancel
+                                    result kind=workflow/cancelled/pendingApprovalsCancelled>=1
+                                    -> terminal cancelled exitCode6 pending0, card status
+                                    cancelled, steps.wallpaper not succeeded, zero
+                                    set-wallpaper Allow audit, trace cancel/failed semantics
+                                    with redaction and no wallpaper success. Failure exit1.
           --help                    Show this help.
 
         TEST / SMOKE-ONLY flags (--auto-* require KITX_CONSOLE_SMOKE=1; otherwise exit 2):

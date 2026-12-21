@@ -1688,4 +1688,253 @@ internal static class ProbeRunner
         await session.DisconnectAsync(timeout.Token);
         return 0;
     }
+
+    // ------------------------------------------------------------------ --probe-workflow-cancel (real scenario-wallpaper pending cancel)
+
+    /// <summary>
+    /// --probe-workflow-cancel (requires KITX_CONSOLE_SMOKE=1 + --dev-test-identity +
+    /// --dev-test-scenarios): real Node scenario-wallpaper workflow pending-cancel. Validate
+    /// (testOnly providers available) -> run.start kind=workflow -> pending workflow approval card
+    /// -> run.cancel (NOT approvals.resolve) -> assert cancel result kind=workflow / cancelled /
+    /// cancelRequested / pendingApprovalsCancelled>=1 -> terminal kind=workflow cancelled
+    /// exitCode=6 pendingApprovals=0 cancelRequested=true -> approval card status=cancelled ->
+    /// steps has no wallpaper success -> zero governance Allow for set-wallpaper -> trace
+    /// (redacted) has cancel/failure semantics and no wallpaper node.succeeded. Failure exit1.
+    /// </summary>
+    public static async Task<int> RunWorkflowCancelProbeAsync(AppCli cli)
+    {
+        var nodePath = cli.ResolveNodePath();
+        if (string.IsNullOrWhiteSpace(nodePath))
+        {
+            System.Console.Error.WriteLine("[probe-workflow-cancel] no node path: pass --node <path> or set KITX_NODE_PATH.");
+            return 2;
+        }
+
+        System.Console.WriteLine("[probe-workflow-cancel] node=" + nodePath);
+        System.Console.WriteLine("[probe-workflow-cancel] identity=DEV/TEST via --identity " + (cli.DevTestIdentityLabel ?? "?")
+            + " · scenarios=DEV/TEST opt-in (" + (cli.DevTestScenarios ? "with-scenario-providers + grant-resource media:image/*" : "OFF") + ")");
+
+        await using var session = new ConsoleStartupSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        if (!await session.ConnectAsync(cli.CreateNodeOptions(nodePath), timeout.Token))
+        {
+            System.Console.Error.WriteLine("[probe-workflow-cancel] connect failed: " + (session.LastErrorText ?? "unknown"));
+            return 1;
+        }
+
+        var ready = session.ReadyInfo;
+        System.Console.WriteLine("[probe-workflow-cancel] ready principal=" + (ready?.Principal?.Kind ?? "?") + "/" + (ready?.Principal?.Id ?? "?")
+            + " grants=" + (ready?.GrantCount?.ToString() ?? "?")
+            + " isolatedTestIdentity=" + (ready?.IsolatedTestIdentity ?? false));
+
+        async Task<int> FailAsync(string message)
+        {
+            System.Console.WriteLine("[probe-workflow-cancel][FAIL] " + message);
+            await session.DisconnectAsync(timeout.Token);
+            return 1;
+        }
+
+        async Task<NodeApprovalView?> WaitForPendingCardAsync(string runId)
+        {
+            for (var attempt = 0; attempt < 200; attempt++)
+            {
+                await Task.Delay(100, timeout.Token);
+                var status = await session.GetWorkflowRunStatusAsync(runId, timeout.Token);
+                if (status.PendingApprovals > 0)
+                {
+                    await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", RunId: runId, Limit: 20), timeout.Token);
+                    return session.Approvals?.Approvals.FirstOrDefault(a => a.RunId == runId && a.Status == "pending");
+                }
+                if (IsTerminalWorkflowStatus(status.Status))
+                    return null;
+            }
+            return null;
+        }
+
+        async Task<NodeAgentRunStatus?> WaitForTerminalAsync(string runId)
+        {
+            for (var attempt = 0; attempt < 200; attempt++)
+            {
+                await Task.Delay(100, timeout.Token);
+                var status = await session.GetWorkflowRunStatusAsync(runId, timeout.Token);
+                if (IsTerminalWorkflowStatus(status.Status))
+                    return status;
+            }
+            return null;
+        }
+
+        async Task<(List<NodeWorkflowTraceEvent> Events, NodeWorkflowTraceResult? Page)> LoadAllTraceAsync(string runId)
+        {
+            var events = new List<NodeWorkflowTraceEvent>();
+            NodeWorkflowTraceResult? page = null;
+            long? afterSeq = null;
+            for (var pageIndex = 0; pageIndex < 50; pageIndex++)
+            {
+                page = await session.GetWorkflowTraceAsync(runId, afterSeq, 200, timeout.Token);
+                if (!page.Available)
+                    break;
+                events.AddRange(page.Events);
+                if (page.Total <= events.Count || page.Events.Count == 0)
+                    break;
+                afterSeq = page.Events[^1].Seq;
+            }
+            System.Console.WriteLine("[probe-workflow-cancel] trace load runId=" + runId + " pages up to 50 -> events=" + events.Count
+                + " lastAvailable=" + (page?.Available ?? false) + " truncated=" + (page?.Truncated ?? false)
+                + " total=" + (page?.Total ?? 0) + " redaction=" + (page?.Redaction is not null ? "present" : "missing"));
+            return (events, page);
+        }
+
+        if (!cli.UsesDevTestIdentity || !cli.DevTestScenarios)
+            return await FailAsync("probe-workflow-cancel requires --dev-test-identity <label> and --dev-test-scenarios");
+        if (ready?.IsolatedTestIdentity != true || (ready.GrantCount ?? 0) < 1)
+            return await FailAsync("expected isolated test identity ready (isolatedTestIdentity=true, grants>=1)");
+
+        using var definitionDocument = JsonDocument.Parse(WorkflowExamples.ScenarioWallpaperJson);
+        var definition = definitionDocument.RootElement.Clone();
+
+        NodeWorkflowValidateResult validation;
+        try
+        {
+            validation = await session.ValidateWorkflowAsync(definition, timeout.Token);
+        }
+        catch (Exception exception)
+        {
+            return await FailAsync("workflow.validate failed: " + ConsoleStartupSession.DescribeError(exception));
+        }
+        System.Console.WriteLine("[probe-workflow-cancel] validate workflowId=" + validation.WorkflowId
+            + " workflowRevision=" + validation.WorkflowRevision + " valid=" + (validation.Valid ? "true" : "false")
+            + " runnable=" + (validation.Runnable ? "true" : "false") + " errorCount=" + validation.ErrorCount
+            + " warningCount=" + validation.WarningCount + " issues=" + validation.Issues.Count
+            + " order=[" + string.Join(",", validation.Order) + "]");
+        foreach (var availability in validation.Availability)
+            System.Console.WriteLine("[probe-workflow-cancel] availability " + availability.Capability
+                + " available=" + (availability.Available ? "true" : "false")
+                + " testOnly=" + (availability.TestOnly ? "true" : "false")
+                + " reason=" + (availability.Reason ?? "-"));
+
+        if (validation.WorkflowId != "wf-cli-scenario-wallpaper" || validation.WorkflowRevision != 1
+            || !validation.Valid || !validation.Runnable || validation.ErrorCount != 0)
+            return await FailAsync("scenario-wallpaper validate expected wf-cli-scenario-wallpaper rev1 valid/runnable/errorCount0");
+        if (!validation.Availability.Any(a => a.Capability == "kitx.desktop.set-wallpaper@1" && a.Available))
+            return await FailAsync("validation availability did not expose an available set-wallpaper provider (scenario opt-in missing?)");
+
+        var started = await session.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(definition), timeout.Token);
+        System.Console.WriteLine("[probe-workflow-cancel] run.start runId=" + started.RunId + " traceId=" + started.TraceId
+            + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
+            + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-"));
+
+        var card = await WaitForPendingCardAsync(started.RunId);
+        if (card is null)
+            return await FailAsync("no pending workflow approval card before cancel");
+        System.Console.WriteLine("[probe-workflow-cancel] pending card: approvalId=" + card.ApprovalId
+            + " source=" + card.Source + " kind=" + card.Kind + " nodeId=" + (card.NodeId ?? "-")
+            + " capability=" + (card.Capability ?? "-")
+            + " authorizationScope=" + (card.AuthorizationScope is null ? "null" : "non-null")
+            + " status=" + card.Status + " materialDigest=" + (card.Workflow?.MaterialDigest ?? "-"));
+        if (card.Source != "workflow" || card.Kind != "workflow_approval" || card.Status != "pending"
+            || card.NodeId != "approve" || card.Capability != "kitx.desktop.set-wallpaper@1"
+            || card.AuthorizationScope is not null || card.Workflow is null)
+            return await FailAsync("pending workflow approval card preconditions mismatch");
+
+        var pendingStatus = await session.GetWorkflowRunStatusAsync(started.RunId, timeout.Token);
+        System.Console.WriteLine("[probe-workflow-cancel] pending run.status: kind=" + (pendingStatus.Kind ?? "-")
+            + " status=" + pendingStatus.Status + " pendingApprovals=" + pendingStatus.PendingApprovals
+            + " exitCode=" + (pendingStatus.ExitCode?.ToString() ?? "-"));
+        if (pendingStatus.PendingApprovals < 1 || IsTerminalWorkflowStatus(pendingStatus.Status))
+            return await FailAsync("workflow was not pending when cancel was requested");
+        if (session.LastApprovalResolution is not null)
+            return await FailAsync("probe expected no earlier approvals.resolve before run.cancel");
+
+        // Pending workflow cancel path: call run.cancel only. Do NOT call approvals.resolve and do
+        // not call run.authorize (workflow approval cards have no authorizationScope).
+        var cancelled = await session.CancelWorkflowRunAsync(started.RunId, timeout.Token);
+        System.Console.WriteLine("[probe-workflow-cancel] run.cancel response: kind=" + (cancelled.Kind ?? "-")
+            + " runId=" + cancelled.RunId + " cancelled=" + (cancelled.Cancelled ? "true" : "false")
+            + " cancelRequested=" + (cancelled.CancelRequested ? "true" : "false")
+            + " pendingApprovalsCancelled=" + cancelled.PendingApprovalsCancelled
+            + " status=" + cancelled.Status + " note=" + cancelled.Note);
+        if (cancelled.RunId != started.RunId || cancelled.Kind != "workflow"
+            || !cancelled.Cancelled || !cancelled.CancelRequested
+            || cancelled.PendingApprovalsCancelled < 1)
+            return await FailAsync("run.cancel response expected kind=workflow, cancelled=true, cancelRequested=true, pendingApprovalsCancelled>=1");
+        if (session.LastApprovalResolution is not null)
+            return await FailAsync("run.cancel path unexpectedly invoked approvals.resolve");
+
+        var terminal = await WaitForTerminalAsync(started.RunId);
+        if (terminal is null)
+            return await FailAsync("cancelled workflow did not reach terminal");
+        var terminalError = terminal.Error ?? terminal.ErrorDetail?.GetRawText();
+        System.Console.WriteLine("[probe-workflow-cancel] cancelled terminal: kind=" + (terminal.Kind ?? "-")
+            + " status=" + terminal.Status + " exitCode=" + (terminal.ExitCode?.ToString() ?? "-")
+            + " pendingApprovals=" + terminal.PendingApprovals + " cancelRequested=" + (terminal.CancelRequested ? "true" : "false")
+            + " steps=" + (terminal.Steps?.Count.ToString() ?? "-") + " error=" + (terminalError ?? "-"));
+        if (terminal.Kind != "workflow" || terminal.Status != "cancelled" || terminal.ExitCode != 6
+            || terminal.PendingApprovals != 0 || !terminal.CancelRequested)
+            return await FailAsync("cancelled workflow terminal must be kind=workflow status=cancelled exitCode=6 pendingApprovals=0 cancelRequested=true");
+        if (terminal.Steps is null || terminal.Steps.Count == 0)
+            return await FailAsync("cancelled workflow has no steps");
+        foreach (var step in terminal.Steps)
+            System.Console.WriteLine("[probe-workflow-cancel] cancelled step " + step.NodeId + " status=" + step.Status
+                + " durationMs=" + (step.DurationMs?.ToString() ?? "-") + " errorCode=" + (step.ErrorCode ?? "-")
+                + " capability=" + (step.Capability ?? "-") + " skippedReason=" + (step.SkippedReason ?? "-"));
+        var wallpaperStep = terminal.Steps.FirstOrDefault(s => s.NodeId == "wallpaper");
+        if (wallpaperStep is null)
+            return await FailAsync("cancelled workflow steps missing wallpaper step summary");
+        if (wallpaperStep.Status == "succeeded"
+            || terminal.Steps.Any(s => s.Status == "succeeded" && s.Capability == "kitx.desktop.set-wallpaper@1"))
+            return await FailAsync("cancelled workflow must not have wallpaper succeeded");
+
+        await session.RefreshAuditAsync(200, 0, timeout.Token);
+        if (session.Audit is null)
+            return await FailAsync("audit.list failed after cancelled workflow");
+        var setWallpaperAudits = session.Audit.Records.Where(r => r.Capability == "kitx.desktop.set-wallpaper").ToList();
+        var setWallpaperAllows = setWallpaperAudits.Where(r => r.Decision == "allow").ToList();
+        System.Console.WriteLine("[probe-workflow-cancel] cancelled audit.total=" + session.Audit.Total
+            + " setWallpaperAudits=" + setWallpaperAudits.Count + " setWallpaperAllows=" + setWallpaperAllows.Count);
+        foreach (var record in setWallpaperAudits)
+            System.Console.WriteLine("  audit " + record.Decision + " capability=" + record.Capability + "@" + record.Major
+                + " grantId=" + (record.GrantId ?? "-") + " traceId=" + (record.TraceId ?? "-"));
+        if (setWallpaperAllows.Count != 0)
+            return await FailAsync("cancelled workflow produced a set-wallpaper Allow audit");
+
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "all", RunId: started.RunId, Limit: 20), timeout.Token);
+        var cancelledCard = session.Approvals?.Approvals.FirstOrDefault(a => a.ApprovalId == card.ApprovalId);
+        System.Console.WriteLine("[probe-workflow-cancel] approval after cancel: status=" + (cancelledCard?.Status ?? "(missing)")
+            + " resolutionDecision=" + (cancelledCard?.Resolution?.Decision ?? "-")
+            + " resolvedBy=" + (cancelledCard?.Resolution?.ResolvedBy ?? "-")
+            + " resolutionReason=" + (cancelledCard?.Resolution?.Reason ?? "-"));
+        if (cancelledCard is null || cancelledCard.Status != "cancelled")
+            return await FailAsync("pending workflow approval card status should be cancelled after run.cancel");
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", RunId: started.RunId, Limit: 20), timeout.Token);
+        if (session.Approvals is null || session.Approvals.Approvals.Count != 0)
+            return await FailAsync("pending approvals should be empty after run.cancel");
+
+        var (events, tracePage) = await LoadAllTraceAsync(started.RunId);
+        if (tracePage is null || !tracePage.Available || events.Count == 0)
+            return await FailAsync("cancelled workflow trace unavailable/empty");
+        if (tracePage.Redaction is null)
+            return await FailAsync("cancelled workflow trace missing redaction");
+        if (events.Any(e => e.Kind == "node.succeeded" && e.NodeId == "wallpaper")
+            || events.Any(e => e.Kind == "node.succeeded" && e.Capability == "kitx.desktop.set-wallpaper"))
+            return await FailAsync("cancelled trace must not contain wallpaper node.succeeded");
+        var cancelSemantics = events.Where(e => e.Kind is "node.cancelled" or "node.failed"
+            || e.Kind.Contains("cancel", StringComparison.OrdinalIgnoreCase)).ToList();
+        if (cancelSemantics.Count == 0)
+            return await FailAsync("cancelled trace lacks cancel/failed semantics");
+        var cancelEvidence = string.Join("\n", events.Select(e => e.Kind + " " + (e.Detail?.GetRawText() ?? string.Empty)));
+        if (!cancelEvidence.Contains("workflow.approval_denied", StringComparison.Ordinal)
+            && !cancelEvidence.Contains("cancel", StringComparison.OrdinalIgnoreCase))
+            return await FailAsync("cancelled trace has node.cancelled/node.failed but no cancel or workflow.approval_denied evidence");
+        if (!events.Any(e => e.Kind == "approval.decided"))
+            return await FailAsync("cancelled trace missing approval.decided");
+        if (!events.Any(e => e.Kind == "run.finished"))
+            return await FailAsync("cancelled trace missing run.finished");
+        System.Console.WriteLine("[probe-workflow-cancel] cancelled trace kinds=[" + string.Join(",", events.Select(e => e.Kind).Distinct()) + "]");
+        foreach (var evt in cancelSemantics)
+            System.Console.WriteLine("  trace " + evt.Kind + " nodeId=" + (evt.NodeId ?? "-") + " detail=" + (evt.Detail?.GetRawText() ?? "-"));
+
+        System.Console.WriteLine("[probe-workflow-cancel] PASS: real scenario-wallpaper run.cancel while pending -> kind=workflow cancelled exitCode=6 pending0, approval=cancelled, no wallpaper executed, zero set-wallpaper Allow audit, trace cancel/failed semantics + redaction, no wallpaper success");
+        await session.DisconnectAsync(timeout.Token);
+        return 0;
+    }
 }

@@ -414,7 +414,8 @@ public sealed record NodeAgentRunCancelResult(
     bool CancelRequested,
     int PendingApprovalsCancelled,
     string Status,
-    string Note
+    string Note,
+    string? Kind = null
 );
 
 // ---------------------------------------------------------------------------
