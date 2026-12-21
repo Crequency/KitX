@@ -1913,6 +1913,22 @@ fn agent_exit_code(outcome: &RunOutcome) -> i32 {
     }
 }
 
+fn gateway_model_json(config: &GatewayDecisionModelConfig) -> JsonValue {
+    wire::object(vec![
+        ("simulated", JsonValue::Bool(false)),
+        ("deterministic", JsonValue::Bool(false)),
+        ("mode", wire::string("openai-compat-gateway")),
+        ("providerId", wire::string(&config.provider_id)),
+        ("modelId", wire::string(&config.model_id)),
+        ("gatewayId", wire::string(GATEWAY_DECISION_GATEWAY_ID)),
+        ("family", wire::string(GATEWAY_DECISION_FAMILY)),
+        ("locality", wire::string("local")),
+        (
+            "note",
+            wire::string("真实 loopback OpenAI-compatible 模型；实际 location/usage 以 trace 为准"),
+        ),
+    ])
+}
 fn simulated_model_json() -> JsonValue {
     wire::object(vec![
         ("simulated", JsonValue::Bool(true)),
@@ -1973,7 +1989,13 @@ where
     let trace_id = options.trace_id.clone();
     let model = ScriptedGatewayModel::new(kernel.node_id(), &trace_id, &script)
         .map_err(AgentRunError::internal)?;
-    run_agent_inner(kernel, options, decide, Box::new(model))
+    run_agent_inner(
+        kernel,
+        options,
+        decide,
+        Box::new(model),
+        simulated_model_json(),
+    )
 }
 
 /// 真实 OpenAI-compatible 模型入口：显式 opt-in，script 必须为空；默认入口仍是 run_agent。
@@ -1991,9 +2013,10 @@ where
             "真实 gateway 模型模式不接受 script；请显式 opt-in 并留空",
         ));
     }
+    let model_summary = gateway_model_json(&config);
     let model = GatewayDecisionModel::new(kernel.node_id(), &options.trace_id, config)
         .map_err(AgentRunError::internal)?;
-    run_agent_inner(kernel, options, decide, Box::new(model))
+    run_agent_inner(kernel, options, decide, Box::new(model), model_summary)
 }
 
 fn run_agent_inner<F>(
@@ -2001,6 +2024,7 @@ fn run_agent_inner<F>(
     options: AgentRunOptions,
     mut decide: F,
     model: Box<dyn ModelClient>,
+    model_summary: JsonValue,
 ) -> Result<AgentRunReport, AgentRunError>
 where
     F: FnMut(&JsonValue) -> AgentApprovalChoice,
@@ -2186,8 +2210,12 @@ where
         JsonValue::Object(entries) => entries,
         _ => Vec::new(),
     };
-    entries.push(("simulatedModel".to_string(), JsonValue::Bool(true)));
-    entries.push(("model".to_string(), simulated_model_json()));
+    let simulated = model_summary
+        .lookup("simulated")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    entries.push(("simulatedModel".to_string(), JsonValue::Bool(simulated)));
+    entries.push(("model".to_string(), model_summary));
     entries.push(("trace".to_string(), trace_doc));
     entries.push(("exitCode".to_string(), wire::number(exit_code as i64)));
     entries.push((
@@ -3496,6 +3524,27 @@ mod tests {
         assert_eq!(
             report.payload.lookup("status").and_then(JsonValue::as_str),
             Some("completed")
+        );
+        assert_eq!(
+            report
+                .payload
+                .lookup("simulatedModel")
+                .and_then(JsonValue::as_bool),
+            Some(false),
+            "real gateway path must not claim simulatedModel=true"
+        );
+        let model = report.payload.lookup("model").expect("model summary");
+        assert_eq!(
+            model.lookup("simulated").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            model.lookup("modelId").and_then(JsonValue::as_str),
+            Some("test-gateway-model")
+        );
+        assert_eq!(
+            model.lookup("providerId").and_then(JsonValue::as_str),
+            Some("kitx.test.openai-compat")
         );
         assert!(server.requests.load(Ordering::SeqCst) >= 3);
         let trace = to_json_string(&report.payload);

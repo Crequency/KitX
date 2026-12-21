@@ -4293,6 +4293,13 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
                 ))
             }
         };
+        let gateway_model_for_run = gateway_model.clone();
+        if gateway_model_for_run.is_some() && !script.is_empty() {
+            return Err(Failure::from_wire(&WireError::from_code(
+                "agent.script_invalid",
+                "真实 gateway 模型模式不接受 script；必须显式 opt-in 并留空",
+            )));
+        }
         common.gateway_model = gateway_model;
         // 只有这一条 CLI 命令会设置它：assembly 为 agent_session 预置与 --identity 同范围的
         // 宿主测试 Grant（subject = agent_session + on_behalf_of 用户；issuer 是测试身份）。
@@ -4417,14 +4424,24 @@ fn run_agent_run(args: &[String]) -> CliOutcome {
             grant_store,
             grant_issuer,
         };
-        let report =
-            kitx_node::agent::run_agent(&kernel, options, &mut decide).map_err(|error| {
-                if error.code == "invalid_argument" {
-                    Failure::invalid_argument(error.message)
-                } else {
-                    Failure::internal(error.message)
-                }
-            })?;
+        // AI-G2：kitx agent run 直接调 runtime，不经过 AgentRunHost；真实 gateway 模式必须显式调
+        // run_agent_with_gateway_model（否则 gateway flags 会被静默忽略仍跑 scripted）。
+        let report = match gateway_model_for_run {
+            Some(config) => kitx_node::agent::run_agent_with_gateway_model(
+                &kernel,
+                options,
+                &mut decide,
+                config,
+            ),
+            None => kitx_node::agent::run_agent(&kernel, options, &mut decide),
+        }
+        .map_err(|error| {
+            if error.code == "invalid_argument" {
+                Failure::invalid_argument(error.message)
+            } else {
+                Failure::internal(error.message)
+            }
+        })?;
         session.close();
         Ok(report)
     })();
