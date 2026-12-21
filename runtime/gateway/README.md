@@ -17,7 +17,7 @@
 
 不负责（明确留给集成层/账户服务/后续轮）：
 
-- 真实网络 I/O、模型加载与推理、供应商凭据、真实 local/remote/cloud 适配器；
+- 真实 Remote/Cloud/TLS 网络、模型加载与推理、供应商凭据管理；AI-G1 已提供 **loopback-only** OpenAI-compatible HTTP 子集（§17），仍不覆盖远端/云端/图片/SSE；
 - 跨调用/跨用户的额度与计费持久化/汇总；
 - 异步流式调度、通道、SSE（`stream()` 把事件**整批**返回，不起线程/定时器）；
 - prompt 渲染与 tokenizer（只用调用方给的 `estimated_prompt_tokens` 做预检）；
@@ -203,7 +203,7 @@
 
 `normalize_message`：把换行/回车/制表/控制字符改为空格；超过 512 个字符截断到 512；裁剪后为空则改为 `model gateway error`。不自动折叠多空格、不做本地化或脱敏（调用方仍不应把路径/凭据/用户数据放进 message，见 spec/07）。
 
-### 7.3 稳定 reason 词表（全部 34 个，`details.reason` 为 snake_case `&'static str`）
+### 7.3 稳定 reason 词表（34 个基础码；AI-G1 新增见 §17.4）
 
 - 目录/描述符校验（`invalid_argument`）：`missing_model_id`、`missing_provider_id`、`missing_family`、`missing_input_modalities`、`missing_output_modalities`、`invalid_context_window`、`missing_prompt_template_id`、`missing_prompt_template_version`、`missing_device_id`、`cloud_model_has_device_id`、`missing_gateway_id`。
 - 目录/绑定：`duplicate_model_binding`（invalid_argument）、`model_ref_not_found`（invalid_argument，`details.missing=[model_id]`）、`ambiguous_model_ref`（invalid_argument）、`no_model_candidate`（capability_unavailable）。
@@ -213,7 +213,7 @@
 - 期限/取消：`call_cancelled`（`cancelled`）、`deadline_exceeded`（`timed_out`）。
 - mock/backend 默认：`mock_script_exhausted`（`execution_failed`）、`stream_unsupported`（`execution_failed`，`ModelBackend::stream` 默认实现）。
 
-**与标准的差距（集成前必须处理）**：`standard/spec/07-error-model.md §6.1` 冻结了一份跨语言 `reason` 词表，且写明「不得自创同义词；新增 reason 属于标准 minor 变更」。本 crate 的 34 个 reason 是网关特有的细分码，**不在该标准词表内**。作为进程内 Rust 错误可以工作；若要把 `GatewayError::to_json_string()` 直接塞进 KitX 结果信封/wire，需要：① 适配层把 reason 映射到标准词表或只保留稳定 message/code；或 ② 走标准 minor 流程登记这些 reason；或 ③ 明确仅放在非标准的自定义字段。另：`details.actual` 在 spec/07 示例是字符串，本 crate 用 u64（spec 写 open object；`limit.actual` 数值更自然，但严格 validator 可能要求字符串，需对齐）。
+**与标准的差距（集成前必须处理）**：`standard/spec/07-error-model.md §6.1` 冻结了一份跨语言 `reason` 词表，且写明「不得自创同义词；新增 reason 属于标准 minor 变更」。本 crate 的 34 个基础 reason（以及 §17.4 的 AI-G1 新增）是网关特有的细分码，**不在该标准词表内**。作为进程内 Rust 错误可以工作；若要把 `GatewayError::to_json_string()` 直接塞进 KitX 结果信封/wire，需要：① 适配层把 reason 映射到标准词表或只保留稳定 message/code；或 ② 走标准 minor 流程登记这些 reason；或 ③ 明确仅放在非标准的自定义字段。另：`details.actual` 在 spec/07 示例是字符串，本 crate 用 u64（spec 写 open object；`limit.actual` 数值更自然，但严格 validator 可能要求字符串，需对齐）。
 
 ## 8. Trace
 
@@ -264,7 +264,7 @@ rustfmt --edition 2021 --check runtime/gateway/tests/gateway.rs  # exit 0
 
 ## 11. 未做（本轮边界）
 
-- 真实 `ModelBackend` 实现（本地模型加载/推理、远端节点 RPC/KitX Network、云端 HTTP）与凭据管理；
+- 远端节点 RPC/KitX Network、云端 HTTP/TLS、真实模型加载与推理、凭据管理；AI-G1 只实现 loopback OpenAI-compatible 子集（§17）；
 - 真实流式（增量事件、通道/背压、取消时中途终止）；
 - tokenizer、prompt 模板渲染/版本管理本体（只有描述符里的版本字段与 pin 校验）；
 - 跨调用预算/计费累计、账户额度、Usage 持久化；
@@ -406,3 +406,94 @@ M4 验收句是「把手机最新照片用电脑本地模型处理成水彩画�
 - `write_trace_log_jsonl` / `write_all` 对已脱敏信封写盘；`JsonlTraceEnvelopeSink` 用进程内 `Mutex` 串行，不提供跨进程文件锁（O_APPEND 行级追加）。
 - `write_all` 若中途 `write_all(io)` 失败可能留下部分行（与单条 `write` 相同边界）；脱敏失败则完全不会走到 IO。
 - `agent_trace_envelopes_document` 只接受默认 redactor（如需自定义用 `trace_log_envelopes_with` 自行组文档）。
+
+## 17. AI-G1：真实 OpenAI-compatible backend（2026-12-21，未编译）
+
+> 本轮只写码，**未编译、未运行测试、未联网、未调用模型**；默认路径仍是 `DeterministicMockBackend`。
+
+### 17.1 新增文件
+
+| 文件 | 内容 |
+| --- | --- |
+| `src/http_transport.rs` | 窄 `HttpTransport` seam、`HttpRequest`/`HttpResponse`、`LoopbackHttpTransport`（std HTTP/1.1）、loopback URL 校验、请求/响应 Debug 脱敏 |
+| `src/openai_compat.rs` | `OpenAiCompatConfig`、`OpenAiCompatBackend`（`ModelBackend`）、Chat Completions 请求/响应映射、HTTP 错误映射 |
+| `tests/openai_compat.rs` | 11 个普通测试 + 1 个 `#[ignore]` live smoke：mock transport + 真实 127.0.0.1 loopback mock server |
+
+`lib.rs` 新增导出：`HttpRequest`、`HttpResponse`、`HttpTransport`、`LoopbackHttpTransport`、`validate_loopback_base_url`、`DEFAULT_HTTP_TIMEOUT_MS`、`MAX_HTTP_RESPONSE_BYTES`、`OpenAiCompatBackend`、`OpenAiCompatConfig`。
+
+### 17.2 配置与 secret
+
+- `OpenAiCompatConfig::new(base_url, model_id)`，默认 `api_key_env = KITX_OPENAI_API_KEY`、timeout 60s、`response_format_json=false`。
+- `with_api_key` 供宿主 secret store 注入；`with_api_key_env` 改名/关闭 env；`with_timeout_ms`；`with_response_format_json`。
+- token 只在 `Authorization: Bearer` 里出现；不写进请求 body、错误、Trace；`OpenAiCompatConfig` / `OpenAiCompatBackend` / `HttpRequest` 的 Debug 均脱敏；不接受额外 header。
+- `OpenAiCompatBackend::new` 校验：provider 非空、model 非空、base URL 只能是 `http://` + loopback（`127.0.0.1` / `localhost` / `[::1]`），拒绝 https、userinfo、query、fragment、控制字符。
+- descriptor 必须与 config 的 `provider_id`/`model_id` 一致，且 locality 必须是 `Local`；否则 `backend_provider_mismatch` / `backend_model_mismatch` / `locality_unsupported`。
+
+### 17.3 请求映射
+
+- 路径：`POST {base_url}/chat/completions`；body 是 JSON。
+- `model` 来自 config；`messages` 映射 system/user/assistant/tool；assistant 的 `tool_calls` 映射为 `id/type=function/function{name,arguments}`；tool 消息要求 `tool_call_id`。
+- `tools`：每个 `input_schema_json` 先 `parse_json`，必须是 object；映射 `type=function` + `function{name,description,parameters}`；schema 非法在发网络前 `invalid_argument / tool_schema_invalid`。
+- `tool_choice`：Auto/None/Required 映射字符串；Named 映射 `{type:function,function:{name}}`。
+- `max_output_tokens` → `max_tokens`；`stream=false`；`response_format_json=true` 时加 `{type:json_object}`。
+- 只支持 Text；任一 `ContentPart::Image` 在发网络前 `invalid_argument / image_unsupported`（ResourceRef → image_url 的 adapter 不在本轮）。
+- 并发/超时：HTTP connect/read/write timeout 取 `min(config.timeout_ms, control.timeout_ms)`；协作式取消在请求前后和读循环检查；不做线程级抢占。
+
+### 17.4 响应与错误映射
+
+- `choices[0].message.content` 文本（支持 string 或 text part 数组）；`tool_calls` 解析 `id/name/arguments`；`usage.prompt_tokens/completion_tokens`；`finish_reason` 映射 Stop/Length/ToolCalls/ContentFilter/Unknown。
+- `usage` 缺失时返回 0（与旧 mock 一致），本地成本 0；预算仍由 gateway 事后复核。
+- 401/403 → `capability_unavailable / provider_auth_failed`；429 → `execution_failed / provider_rate_limited` + `Retry-After` 毫秒；5xx → `execution_failed / provider_server_error`；其它非 2xx → `execution_failed / provider_http_error`；非法 JSON/缺 choices → `protocol.error / provider_response_invalid`。
+- 未检测到 `permission.denied` 码，按审计口径不新增，避免把 provider 认证失败误报为调用方权限。
+
+AI-G1 新增 `details.reason`：
+
+- `invalid_argument`：`invalid_base_url`、`backend_provider_mismatch`、`backend_model_mismatch`、`image_unsupported`、`tool_schema_invalid`、`tool_call_id_missing`、`invalid_api_key`。
+- `capability_unavailable`：`locality_unsupported`、`provider_auth_failed`。
+- `transport.*`：`connect_failed`、`read_timeout`、`write_timeout`、`read_failed`、`write_failed`。
+- `protocol.error`：`provider_response_invalid`、`http_response_invalid`、`http_response_too_large`。
+- `execution_failed`：`provider_rate_limited`、`provider_server_error`、`provider_http_error`、`provider_error`。
+
+### 17.5 限制（本轮明确不做）
+
+- 不接 AgentRuntime / CLI / Node；没有默认启用路径；不改变 scripted 默认。
+- 不支持 RemoteNode/Cloud（远端应经 KitX Session，Cloud 走 account/TLS；本 transport 没有 TLS）。
+- 不支持 image、SSE 增量、native tool calling、自动重试、真实计费。
+- `read_response_bytes` 读取到 Content-Length 或 EOF；服务端必须遵守 `Connection: close` / Content-Length；chunked 响应在 `parse_http_response` 端解码，但读取端仍按 EOF/长度结束。
+- `HttpTransport` 的注入是给测试与未来 adapter 的；默认 `LoopbackHttpTransport` 只允许 loopback，不能以配置绕过。
+
+### 17.6 测试（已写，未运行）
+
+`tests/openai_compat.rs` 11 个普通测试 + 1 个 `#[ignore]` live smoke：
+
+1. `request_shape_auth_tools_response_format_and_response_are_mapped`：路径、model/messages/tools/parameters/tool_choice/response_format/max_tokens、Bearer、响应/usage、Debug 脱敏。
+2. `response_tool_calls_and_usage_are_parsed`：content=null + tool_calls + finish_reason + usage。
+3. `image_content_is_rejected_before_transport`：image 在发网络前拒绝。
+4. `locality_and_model_id_mismatch_are_rejected_before_transport`：Remote/Cloud/model mismatch。
+5. `http_statuses_and_invalid_response_are_standardized`：401/403/429/5xx/非法 JSON。
+6. `cancelled_call_does_not_reach_transport`：预取消。
+7. `non_loopback_and_https_base_urls_are_rejected`：非 loopback、https、URL 规范化。
+8. `secret_is_not_in_error_or_gateway_trace`：Gateway 集成 + token 不出现于 error/Trace。
+9. `default_gateway_does_not_auto_register_openai_backend`：默认无目录/无 backend，不联网。
+10. `loopback_http_transport_round_trip_with_bearer`：真实 127.0.0.1 mock server 验证请求行/Bearer/响应。
+11. `loopback_timeout_maps_to_transport_timeout`：mock server 延迟 + read timeout。
+12. `live_loopback_smoke_is_opt_in`（`#[ignore]`）：仅手动设置 `KITX_OPENAI_SMOKE_BASE_URL` / `KITX_OPENAI_SMOKE_MODEL`（可选 `KITX_OPENAI_SMOKE_API_KEY`）时跑；只允许 loopback，不进 CI。
+
+推荐排期命令（本轮未运行）：
+
+```powershell
+(Get-Process -Id $PID).PriorityClass = 'BelowNormal'
+cargo test -j 4 -p kitx-model-gateway --test openai_compat -- --test-threads=4
+cargo test -j 4 -p kitx-model-gateway -- --test-threads=4
+```
+
+手工 live smoke（仅显式 env，手动跑，不进 CI；本轮未跑）：
+
+- 已提供 `#[ignore]` 的 `live_loopback_smoke_is_opt_in`：设置 `KITX_OPENAI_SMOKE_BASE_URL` / `KITX_OPENAI_SMOKE_MODEL`（可选 `KITX_OPENAI_SMOKE_API_KEY`）后手动跑；未设置直接 return，不进 CI。
+- 也可按需设置默认 `KITX_OPENAI_API_KEY`；base URL 必须 loopback，模型 id 与 descriptor 一致。
+
+### 17.7 与后续 B 包的接口
+
+- AgentRuntime 仍用 `ModelClient`；后续 `GatewayDecisionModel` 可以直接持有 `ModelGateway` + `OpenAiCompatBackend`，不需要改 AgentRuntime。
+- 需要显式配置 base URL/model/env 名；默认 scripted 不动；token 不走 CLI/stdio。
+- `response_format_json=true` 可用于 JSON 决定协议，但本轮没有 Agent prompt 适配。

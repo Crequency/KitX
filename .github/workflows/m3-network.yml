@@ -4,6 +4,7 @@ name: M3 · Network
 # fmt, loopback e2e suites, single-host live demos, CLI discover-invoke dialing with signed CAP revocations,
 # operator peer grant suite, FFI CAP revocation e2e (mock CAP over loopback HTTP), FFI ResourceBytes camera capture/download,
 # opt-in testOnly SimulatedCamera CLI coverage, kitx-remote suite, kitx-account LAP persistence/auth, kitx-cli LAP CLI, console Node API, console approvals wire, agent-run approval e2e, stdio approval e2e, governance revocation audit, agent-runtime library,
+# gateway openai-compatible loopback backend suite and gateway library,
 # env-gated WP5 account offline e2e, WP4 legacy real CAP e2e and authenticated LAP e2e (default CI skip/pass; not proof of CAP e2e),
 # and an FFI release build. Tests are single-host loopback only; they do not establish roadmap M3 acceptance.
 # WP4 auth coordinator: signed votes, quorum term cert, signed lease, local high-water; closed only as authenticated coordinator scope,
@@ -322,6 +323,22 @@ jobs:
           cargo test -p kitx-agent-runtime --lib --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/28-agent-runtime-lib.log
           $code = $LASTEXITCODE
           Write-Host "kitx-agent-runtime lib exit=$code"
+          exit $code
+
+      - name: M3 gateway OpenAI-compatible backend suite (kitx-model-gateway)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-model-gateway --test openai_compat --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/29-gateway-openai-compat.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-model-gateway openai_compat exit=$code"
+          exit $code
+
+      - name: M3 gateway library suite (kitx-model-gateway)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-model-gateway --lib --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/30-gateway-lib.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-model-gateway lib exit=$code"
           exit $code
 
       - name: Summarize and assert M3 gate logs
