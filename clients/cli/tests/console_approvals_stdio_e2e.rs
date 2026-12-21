@@ -22,6 +22,11 @@ use kitx_standard::json::{parse_json, to_json_string, JsonValue};
 const SYSTEM_INFO: &str = "kitx.system.info";
 const SYSTEM_INFO_PATTERN: &str = "kitx.system.info@1";
 
+// round24 WP-A：inline workflow fixture（经 stdio NDJSON 直接传 JSON 对象）。
+const SYSTEM_INFO_WORKFLOW_JSON: &str = include_str!("fixtures/system-info-workflow.json");
+const SCENARIO_WALLPAPER_WORKFLOW_JSON: &str =
+    include_str!("fixtures/scenario-wallpaper-workflow.json");
+
 const ONE_CALL_SCRIPT: &str = r#"[
   {"kind":"search_capabilities","query":"system info 系统信息","reason":"find system info"},
   {"kind":"call_tool","capability":"kitx.system.info","major":1,
@@ -318,6 +323,44 @@ fn assembly_world(label: &str) -> World {
     }
 }
 
+/// round24 WP-A：显式 dev-test identity（隔离身份；wildcard capability Grant）用于 workflow 运行成功例。
+/// 这不是生产授权成功；u-local 没 Grant 仍会 fail closed（另见文档/负例）。
+/// with_scenario_providers=true 时才显式注册 testOnly 场景 Provider，并加 --grant-resource media:image/* 测试身份资源 Grant。
+fn workflow_dev_world(label: &str, with_scenario_providers: bool) -> World {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let state_dir = std::env::temp_dir().join(format!(
+        "kitx-cli-console-workflow-stdio-e2e-{}-{label}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&state_dir).expect("create isolated state dir");
+
+    let mut options = HeadlessOptions::default();
+    options.identity = Some(label.to_string());
+    // 空 grant_patterns → 隔离测试身份默认 wildcard Grant（dev-test identity）；绝不用于生产。
+    options.with_scenario_providers = with_scenario_providers;
+    if with_scenario_providers {
+        options.grant_resources = vec!["media:image/*".to_string()];
+    }
+    options.state_dir = Some(state_dir.clone());
+
+    let assembled = build_assembled(&options).expect("build_assembled (real Console wiring)");
+    let governance = Arc::clone(&assembled.governance);
+    let store = Arc::clone(governance.store());
+    let identity = IsolatedIdentity::new(label).principal().clone();
+    let mut node = assembled.node;
+    node.start().expect("start assembled node");
+    World {
+        node: Some(node),
+        governance,
+        store,
+        identity,
+        state_dir,
+    }
+}
+
 fn start_stdio_server(world: &mut World) -> StdioServer {
     let node = world
         .node
@@ -439,6 +482,29 @@ fn audit_records_for_system_info_via_stdio(server: &mut StdioServer) -> Vec<Json
         .into_iter()
         .filter(|record| {
             record.lookup("capability").and_then(JsonValue::as_str) == Some(SYSTEM_INFO)
+        })
+        .collect()
+}
+
+fn audit_records_for_capability_via_stdio(
+    server: &mut StdioServer,
+    capability: &str,
+) -> Vec<JsonValue> {
+    let audit = server.request_ok(
+        "audit.list",
+        Some(wire::object(vec![
+            ("limit", wire::number(200)),
+            ("offset", wire::number(0)),
+        ])),
+    );
+    audit
+        .lookup("records")
+        .and_then(JsonValue::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|record| {
+            record.lookup("capability").and_then(JsonValue::as_str) == Some(capability)
         })
         .collect()
 }
@@ -1141,4 +1207,976 @@ fn stdio_bounded_reader_accepts_exact_boundary_and_eof_still_works() {
     // stdin EOF（drop input sender）仍走正常收尾：server 线程结束且 serve_stdio_io 返回 Ok。
     server.input.take();
     server.wait_closed();
+}
+
+// round24 WP-A：workflow.validate → run.start kind=workflow → steps → run.trace（真实 stdio NDJSON）。
+// 用显式隔离 dev-test identity（wildcard 测试 Grant）驱动确定 system-info workflow；不是生产授权成功。
+#[test]
+fn stdio_workflow_system_info_validate_run_status_and_trace() {
+    let mut world = workflow_dev_world("stdio-workflow-system-info", false);
+    let mut server = start_stdio_server(&mut world);
+    let workflow = parse_json(SYSTEM_INFO_WORKFLOW_JSON).expect("system-info workflow fixture");
+
+    let validation = server.request_ok(
+        "workflow.validate",
+        Some(wire::object(vec![("workflow", workflow.clone())])),
+    );
+    assert_eq!(
+        validation.lookup("valid").and_then(JsonValue::as_bool),
+        Some(true),
+        "workflow.validate: {validation:?}"
+    );
+    assert_eq!(
+        validation.lookup("workflowId").and_then(JsonValue::as_str),
+        Some("wf-cli-system-info")
+    );
+    assert_eq!(
+        validation
+            .lookup("workflowRevision")
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        validation
+            .lookup("errorCount")
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(
+        validation.lookup("runnable").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let order = validation
+        .lookup("order")
+        .and_then(JsonValue::as_array)
+        .expect("validation.order");
+    assert!(order.iter().any(|item| item.as_str() == Some("info")));
+    let availability = validation
+        .lookup("availability")
+        .and_then(JsonValue::as_array)
+        .expect("validation.availability");
+    let info_availability = availability
+        .iter()
+        .find(|entry| {
+            entry.lookup("capability").and_then(JsonValue::as_str) == Some(SYSTEM_INFO_PATTERN)
+        })
+        .expect("system.info availability");
+    assert_eq!(
+        info_availability
+            .lookup("available")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        info_availability
+            .lookup("testOnly")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert!(validation
+        .lookup("requirements")
+        .and_then(JsonValue::as_object)
+        .is_some());
+
+    let run_id = "run-wf-stdio-system-info";
+    let trace_id = "trace-wf-stdio-system-info";
+    let started = server.request_ok(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", workflow),
+            (
+                "inputs",
+                wire::object(vec![("includeProcess", JsonValue::Bool(true))]),
+            ),
+            ("runId", wire::string(run_id)),
+            ("traceId", wire::string(trace_id)),
+        ])),
+    );
+    assert_eq!(
+        started.lookup("runId").and_then(JsonValue::as_str),
+        Some(run_id)
+    );
+    assert_eq!(
+        started.lookup("traceId").and_then(JsonValue::as_str),
+        Some(trace_id)
+    );
+    assert_eq!(
+        started.lookup("status").and_then(JsonValue::as_str),
+        Some("running")
+    );
+    assert_eq!(
+        started.lookup("workflowId").and_then(JsonValue::as_str),
+        Some("wf-cli-system-info")
+    );
+    assert_eq!(
+        started
+            .lookup("workflowRevision")
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+
+    let terminal = wait_for_terminal_stdio(&mut server, run_id);
+    assert_eq!(
+        terminal.lookup("kind").and_then(JsonValue::as_str),
+        Some("workflow")
+    );
+    assert_eq!(
+        terminal.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded"),
+        "workflow run.status: {terminal:?}"
+    );
+    assert_eq!(
+        terminal.lookup("exitCode").and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(terminal.lookup("error"), Some(&JsonValue::Null));
+    assert_eq!(
+        terminal
+            .lookup("pendingApprovals")
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(
+        terminal
+            .lookup("cancelRequested")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        terminal.lookup("workflowId").and_then(JsonValue::as_str),
+        Some("wf-cli-system-info")
+    );
+    let steps = terminal
+        .lookup("steps")
+        .and_then(JsonValue::as_array)
+        .expect("workflow status.steps");
+    assert_eq!(
+        terminal.lookup("stepCount").and_then(JsonValue::as_integer),
+        Some(steps.len() as i128)
+    );
+    assert!(steps.len() >= 4, "system-info workflow steps: {steps:?}");
+    let info_step = steps
+        .iter()
+        .find(|step| step.lookup("nodeId").and_then(JsonValue::as_str) == Some("info"))
+        .expect("info step summary");
+    assert_eq!(
+        info_step.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded")
+    );
+    assert_eq!(
+        info_step.lookup("capability").and_then(JsonValue::as_str),
+        Some(SYSTEM_INFO_PATTERN)
+    );
+    assert!(info_step
+        .lookup("durationMs")
+        .and_then(JsonValue::as_integer)
+        .is_some());
+    // status 不带 giant trace/output。
+    assert!(terminal.lookup("trace").is_none());
+    assert!(terminal.lookup("outputs").is_none());
+
+    let trace = server.request_ok(
+        "run.trace",
+        Some(wire::object(vec![("runId", wire::string(run_id))])),
+    );
+    assert_eq!(
+        trace.lookup("runId").and_then(JsonValue::as_str),
+        Some(run_id)
+    );
+    assert_eq!(
+        trace.lookup("traceId").and_then(JsonValue::as_str),
+        Some(trace_id)
+    );
+    assert_eq!(
+        trace.lookup("available").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let events = trace
+        .lookup("events")
+        .and_then(JsonValue::as_array)
+        .expect("trace.events");
+    assert!(!events.is_empty());
+    let kinds: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event.lookup("kind").and_then(JsonValue::as_str))
+        .collect();
+    for required in ["run.started", "node.succeeded", "run.finished"] {
+        assert!(
+            kinds.contains(&required),
+            "trace should contain {required}: {kinds:?}"
+        );
+    }
+    assert!(
+        trace
+            .lookup("redaction")
+            .and_then(JsonValue::as_object)
+            .is_some(),
+        "run.trace must return sanitized view with redaction report: {trace:?}"
+    );
+    let returned = trace
+        .lookup("returned")
+        .and_then(JsonValue::as_integer)
+        .expect("trace.returned");
+    let total = trace
+        .lookup("total")
+        .and_then(JsonValue::as_integer)
+        .expect("trace.total");
+    assert_eq!(returned, events.len() as i128);
+    assert!(total >= returned);
+    assert_eq!(
+        trace.lookup("truncated").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    // host 支持 afterSeq/limit 分页（protocol parser 也接受可选 afterSeq/limit）。
+    let page = server.request_ok(
+        "run.trace",
+        Some(wire::object(vec![
+            ("runId", wire::string(run_id)),
+            ("limit", wire::number(2)),
+        ])),
+    );
+    let page_events = page
+        .lookup("events")
+        .and_then(JsonValue::as_array)
+        .expect("trace page events");
+    assert_eq!(page_events.len(), 2);
+    assert_eq!(
+        page.lookup("returned").and_then(JsonValue::as_integer),
+        Some(2)
+    );
+    assert_eq!(
+        page.lookup("truncated").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        page.lookup("total").and_then(JsonValue::as_integer),
+        Some(total)
+    );
+
+    server.shutdown();
+}
+
+// round24 WP-A：scenario-wallpaper workflow → workflow approval card → source=workflow filter → approve → 执行成功。
+// dev-test identity + with_scenario_providers + grant_resources media:image/*（显式测试配置，不是生产授权）。
+#[test]
+fn stdio_workflow_scenario_wallpaper_approve_executes_via_workflow_card() {
+    let mut world = workflow_dev_world("stdio-workflow-wallpaper-approve", true);
+    let mut server = start_stdio_server(&mut world);
+    let workflow =
+        parse_json(SCENARIO_WALLPAPER_WORKFLOW_JSON).expect("wallpaper workflow fixture");
+
+    let validation = server.request_ok(
+        "workflow.validate",
+        Some(wire::object(vec![("workflow", workflow.clone())])),
+    );
+    assert_eq!(
+        validation.lookup("valid").and_then(JsonValue::as_bool),
+        Some(true),
+        "scenario workflow validate: {validation:?}"
+    );
+    assert_eq!(
+        validation.lookup("runnable").and_then(JsonValue::as_bool),
+        Some(true),
+        "explicit scenario opt-in should make testOnly capabilities available: {validation:?}"
+    );
+    let availability = validation
+        .lookup("availability")
+        .and_then(JsonValue::as_array)
+        .expect("validation.availability");
+    for capability in [
+        "kitx.gallery.latest-image@1",
+        "kitx.image.style-transfer@1",
+        "kitx.desktop.set-wallpaper@1",
+    ] {
+        let entry = availability
+            .iter()
+            .find(|entry| {
+                entry.lookup("capability").and_then(JsonValue::as_str) == Some(capability)
+            })
+            .unwrap_or_else(|| panic!("missing availability for {capability}: {availability:?}"));
+        assert_eq!(
+            entry.lookup("available").and_then(JsonValue::as_bool),
+            Some(true),
+            "{capability} should be available with with_scenario_providers=true"
+        );
+        assert_eq!(
+            entry.lookup("testOnly").and_then(JsonValue::as_bool),
+            Some(true),
+            "{capability} is testOnly"
+        );
+    }
+
+    // 显式 runId + 自定义 traceId：验证 workflow 批准 recorder 按 challenge.trace_id 路由
+    // （Node GovernanceAuthorizer 不 with_run_id；dispatcher 的 view.run_id=traceId，m4 host
+    // 也按 traceId 记录 ApprovedCapability，因此 traceId != runId 也必须成功）。
+    let run_id_chosen = "run-wf-stdio-wallpaper-approve";
+    let trace_id = "trace-wf-stdio-wallpaper-approve";
+    let started = server.request_ok(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", workflow),
+            ("runId", wire::string(run_id_chosen)),
+            ("traceId", wire::string(trace_id)),
+        ])),
+    );
+    let run_id = started
+        .lookup("runId")
+        .and_then(JsonValue::as_str)
+        .expect("started runId")
+        .to_string();
+    assert_eq!(run_id, run_id_chosen);
+    assert_eq!(
+        started.lookup("traceId").and_then(JsonValue::as_str),
+        Some(trace_id),
+        "explicit workflow traceId"
+    );
+    assert_eq!(
+        started.lookup("status").and_then(JsonValue::as_str),
+        Some("running")
+    );
+    assert_eq!(
+        started.lookup("workflowId").and_then(JsonValue::as_str),
+        Some("wf-cli-scenario-wallpaper")
+    );
+
+    let card = wait_for_pending_stdio(&mut server, &run_id);
+    let approval_id = card
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("workflow approvalId")
+        .to_string();
+    assert!(
+        approval_id.ends_with("/approve"),
+        "workflow approvalId should be <runId>/<nodeId>: {approval_id}"
+    );
+    assert_eq!(
+        card.lookup("source").and_then(JsonValue::as_str),
+        Some("workflow")
+    );
+    assert_eq!(
+        card.lookup("kind").and_then(JsonValue::as_str),
+        Some("workflow_approval")
+    );
+    assert_eq!(
+        card.lookup("status").and_then(JsonValue::as_str),
+        Some("pending")
+    );
+    assert_eq!(
+        card.lookup("runId").and_then(JsonValue::as_str),
+        Some(run_id.as_str())
+    );
+    assert_eq!(
+        card.lookup("nodeId").and_then(JsonValue::as_str),
+        Some("approve")
+    );
+    assert_eq!(
+        card.lookup("capability").and_then(JsonValue::as_str),
+        Some("kitx.desktop.set-wallpaper@1")
+    );
+    assert_eq!(card.lookup("authorizationScope"), Some(&JsonValue::Null));
+    let workflow_material = card
+        .lookup("workflow")
+        .and_then(JsonValue::as_object)
+        .expect("workflow approval material");
+    assert!(
+        workflow_material
+            .iter()
+            .any(|(key, _)| key.as_str() == "prompt"),
+        "workflow material should include prompt: {card:?}"
+    );
+    assert!(card
+        .lookup("workflow")
+        .and_then(|w| w.lookup("gates"))
+        .is_some());
+    assert!(card
+        .lookup("workflow")
+        .and_then(|w| w.lookup("inputs"))
+        .is_some());
+    assert!(card
+        .lookup("workflow")
+        .and_then(|w| w.lookup("resources"))
+        .is_some());
+    let digest = card
+        .lookup("cardDigest")
+        .and_then(JsonValue::as_str)
+        .expect("workflow cardDigest")
+        .to_string();
+
+    // approvals.list source=workflow 过滤包含该 workflow 卡；source=agent 不包含它。
+    let workflow_page = server.request_ok(
+        "approvals.list",
+        Some(wire::object(vec![
+            ("runId", wire::string(&run_id)),
+            ("source", wire::string("workflow")),
+            ("limit", wire::number(50)),
+            ("offset", wire::number(0)),
+        ])),
+    );
+    assert_eq!(
+        workflow_page
+            .lookup("total")
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert!(
+        workflow_page
+            .lookup("approvals")
+            .and_then(JsonValue::as_array)
+            .and_then(|items| items.first())
+            .and_then(|item| item.lookup("approvalId"))
+            .and_then(JsonValue::as_str)
+            == Some(approval_id.as_str())
+    );
+    let agent_page = server.request_ok(
+        "approvals.list",
+        Some(wire::object(vec![
+            ("runId", wire::string(&run_id)),
+            ("source", wire::string("agent")),
+            ("limit", wire::number(50)),
+            ("offset", wire::number(0)),
+        ])),
+    );
+    assert_eq!(
+        agent_page.lookup("total").and_then(JsonValue::as_integer),
+        Some(0)
+    );
+
+    let pending_status = server.request_ok(
+        "run.status",
+        Some(wire::object(vec![("runId", wire::string(&run_id))])),
+    );
+    assert_eq!(
+        pending_status.lookup("status").and_then(JsonValue::as_str),
+        Some("running")
+    );
+    assert_eq!(
+        pending_status
+            .lookup("pendingApprovals")
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        pending_status
+            .lookup("cancelRequested")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+
+    let resolved = server.request_ok(
+        "approvals.resolve",
+        Some(wire::object(vec![
+            ("approvalId", wire::string(&approval_id)),
+            ("decision", wire::string("approve")),
+            (
+                "reason",
+                wire::string("round24 workflow approval approve e2e"),
+            ),
+            ("expectedCardDigest", wire::string(&digest)),
+        ])),
+    );
+    assert_eq!(
+        resolved.lookup("status").and_then(JsonValue::as_str),
+        Some("approved")
+    );
+
+    let terminal = wait_for_terminal_stdio(&mut server, &run_id);
+    assert_eq!(
+        terminal.lookup("kind").and_then(JsonValue::as_str),
+        Some("workflow")
+    );
+    assert_eq!(
+        terminal.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded"),
+        "wallpaper workflow status: {terminal:?}"
+    );
+    assert_eq!(
+        terminal.lookup("exitCode").and_then(JsonValue::as_integer),
+        Some(0),
+        "wallpaper workflow status: {terminal:?}"
+    );
+    assert_eq!(terminal.lookup("error"), Some(&JsonValue::Null));
+    assert_eq!(
+        terminal
+            .lookup("pendingApprovals")
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    let steps = terminal
+        .lookup("steps")
+        .and_then(JsonValue::as_array)
+        .expect("wallpaper workflow steps");
+    let approve_step = steps
+        .iter()
+        .find(|step| step.lookup("nodeId").and_then(JsonValue::as_str) == Some("approve"))
+        .expect("approve step summary");
+    assert_eq!(
+        approve_step.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded")
+    );
+    let wallpaper_step = steps
+        .iter()
+        .find(|step| step.lookup("nodeId").and_then(JsonValue::as_str) == Some("wallpaper"))
+        .expect("wallpaper step summary");
+    assert_eq!(
+        wallpaper_step.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded"),
+        "wallpaper capability node must execute after approval: {wallpaper_step:?}"
+    );
+    assert_eq!(
+        wallpaper_step
+            .lookup("capability")
+            .and_then(JsonValue::as_str),
+        Some("kitx.desktop.set-wallpaper@1")
+    );
+
+    // 授权的真实执行证据：governance audit 里 set-wallpaper 有 Allow。
+    let audits = audit_records_for_capability_via_stdio(&mut server, "kitx.desktop.set-wallpaper");
+    assert!(
+        audits
+            .iter()
+            .any(|record| record.lookup("decision").and_then(JsonValue::as_str) == Some("allow")),
+        "set-wallpaper execution should produce governance Allow: {audits:?}"
+    );
+
+    let trace = server.request_ok(
+        "run.trace",
+        Some(wire::object(vec![("runId", wire::string(&run_id))])),
+    );
+    assert_eq!(
+        trace.lookup("available").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let events = trace
+        .lookup("events")
+        .and_then(JsonValue::as_array)
+        .expect("wallpaper trace.events");
+    let kinds: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event.lookup("kind").and_then(JsonValue::as_str))
+        .collect();
+    for required in ["approval.decided", "node.succeeded", "run.finished"] {
+        assert!(
+            kinds.contains(&required),
+            "wallpaper trace should contain {required}: {kinds:?}"
+        );
+    }
+    assert!(events.iter().any(|event| {
+        event.lookup("kind").and_then(JsonValue::as_str) == Some("node.succeeded")
+            && event.lookup("nodeId").and_then(JsonValue::as_str) == Some("wallpaper")
+    }));
+    assert!(trace
+        .lookup("redaction")
+        .and_then(JsonValue::as_object)
+        .is_some());
+
+    let all_page = approvals_list_stdio(&mut server, &run_id, Some("all"));
+    let all = all_page
+        .lookup("approvals")
+        .and_then(JsonValue::as_array)
+        .expect("approvals all");
+    let view = find_approval(all, &approval_id);
+    assert_eq!(
+        view.lookup("status").and_then(JsonValue::as_str),
+        Some("approved")
+    );
+    assert_eq!(
+        view.lookup("resolution")
+            .and_then(|resolution| resolution.lookup("decision"))
+            .and_then(JsonValue::as_str),
+        Some("approve")
+    );
+
+    server.shutdown();
+}
+
+// round24 WP-A：scenario-wallpaper workflow → workflow approval card → deny → wallpaper 未执行、run failed。
+#[test]
+fn stdio_workflow_scenario_wallpaper_deny_does_not_execute() {
+    let mut world = workflow_dev_world("stdio-workflow-wallpaper-deny", true);
+    let mut server = start_stdio_server(&mut world);
+    let workflow =
+        parse_json(SCENARIO_WALLPAPER_WORKFLOW_JSON).expect("wallpaper workflow fixture");
+
+    let started = server.request_ok(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", workflow),
+        ])),
+    );
+    let run_id = started
+        .lookup("runId")
+        .and_then(JsonValue::as_str)
+        .expect("started runId")
+        .to_string();
+    let card = wait_for_pending_stdio(&mut server, &run_id);
+    assert_eq!(
+        card.lookup("source").and_then(JsonValue::as_str),
+        Some("workflow")
+    );
+    let approval_id = card
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("approvalId")
+        .to_string();
+    let digest = card
+        .lookup("cardDigest")
+        .and_then(JsonValue::as_str)
+        .expect("cardDigest")
+        .to_string();
+
+    let resolved = server.request_ok(
+        "approvals.resolve",
+        Some(wire::object(vec![
+            ("approvalId", wire::string(&approval_id)),
+            ("decision", wire::string("deny")),
+            ("reason", wire::string("round24 workflow approval deny e2e")),
+            ("expectedCardDigest", wire::string(&digest)),
+        ])),
+    );
+    assert_eq!(
+        resolved.lookup("status").and_then(JsonValue::as_str),
+        Some("denied")
+    );
+
+    let terminal = wait_for_terminal_stdio(&mut server, &run_id);
+    assert_eq!(
+        terminal.lookup("status").and_then(JsonValue::as_str),
+        Some("failed"),
+        "denied workflow should be failed: {terminal:?}"
+    );
+    assert_ne!(
+        terminal.lookup("exitCode").and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(
+        terminal
+            .lookup("error")
+            .and_then(|error| error.lookup("code"))
+            .and_then(JsonValue::as_str),
+        Some("workflow.approval_denied")
+    );
+    assert_eq!(
+        terminal
+            .lookup("pendingApprovals")
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    let steps = terminal
+        .lookup("steps")
+        .and_then(JsonValue::as_array)
+        .expect("denied workflow steps");
+    let approve_step = steps
+        .iter()
+        .find(|step| step.lookup("nodeId").and_then(JsonValue::as_str) == Some("approve"))
+        .expect("approve step summary");
+    assert_eq!(
+        approve_step.lookup("status").and_then(JsonValue::as_str),
+        Some("failed")
+    );
+    let wallpaper_step = steps
+        .iter()
+        .find(|step| step.lookup("nodeId").and_then(JsonValue::as_str) == Some("wallpaper"))
+        .expect("wallpaper step summary");
+    assert_ne!(
+        wallpaper_step.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded"),
+        "denied approval must not run wallpaper: {wallpaper_step:?}"
+    );
+
+    let audits = audit_records_for_capability_via_stdio(&mut server, "kitx.desktop.set-wallpaper");
+    assert!(
+        audits.is_empty(),
+        "denied workflow must never reach set-wallpaper governance authorize: {audits:?}"
+    );
+
+    let trace = server.request_ok(
+        "run.trace",
+        Some(wire::object(vec![("runId", wire::string(&run_id))])),
+    );
+    let events = trace
+        .lookup("events")
+        .and_then(JsonValue::as_array)
+        .expect("denied workflow trace.events");
+    assert!(events.iter().any(|event| {
+        event.lookup("kind").and_then(JsonValue::as_str) == Some("approval.decided")
+    }));
+    assert!(!events.iter().any(|event| {
+        event.lookup("kind").and_then(JsonValue::as_str) == Some("node.succeeded")
+            && event.lookup("nodeId").and_then(JsonValue::as_str) == Some("wallpaper")
+    }));
+
+    let all_page = approvals_list_stdio(&mut server, &run_id, Some("all"));
+    let all = all_page
+        .lookup("approvals")
+        .and_then(JsonValue::as_array)
+        .expect("approvals all");
+    let view = find_approval(all, &approval_id);
+    assert_eq!(
+        view.lookup("status").and_then(JsonValue::as_str),
+        Some("denied")
+    );
+    assert_eq!(
+        view.lookup("resolution")
+            .and_then(|resolution| resolution.lookup("decision"))
+            .and_then(JsonValue::as_str),
+        Some("deny")
+    );
+
+    server.shutdown();
+}
+
+// round24 WP-A：pending workflow approval 时 run.cancel → 审批 cancelled、worker 退出、run cancelled、wallpaper 未执行。
+#[test]
+fn stdio_workflow_scenario_wallpaper_cancel_while_pending() {
+    let mut world = workflow_dev_world("stdio-workflow-wallpaper-cancel", true);
+    let mut server = start_stdio_server(&mut world);
+    let workflow =
+        parse_json(SCENARIO_WALLPAPER_WORKFLOW_JSON).expect("wallpaper workflow fixture");
+
+    let started = server.request_ok(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", workflow),
+        ])),
+    );
+    let run_id = started
+        .lookup("runId")
+        .and_then(JsonValue::as_str)
+        .expect("started runId")
+        .to_string();
+    let card = wait_for_pending_stdio(&mut server, &run_id);
+    assert_eq!(
+        card.lookup("source").and_then(JsonValue::as_str),
+        Some("workflow")
+    );
+    let approval_id = card
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("approvalId")
+        .to_string();
+
+    let cancelled = server.request_ok(
+        "run.cancel",
+        Some(wire::object(vec![("runId", wire::string(&run_id))])),
+    );
+    assert_eq!(
+        cancelled.lookup("kind").and_then(JsonValue::as_str),
+        Some("workflow")
+    );
+    assert_eq!(
+        cancelled.lookup("cancelled").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        cancelled
+            .lookup("cancelRequested")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        cancelled
+            .lookup("pendingApprovalsCancelled")
+            .and_then(JsonValue::as_integer)
+            .unwrap_or(0)
+            >= 1,
+        "cancel should cancel the pending workflow approval: {cancelled:?}"
+    );
+
+    let terminal = wait_for_terminal_stdio(&mut server, &run_id);
+    assert_eq!(
+        terminal.lookup("status").and_then(JsonValue::as_str),
+        Some("cancelled"),
+        "cancelled workflow status: {terminal:?}"
+    );
+    assert_eq!(
+        terminal.lookup("exitCode").and_then(JsonValue::as_integer),
+        Some(6)
+    );
+    assert_eq!(
+        terminal
+            .lookup("pendingApprovals")
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(
+        terminal
+            .lookup("cancelRequested")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let steps = terminal
+        .lookup("steps")
+        .and_then(JsonValue::as_array)
+        .expect("cancelled workflow steps");
+    let wallpaper_step = steps
+        .iter()
+        .find(|step| step.lookup("nodeId").and_then(JsonValue::as_str) == Some("wallpaper"))
+        .expect("wallpaper step summary");
+    assert_ne!(
+        wallpaper_step.lookup("status").and_then(JsonValue::as_str),
+        Some("succeeded"),
+        "cancelled workflow must not run wallpaper: {wallpaper_step:?}"
+    );
+    let audits = audit_records_for_capability_via_stdio(&mut server, "kitx.desktop.set-wallpaper");
+    assert!(
+        audits.is_empty(),
+        "cancelled workflow must never reach set-wallpaper governance authorize: {audits:?}"
+    );
+
+    let all_page = approvals_list_stdio(&mut server, &run_id, Some("all"));
+    let all = all_page
+        .lookup("approvals")
+        .and_then(JsonValue::as_array)
+        .expect("approvals all");
+    let view = find_approval(all, &approval_id);
+    assert_eq!(
+        view.lookup("status").and_then(JsonValue::as_str),
+        Some("cancelled")
+    );
+
+    server.shutdown();
+}
+
+// round24 WP-A：IR 解析错误/语义 invalid/unknown input/missing/type mismatch/缺 workflow/未知 run.trace → 结构化 ErrorFrame。
+#[test]
+fn stdio_workflow_invalid_definition_and_input_errors_are_structured() {
+    let mut world = workflow_dev_world("stdio-workflow-invalid", false);
+    let mut server = start_stdio_server(&mut world);
+    let workflow = parse_json(SYSTEM_INFO_WORKFLOW_JSON).expect("system-info workflow fixture");
+
+    // IR 解析失败：workflow.validate → ErrorFrame invalid_argument + details.reason=workflow_parse_error。
+    let malformed = server.request_error(
+        "workflow.validate",
+        Some(wire::object(vec![("workflow", wire::string("{not-json"))])),
+    );
+    assert_eq!(
+        malformed.lookup("code").and_then(JsonValue::as_str),
+        Some("invalid_argument")
+    );
+    assert_eq!(
+        malformed
+            .lookup("details")
+            .and_then(|details| details.lookup("reason"))
+            .and_then(JsonValue::as_str),
+        Some("workflow_parse_error")
+    );
+
+    // 语义 invalid 的图：validate 正常 ControlResult valid=false（不是 ErrorFrame）。
+    let invalid_workflow = parse_json(
+        r#"{"schema":"kitx.workflow/1","id":"wf-stdio-invalid","nodes":[{"id":"missing","kind":"capability","capability":"kitx.no.such@1"}]}"#,
+    )
+    .expect("invalid workflow is valid JSON");
+    let validation = server.request_ok(
+        "workflow.validate",
+        Some(wire::object(vec![("workflow", invalid_workflow.clone())])),
+    );
+    assert_eq!(
+        validation.lookup("valid").and_then(JsonValue::as_bool),
+        Some(false),
+        "invalid workflow validate: {validation:?}"
+    );
+    assert!(
+        validation
+            .lookup("errorCount")
+            .and_then(JsonValue::as_integer)
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(!validation
+        .lookup("issues")
+        .and_then(JsonValue::as_array)
+        .map(|items| items.is_empty())
+        .unwrap_or(true));
+
+    // run.start 同一 invalid 图：同步拒绝，不建 run；invalid_argument + reason=workflow_invalid + issues。
+    let invalid_start = server.request_error(
+        "run.start",
+        Some(wire::object(vec![
+            ("kind", wire::string("workflow")),
+            ("workflow", invalid_workflow),
+        ])),
+    );
+    assert_eq!(
+        invalid_start.lookup("code").and_then(JsonValue::as_str),
+        Some("invalid_argument")
+    );
+    assert_eq!(
+        invalid_start
+            .lookup("details")
+            .and_then(|details| details.lookup("reason"))
+            .and_then(JsonValue::as_str),
+        Some("workflow_invalid")
+    );
+    assert!(invalid_start
+        .lookup("details")
+        .and_then(|details| details.lookup("issues"))
+        .and_then(JsonValue::as_array)
+        .is_some());
+
+    // unknown / missing / type mismatch inputs 都是结构化 invalid_argument。
+    for (inputs, reason) in [
+        (
+            wire::object(vec![("unknownInput", JsonValue::Bool(true))]),
+            "workflow_input_unknown",
+        ),
+        (wire::object(vec![]), "workflow_input_missing"),
+        (
+            wire::object(vec![("includeProcess", wire::string("not-bool"))]),
+            "workflow_input_type_mismatch",
+        ),
+    ] {
+        let error = server.request_error(
+            "run.start",
+            Some(wire::object(vec![
+                ("kind", wire::string("workflow")),
+                ("workflow", workflow.clone()),
+                ("inputs", inputs),
+            ])),
+        );
+        assert_eq!(
+            error.lookup("code").and_then(JsonValue::as_str),
+            Some("invalid_argument"),
+            "expected invalid_argument for {reason}: {error:?}"
+        );
+        assert_eq!(
+            error
+                .lookup("details")
+                .and_then(|details| details.lookup("reason"))
+                .and_then(JsonValue::as_str),
+            Some(reason),
+            "reason mismatch: {error:?}"
+        );
+    }
+
+    // 缺 workflow 字段 → protocol invalid_argument；不发 run 事件。
+    let missing_workflow = server.request_error(
+        "run.start",
+        Some(wire::object(vec![("kind", wire::string("workflow"))])),
+    );
+    assert_eq!(
+        missing_workflow.lookup("code").and_then(JsonValue::as_str),
+        Some("invalid_argument")
+    );
+
+    for method in ["run.trace", "run.status"] {
+        let unknown = server.request_error(
+            method,
+            Some(wire::object(vec![(
+                "runId",
+                wire::string("run-workflow-does-not-exist"),
+            )])),
+        );
+        assert_eq!(
+            unknown.lookup("code").and_then(JsonValue::as_str),
+            Some("run.not_found"),
+            "unknown {method} run: {unknown:?}"
+        );
+    }
+
+    server.shutdown();
 }

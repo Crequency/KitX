@@ -106,6 +106,27 @@ pub struct RunStartWire {
     pub goal_id: Option<String>,
     pub trace_id: Option<String>,
     pub script: Option<JsonValue>,
+    /// kind=workflow：inline workflow IR（JSON object 或 JSON text string）。
+    pub workflow: Option<JsonValue>,
+    /// kind=workflow：工作流输入对象（键=输入名）。
+    pub inputs: Option<JsonValue>,
+    /// kind=workflow：可由宿主指定 runId（缺省 host 生成）。
+    pub run_id: Option<String>,
+    /// kind=workflow：绝对 Unix 毫秒 deadline（缺省无 deadline）。
+    pub deadline_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkflowValidateWire {
+    /// IR 对象或 JSON 文本；解析/校验交给 WorkflowRunHost。
+    pub workflow: JsonValue,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunTraceWire {
+    pub run_id: String,
+    pub after_seq: Option<u64>,
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +155,8 @@ pub enum Request {
     ApprovalsList(ApprovalsListWire),
     ApprovalsResolve(ApprovalsResolveWire),
     RunStart(RunStartWire),
+    WorkflowValidate(WorkflowValidateWire),
+    RunTrace(RunTraceWire),
     RunAuthorize(RunAuthorizeWire),
     RunStatus {
         run_id: String,
@@ -271,6 +294,8 @@ pub fn parse_request(line: &str) -> Result<Envelope, Rejection> {
         "approvals.list" => Request::ApprovalsList(parse_approvals_list(&id, params)?),
         "approvals.resolve" => Request::ApprovalsResolve(parse_approvals_resolve(&id, params)?),
         "run.start" => Request::RunStart(parse_run_start(&id, params)?),
+        "workflow.validate" => Request::WorkflowValidate(parse_workflow_validate(&id, params)?),
+        "run.trace" => Request::RunTrace(parse_run_trace(&id, params)?),
         "run.authorize" => Request::RunAuthorize(parse_run_authorize(&id, params)?),
         "run.status" => Request::RunStatus {
             run_id: parse_run_id(&id, params, "run.status")?,
@@ -955,12 +980,133 @@ fn parse_run_start(id: &str, params: Option<&JsonValue>) -> Result<RunStartWire,
             ))
         }
     };
+    let workflow = match lookup(object, "workflow") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) if matches!(value, JsonValue::Object(_) | JsonValue::String(_)) => {
+            Some(value.clone())
+        }
+        Some(_) => {
+            return Err(invalid_argument(
+                id,
+                "run.start.params.workflow must be a JSON object or JSON text string",
+            ))
+        }
+    };
+    let inputs = match lookup(object, "inputs") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) => Some(value.clone()),
+    };
+    let run_id = read_optional_text("runId")?;
+    let deadline_ms = match lookup(object, "deadline") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) => match value.as_integer() {
+            Some(value) if value >= 0 && value <= u64::MAX as i128 => Some(value as u64),
+            _ => {
+                return Err(invalid_argument(
+                    id,
+                    "run.start.params.deadline must be a non-negative integer (unix ms)",
+                ))
+            }
+        },
+    };
+    match kind.as_str() {
+        "workflow" => {
+            if goal.is_some() || goal_id.is_some() || script.is_some() {
+                return Err(invalid_argument(
+                    id,
+                    "run.start kind=workflow does not accept agent fields goal/goalId/script",
+                ));
+            }
+            if workflow.is_none() {
+                return Err(invalid_argument(
+                    id,
+                    "run.start kind=workflow requires params.workflow (JSON object or JSON text)",
+                ));
+            }
+            if let Some(value) = &inputs {
+                if value.as_object().is_none() {
+                    return Err(invalid_argument(
+                        id,
+                        "run.start.params.inputs must be a JSON object keyed by workflow input name",
+                    ));
+                }
+            }
+        }
+        "agent" => {
+            if workflow.is_some() || inputs.is_some() || run_id.is_some() || deadline_ms.is_some() {
+                return Err(invalid_argument(
+                    id,
+                    "run.start kind=agent does not accept workflow fields workflow/inputs/runId/deadline",
+                ));
+            }
+        }
+        _ => {}
+    }
     Ok(RunStartWire {
         kind,
         goal,
         goal_id,
         trace_id,
         script,
+        workflow,
+        inputs,
+        run_id,
+        deadline_ms,
+    })
+}
+
+fn parse_workflow_validate(
+    id: &str,
+    params: Option<&JsonValue>,
+) -> Result<WorkflowValidateWire, Rejection> {
+    let object = params_object(id, params, "workflow.validate")?;
+    // include_test_only 由 Node 装配（with_scenario_providers）决定，不从请求 params 读取；
+    // 其它未知字段按现有 query parser 口径忽略。workflow 接受 JSON object 或 JSON text string。
+    let workflow = match lookup(object, "workflow") {
+        Some(value) if matches!(value, JsonValue::Object(_) | JsonValue::String(_)) => {
+            value.clone()
+        }
+        _ => {
+            return Err(invalid_argument(
+                id,
+                "workflow.validate.params.workflow must be a JSON object or JSON text string",
+            ))
+        }
+    };
+    Ok(WorkflowValidateWire { workflow })
+}
+
+fn parse_run_trace(id: &str, params: Option<&JsonValue>) -> Result<RunTraceWire, Rejection> {
+    let run_id = parse_run_id(id, params, "run.trace")?;
+    let object = params_object(id, params, "run.trace")?;
+    let after_seq = match lookup(object, "afterSeq") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) => match value.as_integer() {
+            Some(value) if value >= 0 && value <= u64::MAX as i128 => Some(value as u64),
+            _ => {
+                return Err(invalid_argument(
+                    id,
+                    "run.trace.params.afterSeq must be a non-negative integer",
+                ))
+            }
+        },
+    };
+    let limit = match lookup(object, "limit") {
+        None | Some(JsonValue::Null) => None,
+        Some(value) => match value.as_integer() {
+            Some(value) if value >= 0 && value <= usize::MAX as i128 => Some(value as usize),
+            _ => {
+                return Err(invalid_argument(
+                    id,
+                    "run.trace.params.limit must be a non-negative integer",
+                ))
+            }
+        },
+    };
+    Ok(RunTraceWire {
+        run_id,
+        after_seq,
+        limit,
     })
 }
 
@@ -1190,12 +1336,44 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
-        let workflow =
-            parse(r#"{"protocol":1,"id":"r-2","method":"run.start","params":{"kind":"workflow"}}"#)
-                .unwrap();
+        let workflow = parse(
+            r#"{"protocol":1,"id":"r-2","method":"run.start","params":{"kind":"workflow","workflow":{"schema":"kitx.workflow/1","id":"wf-parse","nodes":[]},"inputs":{"flag":true},"runId":"run-wf-1","traceId":"trace-wf-1","deadline":1893456000000}}"#,
+        )
+        .unwrap();
         match workflow.request {
-            Request::RunStart(query) => assert_eq!(query.kind, "workflow"),
+            Request::RunStart(query) => {
+                assert_eq!(query.kind, "workflow");
+                assert!(matches!(query.workflow, Some(JsonValue::Object(_))));
+                assert_eq!(
+                    query
+                        .inputs
+                        .as_ref()
+                        .and_then(|v| v.lookup("flag"))
+                        .and_then(JsonValue::as_bool),
+                    Some(true)
+                );
+                assert_eq!(query.run_id.as_deref(), Some("run-wf-1"));
+                assert_eq!(query.trace_id.as_deref(), Some("trace-wf-1"));
+                assert_eq!(query.deadline_ms, Some(1_893_456_000_000));
+                assert!(query.script.is_none());
+                assert!(query.goal.is_none());
+            }
             other => panic!("unexpected: {other:?}"),
+        }
+        // kind=workflow 缺 workflow → invalid_argument；带 agent 字段也拒绝。
+        for bad in [
+            r#"{"protocol":1,"id":"r-2a","method":"run.start","params":{"kind":"workflow"}}"#,
+            r#"{"protocol":1,"id":"r-2b","method":"run.start","params":{"kind":"workflow","workflow":{},"goal":"x"}}"#,
+            r#"{"protocol":1,"id":"r-2c","method":"run.start","params":{"kind":"workflow","workflow":{},"script":[]}}"#,
+            r#"{"protocol":1,"id":"r-2d","method":"run.start","params":{"kind":"workflow","workflow":{},"inputs":[]}}"#,
+            r#"{"protocol":1,"id":"r-2e","method":"run.start","params":{"kind":"agent","workflow":{},"script":[]}}"#,
+            r#"{"protocol":1,"id":"r-2f","method":"run.start","params":{"kind":"agent","inputs":{},"script":[]}}"#,
+            r#"{"protocol":1,"id":"r-2g","method":"run.start","params":{"kind":"agent","runId":"r","script":[]}}"#,
+            r#"{"protocol":1,"id":"r-2h","method":"run.start","params":{"kind":"agent","deadline":1,"script":[]}}"#,
+            r#"{"protocol":1,"id":"r-2i","method":"run.start","params":{"kind":"workflow","workflow":{},"deadline":-1}}"#,
+        ] {
+            let rejected = parse(bad).unwrap_err();
+            assert_eq!(rejected.error.code, "invalid_argument", "line: {bad}");
         }
         let forbidden = parse(
             r#"{"protocol":1,"id":"r-3","method":"run.start","params":{"kind":"agent","goal":"x","principal":{"kind":"local_user","id":"other"}}}"#,
@@ -1219,6 +1397,75 @@ mod tests {
         let missing =
             parse(r#"{"protocol":1,"id":"r-6","method":"run.status","params":{}}"#).unwrap_err();
         assert_eq!(missing.error.code, "invalid_argument");
+    }
+
+    #[test]
+    fn parses_workflow_validate_and_run_trace_wire_shapes() {
+        let validated = parse(
+            r#"{"protocol":1,"id":"w-1","method":"workflow.validate","params":{"workflow":{"schema":"kitx.workflow/1","id":"wf-1","nodes":[]}}}"#,
+        )
+        .unwrap();
+        match validated.request {
+            Request::WorkflowValidate(query) => {
+                assert_eq!(
+                    query.workflow.lookup("id").and_then(JsonValue::as_str),
+                    Some("wf-1")
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let text = parse(
+            r#"{"protocol":1,"id":"w-2","method":"workflow.validate","params":{"workflow":"not-json text","includeTestOnly":true}}"#,
+        )
+        .unwrap();
+        match text.request {
+            Request::WorkflowValidate(query) => {
+                // JSON 文本原样交给 host 解析；includeTestOnly 不参与 host config（显式装配决定）。
+                assert_eq!(query.workflow.as_str(), Some("not-json text"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        for bad in [
+            r#"{"protocol":1,"id":"w-3","method":"workflow.validate","params":{}}"#,
+            r#"{"protocol":1,"id":"w-4","method":"workflow.validate","params":{"workflow":5}}"#,
+            r#"{"protocol":1,"id":"w-5","method":"workflow.validate","params":{"workflow":[]}}"#,
+        ] {
+            let rejected = parse(bad).unwrap_err();
+            assert_eq!(rejected.error.code, "invalid_argument", "line: {bad}");
+        }
+
+        let trace = parse(
+            r#"{"protocol":1,"id":"t-1","method":"run.trace","params":{"runId":"run-wf-1","afterSeq":7,"limit":10}}"#,
+        )
+        .unwrap();
+        match trace.request {
+            Request::RunTrace(query) => {
+                assert_eq!(query.run_id, "run-wf-1");
+                assert_eq!(query.after_seq, Some(7));
+                assert_eq!(query.limit, Some(10));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let trace_only = parse(
+            r#"{"protocol":1,"id":"t-2","method":"run.trace","params":{"runId":"run-wf-2"}}"#,
+        )
+        .unwrap();
+        match trace_only.request {
+            Request::RunTrace(query) => {
+                assert_eq!(query.run_id, "run-wf-2");
+                assert_eq!(query.after_seq, None);
+                assert_eq!(query.limit, None);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        let missing =
+            parse(r#"{"protocol":1,"id":"t-3","method":"run.trace","params":{}}"#).unwrap_err();
+        assert_eq!(missing.error.code, "invalid_argument");
+        let negative = parse(
+            r#"{"protocol":1,"id":"t-4","method":"run.trace","params":{"runId":"run-wf-1","afterSeq":-1}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(negative.error.code, "invalid_argument");
     }
 
     #[test]

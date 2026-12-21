@@ -90,7 +90,7 @@
 - `protocol`：**必须**为 1。缺失 → `protocol.error`；其它值 → `protocol.version_unsupported` 并关闭连接。
 - `id`：调用方生成的关联串，1–128 字符，不可解析；Node 原样带回。
 - `method`：`invoke` / `cancel` / `status` / `capabilities` / `ping` / `shutdown` / `resolve_approval`（已 deprecated，映射见 §3.7）；`approvals.*` / `run.*` 见 §3.7。
-- Console 本地 API（协议 1 additive）：`grants.list` / `grants.revoke` / `audit.list` / `invocations.list`，见 §3.6；`approvals.list` / `approvals.resolve` / `run.start` / `run.status` / `run.cancel` / `run.authorize` 见 §3.7。
+- Console 本地 API（协议 1 additive）：`grants.list` / `grants.revoke` / `audit.list` / `invocations.list`，见 §3.6；`approvals.list` / `approvals.resolve` / `run.start` / `run.status` / `run.cancel` / `run.authorize` / `run.trace` / `workflow.validate` 见 §3.7。
 
 ### 3.1 `invoke`
 
@@ -263,9 +263,9 @@ ControlResult.result:
 - 若后续 Node 移除内存历史结构，必须以 available=false / 结构化 not_available 返回而非编造；当前实现 available 恒 true 且 source=in-memory。
 - AgentRunHost 内部 tool call：Node 注入 AgentRunHost 时，run 收尾会把 report trace 的 `tool_call_finished` 摘要经 observer 写入**同一个** recent_invocations ring（不是第二套历史）：条目额外带可选 `agentRunId`（=runId）；`principal` 为 `agent_session(runId)` / `onBehalfOf`；含 `invocationId`、`capability`、`major`、`status`、`traceId`、`startedAtUnixMs`、`timing.durationMs`、可选 `errorCode`、`requestId="agent-<invocationId>"`、`replayed:false`，**不含 input/output**。普通 invoke 条目没有 `agentRunId`（字段省略）。两类条目共享同一 200 条 newest-first cap。未进入 Kernel 的 deny/cancel 不产生条目；进入 Kernel 但被 governance Deny 的 tool call 记录为 `status:"failed"` + `errorCode`（不伪装成功）。observer 是 run 收尾批量写，不是逐步实时。
 
-### 3.7 Console approvals 与 Agent run（协议 1 additive）
+### 3.7 Console approvals 与 Agent/Workflow run（协议 1 additive）
 
-新增本地控制面方法：approvals.list / approvals.resolve / run.start / run.status / run.cancel / run.authorize。全部走 ControlResult / ErrorFrame，不是 invoke 信封；只在 stdio 控制面使用（Remote listener 不暴露）。信任边界见 §0（无 caller auth，stdin owner authority）。Node 未注入 Agent run host 时这些方法回 lifecycle.unsupported_operation（不伪造空）。
+新增本地控制面方法：approvals.list / approvals.resolve / run.start / run.status / run.cancel / run.authorize / run.trace / workflow.validate。全部走 ControlResult / ErrorFrame，不是 invoke 信封；只在 stdio 控制面使用（Remote listener 不暴露）。信任边界见 §0（无 caller auth，stdin owner authority）。Node 未注入 Agent run host 时这些方法回 lifecycle.unsupported_operation（不伪造空）。
 
 #### approvals.list
 
@@ -284,6 +284,7 @@ ControlResult.result:
 - 默认只 pending；终态保留（in-memory，最多 256 条 terminal）。pending 按 expiresAtMs asc/createdAtMs asc；resolved 按 resolvedAtMs desc。total 是过滤后总数，pending 是过滤后 pending 总数。
 - 空列表是合法真实空（没有 pending 时 approvals=[]）。状态过期由服务端读取时结算；没有 producer 时不会伪造对象。
 - **authorizationScope（只读 hint）**：pending 的 eligible Agent 普通工具卡可带 `authorizationScope` 对象 `{eligible:true,reason:null,subject,capabilities:[...],resources:[{kind,pattern,spec}],maxCalls:1,expiresAtMs}`；非 eligible / 非 pending 卡为 null。它由 Node 从 card + kernel contract 派生，**不参与 cardDigest**，客户端不能传、服务端签发时也不信任它（run.authorize 重新派生）。
+- **Workflow 审批卡**：workflow 图的 approval 节点由 WorkflowApprovalBroker 调 `ApprovalView::from_workflow_request` 注册：`source:"workflow"`、`kind:"workflow_approval"`、`runId/traceId/nodeId/capability` 有值，`reason` 空、`authorizationScope` 为 null，`workflow` 是脱敏材料 `{prompt,permissions,effects,gates,inputs,resources,materialDigest,...}`（`inputs` 是摘要/结构，不含原文）；`approvals.list` 的 `source=workflow` 可筛出它，`approvals.resolve`（可带 expectedCardDigest）唤醒 broker。`run.authorize` **不适用于 workflow 卡**（仍只 Agent 普通工具卡；不自动扩到 workflow）。
 
 #### approvals.resolve
 
@@ -300,11 +301,35 @@ ControlResult.result:
 {"protocol":1,"id":"r-1","method":"run.start","params":{"kind":"agent","goal":"...","goalId":"...","traceId":"...","script":[{"kind":"..."}]}}
 ← {"protocol":1,"id":"r-1","result":{"runId":"run-<ULID>","traceId":"...","status":"running"}}
 
-- Phase 1 只接受 kind:"agent"；其它 kind → lifecycle.unsupported_operation。不接受客户端 principal / policy / grant / providerManifests / candidatePackage* 字段（invalid_argument）；runId 服务端生成；traceId 缺省=runId。
-- goal 必须非空（≤4096 chars），script 必须是非空 JSON 数组（≤128 条，每条 kind 非空）。无效 → agent.script_invalid。缺真实 ProviderRuntime manifest → agent.provider_runtime_missing；缺 governance store/issuer → agent.governance_missing（fail closed，不构造假 run）。
-- run.start 立即返回（worker 在线程中推进）；stdio 主循环不阻塞。缺少 Agent run host 时 lifecycle.unsupported_operation。
-- {"protocol":1,"id":"r-2","method":"run.status","params":{"runId":"run-..."}} → result: {runId,traceId,status,startedAtMs,endedAtMs?,exitCode?,error?,pendingApprovals,cancelRequested}（status 例：running|completed|failed|blocked|cancelled）。未知 runId → ErrorFrame run.not_found。
-- {"protocol":1,"id":"r-3","method":"run.cancel","params":{"runId":"run-..."}} → result: {runId,cancelled,cancelRequested,pendingApprovalsCancelled,status,note}。只取消该 run 的 pending approval 并置 cancelRequested；不冒充完整 cooperative cancel（正在执行的模型/工具不一定可中断）。未知 runId → run.not_found。
+- 两种 kind：kind=agent（现行，goal/goalId/traceId/script）与 kind=workflow（inline 定义）。其它 kind → lifecycle.unsupported_operation。不接受客户端 principal / policy / grant / providerManifests / candidatePackage* 字段（invalid_argument）。
+- **kind=agent**：goal 非空 ≤4096、script 非空 JSON 数组 ≤128；无效 agent.script_invalid；缺 provider manifest→agent.provider_runtime_missing；缺 governance store/issuer→agent.governance_missing（fail closed）。runId 服务端生成；traceId 缺省=runId。kind=agent **不接受** workflow/inputs/runId/deadline（invalid_argument）。
+- **kind=workflow**：params：
+    {"protocol":1,"id":"r-w","method":"run.start","params":{"kind":"workflow","workflow":{...}或"JSON文本","inputs":{"name":value},"runId":"可选≤63 chars","traceId":"可选≤128 chars","deadline":可选绝对 Unix ms}}
+  → {"protocol":1,"id":"r-w","result":{"runId":"run-...","traceId":"...","status":"running","workflowId":"...","workflowRevision":1}}。workflow 必填（object 或 JSON text string；inline，无 store）；inputs 可选 object（键=声明 input 名；未知/缺失/类型不符→invalid_argument details.reason=workflow_input_unknown|workflow_input_missing|workflow_input_type_mismatch）；runId 缺省 run-<ULID>（显式 >63 chars → workflow_run_id_too_long；重复 → workflow_run_duplicate），traceId 缺省=runId；deadline=绝对 Unix 毫秒（缺省无）；kind=workflow 不接受 goal/goalId/script（invalid_argument）。
+  workflow IR 解析/校验/输入在 start 同步检查，失败不建 run：invalid_argument details.reason=workflow_parse_error（含 irCode/path/message）|workflow_invalid（details.issues 附），并可能是 workflow_run_id_invalid/workflow_trace_id_invalid/workflow_trace_id_in_use/workflow_principal_invalid；内部错误 internal。worker 在线程中推进；错误结果通过 run.status/approvals.list。workflow run 不写 invocation 的 `agentRunId`；trace 走 run.trace。
+  **授权**：workflow 不继承 local_user wildcard，也不经过 run.authorize；dev-test 成功路径必须显式 `--identity` 的隔离测试身份 wildcard Grant（另可 `--grant-resource media:image/*`）；这是 testOnly/dev 验证，**不是生产授权成功**。u-local 无 Grant 会 permission.* fail closed。workflow 的 approval 节点批准由 host recorder 桥到 governance challenge（按 traceId 路由），仅该实际批准上下文可放行。
+- run.start 立即返回；stdio 主循环不阻塞。未注入对应 host（agent 缺 AgentRunHost；workflow 缺 WorkflowRunHost）→ lifecycle.unsupported_operation（不构造假 run）。
+- {"protocol":1,"id":"r-2","method":"run.status","params":{"runId":"run-..."}}：先查 agent 表再查 workflow 表（merge by runId；未知→ErrorFrame run.not_found）。
+  agent result: {runId,traceId,status,startedAtMs,endedAtMs?,exitCode?,error?,pendingApprovals,cancelRequested}（status 例：running|completed|failed|blocked|cancelled）。
+  workflow result: {kind:"workflow",runId,traceId,status,startedAtMs,endedAtMs,exitCode,error,pendingApprovals,cancelRequested,workflowId,workflowRevision,stepCount,steps:[{nodeId,status,durationMs,errorCode,capability}],usage}；status=succeeded|partial_failure|failed|cancelled|deadline_exceeded|budget_exceeded|invalid；**不含 outputs/record/trace 原文**（trace 用 run.trace）。
+- {"protocol":1,"id":"r-3","method":"run.cancel","params":{"runId":"run-..."}}：agent 优先，再 workflow。agent result 原形；workflow result {kind:"workflow",runId,cancelled,cancelRequested,pendingApprovalsCancelled,status,note}。会取消该 run 的 pending approval 并置 cancelRequested/取消 token；不冒充完整 cooperative cancel（正在进行的能力调用不一定立刻中断）；worker 收尾后 status 变 cancelled（exitCode 6）。未知→run.not_found。
+
+#### workflow.validate
+
+{"protocol":1,"id":"w-1","method":"workflow.validate","params":{"workflow":{...}或"JSON文本"}}
+→ ControlResult.result: {workflowId,workflowRevision,valid,errorCount,warningCount,issues,order,requirements,normalizedEdges,availability:[{capability,available,testOnly,reason}],runnable}
+- 静态预检：解析 + 类型/契约/能力校验 + availability；**不建 run、不执行、不授权**。语义 invalid 仍 Ok {valid:false,errorCount≥1,issues:[...],runnable:false}；IR 解析失败/缺 workflow/类型不对→ErrorFrame invalid_argument（详见 workflow_parse_error）。
+- include_test_only **不从 params 收**（params 里未知字段按查询 parser 忽略）；availability 由 Node 装配决定：默认 testOnly 隐藏（available:false）；显式 with_scenario_providers（或 with_simulated_camera）才可 available:true/testOnly:true。runnable=false 表示无可用 offer/依赖问题。未注入 workflow host → lifecycle.unsupported_operation。
+
+#### run.trace
+
+{"protocol":1,"id":"t-1","method":"run.trace","params":{"runId":"run-...","afterSeq":可选,"limit":可选}}
+→ ControlResult.result: {runId,traceId,available,events:[脱敏 workflow TraceEvent...],total,returned,truncated,redaction?: {policy,fields},afterSeq?}
+- 只读 workflow run（agent run 走 invocation/status；对 agent runId 返回 run.not_found）。返回 workflow 的 **sanitized** trace 兼容视图（事件含 seq/atMs/runId/traceId/kind/nodeId?/capability?/detail 等，已脱敏，可能带 detailDigest，绝不回退 raw）。
+- 未知 runId → ErrorFrame run.not_found；run 仍 running → Ok {runId,traceId,available:false,reason:"run_running",events:[],total:0,returned:0,truncated:false}；脱敏失败 fail-closed → available:false, reason:"trace_redaction_failed"（不回退原始）。
+- afterSeq 只返回 seq > afterSeq 的事件；limit clamp 1..=2000（默认 50 页；大 trace 可翻页）；total 为存储总数、returned=本页数；truncated = 还有未返回/存储已截断。status 不内嵌 giant trace。
+
+- 未注入 workflow host → lifecycle.unsupported_operation。
 
 #### run.authorize（显式 run 绑定窄授权；不是批准）
 

@@ -504,7 +504,23 @@ pub fn build_assembled(options: &HeadlessOptions) -> Result<AssembledNode, Assem
             approval_ttl_ms: kitx_node::approvals::DEFAULT_APPROVAL_TTL_MS,
         },
     ));
+    // WP-A：workflow run 控制面（与 AgentRunHost 共用 ApprovalRegistry；dev/test identity 的成功路径
+    // 依赖宿主显式预置的测试 Grant，不是生产授权。testOnly availability 只随显式 scenario/camera opt-in 打开）。
+    let workflow_run_host = Arc::new(kitx_node::workflow_run::WorkflowRunHost::new(
+        kitx_node::workflow_run::WorkflowRunHostConfig::new(
+            Arc::clone(&kernel),
+            Arc::clone(&approval_registry),
+            kernel_default_principal.to_json(),
+        )
+        .with_include_test_only(options.with_scenario_providers || options.with_simulated_camera)
+        // workflow Approval 节点实际批准后，由 m4 host 的 recorder 写 ApprovedCapability，
+        // 供 RecorderGovernanceApproval 满足 set-wallpaper 等契约的 approval=required challenge。
+        .with_recorder_route(
+            Arc::clone(&recorder_registry) as Arc<dyn kitx_node::agent_run::RecorderRoute>
+        ),
+    ));
     node.set_agent_run_host(agent_run_host, approval_registry);
+    node.set_workflow_run_host(workflow_run_host);
 
     let provider_runtime_for_result = provider_runtime.clone();
     if let Some(store_root) = store_root {

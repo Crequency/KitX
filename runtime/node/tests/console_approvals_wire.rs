@@ -7,7 +7,9 @@ use kitx_kernel::{Kernel, Principal as KernelPrincipal};
 use kitx_node::agent::RunLimits;
 use kitx_node::agent_run::{AgentRunHost, AgentRunHostConfig, NoopRecorderRoute};
 use kitx_node::approvals::{ApprovalRegistry, ApprovalView, WaitDecision};
-use kitx_node::protocol::{ApprovalsListWire, ApprovalsResolveWire, RunStartWire};
+use kitx_node::protocol::{
+    ApprovalsListWire, ApprovalsResolveWire, RunStartWire, RunTraceWire, WorkflowValidateWire,
+};
 use kitx_node::{Node, NodeConfig};
 use kitx_standard::json::JsonValue;
 
@@ -208,7 +210,7 @@ fn without_agent_run_host_approvals_and_runs_are_unsupported() {
         })
         .expect_err("approvals.resolve");
     assert_eq!(error.code, "lifecycle.unsupported_operation");
-    // kind 的 unsupported 判定先于 host 缺失（workflow 亦不支持）。
+    // 未注入 WorkflowRunHost 时 kind=workflow 仍 fail closed：lifecycle.unsupported_operation。
     let error = node
         .run_start(&RunStartWire {
             kind: "workflow".to_string(),
@@ -216,11 +218,29 @@ fn without_agent_run_host_approvals_and_runs_are_unsupported() {
             goal_id: None,
             trace_id: None,
             script: None,
+            workflow: None,
+            inputs: None,
+            run_id: None,
+            deadline_ms: None,
         })
-        .expect_err("workflow kind");
+        .expect_err("workflow kind without workflow host");
     assert_eq!(error.code, "lifecycle.unsupported_operation");
     let error = node.run_status("run-x").expect_err("run.status");
     assert_eq!(error.code, "lifecycle.unsupported_operation");
     let error = node.run_cancel("run-x").expect_err("run.cancel");
+    assert_eq!(error.code, "lifecycle.unsupported_operation");
+    let error = node
+        .workflow_validate(&WorkflowValidateWire {
+            workflow: JsonValue::Object(Vec::new()),
+        })
+        .expect_err("workflow.validate without workflow host");
+    assert_eq!(error.code, "lifecycle.unsupported_operation");
+    let error = node
+        .run_trace(&RunTraceWire {
+            run_id: "run-x".to_string(),
+            after_seq: None,
+            limit: None,
+        })
+        .expect_err("run.trace without workflow host");
     assert_eq!(error.code, "lifecycle.unsupported_operation");
 }

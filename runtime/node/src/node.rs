@@ -243,6 +243,8 @@ struct NodeCore {
     recent_invocations: Mutex<VecDeque<RecentInvocation>>,
     /// Console approvals / Agent run 控制面；未注入时对应方法回 lifecycle.unsupported_operation。
     console_runs: Mutex<Option<ConsoleRunRuntime>>,
+    /// workflow run 控制面（与 AgentRunHost 并存；共用 approval registry）。未注入时 workflow.* 回 unsupported。
+    workflow_runs: Mutex<Option<Arc<crate::workflow_run::WorkflowRunHost>>>,
     started_at: Instant,
     next_spawn_sequence: AtomicU64,
 }
@@ -279,6 +281,7 @@ impl Node {
                 governance: Mutex::new(None),
                 recent_invocations: Mutex::new(VecDeque::new()),
                 console_runs: Mutex::new(None),
+                workflow_runs: Mutex::new(None),
                 started_at: Instant::now(),
                 next_spawn_sequence: AtomicU64::new(1),
             }),
@@ -797,6 +800,9 @@ impl Node {
                 eprintln!("[kitx-node] approvals cancelled on shutdown: {cancelled}");
             }
         }
+        if let Some(workflow_host) = self.workflow_run_host_opt() {
+            workflow_host.cancel_all("node_shutdown");
+        }
         let ids: Vec<String> = {
             let table = self
                 .core
@@ -909,18 +915,48 @@ impl Node {
         });
     }
 
-    fn console_run_runtime(&self) -> Result<ConsoleRunRuntime, WireError> {
+    fn console_run_runtime_opt(&self) -> Option<ConsoleRunRuntime> {
         self.core
             .console_runs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-            .ok_or_else(|| {
-                WireError::lifecycle(
-                    "lifecycle.unsupported_operation",
-                    "agent run and approvals APIs are unavailable: no agent run host attached to this node",
-                )
-            })
+    }
+
+    fn console_run_runtime(&self) -> Result<ConsoleRunRuntime, WireError> {
+        self.console_run_runtime_opt().ok_or_else(|| {
+            WireError::lifecycle(
+                "lifecycle.unsupported_operation",
+                "agent run and approvals APIs are unavailable: no agent run host attached to this node",
+            )
+        })
+    }
+
+    /// 注入 workflow run 控制面；它和 AgentRunHost 共用同一个 ApprovalRegistry（approvals.list/resolve 自动看到卡）。
+    /// 未注入时 workflow.validate / run.start(kind=workflow) / run.trace 回 lifecycle.unsupported_operation。
+    pub fn set_workflow_run_host(&self, host: Arc<crate::workflow_run::WorkflowRunHost>) {
+        *self
+            .core
+            .workflow_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(host);
+    }
+
+    fn workflow_run_host_opt(&self) -> Option<Arc<crate::workflow_run::WorkflowRunHost>> {
+        self.core
+            .workflow_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn workflow_run_host(&self) -> Result<Arc<crate::workflow_run::WorkflowRunHost>, WireError> {
+        self.workflow_run_host_opt().ok_or_else(|| {
+            WireError::lifecycle(
+                "lifecycle.unsupported_operation",
+                "workflow APIs are unavailable: no workflow run host attached to this node",
+            )
+        })
     }
 
     /// grants.list：授权列表（GrantStore 的权威模型 + usage/remaining 快照）。
@@ -1092,51 +1128,114 @@ impl Node {
         }
     }
 
-    /// run.start：目前只支持 kind=agent；立即返回 runId，worker 线程推进（stdio 主循环不阻塞）。
+    /// run.start：kind=agent 走 AgentRunHost；kind=workflow 走 WorkflowRunHost（inline definition）。
+    /// 立即返回；worker 线程推进，stdio 主循环不阻塞。
     pub fn run_start(&self, query: &crate::protocol::RunStartWire) -> Result<JsonValue, WireError> {
-        if query.kind != "agent" {
-            return Err(WireError::lifecycle(
+        match query.kind.as_str() {
+            "agent" => {
+                let runtime = self.console_run_runtime()?;
+                let script = match &query.script {
+                    Some(JsonValue::Array(items)) => items.clone(),
+                    _ => Vec::new(),
+                };
+                let request = crate::agent_run::AgentRunStartRequest {
+                    goal: query.goal.clone().unwrap_or_default(),
+                    goal_id: query.goal_id.clone(),
+                    trace_id: query.trace_id.clone(),
+                    script,
+                };
+                runtime
+                    .runs
+                    .start(request)
+                    .map(|started| started.to_json())
+                    .map_err(agent_run_error_to_wire)
+            }
+            "workflow" => {
+                let workflow_host = self.workflow_run_host()?;
+                let definition = query.workflow.clone().ok_or_else(|| {
+                    WireError::from_code(
+                        "invalid_argument",
+                        "run.start kind=workflow requires params.workflow (JSON object or JSON text)",
+                    )
+                })?;
+                let request = crate::workflow_run::WorkflowRunStartRequest {
+                    definition,
+                    inputs: query.inputs.clone(),
+                    run_id: query.run_id.clone(),
+                    trace_id: query.trace_id.clone(),
+                    deadline_ms: query.deadline_ms,
+                };
+                workflow_host.start(request)
+            }
+            other => Err(WireError::lifecycle(
                 "lifecycle.unsupported_operation",
                 format!(
-                    "run.start kind={} is not supported: only kind=agent is available",
-                    query.kind
+                    "run.start kind={other} is not supported: only kind=agent and kind=workflow are available"
                 ),
-            ));
+            )),
         }
-        let runtime = self.console_run_runtime()?;
-        let script = match &query.script {
-            Some(JsonValue::Array(items)) => items.clone(),
-            _ => Vec::new(),
-        };
-        let request = crate::agent_run::AgentRunStartRequest {
-            goal: query.goal.clone().unwrap_or_default(),
-            goal_id: query.goal_id.clone(),
-            trace_id: query.trace_id.clone(),
-            script,
-        };
-        runtime
-            .runs
-            .start(request)
-            .map(|started| started.to_json())
-            .map_err(agent_run_error_to_wire)
     }
 
-    /// run.status：不含完整 output/input 的 run 摘要；未知 runId 返回 run.not_found。
+    /// run.status：agent 表优先查，再 workflow 表；不含 giant trace/output；未知 runId 返回 run.not_found。
     pub fn run_status(&self, run_id: &str) -> Result<JsonValue, WireError> {
-        let runtime = self.console_run_runtime()?;
-        match runtime.runs.status(run_id) {
-            Some(status) => Ok(status.to_json()),
-            None => Err(run_not_found_error(run_id)),
+        let agent_runtime = self.console_run_runtime_opt();
+        let workflow_host = self.workflow_run_host_opt();
+        if agent_runtime.is_none() && workflow_host.is_none() {
+            return Err(self
+                .console_run_runtime()
+                .err()
+                .expect("console runtime is absent in this branch"));
         }
+        if let Some(runtime) = agent_runtime {
+            if let Some(status) = runtime.runs.status(run_id) {
+                return Ok(status.to_json());
+            }
+        }
+        if let Some(host) = workflow_host {
+            if let Some(status) = host.status(run_id) {
+                return Ok(status);
+            }
+        }
+        Err(run_not_found_error(run_id))
     }
 
-    /// run.cancel：本轮只取消该 run 的 pending approval 并记 cancelRequested；不冒充完整 cooperative cancel。
+    /// run.cancel：先取消 agent run 的 pending approval/cancelRequested；否则取消 workflow run（worker 协同停）。
     pub fn run_cancel(&self, run_id: &str) -> Result<JsonValue, WireError> {
-        let runtime = self.console_run_runtime()?;
-        match runtime.runs.cancel(run_id) {
-            Some(cancel) => Ok(cancel.to_json()),
-            None => Err(run_not_found_error(run_id)),
+        let agent_runtime = self.console_run_runtime_opt();
+        let workflow_host = self.workflow_run_host_opt();
+        if agent_runtime.is_none() && workflow_host.is_none() {
+            return Err(self
+                .console_run_runtime()
+                .err()
+                .expect("console runtime is absent in this branch"));
         }
+        if let Some(runtime) = agent_runtime {
+            if let Some(cancel) = runtime.runs.cancel(run_id) {
+                return Ok(cancel.to_json());
+            }
+        }
+        if let Some(host) = workflow_host {
+            if let Some(cancel) = host.cancel(run_id) {
+                return Ok(cancel);
+            }
+        }
+        Err(run_not_found_error(run_id))
+    }
+
+    /// workflow.validate：静态预检 workflow IR（对象或 JSON 文本）→ ValidationReport + availability。
+    /// testOnly availability 由 Node 装配的 include_test_only 决定，不从请求 params 读。
+    pub fn workflow_validate(
+        &self,
+        query: &crate::protocol::WorkflowValidateWire,
+    ) -> Result<JsonValue, WireError> {
+        let host = self.workflow_run_host()?;
+        host.validate_definition(&query.workflow)
+    }
+
+    /// run.trace：workflow run 的脱敏 trace 视图（fat trace 不塞 run.status）。未知 runId → run.not_found。
+    pub fn run_trace(&self, query: &crate::protocol::RunTraceWire) -> Result<JsonValue, WireError> {
+        let host = self.workflow_run_host()?;
+        host.trace(&query.run_id, query.after_seq, query.limit)
     }
 
     /// run.authorize：对当前 pending 的 Agent 普通工具卡签发一条 run 绑定、单次、窄范围 Grant。

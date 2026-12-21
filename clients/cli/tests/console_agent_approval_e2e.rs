@@ -126,6 +126,10 @@ fn run_start(node: &Node, trace_id: &str, source: &str) -> String {
             goal_id: None,
             trace_id: Some(trace_id.to_string()),
             script: Some(script(source)),
+            workflow: None,
+            inputs: None,
+            run_id: None,
+            deadline_ms: None,
         })
         .expect("run.start should accept the script");
     assert_eq!(

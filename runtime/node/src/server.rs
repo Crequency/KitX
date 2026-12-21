@@ -260,6 +260,14 @@ where
                 Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
                 Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
             },
+            Request::WorkflowValidate(query) => match node.workflow_validate(&query) {
+                Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
+                Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
+            },
+            Request::RunTrace(query) => match node.run_trace(&query) {
+                Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
+                Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
+            },
             Request::RunAuthorize(query) => match node.run_authorize(&query) {
                 Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
                 Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),

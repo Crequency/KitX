@@ -30,6 +30,7 @@ pub mod time;
 pub mod ulid;
 pub mod wire;
 pub mod workflow;
+pub mod workflow_run;
 
 pub use account::{AccountResolver, ReplicaAccountResolver};
 pub use lap::{LapStore, LAP_STATE_FILE, LAP_STATUS_SCHEMA};
