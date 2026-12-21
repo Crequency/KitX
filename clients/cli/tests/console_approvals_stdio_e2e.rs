@@ -732,6 +732,97 @@ fn stdio_ndjson_approval_success_executes_tool() {
         Some(0)
     );
 
+    // round21：invocations.list 真实 NDJSON 帧能看到 AgentRunHost 的 kernel tool call（observer→同一 ring）。
+    let invocations_response = server.request_ok(
+        "invocations.list",
+        Some(wire::object(vec![("limit", wire::number(200))])),
+    );
+    let all_invocations = invocations_response
+        .lookup("invocations")
+        .and_then(JsonValue::as_array)
+        .expect("invocations array");
+    let agent_invocations: Vec<&JsonValue> = all_invocations
+        .iter()
+        .filter(|entry| {
+            entry.lookup("agentRunId").and_then(JsonValue::as_str) == Some(run_id.as_str())
+        })
+        .collect();
+    assert_eq!(
+        agent_invocations.len(),
+        1,
+        "expected exactly one agent system.info invocation: {all_invocations:?}"
+    );
+    let agent_invocation = agent_invocations[0];
+    assert_eq!(
+        agent_invocation
+            .lookup("capability")
+            .and_then(JsonValue::as_str),
+        Some(SYSTEM_INFO)
+    );
+    assert_eq!(
+        agent_invocation
+            .lookup("major")
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        agent_invocation
+            .lookup("status")
+            .and_then(JsonValue::as_str),
+        Some("succeeded")
+    );
+    assert_eq!(
+        agent_invocation
+            .lookup("traceId")
+            .and_then(JsonValue::as_str),
+        Some(trace_id)
+    );
+    assert!(
+        agent_invocation
+            .lookup("startedAtUnixMs")
+            .and_then(JsonValue::as_integer)
+            .is_some(),
+        "agent invocation must expose startedAtUnixMs: {agent_invocation:?}"
+    );
+    assert!(
+        agent_invocation
+            .lookup("timing")
+            .and_then(|timing| timing.lookup("durationMs"))
+            .and_then(JsonValue::as_integer)
+            .is_some(),
+        "agent invocation must expose timing.durationMs: {agent_invocation:?}"
+    );
+    let invocation_principal = agent_invocation
+        .lookup("principal")
+        .expect("agent invocation principal");
+    assert_eq!(
+        invocation_principal
+            .lookup("kind")
+            .and_then(JsonValue::as_str),
+        Some("agent_session")
+    );
+    assert_eq!(
+        invocation_principal
+            .lookup("id")
+            .and_then(JsonValue::as_str),
+        Some(run_id.as_str())
+    );
+    assert_eq!(
+        invocation_principal
+            .lookup("onBehalfOf")
+            .and_then(|parent| parent.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some(world.identity.id.as_str())
+    );
+    assert!(agent_invocation.lookup("errorCode").is_none());
+    assert!(agent_invocation.lookup("input").is_none());
+    assert!(agent_invocation.lookup("output").is_none());
+    let invocation_text = to_json_string(agent_invocation);
+    assert!(
+        !invocation_text.contains("includeProcess"),
+        "agent invocation summary must not leak input/output: {invocation_text}"
+    );
+
     // audit.list 真实帧：system.info 的 allow 记录来自 this-run narrow grant；usage.calls_used>=1。
     let audit_records = audit_records_for_system_info_via_stdio(&mut server);
     let allowed: Vec<&JsonValue> = audit_records
@@ -907,6 +998,23 @@ fn stdio_ndjson_deny_and_cancel_never_execute_tool() {
         assert!(
             world.store.list().is_empty(),
             "({mode}) no Grant may be issued"
+        );
+        let invocations = server.request_ok(
+            "invocations.list",
+            Some(wire::object(vec![("limit", wire::number(200))])),
+        );
+        let denied_entries = invocations
+            .lookup("invocations")
+            .and_then(JsonValue::as_array)
+            .expect("invocations")
+            .iter()
+            .filter(|entry| {
+                entry.lookup("agentRunId").and_then(JsonValue::as_str) == Some(run_id.as_str())
+            })
+            .count();
+        assert_eq!(
+            denied_entries, 0,
+            "({mode}) approval denied/cancelled before kernel invoke must not fabricate an agent invocation summary: {invocations:?}"
         );
 
         let all_page = approvals_list_stdio(&mut server, &run_id, Some("all"));

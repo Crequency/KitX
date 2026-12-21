@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -177,6 +177,48 @@ struct RecentInvocation {
     timing: Option<JsonValue>,
     error_code: Option<String>,
     replayed: bool,
+    /// 由 AgentRunHost observer 写入的 agent tool call：关联的 runId；普通 invoke 为 None。
+    agent_run_id: Option<String>,
+}
+
+/// AgentRunHost 的 tool call 摘要 → 同一个 Node invocations ring。
+/// 只持有 Weak<NodeCore>，避免 Node → Host（host 已通过 console_runs 持有）的引用环。
+struct NodeInvocationObserver {
+    core: Weak<NodeCore>,
+}
+
+impl crate::agent_run::AgentInvocationObserver for NodeInvocationObserver {
+    fn record(&self, summary: &crate::agent_run::AgentInvocationSummary) {
+        let Some(core) = self.core.upgrade() else {
+            return;
+        };
+        let timing = wire::object(vec![(
+            "durationMs",
+            wire::number(summary.duration_ms as i64),
+        )]);
+        let mut recent = core
+            .recent_invocations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        recent.push_front(RecentInvocation {
+            invocation_id: summary.invocation_id.clone(),
+            request_id: summary.request_id.clone(),
+            capability: summary.capability.clone(),
+            major: summary.major,
+            trace_id: summary.trace_id.clone(),
+            parent_invocation_id: None,
+            principal: summary.principal.clone(),
+            status: summary.status.clone(),
+            started_at_unix_ms: summary.started_at_unix_ms,
+            timing: Some(timing),
+            error_code: summary.error_code.clone(),
+            replayed: summary.replayed,
+            agent_run_id: Some(summary.run_id.clone()),
+        });
+        while recent.len() > crate::console_api::MAX_RECENT_INVOCATIONS {
+            recent.pop_back();
+        }
+    }
 }
 
 /// Console 审批 / Agent run 控制面（组合根注入）。
@@ -436,6 +478,7 @@ impl Node {
                 timing: None,
                 error_code: None,
                 replayed: false,
+                agent_run_id: None,
             });
             while recent.len() > crate::console_api::MAX_RECENT_INVOCATIONS {
                 recent.pop_back();
@@ -851,6 +894,10 @@ impl Node {
         host: Arc<crate::agent_run::AgentRunHost>,
         approvals: Arc<crate::approvals::ApprovalRegistry>,
     ) {
+        // 让 AgentRunHost 的 tool call 摘要写回同一个 invocations ring；Weak 避免引用环。
+        host.set_invocation_observer(Arc::new(NodeInvocationObserver {
+            core: Arc::downgrade(&self.core),
+        }));
         let mut slot = self
             .core
             .console_runs
@@ -1184,6 +1231,9 @@ fn recent_invocation_to_json(entry: &RecentInvocation) -> JsonValue {
     if let Some(parent) = &entry.parent_invocation_id {
         pairs.push(("parentInvocationId", wire::string(parent)));
     }
+    if let Some(agent_run_id) = &entry.agent_run_id {
+        pairs.push(("agentRunId", wire::string(agent_run_id)));
+    }
     if let Some(timing) = &entry.timing {
         pairs.push(("timing", timing.clone()));
     }
@@ -1362,5 +1412,82 @@ mod cancel_race_tests {
         let missing = node.cancel(&CancelTarget::InvocationId(InvocationId::generate()));
         assert!(!missing.cancelled);
         assert_eq!(missing.reason, "not_found");
+    }
+
+    #[test]
+    fn agent_invocation_observer_writes_same_ring_with_optional_agent_run_id_and_retention() {
+        let kernel = Arc::new(Kernel::new("node-test"));
+        let node = Node::new(Arc::clone(&kernel), NodeConfig::default());
+        let observer = NodeInvocationObserver {
+            core: Arc::downgrade(&node.core),
+        };
+        let total = crate::console_api::MAX_RECENT_INVOCATIONS + 5;
+        for index in 0..total {
+            let summary = crate::agent_run::AgentInvocationSummary {
+                run_id: "run-observer-ring".to_string(),
+                trace_id: "trace-observer-ring".to_string(),
+                invocation_id: format!("inv-agent-{index}"),
+                request_id: format!("agent-inv-agent-{index}"),
+                capability: "kitx.system.info".to_string(),
+                major: 1,
+                principal: wire::object(vec![
+                    ("kind", wire::string("agent_session")),
+                    ("id", wire::string("run-observer-ring")),
+                ]),
+                status: "succeeded".to_string(),
+                started_at_unix_ms: 1_000 + index as u64,
+                duration_ms: 2,
+                error_code: None,
+                replayed: false,
+            };
+            crate::agent_run::AgentInvocationObserver::record(&observer, &summary);
+        }
+        let list = node.invocations_list(&InvocationsListWire {
+            limit: 200,
+            offset: 0,
+            status: None,
+            capability: None,
+            major: None,
+            trace_id: None,
+        });
+        assert_eq!(
+            list.lookup("total").and_then(JsonValue::as_integer),
+            Some(crate::console_api::MAX_RECENT_INVOCATIONS as i128)
+        );
+        let entries = list
+            .lookup("invocations")
+            .and_then(JsonValue::as_array)
+            .expect("invocations");
+        assert_eq!(entries.len(), crate::console_api::MAX_RECENT_INVOCATIONS);
+        // push_front：最新一条在首位，最旧 5 条被 evict；与普通 invoke 共用同一个 200 cap。
+        assert_eq!(
+            entries[0]
+                .lookup("invocationId")
+                .and_then(JsonValue::as_str),
+            Some("inv-agent-204")
+        );
+        assert_eq!(
+            entries[0].lookup("agentRunId").and_then(JsonValue::as_str),
+            Some("run-observer-ring")
+        );
+        assert_eq!(
+            entries[0]
+                .lookup("timing")
+                .and_then(|timing| timing.lookup("durationMs"))
+                .and_then(JsonValue::as_integer),
+            Some(2)
+        );
+        assert_eq!(
+            entries
+                .last()
+                .and_then(|last| last.lookup("invocationId"))
+                .and_then(JsonValue::as_str),
+            Some("inv-agent-5")
+        );
+        assert!(entries.iter().all(|entry| {
+            entry.lookup("agentRunId").is_some()
+                && entry.lookup("input").is_none()
+                && entry.lookup("output").is_none()
+        }));
     }
 }

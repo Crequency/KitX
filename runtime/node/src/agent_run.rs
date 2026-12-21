@@ -323,6 +323,28 @@ impl AgentGrantAuditEvent {
         ])
     }
 }
+
+/// Agent 内部 kernel tool call 的只读摘要；不含 input/output 原文。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentInvocationSummary {
+    pub run_id: String,
+    pub trace_id: String,
+    pub invocation_id: String,
+    pub request_id: String,
+    pub capability: String,
+    pub major: u32,
+    pub principal: JsonValue,
+    pub status: String,
+    pub started_at_unix_ms: u64,
+    pub duration_ms: u64,
+    pub error_code: Option<String>,
+    pub replayed: bool,
+}
+
+/// Node 宿主把 Agent tool call 写入同一 invocations ring 的 observer。
+pub trait AgentInvocationObserver: Send + Sync {
+    fn record(&self, summary: &AgentInvocationSummary);
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentRunError {
     pub code: &'static str,
@@ -399,6 +421,7 @@ struct HostInner {
     runs: Mutex<RunTable>,
     authorizations: Mutex<HashMap<String, Vec<RunGrantBinding>>>,
     grant_audit: Mutex<VecDeque<AgentGrantAuditEvent>>,
+    invocation_observer: Mutex<Option<Arc<dyn AgentInvocationObserver>>>,
 }
 
 /// Agent run 管理器；clone 共享同一张 run 表与 registry。
@@ -432,6 +455,87 @@ fn resolve_authorization_scope(
     Ok((format!("{id}@{major}"), resources))
 }
 
+fn observe_agent_invocations(
+    observer: &dyn AgentInvocationObserver,
+    run_id: &str,
+    trace_id: &str,
+    principal: &GovernancePrincipal,
+    payload: &JsonValue,
+) {
+    let Some(items) = payload.lookup("trace").and_then(|trace| {
+        trace
+            .lookup("envelopes")
+            .and_then(JsonValue::as_array)
+            .or_else(|| trace.lookup("events").and_then(JsonValue::as_array))
+    }) else {
+        return;
+    };
+    let principal_json = principal_to_json(principal);
+    for envelope in items {
+        // 真实 report 是 {kind,atMs,payload:{...}} envelope；兼容旧的 events 视图则直接用 event。
+        let event = envelope
+            .lookup("payload")
+            .filter(|value| value.as_object().is_some())
+            .unwrap_or(envelope);
+        let kind = envelope
+            .lookup("kind")
+            .and_then(JsonValue::as_str)
+            .or_else(|| event.lookup("kind").and_then(JsonValue::as_str));
+        if kind != Some("tool_call_finished") {
+            continue;
+        }
+        let Some(invocation_id) = event.lookup("invocationId").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        if invocation_id.is_empty() {
+            continue;
+        }
+        let target = event
+            .lookup("capability")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let (capability, major) = target
+            .rsplit_once('@')
+            .map_or((target, 0u32), |(id, major)| {
+                (id, major.parse::<u32>().unwrap_or(0))
+            });
+        let status = event
+            .lookup("status")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let duration_ms = event
+            .lookup("durationMs")
+            .and_then(JsonValue::as_integer)
+            .and_then(|value| u64::try_from(value).ok())
+            .unwrap_or(0);
+        let finished_at_ms = envelope
+            .lookup("atMs")
+            .or_else(|| event.lookup("atMs"))
+            .and_then(JsonValue::as_integer)
+            .and_then(|value| u64::try_from(value).ok())
+            .unwrap_or(0);
+        let error_code = event
+            .lookup("failure")
+            .and_then(|failure| failure.lookup("code"))
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        observer.record(&AgentInvocationSummary {
+            run_id: run_id.to_string(),
+            trace_id: trace_id.to_string(),
+            invocation_id: invocation_id.to_string(),
+            request_id: format!("agent-{invocation_id}"),
+            capability: capability.to_string(),
+            major,
+            principal: principal_json.clone(),
+            status,
+            started_at_unix_ms: finished_at_ms.saturating_sub(duration_ms),
+            duration_ms,
+            error_code,
+            replayed: false,
+        });
+    }
+}
 fn authorization_scope_hint(
     kernel: &Kernel,
     view: &ApprovalView,
@@ -547,6 +651,7 @@ impl AgentRunHost {
                 runs: Mutex::new(RunTable::default()),
                 authorizations: Mutex::new(HashMap::new()),
                 grant_audit: Mutex::new(VecDeque::new()),
+                invocation_observer: Mutex::new(None),
             }),
         }
     }
@@ -697,6 +802,13 @@ impl AgentRunHost {
             pending_approvals,
             cancel_requested: entry.cancel_requested,
         })
+    }
+
+    /// 安装 Node 的 invocations observer（由 host 组合根在 set_agent_run_host 时注入；Weak core 避免环）。
+    pub fn set_invocation_observer(&self, observer: Arc<dyn AgentInvocationObserver>) {
+        if let Ok(mut slot) = self.inner.invocation_observer.lock() {
+            *slot = Some(observer);
+        }
     }
 
     /// 显式授权当前 pending Agent 普通工具卡：签发 run 绑定、单次、窄范围 Grant。
@@ -1098,6 +1210,23 @@ fn run_worker(
     };
     let result = run_agent(&kernel, options, &mut decide);
     let now = now_ms();
+    if let Ok(report) = &result {
+        if let Some(observer) = inner
+            .invocation_observer
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+        {
+            let governance_principal = principal_from_kernel(&agent_principal);
+            observe_agent_invocations(
+                observer.as_ref(),
+                &run_id,
+                &trace_id,
+                &governance_principal,
+                &report.payload,
+            );
+        }
+    }
     inner.revoke_run_grants(&run_id, "run_finished");
     if let Ok(mut table) = inner.runs.lock() {
         if let Some(entry) = table.runs.get_mut(&run_id) {
@@ -1603,5 +1732,84 @@ mod authorize_tests {
             .expect("grant after expiry")
             .revoked_at
             .is_some());
+    }
+
+    struct CaptureObserver(Arc<Mutex<Vec<AgentInvocationSummary>>>);
+
+    impl AgentInvocationObserver for CaptureObserver {
+        fn record(&self, summary: &AgentInvocationSummary) {
+            self.0.lock().expect("observer").push(summary.clone());
+        }
+    }
+
+    #[test]
+    fn observer_records_tool_call_finished_without_io() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let observer = CaptureObserver(Arc::clone(&captured));
+        let principal = GovernancePrincipal::agent_session("run-observer");
+        // 真实 report.payload 形态：agent.trace + envelopes[]；ToolCallFinished 在 envelope.payload。
+        let payload = object(vec![(
+            "trace",
+            object(vec![
+                ("schema", text("kitx.trace/v1")),
+                ("kind", text("agent.trace")),
+                (
+                    "envelopes",
+                    JsonValue::Array(vec![
+                        object(vec![
+                            ("kind", text("tool_call_finished")),
+                            ("atMs", number(10_500)),
+                            (
+                                "payload",
+                                object(vec![
+                                    ("kind", text("tool_call_finished")),
+                                    ("invocationId", text("inv-1")),
+                                    ("capability", text("kitx.system.info@1")),
+                                    ("status", text("succeeded")),
+                                    ("durationMs", number(500)),
+                                ]),
+                            ),
+                        ]),
+                        object(vec![
+                            ("kind", text("tool_call_finished")),
+                            ("atMs", number(11_000)),
+                            (
+                                "payload",
+                                object(vec![
+                                    ("kind", text("tool_call_finished")),
+                                    ("invocationId", text("inv-2")),
+                                    ("capability", text("kitx.gallery.latest-image@1")),
+                                    ("status", text("failed")),
+                                    ("durationMs", number(200)),
+                                    ("failure", object(vec![("code", text("permission.denied"))])),
+                                ]),
+                            ),
+                        ]),
+                    ]),
+                ),
+            ]),
+        )]);
+        observe_agent_invocations(
+            &observer,
+            "run-observer",
+            "trace-observer",
+            &principal,
+            &payload,
+        );
+        let summaries = captured.lock().expect("captured");
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].run_id, "run-observer");
+        assert_eq!(summaries[0].invocation_id, "inv-1");
+        assert_eq!(summaries[0].capability, "kitx.system.info");
+        assert_eq!(summaries[0].major, 1);
+        assert_eq!(summaries[0].status, "succeeded");
+        assert_eq!(summaries[0].started_at_unix_ms, 10_000);
+        assert_eq!(summaries[0].duration_ms, 500);
+        assert!(summaries[0].error_code.is_none());
+        assert_eq!(summaries[1].status, "failed");
+        assert_eq!(
+            summaries[1].error_code.as_deref(),
+            Some("permission.denied")
+        );
     }
 }

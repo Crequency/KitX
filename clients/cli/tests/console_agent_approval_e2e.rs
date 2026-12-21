@@ -20,10 +20,10 @@ use kitx_governance::{
     AuditDecision, Authorizer, GrantStore, IsolatedIdentity, Principal as GovernancePrincipal,
 };
 use kitx_node::protocol::{
-    ApprovalsListWire, ApprovalsResolveWire, RunAuthorizeWire, RunStartWire,
+    ApprovalsListWire, ApprovalsResolveWire, InvocationsListWire, RunAuthorizeWire, RunStartWire,
 };
 use kitx_node::Node;
-use kitx_standard::json::{parse_json, JsonValue};
+use kitx_standard::json::{parse_json, to_json_string, JsonValue};
 
 const SYSTEM_INFO: &str = "kitx.system.info";
 const SYSTEM_INFO_PATTERN: &str = "kitx.system.info@1";
@@ -223,6 +223,24 @@ fn find_grant<'a>(grants_list: &'a JsonValue, grant_id: &str) -> &'a JsonValue {
                 .find(|grant| grant.lookup("grantId").and_then(JsonValue::as_str) == Some(grant_id))
         })
         .expect("grantId in grants.list")
+}
+
+fn invocations_for_run(node: &Node, run_id: &str) -> Vec<JsonValue> {
+    node.invocations_list(&InvocationsListWire {
+        limit: 200,
+        offset: 0,
+        status: None,
+        capability: None,
+        major: None,
+        trace_id: None,
+    })
+    .lookup("invocations")
+    .and_then(JsonValue::as_array)
+    .expect("invocations array")
+    .iter()
+    .filter(|entry| entry.lookup("agentRunId").and_then(JsonValue::as_str) == Some(run_id))
+    .cloned()
+    .collect()
 }
 
 #[test]
@@ -494,6 +512,91 @@ fn console_agent_run_approval_through_real_assembly_executes_tool_success() {
         Some(false)
     );
 
+    // round21：AgentRunHost 的 kernel tool call 摘要写回同一 Node invocations ring。
+    let agent_invocations = invocations_for_run(&h.node, &run_id);
+    assert_eq!(
+        agent_invocations.len(),
+        1,
+        "expected one agent system.info invocation in invocations.list: {agent_invocations:?}"
+    );
+    let agent_invocation = &agent_invocations[0];
+    assert_eq!(
+        agent_invocation
+            .lookup("agentRunId")
+            .and_then(JsonValue::as_str),
+        Some(run_id.as_str())
+    );
+    assert_eq!(
+        agent_invocation
+            .lookup("capability")
+            .and_then(JsonValue::as_str),
+        Some(SYSTEM_INFO)
+    );
+    assert_eq!(
+        agent_invocation
+            .lookup("major")
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        agent_invocation
+            .lookup("status")
+            .and_then(JsonValue::as_str),
+        Some("succeeded")
+    );
+    assert_eq!(
+        agent_invocation
+            .lookup("traceId")
+            .and_then(JsonValue::as_str),
+        Some("trace-console-approval-success")
+    );
+    assert!(
+        agent_invocation
+            .lookup("startedAtUnixMs")
+            .and_then(JsonValue::as_integer)
+            .map(|started| started > 0)
+            .unwrap_or(false),
+        "agent invocation must expose startedAtUnixMs: {agent_invocation:?}"
+    );
+    assert!(
+        agent_invocation
+            .lookup("timing")
+            .and_then(|timing| timing.lookup("durationMs"))
+            .and_then(JsonValue::as_integer)
+            .is_some(),
+        "agent invocation must expose timing.durationMs: {agent_invocation:?}"
+    );
+    let invocation_principal = agent_invocation
+        .lookup("principal")
+        .expect("agent invocation principal");
+    assert_eq!(
+        invocation_principal
+            .lookup("kind")
+            .and_then(JsonValue::as_str),
+        Some("agent_session")
+    );
+    assert_eq!(
+        invocation_principal
+            .lookup("id")
+            .and_then(JsonValue::as_str),
+        Some(run_id.as_str())
+    );
+    assert_eq!(
+        invocation_principal
+            .lookup("onBehalfOf")
+            .and_then(|parent| parent.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some(h.identity.id.as_str())
+    );
+    assert!(agent_invocation.lookup("errorCode").is_none());
+    assert!(agent_invocation.lookup("input").is_none());
+    assert!(agent_invocation.lookup("output").is_none());
+    let invocation_text = to_json_string(agent_invocation);
+    assert!(
+        !invocation_text.contains("includeProcess") && !invocation_text.contains(INPUT_SENTINEL),
+        "agent invocation summary must not leak input/output: {invocation_text}"
+    );
+
     // 真正经过 governance 的 allow：grantId 指向 this-run 的窄 Grant（不是 NoopRecorderRoute 的 exit2）。
     let audits = audit_records_for_system_info(&h.governance);
     let allowed: Vec<&kitx_governance::AuditRecord> = audits
@@ -633,6 +736,10 @@ fn console_agent_run_denied_approval_does_not_execute_tool() {
         h.store.list().is_empty(),
         "deny path must not issue a Grant"
     );
+    assert!(
+        invocations_for_run(&h.node, &run_id).is_empty(),
+        "denied before kernel invoke must not produce an agent invocation summary"
+    );
 
     let all = all_approvals_for_run(&h.node, &run_id);
     let view = find_approval(&all, &approval_id);
@@ -710,6 +817,10 @@ fn console_agent_run_cancelled_approval_does_not_execute_tool() {
     assert!(
         h.store.list().is_empty(),
         "cancel path must not issue a Grant"
+    );
+    assert!(
+        invocations_for_run(&h.node, &run_id).is_empty(),
+        "cancelled before kernel invoke must not produce an agent invocation summary"
     );
 
     let all = all_approvals_for_run(&h.node, &run_id);
@@ -910,6 +1021,37 @@ fn approval_without_run_authorize_is_denied_by_governance() {
         "approve alone must not issue a Grant"
     );
 
+    // round21：approve-only 的调用确实去了 Kernel（governance Deny），observer 只记失败摘要，绝不伪装成功。
+    let denied_invocations = invocations_for_run(&h.node, &run_id);
+    assert!(
+        !denied_invocations.is_empty(),
+        "denied kernel call should be observable in invocations.list: {denied_invocations:?}"
+    );
+    for invocation in &denied_invocations {
+        assert_eq!(
+            invocation.lookup("agentRunId").and_then(JsonValue::as_str),
+            Some(run_id.as_str())
+        );
+        assert_eq!(
+            invocation.lookup("capability").and_then(JsonValue::as_str),
+            Some(SYSTEM_INFO)
+        );
+        assert_eq!(
+            invocation.lookup("status").and_then(JsonValue::as_str),
+            Some("failed"),
+            "no-Grant invocation must be failed, not succeeded: {invocation:?}"
+        );
+        assert!(
+            invocation
+                .lookup("errorCode")
+                .and_then(JsonValue::as_str)
+                .is_some(),
+            "failed agent invocation must expose errorCode: {invocation:?}"
+        );
+        assert!(invocation.lookup("input").is_none());
+        assert!(invocation.lookup("output").is_none());
+    }
+
     let all = all_approvals_for_run(&h.node, &run_id);
     let view = find_approval(&all, &approval_id);
     assert_eq!(
@@ -984,6 +1126,10 @@ fn run_cancel_after_authorize_revokes_grant_and_never_executes_tool() {
             .iter()
             .all(|record| record.decision != AuditDecision::Allow),
         "after cancel no governance Allow: {audits:?}"
+    );
+    assert!(
+        invocations_for_run(&h.node, &run_id).is_empty(),
+        "cancelled after authorize still never reached kernel: no invocation summary"
     );
     let all = all_approvals_for_run(&h.node, &run_id);
     let view = find_approval(&all, &approval_id);

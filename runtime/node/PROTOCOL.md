@@ -261,6 +261,7 @@ ControlResult.result:
 - 每项是摘要（不含 output/error.message/binding；不是 status 的替代）；running 表示在途，终态后 status/timing/errorCode/replayed 来自 InvocationResult。
 - invocations.list 不依赖 governance Authorizer：即使未注入 governance，Node 内存历史仍返回 available=true/source=in-memory；只有 grants.*/audit.list 在该情形返回 lifecycle.unsupported_operation。
 - 若后续 Node 移除内存历史结构，必须以 available=false / 结构化 not_available 返回而非编造；当前实现 available 恒 true 且 source=in-memory。
+- AgentRunHost 内部 tool call：Node 注入 AgentRunHost 时，run 收尾会把 report trace 的 `tool_call_finished` 摘要经 observer 写入**同一个** recent_invocations ring（不是第二套历史）：条目额外带可选 `agentRunId`（=runId）；`principal` 为 `agent_session(runId)` / `onBehalfOf`；含 `invocationId`、`capability`、`major`、`status`、`traceId`、`startedAtUnixMs`、`timing.durationMs`、可选 `errorCode`、`requestId="agent-<invocationId>"`、`replayed:false`，**不含 input/output**。普通 invoke 条目没有 `agentRunId`（字段省略）。两类条目共享同一 200 条 newest-first cap。未进入 Kernel 的 deny/cancel 不产生条目；进入 Kernel 但被 governance Deny 的 tool call 记录为 `status:"failed"` + `errorCode`（不伪装成功）。observer 是 run 收尾批量写，不是逐步实时。
 
 ### 3.7 Console approvals 与 Agent run（协议 1 additive）
 
