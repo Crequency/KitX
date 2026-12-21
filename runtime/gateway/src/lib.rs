@@ -54,7 +54,8 @@ pub use observability::{
 pub use openai_compat::{OpenAiCompatBackend, OpenAiCompatConfig};
 pub use provider::{DeterministicMockBackend, ModelBackend, ScriptedBackend};
 pub use response::{
-    ModelOutput, ModelResponse, ModelStreamOutput, ModelStreamResponse, StreamEvent,
+    aggregate_stream_events, ModelOutput, ModelResponse, ModelStreamOutput, ModelStreamResponse,
+    StreamEvent,
 };
 pub use trace::{CallOutcome, InMemoryTraceSink, ModelCallRecord, NoopTraceSink, TraceSink};
 

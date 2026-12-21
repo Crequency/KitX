@@ -1,7 +1,8 @@
-//! OpenAI-compatible Chat Completions ModelBackend（AI-G1）。
+//! OpenAI-compatible Chat Completions ModelBackend（AI-G1；AI-G3 增加 SSE 整批聚合）。
 //!
-//! 只支持 **loopback HTTP**、Local descriptor、文本内容；不接 Remote/Cloud、不接 image、
-//! 不实现 SSE 增量。默认 \`ModelBackend\` 仍是 \`DeterministicMockBackend\`，本实现只在显式构造时启用。
+//! 只支持 **loopback HTTP**、Local descriptor、文本内容；不接 Remote/Cloud、不接 image。
+//! 支持 `stream=true` 的 SSE **整批聚合**（不回调增量）；默认 \`ModelBackend\` 仍是
+//! \`DeterministicMockBackend\`，本实现只在显式构造时启用。
 //!
 //! 请求映射：messages（system/user/assistant/tool）、tools、tool_choice、max_tokens、
 //! 可选 response_format=json_object。响应映射：content 文本、tool_calls、usage、finish_reason。
@@ -24,7 +25,7 @@ use crate::message::{
 };
 use crate::model::{ModelBinding, ModelLocality};
 use crate::provider::ModelBackend;
-use crate::response::ModelOutput;
+use crate::response::{ModelOutput, ModelStreamOutput, StreamEvent};
 
 /// 只给 loopback OpenAI-compatible 后端用的配置。
 #[derive(Clone)]
@@ -200,6 +201,49 @@ impl ModelBackend for OpenAiCompatBackend {
         binding: &ModelBinding,
         control: &CallControl,
     ) -> Result<ModelOutput, GatewayError> {
+        self.validate_dispatch(request, binding, control)?;
+        let response = self.send_chat_request(request, control, false)?;
+        if control.cancel.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        if !(200..300).contains(&response.status) {
+            return Err(map_http_status(&response));
+        }
+        parse_chat_completion(&response.body)
+    }
+
+    fn stream(
+        &self,
+        request: &ModelRequest,
+        binding: &ModelBinding,
+        control: &CallControl,
+    ) -> Result<ModelStreamOutput, GatewayError> {
+        self.validate_dispatch(request, binding, control)?;
+        if !binding.descriptor.supports_streaming {
+            return Err(GatewayError::invalid_argument(format!(
+                "model '{}' does not declare streaming support",
+                binding.descriptor.model_id
+            ))
+            .with_reason("streaming_not_supported"));
+        }
+        let response = self.send_chat_request(request, control, true)?;
+        if control.cancel.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        if !(200..300).contains(&response.status) {
+            return Err(map_http_status(&response));
+        }
+        parse_sse_stream(&response.body)
+    }
+}
+
+impl OpenAiCompatBackend {
+    fn validate_dispatch(
+        &self,
+        request: &ModelRequest,
+        binding: &ModelBinding,
+        control: &CallControl,
+    ) -> Result<(), GatewayError> {
         validate_binding(self, binding)?;
         if request.messages.is_empty() {
             return Err(GatewayError::invalid_argument(
@@ -211,8 +255,16 @@ impl ModelBackend for OpenAiCompatBackend {
         if control.cancel.is_cancelled() {
             return Err(cancelled_error());
         }
+        Ok(())
+    }
 
-        let body = build_chat_request(&self.config, request)?;
+    fn send_chat_request(
+        &self,
+        request: &ModelRequest,
+        control: &CallControl,
+        stream: bool,
+    ) -> Result<crate::http_transport::HttpResponse, GatewayError> {
+        let body = build_chat_request(&self.config, request, stream)?;
         let body_bytes = kitx_standard::json::to_json_string(&body).into_bytes();
         let endpoint = format!("{}/chat/completions", self.config.base_url);
         let timeout_ms = self
@@ -233,15 +285,7 @@ impl ModelBackend for OpenAiCompatBackend {
             }
             http_request = http_request.with_header("Authorization", format!("Bearer {}", token));
         }
-
-        let response = self.transport.send(&http_request)?;
-        if control.cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        if !(200..300).contains(&response.status) {
-            return Err(map_http_status(&response));
-        }
-        parse_chat_completion(&response.body)
+        self.transport.send(&http_request)
     }
 }
 
@@ -287,11 +331,18 @@ fn reject_unsupported_content(request: &ModelRequest) -> Result<(), GatewayError
 fn build_chat_request(
     config: &OpenAiCompatConfig,
     request: &ModelRequest,
+    stream: bool,
 ) -> Result<JsonValue, GatewayError> {
     let mut top: Vec<(&str, JsonValue)> = Vec::new();
     top.push(("model", JsonValue::string(config.model_id.clone())));
     top.push(("messages", messages_json(&request.messages)?));
-    top.push(("stream", JsonValue::bool_value(false)));
+    top.push(("stream", JsonValue::bool_value(stream)));
+    if stream {
+        top.push((
+            "stream_options",
+            object(vec![("include_usage", JsonValue::bool_value(true))]),
+        ));
+    }
     if let Some(max_output_tokens) = request.max_output_tokens {
         top.push((
             "max_tokens",
@@ -477,6 +528,169 @@ fn parse_chat_completion(body: &[u8]) -> Result<ModelOutput, GatewayError> {
     })
 }
 
+fn parse_sse_stream(body: &[u8]) -> Result<ModelStreamOutput, GatewayError> {
+    let text =
+        std::str::from_utf8(body).map_err(|_| stream_error("provider SSE is not valid UTF-8"))?;
+    let mut events = Vec::new();
+    let mut usage = Usage::default();
+    let mut finish: Option<FinishReason> = None;
+    let mut data = String::new();
+    let mut done = false;
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            if !data.is_empty() {
+                let payload = std::mem::take(&mut data);
+                if payload.trim() == "[DONE]" {
+                    done = true;
+                    break;
+                }
+                apply_sse_data(&payload, &mut events, &mut usage, &mut finish)?;
+            }
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        if !data.is_empty() {
+            data.push('\n');
+        }
+        data.push_str(rest);
+    }
+    if !done && !data.is_empty() {
+        let payload = std::mem::take(&mut data);
+        if payload.trim() == "[DONE]" {
+            done = true;
+        } else {
+            apply_sse_data(&payload, &mut events, &mut usage, &mut finish)?;
+        }
+    }
+    if !done {
+        return Err(GatewayError::new(
+            ErrorCode::ProtocolError,
+            "provider SSE ended before [DONE]",
+        )
+        .with_reason("provider_stream_incomplete"));
+    }
+    let finish_reason = finish.unwrap_or_else(|| {
+        if events
+            .iter()
+            .any(|event| matches!(event, &StreamEvent::ToolCallDelta { .. }))
+        {
+            FinishReason::ToolCalls
+        } else {
+            FinishReason::Stop
+        }
+    });
+    Ok(ModelStreamOutput {
+        events,
+        finish_reason,
+        usage,
+    })
+}
+
+fn apply_sse_data(
+    data: &str,
+    events: &mut Vec<StreamEvent>,
+    usage: &mut Usage,
+    finish: &mut Option<FinishReason>,
+) -> Result<(), GatewayError> {
+    let value =
+        parse_json(data).map_err(|_| stream_error("provider SSE chunk is not valid JSON"))?;
+    if value.lookup("error").is_some() {
+        return Err(GatewayError::execution_failed(
+            "model provider returned an error in the stream",
+        )
+        .with_reason("provider_error"));
+    }
+    if let Some(usage_value) = value.lookup("usage") {
+        *usage = parse_usage(Some(usage_value))?;
+    }
+    let Some(choices) = value.lookup("choices").and_then(JsonValue::as_array) else {
+        return Ok(());
+    };
+    for choice in choices {
+        if let Some(delta) = choice.lookup("delta") {
+            if !delta.is_object() {
+                return Err(stream_error("provider SSE delta is not an object"));
+            }
+            if let Some(content) = delta.lookup("content").and_then(JsonValue::as_str) {
+                if !content.is_empty() {
+                    events.push(StreamEvent::TextDelta(content.to_string()));
+                }
+            }
+            if let Some(tool_calls) = delta.lookup("tool_calls").and_then(JsonValue::as_array) {
+                for call in tool_calls {
+                    events.push(parse_stream_tool_call(call)?);
+                }
+            }
+        }
+        if let Some(reason) = choice.lookup("finish_reason").and_then(JsonValue::as_str) {
+            if !reason.is_empty() {
+                *finish = Some(finish_reason_from_str(reason));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_stream_tool_call(call: &JsonValue) -> Result<StreamEvent, GatewayError> {
+    if !call.is_object() {
+        return Err(stream_error("provider SSE tool_call is not an object"));
+    }
+    let index = call
+        .lookup("index")
+        .and_then(JsonValue::as_integer)
+        .ok_or_else(|| stream_error("provider SSE tool_call index is missing"))?;
+    let index = u32::try_from(index)
+        .map_err(|_| stream_error("provider SSE tool_call index is invalid"))?;
+    let id = call
+        .lookup("id")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    let (name, arguments_delta) = match call.lookup("function") {
+        Some(function) => {
+            if !function.is_object() {
+                return Err(stream_error(
+                    "provider SSE tool_call function is not an object",
+                ));
+            }
+            let name = function
+                .lookup("name")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            let arguments_delta = function
+                .lookup("arguments")
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+                .unwrap_or_default();
+            (name, arguments_delta)
+        }
+        None => (None, String::new()),
+    };
+    Ok(StreamEvent::ToolCallDelta {
+        index,
+        id,
+        name,
+        arguments_delta,
+    })
+}
+
+fn finish_reason_from_str(reason: &str) -> FinishReason {
+    match reason {
+        "stop" => FinishReason::Stop,
+        "length" => FinishReason::Length,
+        "tool_calls" => FinishReason::ToolCalls,
+        "content_filter" => FinishReason::ContentFilter,
+        _ => FinishReason::Unknown,
+    }
+}
+
+fn stream_error(message: &'static str) -> GatewayError {
+    GatewayError::new(ErrorCode::ProtocolError, message).with_reason("provider_stream_invalid")
+}
+
 fn parse_content(value: Option<&JsonValue>) -> Result<Vec<ContentPart>, GatewayError> {
     let Some(value) = value else {
         return Ok(Vec::new());
@@ -586,10 +800,7 @@ fn optional_u64(object: &[(String, JsonValue)], key: &str) -> Result<Option<u64>
 
 fn parse_finish_reason(value: Option<&JsonValue>, has_tool_calls: bool) -> FinishReason {
     match value.and_then(JsonValue::as_str) {
-        Some("stop") => FinishReason::Stop,
-        Some("length") => FinishReason::Length,
-        Some("tool_calls") => FinishReason::ToolCalls,
-        Some("content_filter") => FinishReason::ContentFilter,
+        Some(reason) => finish_reason_from_str(reason),
         _ if has_tool_calls => FinishReason::ToolCalls,
         _ => FinishReason::Unknown,
     }

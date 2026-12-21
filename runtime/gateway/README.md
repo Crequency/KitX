@@ -417,7 +417,7 @@ M4 验收句是「把手机最新照片用电脑本地模型处理成水彩画�
 | --- | --- |
 | `src/http_transport.rs` | 窄 `HttpTransport` seam、`HttpRequest`/`HttpResponse`、`LoopbackHttpTransport`（std HTTP/1.1）、loopback URL 校验、请求/响应 Debug 脱敏 |
 | `src/openai_compat.rs` | `OpenAiCompatConfig`、`OpenAiCompatBackend`（`ModelBackend`）、Chat Completions 请求/响应映射、HTTP 错误映射 |
-| `tests/openai_compat.rs` | 12 个普通测试 + 1 个 `#[ignore]` live smoke：mock transport + 真实 127.0.0.1 loopback mock server |
+| `tests/openai_compat.rs` | 16 个普通测试 + 1 个 `#[ignore]` live smoke：mock transport + 真实 127.0.0.1 loopback mock server（含 SSE 聚合） |
 
 `lib.rs` 新增导出：`HttpRequest`、`HttpResponse`、`HttpTransport`、`LoopbackHttpTransport`、`validate_loopback_base_url`、`DEFAULT_HTTP_TIMEOUT_MS`、`MAX_HTTP_RESPONSE_BYTES`、`OpenAiCompatBackend`、`OpenAiCompatConfig`。
 
@@ -435,7 +435,7 @@ M4 验收句是「把手机最新照片用电脑本地模型处理成水彩画�
 - `model` 来自 config；`messages` 映射 system/user/assistant/tool；assistant 的 `tool_calls` 映射为 `id/type=function/function{name,arguments}`；tool 消息要求 `tool_call_id`。
 - `tools`：每个 `input_schema_json` 先 `parse_json`，必须是 object；映射 `type=function` + `function{name,description,parameters}`；schema 非法在发网络前 `invalid_argument / tool_schema_invalid`。
 - `tool_choice`：Auto/None/Required 映射字符串；Named 映射 `{type:function,function:{name}}`。
-- `max_output_tokens` → `max_tokens`；`stream=false`；`response_format_json=true` 时加 `{type:json_object}`。
+- `max_output_tokens` → `max_tokens`；invoke 固定 `stream=false`，stream() 发送 `stream=true` + `stream_options.include_usage=true`；`response_format_json=true` 时加 `{type:json_object}`。
 - 只支持 Text；任一 `ContentPart::Image` 在发网络前 `invalid_argument / image_unsupported`（ResourceRef → image_url 的 adapter 不在本轮）。
 - 并发/超时：HTTP connect/read/write timeout 取 `min(config.timeout_ms, control.timeout_ms)`；协作式取消在请求前后和读循环检查；不做线程级抢占。
 
@@ -451,20 +451,20 @@ AI-G1 新增 `details.reason`：
 - `invalid_argument`：`invalid_base_url`、`backend_provider_mismatch`、`backend_model_mismatch`、`image_unsupported`、`tool_schema_invalid`、`tool_call_id_missing`、`invalid_api_key`。
 - `capability_unavailable`：`locality_unsupported`、`provider_auth_failed`。
 - `transport.*`：`connect_failed`、`read_timeout`、`write_timeout`、`read_failed`、`write_failed`。
-- `protocol.error`：`provider_response_invalid`、`http_response_invalid`、`http_response_too_large`。
+- `protocol.error`：`provider_response_invalid`、`provider_stream_invalid`、`provider_stream_incomplete`、`provider_stream_tool_call_incomplete`、`http_response_invalid`、`http_response_too_large`。
 - `execution_failed`：`provider_rate_limited`、`provider_server_error`、`provider_http_error`、`provider_error`。
 
 ### 17.5 限制（本轮明确不做）
 
 - 不接 AgentRuntime / CLI / Node；没有默认启用路径；不改变 scripted 默认。
 - 不支持 RemoteNode/Cloud（远端应经 KitX Session，Cloud 走 account/TLS；本 transport 没有 TLS）。
-- 不支持 image、SSE 增量、native tool calling、自动重试、真实计费。
+- 不支持 image、native tool calling、自动重试、真实计费；SSE 只做整批聚合，不做增量回调。
 - `read_response_bytes` 读取到 Content-Length 或 EOF；服务端必须遵守 `Connection: close` / Content-Length；chunked 响应在 `parse_http_response` 端解码，但读取端仍按 EOF/长度结束。
 - `HttpTransport` 的注入是给测试与未来 adapter 的；默认 `LoopbackHttpTransport` 只允许 loopback，不能以配置绕过。
 
 ### 17.6 测试（已写，未运行）
 
-`tests/openai_compat.rs` 12 个普通测试 + 1 个 `#[ignore]` live smoke：
+`tests/openai_compat.rs` 16 个普通测试 + 1 个 `#[ignore]` live smoke：
 
 1. `request_shape_auth_tools_response_format_and_response_are_mapped`：路径、model/messages/tools/parameters/tool_choice/response_format/max_tokens、Bearer、响应/usage、Debug 脱敏。
 2. `response_tool_calls_and_usage_are_parsed`：content=null + tool_calls + finish_reason + usage。
@@ -478,7 +478,11 @@ AI-G1 新增 `details.reason`：
 10. `default_gateway_does_not_auto_register_openai_backend`：默认无目录/无 backend，不联网。
 11. `loopback_http_transport_round_trip_with_bearer`：真实 127.0.0.1 mock server 验证请求行/Bearer/响应。
 12. `loopback_timeout_maps_to_transport_timeout`：mock server 延迟 + read timeout。
-13. `live_loopback_smoke_is_opt_in`（`#[ignore]`）：仅手动设置 `KITX_OPENAI_SMOKE_BASE_URL` / `KITX_OPENAI_SMOKE_MODEL`（可选 `KITX_OPENAI_SMOKE_API_KEY`）时跑；只允许 loopback，不进 CI。
+13. `sse_stream_aggregates_text_tool_calls_usage_and_trace`：loopback SSE 多 chunk 文本 + tool_calls delta + usage + `[DONE]`，Gateway Trace/location/最终 `ModelResponse`。
+14. `sse_stream_failures_are_fail_closed`：SSE 500、非法 data、缺少 `[DONE]`。
+15. `sse_stream_pre_cancel_does_not_touch_transport`：预取消。
+16. `sse_stream_timeout_maps_to_transport_timeout`：SSE 慢响应 + read timeout。
+17. `live_loopback_smoke_is_opt_in`（`#[ignore]`）：仅手动设置 `KITX_OPENAI_SMOKE_BASE_URL` / `KITX_OPENAI_SMOKE_MODEL`（可选 `KITX_OPENAI_SMOKE_API_KEY`）时跑；只允许 loopback，不进 CI。
 
 推荐排期命令（本轮未运行）：
 
@@ -500,3 +504,12 @@ cargo test -j 4 -p kitx-model-gateway -- --test-threads=4
 - `response_format_json=true` 可用于 JSON 决定协议，但本轮没有 Agent prompt 适配。
 - 构造顺序：`ModelGateway::new(clock)` → `register_model(descriptor)` → `register_backend(Arc::new(OpenAiCompatBackend::new(provider_id, config)?))`；`descriptor` 的 provider/model/locality 必须与 backend/config 一致。
 - `gateway_round_trip_with_openai_backend_traces_location_and_usage` 已证明 ModelGateway + loopback backend 成功路径可产出 usage/binding/location evidence/Trace；G2 的 Agent 全链路测试仍由 `m4-agent-runtime` 负责。
+
+### 17.8 SSE `stream=true` 聚合（AI-G3）
+
+- `OpenAiCompatBackend::stream()` 发送 `stream=true` + `stream_options.include_usage=true`；只接受返回文本 SSE（`data: {...}\n\n` + `data: [DONE]`）。
+- 聚合：`choices[].delta.content` → `StreamEvent::TextDelta`；`choices[].delta.tool_calls[]` 的 `index/id/name/arguments` → `StreamEvent::ToolCallDelta`；`choices[].finish_reason` → finish；末尾 `usage` → `Usage`。
+- 最终形态：`ModelStreamOutput::aggregate()` / `ModelStreamResponse::aggregate()` 返回 `ModelOutput`；`ModelStreamResponse::to_model_response()` 返回与 invoke 同形的 `ModelResponse`（保留 binding/call_id/duration/location_evidence）。free function `aggregate_stream_events` 也可直接用。
+- 门控：descriptor 必须 `with_streaming(true)`；Gateway 在调用 backend 前检查；Agent 默认仍用 non-stream `invoke()`。
+- 错误：HTTP 非 2xx 按 §17.4；invalid JSON data → `protocol.error / provider_stream_invalid`；缺少 `[DONE]`/断开 → `protocol.error / provider_stream_incomplete`；tool_call 聚合缺 id/name → `protocol.error / provider_stream_tool_call_incomplete`；timeout/取消沿用 transport/gateway 语义。
+- 限制：本实现把整个 HTTP 响应缓冲后再聚合，不做逐 chunk 回调；`LoopbackHttpTransport` 以 Content-Length 或 EOF 结束，SSE 服务端需要在 `[DONE]` 后关闭连接（或提供长度）；不支持 image/Remote/Cloud。

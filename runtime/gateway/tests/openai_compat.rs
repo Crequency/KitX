@@ -143,6 +143,76 @@ fn http_error(status: u16, headers: Vec<(String, String)>) -> HttpResponse {
     }
 }
 
+fn sse_response(chunks: &[&str], done: bool) -> HttpResponse {
+    let mut body = String::new();
+    for chunk in chunks {
+        body.push_str("data: ");
+        body.push_str(chunk);
+        body.push_str("\n\n");
+    }
+    if done {
+        body.push_str("data: [DONE]\n\n");
+    }
+    HttpResponse {
+        status: 200,
+        headers: Vec::new(),
+        body: body.into_bytes(),
+    }
+}
+
+fn sse_content_chunk(text: &str) -> JsonValue {
+    object(vec![(
+        "choices",
+        JsonValue::Array(vec![object(vec![
+            ("index", number(0)),
+            ("delta", object(vec![("content", string(text))])),
+        ])]),
+    )])
+}
+
+fn sse_tool_chunk(
+    index: u32,
+    id: Option<&str>,
+    name: Option<&str>,
+    arguments: &str,
+    finish: Option<&str>,
+    usage: Option<(u64, u64)>,
+) -> JsonValue {
+    let mut function = Vec::new();
+    if let Some(name) = name {
+        function.push(("name", string(name)));
+    }
+    if !arguments.is_empty() {
+        function.push(("arguments", string(arguments)));
+    }
+    let mut call = vec![("index", number(index as u64))];
+    if let Some(id) = id {
+        call.push(("id", string(id)));
+    }
+    call.push(("function", object(function)));
+    let mut choice = vec![
+        ("index", number(0)),
+        (
+            "delta",
+            object(vec![("tool_calls", JsonValue::Array(vec![object(call)]))]),
+        ),
+    ];
+    if let Some(finish) = finish {
+        choice.push(("finish_reason", string(finish)));
+    }
+    let mut top = vec![("choices", JsonValue::Array(vec![object(choice)]))];
+    if let Some((prompt, completion)) = usage {
+        top.push((
+            "usage",
+            object(vec![
+                ("prompt_tokens", number(prompt)),
+                ("completion_tokens", number(completion)),
+            ]),
+        ));
+    }
+    object(top)
+}
+
 fn descriptor() -> ModelDescriptor {
     ModelDescriptor::new(
         "qwen-test",
@@ -153,6 +223,12 @@ fn descriptor() -> ModelDescriptor {
     )
     .with_context_window(8192)
     .with_tools(true)
+}
+
+fn streaming_binding(model_id: &str, locality: ModelLocality) -> ModelBinding {
+    let mut binding = binding(model_id, locality);
+    binding.descriptor.supports_streaming = true;
+    binding
 }
 
 fn binding(model_id: &str, locality: ModelLocality) -> ModelBinding {
@@ -717,4 +793,176 @@ fn live_loopback_smoke_is_opt_in() {
         output.text_content().len()
     );
     assert!(!output.text_content().trim().is_empty());
+}
+
+#[test]
+fn sse_stream_aggregates_text_tool_calls_usage_and_trace() {
+    let secret = "sk-sse-secret";
+    let chunks = vec![
+        to_json_string(&sse_content_chunk("水")),
+        to_json_string(&sse_content_chunk("彩")),
+        to_json_string(&sse_tool_chunk(
+            0,
+            Some("call-1"),
+            Some("kitx_system_info_v1"),
+            r#"{"x""#,
+            None,
+            None,
+        )),
+        to_json_string(&sse_tool_chunk(
+            0,
+            None,
+            None,
+            ":1}",
+            Some("tool_calls"),
+            Some((9, 4)),
+        )),
+    ];
+    let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+    let (address, captured, handle) =
+        spawn_server(http_bytes(&sse_response(&refs, true)), Duration::ZERO);
+    let backend = OpenAiCompatBackend::new(
+        "p-local",
+        OpenAiCompatConfig::new(format!("http://{address}/v1"), "qwen-test")
+            .with_api_key(secret)
+            .with_timeout_ms(2_000),
+    )
+    .unwrap();
+    let trace = Arc::new(InMemoryTraceSink::new());
+    let mut gateway =
+        ModelGateway::new(Arc::new(ManualClock::new(1_000))).with_trace_sink(trace.clone());
+    gateway
+        .register_model(descriptor().with_streaming(true))
+        .unwrap();
+    gateway.register_backend(Arc::new(backend)).unwrap();
+
+    let streamed = gateway
+        .stream(&request(), &CallControl::new().with_trace_id("trace-sse"))
+        .unwrap();
+    assert_eq!(streamed.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(streamed.usage, Usage::new(9, 4, 0));
+    assert_eq!(streamed.events.len(), 4);
+    assert_eq!(streamed.binding.locality(), ModelLocality::Local);
+    assert_eq!(
+        streamed.location_evidence.source,
+        LocationEvidenceSource::Execution
+    );
+
+    let aggregated = streamed.to_model_response().unwrap();
+    assert_eq!(aggregated.text_content(), "水彩");
+    assert_eq!(aggregated.tool_calls.len(), 1);
+    assert_eq!(aggregated.tool_calls[0].id, "call-1");
+    assert_eq!(aggregated.tool_calls[0].name, "kitx_system_info_v1");
+    assert_eq!(aggregated.tool_calls[0].arguments_json, r#"{"x":1}"#);
+    assert_eq!(aggregated.usage, Usage::new(9, 4, 0));
+    assert_eq!(aggregated.call_id, streamed.call_id);
+
+    let record = trace.last().expect("trace record");
+    assert!(record.streamed);
+    assert_eq!(record.trace_id.as_deref(), Some("trace-sse"));
+    assert_eq!(record.locality, ModelLocality::Local);
+    assert_eq!(record.usage, Usage::new(9, 4, 0));
+    assert_eq!(record.tool_calls, vec!["kitx_system_info_v1".to_string()]);
+    assert!(!record.to_json_string().contains(secret));
+
+    let captured = captured.recv_timeout(Duration::from_secs(2)).unwrap();
+    let request_text = std::str::from_utf8(&captured).unwrap();
+    assert!(request_text.starts_with("POST /v1/chat/completions HTTP/1.1"));
+    let expected_header = format!("authorization: bearer {}", secret).to_ascii_lowercase();
+    assert!(request_text
+        .to_ascii_lowercase()
+        .contains(expected_header.as_str()));
+    let body_text = request_text.split("\r\n\r\n").nth(1).unwrap();
+    let body = parse_json(body_text).unwrap();
+    assert_eq!(
+        body.lookup("stream").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        body.lookup("stream_options")
+            .and_then(|value| value.lookup("include_usage"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let _ = handle.join();
+}
+
+#[test]
+fn sse_stream_failures_are_fail_closed() {
+    let secret = "sk-sse-error-secret";
+    let partial = to_json_string(&sse_content_chunk("partial"));
+    let transport = Arc::new(MockTransport::new(vec![
+        Ok(http_error(500, Vec::new())),
+        Ok(sse_response(&["not-json"], true)),
+        Ok(sse_response(&[partial.as_str()], false)),
+    ]));
+    let backend = backend_with(transport, secret, false);
+    let binding = streaming_binding("qwen-test", ModelLocality::Local);
+
+    let server_error = backend
+        .stream(&request(), &binding, &CallControl::new())
+        .unwrap_err();
+    assert_eq!(server_error.code(), ErrorCode::ExecutionFailed);
+    assert_eq!(server_error.details().reason, Some("provider_server_error"));
+    assert!(!server_error.to_json_string().contains(secret));
+
+    let invalid = backend
+        .stream(&request(), &binding, &CallControl::new())
+        .unwrap_err();
+    assert_eq!(invalid.code(), ErrorCode::ProtocolError);
+    assert_eq!(invalid.details().reason, Some("provider_stream_invalid"));
+    assert!(!invalid.to_json_string().contains(secret));
+
+    let incomplete = backend
+        .stream(&request(), &binding, &CallControl::new())
+        .unwrap_err();
+    assert_eq!(incomplete.code(), ErrorCode::ProtocolError);
+    assert_eq!(
+        incomplete.details().reason,
+        Some("provider_stream_incomplete")
+    );
+}
+
+#[test]
+fn sse_stream_pre_cancel_does_not_touch_transport() {
+    let transport = Arc::new(MockTransport::new(Vec::new()));
+    let backend = backend_with(transport.clone(), "secret", false);
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let error = backend
+        .stream(
+            &request(),
+            &streaming_binding("qwen-test", ModelLocality::Local),
+            &CallControl::new().with_cancel(cancel),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::Cancelled);
+    assert!(transport.requests().is_empty());
+}
+
+#[test]
+fn sse_stream_timeout_maps_to_transport_timeout() {
+    let chunks = vec![to_json_string(&sse_content_chunk("late"))];
+    let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+    let (address, _captured, handle) = spawn_server(
+        http_bytes(&sse_response(&refs, true)),
+        Duration::from_millis(300),
+    );
+    let backend = OpenAiCompatBackend::new(
+        "p-local",
+        OpenAiCompatConfig::new(format!("http://{address}/v1"), "qwen-test")
+            .with_api_key("secret")
+            .with_timeout_ms(40),
+    )
+    .unwrap();
+    let error = backend
+        .stream(
+            &request(),
+            &streaming_binding("qwen-test", ModelLocality::Local),
+            &CallControl::new(),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::TransportTimeout);
+    assert_eq!(error.details().reason, Some("read_timeout"));
+    let _ = handle.join();
 }
