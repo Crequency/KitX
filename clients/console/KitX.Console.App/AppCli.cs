@@ -27,6 +27,9 @@ public sealed record AppCli
     /// <summary>Headless real-Node run.authorize → approve → success probe (default u-local, KITX_CONSOLE_SMOKE=1).</summary>
     public bool ProbeApprovalAuthorize { get; init; }
 
+    /// <summary>Headless real-Node workflow probe (validate -> run kind=workflow -> succeeded -> trace; gated).</summary>
+    public bool ProbeWorkflow { get; init; }
+
     /// <summary>--probe-expect denied|succeeded: explicitly assert the system.info invoke outcome (optional).</summary>
     public string? ProbeExpect { get; init; }
 
@@ -53,6 +56,9 @@ public sealed record AppCli
 
     /// <summary>Short UI smoke (real Node, default u-local): authorize-this-run-and-approve via the approval page handlers.</summary>
     public bool AutoApprovalAuthorize { get; init; }
+
+    /// <summary>Short UI smoke (gated): drive the Workflow page (validate/run/status/trace) through its handlers.</summary>
+    public bool AutoWorkflow { get; init; }
 
     public bool ShowHelp { get; init; }
 
@@ -90,12 +96,14 @@ public sealed record AppCli
         var probeApproval = false;
         var probeApprovalApprove = false;
         var probeApprovalAuthorize = false;
+        var probeWorkflow = false;
         int? autoCloseMs = null;
         var autoInvoke = false;
         var autoPages = false;
         var autoAgent = false;
         var autoApproval = false;
         var autoApprovalAuthorize = false;
+        var autoWorkflow = false;
         var help = false;
         string? probeExpect = null;
 
@@ -121,6 +129,9 @@ public sealed record AppCli
                 case "--probe-approval-authorize":
                     probeApprovalAuthorize = true;
                     break;
+                case "--probe-workflow":
+                    probeWorkflow = true;
+                    break;
                 case "--probe-expect":
                     probeExpect = NextValue(args, ref index, "--probe-expect");
                     if (probeExpect is not ("denied" or "succeeded"))
@@ -140,6 +151,9 @@ public sealed record AppCli
                     break;
                 case "--auto-approval-authorize":
                     autoApprovalAuthorize = true;
+                    break;
+                case "--auto-workflow":
+                    autoWorkflow = true;
                     break;
                 case "--auto-close-ms":
                     var value = NextValue(args, ref index, "--auto-close-ms");
@@ -168,13 +182,17 @@ public sealed record AppCli
             throw new ArgumentException("--probe-approval-approve cannot be combined with --probe or --probe-approval.");
         if (probeApprovalApprove && string.IsNullOrWhiteSpace(devLabel))
             throw new ArgumentException("--probe-approval-approve requires --dev-test-identity <label>.");
+        if (probeWorkflow && !SmokeGateEnabled)
+            throw new ArgumentException("--probe-workflow requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+        if (probeWorkflow && (probe || probeApproval || probeApprovalApprove || probeApprovalAuthorize))
+            throw new ArgumentException("--probe-workflow cannot be combined with --probe or another --probe-approval* flag.");
         if (probeApprovalAuthorize && !SmokeGateEnabled)
             throw new ArgumentException("--probe-approval-authorize requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
         if (probeApprovalAuthorize && (probe || probeApproval || probeApprovalApprove))
             throw new ArgumentException("--probe-approval-authorize cannot be combined with --probe, --probe-approval or --probe-approval-approve.");
         if (probeApprovalAuthorize && !string.IsNullOrWhiteSpace(devLabel))
             throw new ArgumentException("--probe-approval-authorize requires default u-local identity (do not pass --dev-test-identity).");
-        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval || autoApprovalAuthorize) && !SmokeGateEnabled)
+        if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval || autoApprovalAuthorize || autoWorkflow) && !SmokeGateEnabled)
             throw new ArgumentException("--auto-* flags require environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
 
         return new AppCli
@@ -185,6 +203,7 @@ public sealed record AppCli
             ProbeApproval = probeApproval,
             ProbeApprovalApprove = probeApprovalApprove,
             ProbeApprovalAuthorize = probeApprovalAuthorize,
+            ProbeWorkflow = probeWorkflow,
             ProbeExpect = probeExpect,
             AutoCloseMs = autoCloseMs,
             AutoInvoke = autoInvoke,
@@ -192,6 +211,7 @@ public sealed record AppCli
             AutoAgent = autoAgent,
             AutoApproval = autoApproval,
             AutoApprovalAuthorize = autoApprovalAuthorize,
+            AutoWorkflow = autoWorkflow,
             ShowHelp = help,
         };
     }
@@ -253,6 +273,12 @@ public sealed record AppCli
                                     completed exitCode=0, exactly 1 Allow with grantId,
                                     usage.callsUsed=1, revokedAt non-null. This is the real
                                     (not FakeNode) Console authorization + execution path.
+          --probe-workflow          TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1; not combinable
+                                    with other probes): real Node system-info workflow fixture.
+                                    workflow.validate -> run.start kind=workflow -> run.status
+                                    until terminal -> steps -> run.trace (sanitized, afterSeq
+                                    paging). With --dev-test-identity expects succeeded exitCode=0;
+                                    without identity (default u-local) expects a permission error.
           --help                    Show this help.
 
         TEST / SMOKE-ONLY flags (--auto-* require KITX_CONSOLE_SMOKE=1; otherwise exit 2):
@@ -280,6 +306,12 @@ public sealed record AppCli
                                     approved, completed exitCode=0, Allow exactly 1 with that
                                     grantId, usage.callsUsed=1, revokedAt non-null. Any mismatch
                                     sets process exit 1. No auto-authorize and no scope override.
+          --auto-workflow           Short UI smoke (real Node, use --dev-test-identity for a
+                                    success): drive the Workflow page handlers — load the built-in
+                                    system-info fixture + inputs {includeProcess:true}, validate,
+                                    run.start kind=workflow, refresh status to succeeded, fetch
+                                    run.trace (incl. afterSeq paging). Hard-asserts and exits 1 on
+                                    any mismatch; no mouse/screenshot.
           --probe                   Headless flow; with --dev-test-identity it also revokes the
                                     isolated test grant of the throwaway Node it spawned. Also
                                     checks approvals.list and a finish-only run.start/status/cancel.

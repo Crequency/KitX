@@ -639,6 +639,33 @@ public sealed class NodeIpcClient : IAsyncDisposable
             .ConfigureAwait(false);
         var result = RequireResult(frame, "run.status");
 
+        IReadOnlyList<NodeWorkflowStep>? steps = null;
+        if (result.TryGetProperty("steps", out var stepsProperty) && stepsProperty.ValueKind == JsonValueKind.Array)
+        {
+            var parsedSteps = new List<NodeWorkflowStep>();
+            foreach (var item in stepsProperty.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                    continue;
+                parsedSteps.Add(new NodeWorkflowStep(
+                    ReadString(item, "nodeId") ?? string.Empty,
+                    ReadString(item, "status") ?? "unknown",
+                    GetLong(item, "durationMs"),
+                    ReadString(item, "errorCode"),
+                    ReadString(item, "capability"),
+                    ReadString(item, "skippedReason")
+                ));
+            }
+            steps = parsedSteps;
+        }
+
+        JsonElement? errorDetail = null;
+        if (result.TryGetProperty("error", out var errorProperty) && errorProperty.ValueKind == JsonValueKind.Object)
+            errorDetail = errorProperty.Clone();
+        JsonElement? usage = null;
+        if (result.TryGetProperty("usage", out var usageProperty) && usageProperty.ValueKind == JsonValueKind.Object)
+            usage = usageProperty.Clone();
+
         return new NodeAgentRunStatus(
             ReadString(result, "runId") ?? runId,
             ReadString(result, "traceId") ?? string.Empty,
@@ -648,7 +675,14 @@ public sealed class NodeIpcClient : IAsyncDisposable
             GetInt(result, "exitCode"),
             ReadString(result, "error"),
             GetInt(result, "pendingApprovals") ?? 0,
-            GetBool(result, "cancelRequested")
+            GetBool(result, "cancelRequested"),
+            ReadString(result, "kind"),
+            ReadString(result, "workflowId"),
+            GetLong(result, "workflowRevision"),
+            GetInt(result, "stepCount"),
+            steps,
+            errorDetail,
+            usage
         );
     }
 
@@ -707,6 +741,224 @@ public sealed class NodeIpcClient : IAsyncDisposable
             .ConfigureAwait(false);
         var result = RequireResult(frame, "run.authorize");
         return ParseRunAuthorization(result);
+    }
+
+    // ------------------------------------------------------------------ Workflow (PROTOCOL.md §3.7)
+
+    /// <summary>workflow.validate with an inline workflow IR object (also accepts JSON text).</summary>
+    public Task<NodeWorkflowValidateResult> ValidateWorkflowAsync(JsonElement definition, CancellationToken cancellationToken = default) =>
+        ValidateWorkflowCoreAsync(definition, cancellationToken);
+
+    /// <summary>workflow.validate with workflow definition JSON text (Node accepts object or text).</summary>
+    public Task<NodeWorkflowValidateResult> ValidateWorkflowAsync(string definitionJsonText, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(definitionJsonText);
+        return ValidateWorkflowCoreAsync(JsonSerializer.SerializeToElement(definitionJsonText), cancellationToken);
+    }
+
+    private async Task<NodeWorkflowValidateResult> ValidateWorkflowCoreAsync(JsonElement workflow, CancellationToken cancellationToken)
+    {
+        var parameters = new Dictionary<string, object?> { ["workflow"] = workflow };
+        var frame = await SendRequestAsync(
+                NewRequestId("console-workflow-validate"),
+                "workflow.validate",
+                JsonSerializer.SerializeToElement(parameters),
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "workflow.validate");
+
+        var issues = new List<NodeWorkflowIssue>();
+        if (result.TryGetProperty("issues", out var issuesProperty) && issuesProperty.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in issuesProperty.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                    continue;
+                issues.Add(new NodeWorkflowIssue(
+                    ReadString(item, "code") ?? string.Empty,
+                    ReadString(item, "severity") ?? string.Empty,
+                    ReadString(item, "message") ?? string.Empty,
+                    ReadString(item, "nodeId"),
+                    ReadString(item, "edgeId"),
+                    ReadString(item, "path")
+                ));
+            }
+        }
+
+        var requirements = new NodeWorkflowRequirements(
+            Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>(),
+            Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>());
+        if (result.TryGetProperty("requirements", out var requirementsProperty)
+            && requirementsProperty.ValueKind == JsonValueKind.Object)
+        {
+            requirements = new NodeWorkflowRequirements(
+                ReadStringArray(requirementsProperty, "capabilities"),
+                ReadStringArray(requirementsProperty, "permissions"),
+                ReadStringArray(requirementsProperty, "effects"),
+                ReadStringArray(requirementsProperty, "resources"),
+                ReadStringArray(requirementsProperty, "approvals"),
+                ReadStringArray(requirementsProperty, "contractApproval"),
+                ReadStringArray(requirementsProperty, "unresolved")
+            );
+        }
+
+        var availability = new List<NodeWorkflowAvailability>();
+        if (result.TryGetProperty("availability", out var availabilityProperty)
+            && availabilityProperty.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in availabilityProperty.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                    continue;
+                availability.Add(new NodeWorkflowAvailability(
+                    ReadString(item, "capability") ?? string.Empty,
+                    GetBool(item, "available"),
+                    GetBool(item, "testOnly"),
+                    ReadString(item, "reason")
+                ));
+            }
+        }
+
+        return new NodeWorkflowValidateResult(
+            ReadString(result, "workflowId") ?? string.Empty,
+            GetLong(result, "workflowRevision") ?? 0,
+            GetBool(result, "valid"),
+            GetInt(result, "errorCount") ?? 0,
+            GetInt(result, "warningCount") ?? 0,
+            issues,
+            ReadStringArray(result, "order"),
+            requirements,
+            GetLong(result, "normalizedEdges") ?? 0,
+            availability,
+            GetBool(result, "runnable")
+        );
+    }
+
+    /// <summary>
+    /// run.start kind=workflow — inline definition (object or JSON text), optional inputs object,
+    /// optional runId/traceId/deadline (wire "deadline" absolute Unix ms). No agent goal/script fields.
+    /// </summary>
+    public async Task<NodeWorkflowRunStartResult> StartWorkflowRunAsync(
+        NodeWorkflowRunStartRequest request,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Workflow.ValueKind is not (JsonValueKind.Object or JsonValueKind.String))
+            throw new ArgumentException("Workflow must be a JSON object or JSON text string.", nameof(request));
+
+        var parameters = new Dictionary<string, object?>
+        {
+            ["kind"] = "workflow",
+            ["workflow"] = request.Workflow,
+        };
+        if (request.Inputs is { } inputs)
+        {
+            if (inputs.ValueKind != JsonValueKind.Object)
+                throw new ArgumentException("Inputs must be a JSON object keyed by workflow input name.", nameof(request));
+            parameters["inputs"] = inputs;
+        }
+        if (!string.IsNullOrWhiteSpace(request.RunId))
+            parameters["runId"] = request.RunId;
+        if (!string.IsNullOrWhiteSpace(request.TraceId))
+            parameters["traceId"] = request.TraceId;
+        if (request.DeadlineMs is not null)
+            parameters["deadline"] = request.DeadlineMs.Value;
+
+        var frame = await SendRequestAsync(
+                NewRequestId("console-workflow-run-start"),
+                "run.start",
+                JsonSerializer.SerializeToElement(parameters),
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "run.start");
+
+        return new NodeWorkflowRunStartResult(
+            ReadString(result, "runId") ?? string.Empty,
+            ReadString(result, "traceId") ?? string.Empty,
+            ReadString(result, "status") ?? "unknown",
+            ReadString(result, "workflowId"),
+            GetLong(result, "workflowRevision")
+        );
+    }
+
+    /// <summary>run.trace — sanitized workflow trace page (afterSeq exclusive, limit page size).</summary>
+    public async Task<NodeWorkflowTraceResult> GetWorkflowTraceAsync(
+        string runId,
+        long? afterSeq = null,
+        int? limit = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (string.IsNullOrWhiteSpace(runId))
+            throw new ArgumentException("runId must be non-empty.", nameof(runId));
+        if (afterSeq is < 0)
+            throw new ArgumentOutOfRangeException(nameof(afterSeq), "afterSeq must be non-negative.");
+        if (limit is < 0)
+            throw new ArgumentOutOfRangeException(nameof(limit), "limit must be non-negative.");
+
+        var parameters = new Dictionary<string, object?> { ["runId"] = runId };
+        if (afterSeq is not null)
+            parameters["afterSeq"] = afterSeq.Value;
+        if (limit is not null)
+            parameters["limit"] = limit.Value;
+
+        var frame = await SendRequestAsync(
+                NewRequestId("console-run-trace"),
+                "run.trace",
+                JsonSerializer.SerializeToElement(parameters),
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "run.trace");
+
+        var events = new List<NodeWorkflowTraceEvent>();
+        if (result.TryGetProperty("events", out var eventsProperty) && eventsProperty.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in eventsProperty.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                    continue;
+                events.Add(new NodeWorkflowTraceEvent(
+                    GetLong(item, "seq") ?? 0,
+                    GetLong(item, "atMs") ?? 0,
+                    ReadString(item, "runId"),
+                    ReadString(item, "traceId"),
+                    ReadString(item, "kind") ?? string.Empty,
+                    ReadString(item, "nodeId"),
+                    ReadString(item, "capability"),
+                    item.TryGetProperty("detail", out var detailProperty) ? detailProperty.Clone() : null,
+                    ReadString(item, "detailDigest")
+                ));
+            }
+        }
+
+        JsonElement? redaction = null;
+        NodeWorkflowTraceRedaction? redactionInfo = null;
+        if (result.TryGetProperty("redaction", out var redactionProperty) && redactionProperty.ValueKind == JsonValueKind.Object)
+        {
+            redaction = redactionProperty.Clone();
+            redactionInfo = new NodeWorkflowTraceRedaction(
+                ReadString(redactionProperty, "policy"),
+                ReadStringArray(redactionProperty, "fields")
+            );
+        }
+
+        return new NodeWorkflowTraceResult(
+            ReadString(result, "runId") ?? runId,
+            ReadString(result, "traceId") ?? string.Empty,
+            GetBool(result, "available"),
+            ReadString(result, "reason"),
+            events,
+            GetLong(result, "total") ?? 0,
+            GetInt(result, "returned") ?? events.Count,
+            GetBool(result, "truncated"),
+            redaction,
+            GetLong(result, "afterSeq"),
+            redactionInfo
+        );
     }
 
     // ------------------------------------------------------------------ transport internals
@@ -1536,7 +1788,67 @@ public sealed class NodeIpcClient : IAsyncDisposable
             GetLong(item, "resolvedAtMs"),
             resolution,
             ReadString(item, "cardDigest") ?? string.Empty,
-            ParseAuthorizationScope(item)
+            ParseAuthorizationScope(item),
+            ParseWorkflowApprovalMaterial(item)
+        );
+    }
+
+    private static NodeWorkflowApprovalMaterial? ParseWorkflowApprovalMaterial(JsonElement item)
+    {
+        if (!item.TryGetProperty("workflow", out var workflow) || workflow.ValueKind != JsonValueKind.Object)
+            return null;
+
+        var inputs = new List<NodeWorkflowApprovalInput>();
+        if (workflow.TryGetProperty("inputs", out var inputsProperty) && inputsProperty.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in inputsProperty.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.Object)
+                    continue;
+                inputs.Add(new NodeWorkflowApprovalInput(
+                    ReadString(entry, "node") ?? string.Empty,
+                    ReadString(entry, "port") ?? string.Empty,
+                    ReadString(entry, "type"),
+                    ReadString(entry, "source"),
+                    GetBool(entry, "resolved"),
+                    ReadString(entry, "digest"),
+                    ReadString(entry, "description")
+                ));
+            }
+        }
+
+        var resources = new List<NodeWorkflowApprovalResource>();
+        if (workflow.TryGetProperty("resources", out var resourcesProperty) && resourcesProperty.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in resourcesProperty.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.Object)
+                    continue;
+                resources.Add(new NodeWorkflowApprovalResource(
+                    ReadString(entry, "node") ?? string.Empty,
+                    ReadString(entry, "port") ?? string.Empty,
+                    ReadString(entry, "fileId"),
+                    ReadString(entry, "mediaType"),
+                    ReadString(entry, "size"),
+                    ReadString(entry, "revision"),
+                    ReadString(entry, "digest")
+                ));
+            }
+        }
+
+        return new NodeWorkflowApprovalMaterial(
+            ReadString(workflow, "approvalId"),
+            ReadString(workflow, "runId"),
+            ReadString(workflow, "traceId"),
+            ReadString(workflow, "nodeId"),
+            ReadString(workflow, "prompt"),
+            ReadString(workflow, "capability"),
+            ReadString(workflow, "materialDigest"),
+            ReadStringArray(workflow, "permissions"),
+            ReadStringArray(workflow, "effects"),
+            ReadStringArray(workflow, "gates"),
+            inputs,
+            resources
         );
     }
 

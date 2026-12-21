@@ -1146,4 +1146,257 @@ internal static class ProbeRunner
             return string.Empty;
         return string.Join("; ", resources.Select(r => r.Kind + ":" + r.Pattern + (string.IsNullOrEmpty(r.Spec) ? "" : " spec=" + r.Spec)));
     }
+
+    // ------------------------------------------------------------------ --probe-workflow (real Node, system-info fixture)
+
+    /// <summary>
+    /// --probe-workflow (requires KITX_CONSOLE_SMOKE=1): real Node workflow.validate -> run.start
+    /// kind=workflow -> run.status -> succeeded/steps -> run.trace (sanitized, paged). With
+    /// --dev-test-identity the isolated wildcard grant allows the system-info fixture to succeed;
+    /// without it (default u-local) the expected outcome is a permission failure.
+    /// </summary>
+    public static async Task<int> RunWorkflowProbeAsync(AppCli cli)
+    {
+        var nodePath = cli.ResolveNodePath();
+        if (string.IsNullOrWhiteSpace(nodePath))
+        {
+            System.Console.Error.WriteLine("[probe-workflow] no node path: pass --node <path> or set KITX_NODE_PATH.");
+            return 2;
+        }
+
+        System.Console.WriteLine("[probe-workflow] node=" + nodePath);
+        System.Console.WriteLine("[probe-workflow] identity=" + (cli.UsesDevTestIdentity
+            ? "DEV/TEST isolated test identity via --identity " + cli.DevTestIdentityLabel + " (expects workflow success)"
+            : "default u-local (expects permission failure)"));
+
+        await using var session = new ConsoleStartupSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        if (!await session.ConnectAsync(cli.CreateNodeOptions(nodePath), timeout.Token))
+        {
+            System.Console.Error.WriteLine("[probe-workflow] connect failed: " + (session.LastErrorText ?? "unknown"));
+            return 1;
+        }
+
+        var ready = session.ReadyInfo;
+        System.Console.WriteLine("[probe-workflow] ready principal=" + (ready?.Principal?.Kind ?? "?") + "/" + (ready?.Principal?.Id ?? "?")
+            + " grants=" + (ready?.GrantCount?.ToString() ?? "?")
+            + " isolatedTestIdentity=" + (ready?.IsolatedTestIdentity ?? false));
+
+        async Task<int> FailAsync(string message)
+        {
+            System.Console.WriteLine("[probe-workflow][FAIL] " + message);
+            await session.DisconnectAsync(timeout.Token);
+            return 1;
+        }
+
+        using var definitionDocument = JsonDocument.Parse(WorkflowExamples.SystemInfoJson);
+        var definition = definitionDocument.RootElement.Clone();
+
+        NodeWorkflowValidateResult validation;
+        try
+        {
+            validation = await session.ValidateWorkflowAsync(definition, timeout.Token);
+        }
+        catch (Exception exception)
+        {
+            return await FailAsync("workflow.validate failed: " + ConsoleStartupSession.DescribeError(exception));
+        }
+        System.Console.WriteLine("[probe-workflow] validate: workflowId=" + validation.WorkflowId
+            + " workflowRevision=" + validation.WorkflowRevision + " valid=" + (validation.Valid ? "true" : "false")
+            + " runnable=" + (validation.Runnable ? "true" : "false") + " errorCount=" + validation.ErrorCount
+            + " warningCount=" + validation.WarningCount + " normalizedEdges=" + validation.NormalizedEdges
+            + " issues=" + validation.Issues.Count + " order=[" + string.Join(",", validation.Order) + "]");
+        System.Console.WriteLine("[probe-workflow] requirements capabilities=[" + string.Join(",", validation.Requirements.Capabilities)
+            + "] permissions=[" + string.Join(",", validation.Requirements.Permissions)
+            + "] effects=[" + string.Join(",", validation.Requirements.Effects)
+            + "] resources=[" + string.Join(",", validation.Requirements.Resources)
+            + "] approvals=[" + string.Join(",", validation.Requirements.Approvals)
+            + "] contractApproval=[" + string.Join(",", validation.Requirements.ContractApproval)
+            + "] unresolved=[" + string.Join(",", validation.Requirements.Unresolved) + "]");
+        foreach (var availability in validation.Availability)
+            System.Console.WriteLine("[probe-workflow] availability " + availability.Capability
+                + " available=" + (availability.Available ? "true" : "false")
+                + " testOnly=" + (availability.TestOnly ? "true" : "false")
+                + " reason=" + (availability.Reason ?? "-"));
+        foreach (var issue in validation.Issues)
+            System.Console.WriteLine("[probe-workflow] issue [" + issue.Severity + "] " + issue.Code + ": " + issue.Message);
+
+        if (validation.WorkflowId != "wf-cli-system-info" || validation.WorkflowRevision != 1)
+            return await FailAsync("validate returned unexpected workflowId/workflowRevision");
+        if (!validation.Valid || !validation.Runnable || validation.ErrorCount != 0)
+            return await FailAsync("system-info fixture must validate as valid/runnable with errorCount=0");
+        if (validation.Order.Count == 0 || !validation.Order.Contains("info"))
+            return await FailAsync("validate order missing info node");
+        if (!validation.Requirements.Capabilities.Contains("kitx.system.info@1"))
+            return await FailAsync("requirements.capabilities missing kitx.system.info@1");
+        if (!validation.Availability.Any(a => a.Capability == "kitx.system.info@1" && a.Available))
+            return await FailAsync("availability missing available kitx.system.info@1");
+
+        using var inputsDocument = JsonDocument.Parse(WorkflowExamples.SystemInfoInputsJson);
+        NodeWorkflowRunStartResult? started = null;
+        NodeIpcException? startError = null;
+        try
+        {
+            started = await session.StartWorkflowRunAsync(
+                new NodeWorkflowRunStartRequest(definition, inputsDocument.RootElement.Clone()), timeout.Token);
+        }
+        catch (NodeIpcException exception)
+        {
+            startError = exception;
+        }
+        catch (Exception exception)
+        {
+            return await FailAsync("run.start(kind=workflow) unexpected failure: " + ConsoleStartupSession.DescribeError(exception));
+        }
+
+        if (!cli.UsesDevTestIdentity)
+        {
+            var startErrorText = startError is null
+                ? ""
+                : startError.Code + " " + startError.Message + " " + (startError.Error?.Details?.GetRawText() ?? string.Empty);
+            if (startError is not null)
+            {
+                System.Console.WriteLine("[probe-workflow] u-local expected error: run.start failed code=" + startError.Code
+                    + " message=" + startError.Message + " details=" + (startError.Error?.Details?.GetRawText() ?? "-"));
+                if (!startErrorText.Contains("permission", StringComparison.OrdinalIgnoreCase)
+                    && !startErrorText.Contains("denied", StringComparison.OrdinalIgnoreCase))
+                    return await FailAsync("u-local run.start failed but not with a permission error: " + startErrorText);
+                System.Console.WriteLine("[probe-workflow] PASS (u-local expected permission failure; no workflow execution)");
+                await session.DisconnectAsync(timeout.Token);
+                return 0;
+            }
+            if (started is null)
+                return await FailAsync("u-local run.start returned neither result nor error");
+
+            NodeAgentRunStatus? deniedTerminal = null;
+            for (var attempt = 0; attempt < 150; attempt++)
+            {
+                await Task.Delay(100, timeout.Token);
+                try
+                {
+                    var s = await session.GetWorkflowRunStatusAsync(started.RunId, timeout.Token);
+                    if (IsTerminalWorkflowStatus(s.Status)) { deniedTerminal = s; break; }
+                }
+                catch (Exception exception)
+                {
+                    return await FailAsync("u-local run.status failed: " + ConsoleStartupSession.DescribeError(exception));
+                }
+            }
+            if (deniedTerminal is null)
+                return await FailAsync("u-local workflow did not reach a terminal state");
+            var deniedText = (deniedTerminal.Error ?? "") + " " + (deniedTerminal.ErrorDetail?.GetRawText() ?? "");
+            System.Console.WriteLine("[probe-workflow] u-local run.status: status=" + deniedTerminal.Status
+                + " exitCode=" + (deniedTerminal.ExitCode?.ToString() ?? "-") + " error=" + deniedText);
+            if (deniedTerminal.Status == "succeeded" || deniedTerminal.ExitCode == 0)
+                return await FailAsync("u-local workflow unexpectedly succeeded");
+            if (!deniedText.Contains("permission", StringComparison.OrdinalIgnoreCase)
+                && !deniedText.Contains("denied", StringComparison.OrdinalIgnoreCase))
+                return await FailAsync("u-local workflow failed without a permission error: " + deniedText);
+            System.Console.WriteLine("[probe-workflow] PASS (u-local expected permission failure)");
+            await session.DisconnectAsync(timeout.Token);
+            return 0;
+        }
+
+        if (startError is not null)
+            return await FailAsync("dev-test run.start(kind=workflow) failed: " + ConsoleStartupSession.DescribeError(startError));
+        if (started is null)
+            return await FailAsync("run.start(kind=workflow) returned null");
+        System.Console.WriteLine("[probe-workflow] run.start: runId=" + started.RunId + " traceId=" + started.TraceId
+            + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
+            + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-"));
+        if (started.WorkflowId != validation.WorkflowId || started.WorkflowRevision != validation.WorkflowRevision)
+            return await FailAsync("run.start workflowId/workflowRevision mismatch");
+
+        NodeAgentRunStatus? terminal = null;
+        for (var attempt = 0; attempt < 200; attempt++)
+        {
+            await Task.Delay(100, timeout.Token);
+            try
+            {
+                var status = await session.GetWorkflowRunStatusAsync(started.RunId, timeout.Token);
+                if (IsTerminalWorkflowStatus(status.Status))
+                {
+                    terminal = status;
+                    break;
+                }
+            }
+            catch (Exception exception)
+            {
+                return await FailAsync("run.status failed: " + ConsoleStartupSession.DescribeError(exception));
+            }
+        }
+        if (terminal is null)
+            return await FailAsync("workflow did not reach a terminal state");
+        System.Console.WriteLine("[probe-workflow] run.status: kind=" + (terminal.Kind ?? "-")
+            + " status=" + terminal.Status + " exitCode=" + (terminal.ExitCode?.ToString() ?? "-")
+            + " pendingApprovals=" + terminal.PendingApprovals + " stepCount=" + (terminal.StepCount?.ToString() ?? "-")
+            + " steps=" + (terminal.Steps?.Count.ToString() ?? "-") + " error=" + (terminal.Error ?? terminal.ErrorDetail?.GetRawText() ?? "-"));
+        if (terminal.Kind != "workflow" || terminal.Status != "succeeded" || terminal.ExitCode != 0)
+            return await FailAsync("dev-test workflow must end kind=workflow status=succeeded exitCode=0");
+        if (terminal.Steps is null || terminal.Steps.Count == 0)
+            return await FailAsync("run.status has no steps");
+        if (terminal.StepCount is not null && terminal.StepCount != terminal.Steps.Count)
+            return await FailAsync("stepCount does not match steps.length");
+        foreach (var step in terminal.Steps)
+            System.Console.WriteLine("[probe-workflow] step " + step.NodeId + " status=" + step.Status
+                + " durationMs=" + (step.DurationMs?.ToString() ?? "-")
+                + " errorCode=" + (step.ErrorCode ?? "-") + " capability=" + (step.Capability ?? "-")
+                + " skippedReason=" + (step.SkippedReason ?? "-"));
+        if (!terminal.Steps.Any(s => s.NodeId == "info" && s.Status == "succeeded"))
+            return await FailAsync("steps missing succeeded info node");
+
+        NodeWorkflowTraceResult trace;
+        try
+        {
+            trace = await session.GetWorkflowTraceAsync(started.RunId, null, 50, timeout.Token);
+        }
+        catch (Exception exception)
+        {
+            return await FailAsync("run.trace failed: " + ConsoleStartupSession.DescribeError(exception));
+        }
+        System.Console.WriteLine("[probe-workflow] run.trace: available=" + (trace.Available ? "true" : "false")
+            + " reason=" + (trace.Reason ?? "-") + " total=" + trace.Total + " returned=" + trace.Returned
+            + " truncated=" + (trace.Truncated ? "true" : "false") + " afterSeq=" + (trace.AfterSeq?.ToString() ?? "-")
+            + " events=" + trace.Events.Count + " redactionPolicy=" + (trace.RedactionInfo?.Policy ?? "-")
+            + " redactionFields=" + (trace.RedactionInfo?.Fields.Count.ToString() ?? "-"));
+        if (!trace.Available || trace.Events.Count == 0)
+            return await FailAsync("run.trace must be available with events after succeeded workflow");
+        if (trace.Redaction is null)
+            return await FailAsync("run.trace available but no redaction report");
+        if (trace.Events.Any(e => e.Seq <= 0))
+            return await FailAsync("trace event seq must be positive");
+        for (var i = 1; i < trace.Events.Count; i++)
+            if (trace.Events[i].Seq <= trace.Events[i - 1].Seq)
+                return await FailAsync("trace events are not strictly increasing by seq");
+
+        foreach (var evt in trace.Events.Take(8))
+            System.Console.WriteLine("[probe-workflow] trace seq=" + evt.Seq + " kind=" + evt.Kind
+                + " nodeId=" + (evt.NodeId ?? "-") + " capability=" + (evt.Capability ?? "-")
+                + " detailDigest=" + (evt.DetailDigest ?? "-")
+                + " detailLen=" + (evt.Detail?.GetRawText().Length.ToString() ?? "-"));
+
+        // Verify afterSeq paging: a small first page must not include the next page's events.
+        var firstPage = await session.GetWorkflowTraceAsync(started.RunId, null, 2, timeout.Token);
+        if (!firstPage.Available || firstPage.Events.Count == 0 || firstPage.Returned > 2)
+            return await FailAsync("trace afterSeq paging: invalid first small page");
+        if (firstPage.Total > firstPage.Events.Count && !firstPage.Truncated)
+            return await FailAsync("trace first page with more remaining must be truncated=true");
+        if (firstPage.Total > firstPage.Events.Count)
+        {
+            var nextPage = await session.GetWorkflowTraceAsync(started.RunId, firstPage.Events[^1].Seq, 2, timeout.Token);
+            System.Console.WriteLine("[probe-workflow] trace afterSeq=" + firstPage.Events[^1].Seq
+                + " -> returned=" + nextPage.Returned + " total=" + nextPage.Total
+                + " truncated=" + (nextPage.Truncated ? "true" : "false")
+                + " firstSeq=" + (nextPage.Events.Count > 0 ? nextPage.Events[0].Seq.ToString() : "-"));
+            if (nextPage.Available && nextPage.Events.Count > 0 && nextPage.Events[0].Seq <= firstPage.Events[^1].Seq)
+                return await FailAsync("trace afterSeq did not advance past the previous page");
+        }
+
+        System.Console.WriteLine("[probe-workflow] PASS: validate -> run.start kind=workflow -> succeeded exitCode=0 -> steps -> trace available/redaction -> afterSeq paging");
+        await session.DisconnectAsync(timeout.Token);
+        return 0;
+    }
+
+    private static bool IsTerminalWorkflowStatus(string? status) =>
+        status is "succeeded" or "partial_failure" or "failed" or "cancelled" or "deadline_exceeded" or "budget_exceeded" or "invalid";
 }

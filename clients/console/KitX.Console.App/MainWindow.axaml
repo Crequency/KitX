@@ -69,6 +69,7 @@
                     <Button x:Name="NavGrantsButton" Classes="nav" Content="授权" Tag="grants" Click="OnNavClick"/>
                     <Button x:Name="NavApprovalsButton" Classes="nav" Content="审批" Tag="approvals" Click="OnNavClick"/>
                     <Button x:Name="NavAgentRunButton" Classes="nav" Content="Agent 运行" Tag="agentrun" Click="OnNavClick"/>
+                    <Button x:Name="NavWorkflowButton" Classes="nav" Content="工作流" Tag="workflow" Click="OnNavClick"/>
                     <Button x:Name="NavInvocationsButton" Classes="nav" Content="运行历史" Tag="invocations" Click="OnNavClick"/>
                     <Button x:Name="NavAuditButton" Classes="nav" Content="审计" Tag="audit" Click="OnNavClick"/>
                     <Border Classes="navItem">
@@ -424,6 +425,46 @@
 
                 <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto">
                     <TextBlock x:Name="AgentRunStatusDetailsText" FontSize="12" Foreground="#A9B8C9" TextWrapping="Wrap"/>
+                </ScrollViewer>
+            </Grid>
+
+            <Grid x:Name="WorkflowPanel" Grid.Column="1" IsVisible="False" RowDefinitions="Auto,Auto,Auto,*" Margin="22,18,22,18">
+                <StackPanel Grid.Row="0" Spacing="3">
+                    <TextBlock Text="工作流（workflow.validate / run.start kind=workflow / run.trace）" FontSize="23" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
+                    <TextBlock Text="inline definition JSON + inputs。Validate 是静态预检（不建 run、不执行、不授权）；Run 才启动 workflow。Trace 只显示 Node 返回的已脱敏视图（可用/截断/redaction/seq），不会回退 raw。workflow 审批卡没有 authorizationScope：只能走「仅批准（不授权）」/Deny，绝不为它调用 run.authorize。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                </StackPanel>
+
+                <Border Grid.Row="1" Classes="card" Margin="0,12,0,10">
+                    <StackPanel Spacing="6">
+                        <TextBlock Classes="sectionLabel" Text="WORKFLOW DEFINITION JSON（object 或 JSON 文本；可粘贴或加载 system-info 示例）"/>
+                        <TextBox x:Name="WorkflowDefinitionBox" FontSize="11" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="130" MaxHeight="210"/>
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="WorkflowLoadExampleButton" Content="加载 system-info 示例"/>
+                            <Button x:Name="WorkflowValidateButton" Content="校验（workflow.validate）" Classes="primary"/>
+                        </StackPanel>
+                        <TextBlock Classes="sectionLabel" Text="INPUTS JSON（可选，object；含必填 input 时必须提供，例 {&quot;includeProcess&quot;:true}）"/>
+                        <TextBox x:Name="WorkflowInputsBox" FontSize="11" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="34" MaxHeight="70"/>
+                        <WrapPanel Orientation="Horizontal">
+                            <Button x:Name="WorkflowRunButton" Content="启动 Workflow run（kind=workflow）" Classes="primary" Margin="0,0,8,4"/>
+                            <Button x:Name="WorkflowRefreshStatusButton" Content="刷新 run.status" Margin="0,0,8,4"/>
+                            <Button x:Name="WorkflowCancelButton" Content="取消 run" Margin="0,0,8,4"/>
+                            <Button x:Name="WorkflowTraceButton" Content="获取 run.trace" Margin="0,0,8,4"/>
+                            <Button x:Name="WorkflowTraceMoreButton" Content="加载更多 trace（afterSeq）" Margin="0,0,0,4"/>
+                        </WrapPanel>
+                        <TextBlock x:Name="WorkflowFeedbackText" FontSize="12" Foreground="#BFE3C9" TextWrapping="Wrap" IsVisible="False"/>
+                    </StackPanel>
+                </Border>
+
+                <ScrollViewer Grid.Row="2" MaxHeight="220" VerticalScrollBarVisibility="Auto" Margin="0,0,0,8">
+                    <StackPanel Spacing="5">
+                        <TextBlock x:Name="WorkflowValidationText" FontSize="12" Foreground="#A9B8C9" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="WorkflowRunSummaryText" FontSize="12" Foreground="#BFE3C9" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="WorkflowStepsText" FontSize="11" Foreground="#A9B8C9" TextWrapping="Wrap" FontFamily="Consolas"/>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto">
+                    <TextBlock x:Name="WorkflowTraceText" FontSize="11" Foreground="#A9B8C9" TextWrapping="Wrap" FontFamily="Consolas"/>
                 </ScrollViewer>
             </Grid>
 

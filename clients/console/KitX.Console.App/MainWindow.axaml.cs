@@ -132,6 +132,31 @@ public partial class MainWindow : Window
     private TextBlock _agentRunStatusDetailsText = null!;
     private bool _agentBusy;
 
+    // --- Workflow page: workflow.validate / run.start kind=workflow / run.status / run.trace / run.cancel ---
+    private Grid _workflowPanel = null!;
+    private Button _navWorkflowButton = null!;
+    private TextBox _workflowDefinitionBox = null!;
+    private TextBox _workflowInputsBox = null!;
+    private Button _workflowLoadExampleButton = null!;
+    private Button _workflowValidateButton = null!;
+    private Button _workflowRunButton = null!;
+    private Button _workflowRefreshStatusButton = null!;
+    private Button _workflowCancelButton = null!;
+    private Button _workflowTraceButton = null!;
+    private Button _workflowTraceMoreButton = null!;
+    private TextBlock _workflowFeedbackText = null!;
+    private TextBlock _workflowValidationText = null!;
+    private TextBlock _workflowRunSummaryText = null!;
+    private TextBlock _workflowStepsText = null!;
+    private TextBlock _workflowTraceText = null!;
+    private NodeWorkflowValidateResult? _workflowValidation;
+    private NodeWorkflowRunStartResult? _workflowRunStarted;
+    private NodeAgentRunStatus? _workflowRunStatus;
+    private NodeWorkflowTraceResult? _workflowTraceResult;
+    private readonly List<NodeWorkflowTraceEvent> _workflowTraceEvents = new();
+    private bool _workflowBusy;
+    private const int WorkflowTracePageSize = 5;
+
     // Lightweight UI-thread auto-refresh: 2s approvals (always while connected on page) / agentrun (non-terminal).
     private readonly DispatcherTimer _autoRefreshTimer = new() { Interval = TimeSpan.FromSeconds(2) };
     private bool _autoRefreshBusy;
@@ -277,6 +302,23 @@ public partial class MainWindow : Window
         _agentRunSummaryText = FindRequired<TextBlock>("AgentRunSummaryText");
         _agentRunStatusDetailsText = FindRequired<TextBlock>("AgentRunStatusDetailsText");
 
+        _workflowPanel = FindRequired<Grid>("WorkflowPanel");
+        _navWorkflowButton = FindRequired<Button>("NavWorkflowButton");
+        _workflowDefinitionBox = FindRequired<TextBox>("WorkflowDefinitionBox");
+        _workflowInputsBox = FindRequired<TextBox>("WorkflowInputsBox");
+        _workflowLoadExampleButton = FindRequired<Button>("WorkflowLoadExampleButton");
+        _workflowValidateButton = FindRequired<Button>("WorkflowValidateButton");
+        _workflowRunButton = FindRequired<Button>("WorkflowRunButton");
+        _workflowRefreshStatusButton = FindRequired<Button>("WorkflowRefreshStatusButton");
+        _workflowCancelButton = FindRequired<Button>("WorkflowCancelButton");
+        _workflowTraceButton = FindRequired<Button>("WorkflowTraceButton");
+        _workflowTraceMoreButton = FindRequired<Button>("WorkflowTraceMoreButton");
+        _workflowFeedbackText = FindRequired<TextBlock>("WorkflowFeedbackText");
+        _workflowValidationText = FindRequired<TextBlock>("WorkflowValidationText");
+        _workflowRunSummaryText = FindRequired<TextBlock>("WorkflowRunSummaryText");
+        _workflowStepsText = FindRequired<TextBlock>("WorkflowStepsText");
+        _workflowTraceText = FindRequired<TextBlock>("WorkflowTraceText");
+
         _grantsListBox.ItemsSource = _grantRows;
         _invocationsListBox.ItemsSource = _invocationRows;
         _auditListBox.ItemsSource = _auditRows;
@@ -315,6 +357,14 @@ public partial class MainWindow : Window
         _agentStartButton.Click += OnAgentStartClick;
         _agentRefreshStatusButton.Click += OnAgentRefreshStatusClick;
         _agentCancelButton.Click += OnAgentCancelClick;
+        _navWorkflowButton.Click += OnNavClick;
+        _workflowLoadExampleButton.Click += OnWorkflowLoadExampleClick;
+        _workflowValidateButton.Click += OnWorkflowValidateClick;
+        _workflowRunButton.Click += OnWorkflowRunClick;
+        _workflowRefreshStatusButton.Click += OnWorkflowRefreshStatusClick;
+        _workflowCancelButton.Click += OnWorkflowCancelClick;
+        _workflowTraceButton.Click += OnWorkflowTraceClick;
+        _workflowTraceMoreButton.Click += OnWorkflowTraceMoreClick;
 
         _connectButton.Click += OnConnectClick;
         _disconnectButton.Click += OnDisconnectClick;
@@ -495,6 +545,9 @@ public partial class MainWindow : Window
 
         if (_cli.AutoApprovalAuthorize && _session.State == NodeConnectionState.Connected)
             await RunAutoApprovalAuthorizeSmokeAsync();
+
+        if (_cli.AutoWorkflow && _session.State == NodeConnectionState.Connected)
+            await RunAutoWorkflowSmokeAsync();
     }
 
     /// <summary>--auto-pages (short UI smoke): drive the same page handlers the nav buttons call.</summary>
@@ -1227,6 +1280,7 @@ public partial class MainWindow : Window
         RenderAudit();
         RenderApprovals();
         RenderAgentRun();
+        RenderWorkflow();
         UpdateAutoRefreshTimer();
     }
 
@@ -1322,6 +1376,7 @@ public partial class MainWindow : Window
         _grantsPanel.IsVisible = page == "grants";
         _approvalsPanel.IsVisible = page == "approvals";
         _agentRunPanel.IsVisible = page == "agentrun";
+        _workflowPanel.IsVisible = page == "workflow";
         _invocationsPanel.IsVisible = page == "invocations";
         _auditPanel.IsVisible = page == "audit";
 
@@ -1329,6 +1384,7 @@ public partial class MainWindow : Window
         SetNavActive(_navGrantsButton, page == "grants");
         SetNavActive(_navApprovalsButton, page == "approvals");
         SetNavActive(_navAgentRunButton, page == "agentrun");
+        SetNavActive(_navWorkflowButton, page == "workflow");
         SetNavActive(_navInvocationsButton, page == "invocations");
         SetNavActive(_navAuditButton, page == "audit");
 
@@ -1964,8 +2020,10 @@ public partial class MainWindow : Window
                 "确认「仅批准（不授权）」审批卡 " + row.ApprovalId + " 吗？\n"
                 + "kind: " + row.TitleText + "\n"
                 + "expectedCardDigest: " + row.CardDigest + "\n"
-                + "仅调用 approvals.resolve approve，不调用 run.authorize（不签发本轮窄 grant）。没有匹配 grant 时 governance 仍会 permission.denied：run 可能 terminal 但 exitCode 非 0、无 Allow audit / invocation。\n"
-                + "这是高级/负例路径；scope=once，决定不可更改。";
+                + (row.IsWorkflowCard
+                    ? "这是 workflow 审批卡：authorizationScope 不适用，不能也不应该调用 run.authorize（workflow 不支持）。\n确认后只调用 approvals.resolve approve（带 expectedCardDigest）；该审批由 workflow broker 唤醒，仅此实际批准上下文可放行。\n"
+                    : "仅调用 approvals.resolve approve，不调用 run.authorize（不签发本轮窄 grant）。没有匹配 grant 时 governance 仍会 permission.denied：run 可能 terminal 但 exitCode 非 0、无 Allow audit / invocation。\n这是高级/负例路径；")
+                + "scope=once，决定不可更改。";
         }
         else
         {
@@ -2004,6 +2062,7 @@ public partial class MainWindow : Window
             return;
 
         var authorizing = decision == "authorize_approve";
+        var workflowApproval = (_approvalsListBox.SelectedItem as ApprovalRow)?.IsWorkflowCard == true;
         var resolveDecision = decision == "deny" ? "deny" : "approve";
         var stage = authorizing ? "run.authorize" : "approvals.resolve";
 
@@ -2072,7 +2131,9 @@ public partial class MainWindow : Window
                     + " · expiresAtMs=" + authorization.Constraints.ExpiresAtMs
                     + " · requireApproval=" + (authorization.Constraints.RequireApproval ? "true" : "false");
             else if (decision == "approve")
-                feedback += "\n注意：仅批准（不授权）— 未调用 run.authorize；没有匹配 grant 时 governance 会 permission.denied（无 Allow audit / invocation）。";
+                feedback += workflowApproval
+                    ? "\nworkflow 审批卡：仅调用 approvals.resolve approve（未调用 run.authorize；workflow 不支持，authorizationScope 不适用）；由 workflow broker 唤醒继续。"
+                    : "\n注意：仅批准（不授权）— 未调用 run.authorize；没有匹配 grant 时 governance 会 permission.denied（无 Allow audit / invocation）。";
             else
                 feedback += "\n未调用 run.authorize（Deny）。";
 
@@ -2449,6 +2510,581 @@ public partial class MainWindow : Window
 
         _agentRunStatusDetailsText.Text = builder.ToString();
     }
+
+    /// <summary>
+    /// --auto-workflow (gated smoke; run with --dev-test-identity for the success path):
+    /// loads the built-in system-info workflow fixture into the Workflow page, then drives the
+    /// real page handlers: validate -> run.start kind=workflow -> refresh status to succeeded
+    /// -> steps -> run.trace. Any assertion mismatch sets Program.SmokeExitCode=1 (exit1).
+    /// </summary>
+    private async Task RunAutoWorkflowSmokeAsync()
+    {
+        void Fail(string message)
+        {
+            Program.SmokeExitCode = 1;
+            System.Console.WriteLine("[app] auto-workflow: FAIL " + message);
+        }
+
+        await ShowPageAsync("workflow");
+        if (_session.State != NodeConnectionState.Connected)
+        {
+            Fail("not connected");
+            return;
+        }
+        if (!_cli.UsesDevTestIdentity)
+        {
+            Fail("--auto-workflow success smoke requires --dev-test-identity (dev-test wildcard grant); default u-local is expected to fail with permission.denied");
+            return;
+        }
+
+        _workflowDefinitionBox.Text = WorkflowExamples.SystemInfoJson;
+        _workflowInputsBox.Text = WorkflowExamples.SystemInfoInputsJson;
+        Render();
+        System.Console.WriteLine("[app] auto-workflow: loaded system-info fixture page=workflow");
+
+        var validated = await ValidateWorkflowFromUiAsync();
+        var validation = _workflowValidation;
+        if (!validated || validation is null || !validation.Valid || !validation.Runnable
+            || validation.ErrorCount != 0 || validation.Order.Count == 0
+            || !validation.Requirements.Capabilities.Contains("kitx.system.info@1"))
+        {
+            Fail("workflow.validate result invalid (valid/runnable/order/requirements)");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow: validate workflowId=" + validation.WorkflowId
+            + " workflowRevision=" + validation.WorkflowRevision + " valid=true runnable=true errorCount=0"
+            + " normalizedEdges=" + validation.NormalizedEdges + " issues=" + validation.Issues.Count
+            + " order=[" + string.Join(",", validation.Order) + "] availability=" + validation.Availability.Count);
+
+        var startedOk = await StartWorkflowFromUiAsync();
+        var started = _workflowRunStarted;
+        if (!startedOk || started is null || started.WorkflowId != validation.WorkflowId
+            || started.WorkflowRevision != validation.WorkflowRevision)
+        {
+            Fail("run.start(kind=workflow) failed or workflowId/revision mismatch");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow: run.start runId=" + started.RunId + " traceId=" + started.TraceId
+            + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
+            + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-"));
+
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (DateTime.UtcNow < deadline && !IsTerminalWorkflowStatus(_workflowRunStatus?.Status))
+        {
+            await Task.Delay(100);
+            await RefreshWorkflowStatusFromUiAsync();
+        }
+        var status = _workflowRunStatus;
+        if (status is null || status.Kind != "workflow" || status.Status != "succeeded" || status.ExitCode != 0
+            || status.Steps is null || status.Steps.Count == 0)
+        {
+            Fail("workflow run.status did not reach kind=workflow status=succeeded exitCode=0 with steps");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow: run.status status=" + status.Status + " exitCode=" + status.ExitCode
+            + " kind=" + status.Kind + " stepCount=" + status.Steps.Count
+            + " steps=" + string.Join(",", status.Steps.Select(s => s.NodeId + ":" + s.Status)));
+        if (!status.Steps.Any(s => s.NodeId == "info" && s.Status == "succeeded"))
+        {
+            Fail("workflow steps missing succeeded info node");
+            return;
+        }
+
+        var traceOk = await LoadWorkflowTraceFromUiAsync(append: false);
+        var trace = _workflowTraceResult;
+        if (!traceOk || trace is null || !trace.Available || trace.Events.Count == 0 || trace.Redaction is null)
+        {
+            Fail("run.trace not available/redaction missing after succeeded workflow");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow: run.trace available=true total=" + trace.Total
+            + " returned=" + trace.Returned + " truncated=" + (trace.Truncated ? "true" : "false")
+            + " redactionPolicy=" + (trace.RedactionInfo?.Policy ?? "-")
+            + " events=" + _workflowTraceEvents.Count);
+        if (_workflowTraceEvents.Zip(_workflowTraceEvents.Skip(1), (a, b) => b.Seq > a.Seq).Any(ok => !ok))
+        {
+            Fail("workflow trace events are not strictly increasing by seq");
+            return;
+        }
+
+        if (trace.Total > _workflowTraceEvents.Count)
+        {
+            var before = _workflowTraceEvents.Count;
+            var lastSeq = _workflowTraceEvents[^1].Seq;
+            var moreOk = await LoadWorkflowTraceFromUiAsync(append: true);
+            System.Console.WriteLine("[app] auto-workflow: load more afterSeq=" + lastSeq
+                + " ok=" + (moreOk ? "true" : "false") + " loadedBefore=" + before
+                + " loadedAfter=" + _workflowTraceEvents.Count);
+            if (!moreOk || _workflowTraceEvents.Count <= before
+                || _workflowTraceEvents[before].Seq <= lastSeq)
+            {
+                Fail("workflow trace load more via afterSeq did not advance events");
+                return;
+            }
+        }
+
+        System.Console.WriteLine("[app] auto-workflow: PASS workflowId=" + validation.WorkflowId
+            + " runId=" + started.RunId + " status=succeeded exitCode=0 steps=" + status.Steps.Count
+            + " traceEvents=" + _workflowTraceEvents.Count + " redaction=present");
+        await ShowPageAsync("startup");
+    }
+
+    // ------------------------------------------------------------------ Workflow page (workflow.validate / run.start kind=workflow / run.trace)
+
+    private static bool IsTerminalWorkflowStatus(string? status) =>
+        status is "succeeded" or "partial_failure" or "failed" or "cancelled" or "deadline_exceeded" or "budget_exceeded" or "invalid";
+
+    private void SetWorkflowFeedback(string text, string color)
+    {
+        _workflowFeedbackText.IsVisible = true;
+        _workflowFeedbackText.Foreground = new SolidColorBrush(Color.Parse(color));
+        _workflowFeedbackText.Text = text;
+    }
+
+    private static string DescribeWorkflowError(Exception exception)
+    {
+        var text = ConsoleStartupSession.DescribeError(exception);
+        if (exception is not NodeIpcException { Error: { } error })
+            return text;
+        text += " · error.code=" + error.Code + " · layer=" + error.Layer
+            + " · retryable=" + (error.Retryable ? "true" : "false");
+        if (error.Details is { } details)
+            text += " · details=" + details.GetRawText();
+        return text;
+    }
+
+    private void RenderWorkflow()
+    {
+        var connected = _session.State == NodeConnectionState.Connected;
+        var busy = _workflowBusy;
+        _workflowLoadExampleButton.IsEnabled = !busy;
+        _workflowValidateButton.IsEnabled = connected && !busy;
+        _workflowRunButton.IsEnabled = connected && !busy;
+        _workflowRefreshStatusButton.IsEnabled = connected && !busy && _workflowRunStarted is not null;
+        _workflowCancelButton.IsEnabled = connected && !busy && _workflowRunStarted is not null
+            && !IsTerminalWorkflowStatus(_workflowRunStatus?.Status);
+        _workflowTraceButton.IsEnabled = connected && !busy && _workflowRunStarted is not null;
+        _workflowTraceMoreButton.IsEnabled = connected && !busy && _workflowRunStarted is not null
+            && _workflowTraceResult is { Available: true }
+            && _workflowTraceResult.Total > _workflowTraceEvents.Count
+            && _workflowTraceEvents.Count > 0;
+
+        _workflowValidationText.Text = BuildWorkflowValidationText(connected);
+        _workflowRunSummaryText.Text = BuildWorkflowRunSummaryText(connected);
+        _workflowStepsText.Text = BuildWorkflowStepsText();
+        _workflowTraceText.Text = BuildWorkflowTraceText(connected);
+    }
+
+    private string BuildWorkflowValidationText(bool connected)
+    {
+        if (_workflowValidation is not { } validation)
+            return connected
+                ? "尚未校验：粘贴/加载 workflow definition 后点「校验（workflow.validate）」——显示 valid/issues/order/requirements/availability/runnable（静态预检，不建 run、不执行、不授权）。"
+                : "尚未连接 Node：请先在「启动」页连接。";
+
+        var builder = new StringBuilder();
+        builder.Append("workflowId: ").Append(ConsoleText.Optional(validation.WorkflowId))
+            .Append(" · workflowRevision: ").Append(validation.WorkflowRevision).Append('\n');
+        builder.Append("valid: ").Append(validation.Valid ? "true" : "false")
+            .Append(" · runnable: ").Append(validation.Runnable ? "true" : "false")
+            .Append(" · errorCount: ").Append(validation.ErrorCount)
+            .Append(" · warningCount: ").Append(validation.WarningCount)
+            .Append(" · normalizedEdges: ").Append(validation.NormalizedEdges).Append('\n');
+        builder.Append("order: ").Append(validation.Order.Count == 0 ? "—" : string.Join(" -> ", validation.Order)).Append('\n');
+        builder.Append("requirements:\n  capabilities=[").Append(string.Join(", ", validation.Requirements.Capabilities)).Append("]\n")
+            .Append("  permissions=[").Append(string.Join(", ", validation.Requirements.Permissions)).Append("]\n")
+            .Append("  effects=[").Append(string.Join(", ", validation.Requirements.Effects)).Append("]\n")
+            .Append("  resources=[").Append(string.Join(", ", validation.Requirements.Resources)).Append("]\n")
+            .Append("  approvals=[").Append(string.Join(", ", validation.Requirements.Approvals)).Append("]\n")
+            .Append("  contractApproval=[").Append(string.Join(", ", validation.Requirements.ContractApproval)).Append("]\n")
+            .Append("  unresolved=[").Append(string.Join(", ", validation.Requirements.Unresolved)).Append("]\n");
+        builder.Append("availability (").Append(validation.Availability.Count).Append("):");
+        foreach (var item in validation.Availability)
+        {
+            builder.Append("\n  ").Append(item.Capability)
+                .Append(" · available=").Append(item.Available ? "true" : "false")
+                .Append(" · testOnly=").Append(item.TestOnly ? "true" : "false")
+                .Append(" · reason=").Append(item.Reason ?? "—");
+        }
+        if (validation.Availability.Count == 0)
+            builder.Append(" —");
+        builder.Append("\nissues (").Append(validation.Issues.Count).Append("):");
+        foreach (var issue in validation.Issues)
+        {
+            builder.Append("\n  [").Append(issue.Severity).Append("] ").Append(issue.Code).Append(": ").Append(issue.Message);
+            if (!string.IsNullOrEmpty(issue.NodeId)) builder.Append(" · nodeId=").Append(issue.NodeId);
+            if (!string.IsNullOrEmpty(issue.EdgeId)) builder.Append(" · edgeId=").Append(issue.EdgeId);
+            if (!string.IsNullOrEmpty(issue.Path)) builder.Append(" · path=").Append(issue.Path);
+        }
+        if (validation.Issues.Count == 0)
+            builder.Append(" —");
+        return builder.ToString();
+    }
+
+    private string BuildWorkflowRunSummaryText(bool connected)
+    {
+        if (_workflowRunStarted is not { } started)
+            return connected ? "尚未启动 Workflow run。填 definition + inputs → Validate → Run。" : "尚未连接 Node。";
+
+        var builder = new StringBuilder();
+        builder.Append("runId: ").Append(started.RunId)
+            .Append(" · traceId: ").Append(started.TraceId)
+            .Append(" · run.start.status: ").Append(started.Status)
+            .Append(" · workflowId: ").Append(started.WorkflowId ?? "—")
+            .Append(" · workflowRevision: ").Append(started.WorkflowRevision?.ToString() ?? "—").Append('\n');
+        if (_workflowRunStatus is not { } status)
+        {
+            builder.Append("run.status: 尚未刷新。点击「刷新 run.status」调用 run.status（只含摘要，不含 outputs/record/trace 原文）。");
+            return builder.ToString();
+        }
+
+        builder.Append("kind: ").Append(status.Kind ?? "—")
+            .Append(" · status: ").Append(status.Status)
+            .Append(" · exitCode: ").Append(status.ExitCode?.ToString() ?? "—")
+            .Append(" · pendingApprovals: ").Append(status.PendingApprovals)
+            .Append(" · cancelRequested: ").Append(status.CancelRequested ? "true" : "false").Append('\n');
+        builder.Append("workflowId: ").Append(status.WorkflowId ?? "—")
+            .Append(" · workflowRevision: ").Append(status.WorkflowRevision?.ToString() ?? "—")
+            .Append(" · stepCount: ").Append(status.StepCount?.ToString() ?? "—").Append('\n');
+        builder.Append("startedAt: ").Append(ConsoleText.Time(status.StartedAtMs))
+            .Append(" · endedAt: ").Append(ConsoleText.Time(status.EndedAtMs)).Append('\n');
+        builder.Append("error: ").Append(status.Error ?? status.ErrorDetail?.GetRawText() ?? "—");
+        if (status.Usage is { } usage)
+            builder.Append("\nusage: ").Append(usage.GetRawText());
+        return builder.ToString();
+    }
+
+    private string BuildWorkflowStepsText()
+    {
+        if (_workflowRunStarted is null)
+            return string.Empty;
+        if (_workflowRunStatus?.Steps is not { } steps)
+            return "steps: —（run.status 尚未返回 steps；请刷新）";
+        var builder = new StringBuilder();
+        builder.Append("steps (").Append(steps.Count).Append("):\n");
+        builder.Append("nodeId | status | durationMs | errorCode | capability | skippedReason\n");
+        foreach (var step in steps)
+        {
+            builder.Append(step.NodeId).Append(" | ").Append(step.Status).Append(" | ")
+                .Append(step.DurationMs?.ToString() ?? "—").Append(" | ")
+                .Append(step.ErrorCode ?? "—").Append(" | ")
+                .Append(step.Capability ?? "—").Append(" | ")
+                .Append(step.SkippedReason ?? "—").Append('\n');
+        }
+        return builder.ToString();
+    }
+
+    private string BuildWorkflowTraceText(bool connected)
+    {
+        if (_workflowRunStarted is null)
+            return connected ? "尚未启动 Workflow run；Trace 只能读取 workflow run 的已脱敏视图（对 agent runId 返回 run.not_found）。" : "尚未连接 Node。";
+        if (_workflowTraceResult is not { } trace)
+            return "尚未获取 run.trace。点击「获取 run.trace」查看 events 摘要 / seq / redaction / truncated；可再用 afterSeq 加载更多。";
+
+        var builder = new StringBuilder();
+        builder.Append("run.trace: runId=").Append(trace.RunId).Append(" · traceId=").Append(trace.TraceId)
+            .Append(" · available=").Append(trace.Available ? "true" : "false")
+            .Append(" · total=").Append(trace.Total)
+            .Append(" · returned=").Append(trace.Returned)
+            .Append(" · loaded=").Append(_workflowTraceEvents.Count)
+            .Append(" · truncated=").Append(trace.Truncated ? "true" : "false")
+            .Append(" · afterSeq=").Append(trace.AfterSeq?.ToString() ?? "—").Append('\n');
+        if (!string.IsNullOrEmpty(trace.Reason))
+            builder.Append("reason: ").Append(trace.Reason).Append('\n');
+        if (trace.RedactionInfo is { } redaction)
+            builder.Append("redaction: policy=").Append(redaction.Policy ?? "—")
+                .Append(" · fields=[").Append(string.Join(", ", redaction.Fields)).Append("]").Append('\n');
+        else if (trace.Redaction is { } rawRedaction)
+            builder.Append("redaction: ").Append(rawRedaction.GetRawText()).Append('\n');
+        else
+            builder.Append("redaction: —\n");
+
+        builder.Append("events (backend sanitized view; no raw fallback):");
+        foreach (var item in _workflowTraceEvents)
+        {
+            builder.Append("\n  #").Append(item.Seq).Append(" · seq=").Append(item.Seq)
+                .Append(" · atMs=").Append(item.AtMs).Append(" · kind=").Append(item.Kind);
+            if (!string.IsNullOrEmpty(item.NodeId)) builder.Append(" · nodeId=").Append(item.NodeId);
+            if (!string.IsNullOrEmpty(item.Capability)) builder.Append(" · capability=").Append(item.Capability);
+            if (!string.IsNullOrEmpty(item.DetailDigest)) builder.Append(" · detailDigest=").Append(item.DetailDigest);
+            if (item.Detail is { } detail)
+            {
+                var detailText = detail.GetRawText();
+                if (detailText.Length > 300)
+                    detailText = detailText[..300] + "…(display truncated)";
+                builder.Append(" · detail=").Append(detailText);
+            }
+        }
+        return builder.ToString();
+    }
+
+    private async void OnWorkflowLoadExampleClick(object? sender, RoutedEventArgs e)
+    {
+        _workflowDefinitionBox.Text = WorkflowExamples.SystemInfoJson;
+        _workflowInputsBox.Text = WorkflowExamples.SystemInfoInputsJson;
+        SetWorkflowFeedback("已加载 system-info 示例（输入 includeProcess=true）。先点「校验」，再点「启动 Workflow run」。", "#BFE3C9");
+        await Task.CompletedTask;
+    }
+
+    private bool TryReadWorkflowDefinition(bool parseInputs, out JsonElement definition, out JsonElement? inputs)
+    {
+        definition = default;
+        inputs = null;
+        var definitionText = _workflowDefinitionBox.Text ?? string.Empty;
+        try
+        {
+            using var document = JsonDocument.Parse(definitionText);
+            definition = document.RootElement.Clone();
+        }
+        catch (JsonException exception)
+        {
+            SetWorkflowFeedback("本地校验失败：workflow definition 不是合法 JSON —— " + exception.Message, "#FF9AA2");
+            return false;
+        }
+
+        if (!parseInputs)
+            return true;
+        var inputsText = _workflowInputsBox.Text;
+        if (string.IsNullOrWhiteSpace(inputsText))
+            return true;
+        try
+        {
+            using var inputsDocument = JsonDocument.Parse(inputsText);
+            if (inputsDocument.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                SetWorkflowFeedback("本地校验失败：inputs 必须是 JSON object（可空）。", "#FF9AA2");
+                return false;
+            }
+            inputs = inputsDocument.RootElement.Clone();
+        }
+        catch (JsonException exception)
+        {
+            SetWorkflowFeedback("本地校验失败：inputs 不是合法 JSON —— " + exception.Message, "#FF9AA2");
+            return false;
+        }
+        return true;
+    }
+
+    private async Task<bool> ValidateWorkflowFromUiAsync()
+    {
+        if (_workflowBusy || _session.State != NodeConnectionState.Connected)
+            return false;
+        if (!TryReadWorkflowDefinition(parseInputs: false, out var definition, out _))
+            return false;
+
+        _workflowBusy = true;
+        Render();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var result = await _session.ValidateWorkflowAsync(definition, timeout.Token);
+            _workflowValidation = result;
+            System.Console.WriteLine("[app] workflow.validate workflowId=" + result.WorkflowId
+                + " workflowRevision=" + result.WorkflowRevision + " valid=" + (result.Valid ? "true" : "false")
+                + " runnable=" + (result.Runnable ? "true" : "false")
+                + " errorCount=" + result.ErrorCount + " warningCount=" + result.WarningCount
+                + " issues=" + result.Issues.Count + " order=[" + string.Join(",", result.Order) + "]"
+                + " normalizedEdges=" + result.NormalizedEdges + " availability=" + result.Availability.Count);
+            SetWorkflowFeedback("workflow.validate 返回：valid=" + (result.Valid ? "true" : "false")
+                + " · runnable=" + (result.Runnable ? "true" : "false")
+                + " · errorCount=" + result.ErrorCount + " · issues=" + result.Issues.Count, result.Valid ? "#BFE3C9" : "#F1C56A");
+            return true;
+        }
+        catch (Exception exception)
+        {
+            _workflowValidation = null;
+            SetWorkflowFeedback("workflow.validate 失败：" + DescribeWorkflowError(exception), "#FF9AA2");
+            System.Console.WriteLine("[app] workflow.validate failed: " + ConsoleStartupSession.DescribeError(exception));
+            return false;
+        }
+        finally
+        {
+            _workflowBusy = false;
+            Render();
+        }
+    }
+
+    private async Task<bool> StartWorkflowFromUiAsync()
+    {
+        if (_workflowBusy || _session.State != NodeConnectionState.Connected)
+            return false;
+        if (!TryReadWorkflowDefinition(parseInputs: true, out var definition, out var inputs))
+            return false;
+
+        _workflowBusy = true;
+        Render();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var started = await _session.StartWorkflowRunAsync(
+                new NodeWorkflowRunStartRequest(definition, inputs), timeout.Token);
+            _workflowRunStarted = started;
+            _workflowRunStatus = null;
+            _workflowTraceResult = null;
+            _workflowTraceEvents.Clear();
+            System.Console.WriteLine("[app] workflow.run.start runId=" + started.RunId + " traceId=" + started.TraceId
+                + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
+                + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-"));
+            SetWorkflowFeedback("run.start(kind=workflow) 已受理：runId=" + started.RunId
+                + " · traceId=" + started.TraceId + " · workflowId=" + (started.WorkflowId ?? "—")
+                + " · workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "—")
+                + "。worker 异步推进；点「刷新 run.status」或「获取 run.trace」。", "#BFE3C9");
+
+            try
+            {
+                _workflowRunStatus = await _session.GetWorkflowRunStatusAsync(started.RunId, timeout.Token);
+                LogWorkflowStatus(_workflowRunStatus);
+            }
+            catch (Exception exception)
+            {
+                SetWorkflowFeedback("run.start 已受理，但 run.status 刷新失败：" + DescribeWorkflowError(exception), "#F1C56A");
+            }
+            return true;
+        }
+        catch (Exception exception)
+        {
+            SetWorkflowFeedback("run.start(kind=workflow) 失败：" + DescribeWorkflowError(exception), "#FF9AA2");
+            System.Console.WriteLine("[app] workflow.run.start failed: " + ConsoleStartupSession.DescribeError(exception));
+            return false;
+        }
+        finally
+        {
+            _workflowBusy = false;
+            Render();
+        }
+    }
+
+    private static void LogWorkflowStatus(NodeAgentRunStatus status)
+    {
+        System.Console.WriteLine("[app] workflow.run.status runId=" + status.RunId + " kind=" + (status.Kind ?? "-")
+            + " status=" + status.Status + " exitCode=" + (status.ExitCode?.ToString() ?? "-")
+            + " pendingApprovals=" + status.PendingApprovals + " cancelRequested=" + (status.CancelRequested ? "true" : "false")
+            + " steps=" + (status.Steps?.Count.ToString() ?? "-"));
+    }
+
+    private async Task<bool> RefreshWorkflowStatusFromUiAsync()
+    {
+        if (_workflowBusy || _session.State != NodeConnectionState.Connected || _workflowRunStarted is null)
+            return false;
+        _workflowBusy = true;
+        Render();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            _workflowRunStatus = await _session.GetWorkflowRunStatusAsync(_workflowRunStarted.RunId, timeout.Token);
+            LogWorkflowStatus(_workflowRunStatus);
+            SetWorkflowFeedback("run.status: status=" + _workflowRunStatus.Status
+                + " · exitCode=" + (_workflowRunStatus.ExitCode?.ToString() ?? "—")
+                + " · pendingApprovals=" + _workflowRunStatus.PendingApprovals
+                + " · steps=" + (_workflowRunStatus.Steps?.Count.ToString() ?? "—"), "#BFE3C9");
+            return true;
+        }
+        catch (Exception exception)
+        {
+            SetWorkflowFeedback("run.status 失败：" + DescribeWorkflowError(exception), "#FF9AA2");
+            System.Console.WriteLine("[app] workflow.run.status failed: " + ConsoleStartupSession.DescribeError(exception));
+            return false;
+        }
+        finally
+        {
+            _workflowBusy = false;
+            Render();
+        }
+    }
+
+    private async Task<bool> CancelWorkflowFromUiAsync()
+    {
+        if (_workflowBusy || _session.State != NodeConnectionState.Connected || _workflowRunStarted is null)
+            return false;
+        _workflowBusy = true;
+        Render();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var result = await _session.CancelWorkflowRunAsync(_workflowRunStarted.RunId, timeout.Token);
+            System.Console.WriteLine("[app] workflow.run.cancel runId=" + result.RunId
+                + " cancelled=" + (result.Cancelled ? "true" : "false")
+                + " cancelRequested=" + (result.CancelRequested ? "true" : "false")
+                + " pendingApprovalsCancelled=" + result.PendingApprovalsCancelled
+                + " status=" + result.Status);
+            SetWorkflowFeedback("run.cancel：runId=" + result.RunId
+                + " · cancelled=" + (result.Cancelled ? "true" : "false")
+                + " · cancelRequested=" + (result.CancelRequested ? "true" : "false")
+                + " · pendingApprovalsCancelled=" + result.PendingApprovalsCancelled
+                + " · status=" + result.Status
+                + (string.IsNullOrEmpty(result.Note) ? "" : " · note=" + result.Note), "#BFE3C9");
+            _workflowRunStatus = await _session.GetWorkflowRunStatusAsync(_workflowRunStarted.RunId, timeout.Token);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            SetWorkflowFeedback("run.cancel 失败：" + DescribeWorkflowError(exception), "#FF9AA2");
+            System.Console.WriteLine("[app] workflow.run.cancel failed: " + ConsoleStartupSession.DescribeError(exception));
+            return false;
+        }
+        finally
+        {
+            _workflowBusy = false;
+            Render();
+        }
+    }
+
+    private async Task<bool> LoadWorkflowTraceFromUiAsync(bool append)
+    {
+        if (_workflowBusy || _session.State != NodeConnectionState.Connected || _workflowRunStarted is null)
+            return false;
+        long? afterSeq = null;
+        if (append)
+        {
+            if (_workflowTraceEvents.Count == 0)
+                return false;
+            afterSeq = _workflowTraceEvents[^1].Seq;
+        }
+
+        _workflowBusy = true;
+        Render();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var page = await _session.GetWorkflowTraceAsync(_workflowRunStarted.RunId, afterSeq, WorkflowTracePageSize, timeout.Token);
+            if (!append)
+                _workflowTraceEvents.Clear();
+            _workflowTraceEvents.AddRange(page.Events);
+            _workflowTraceResult = page;
+            System.Console.WriteLine("[app] workflow.run.trace runId=" + page.RunId
+                + " available=" + (page.Available ? "true" : "false")
+                + " reason=" + (page.Reason ?? "-")
+                + " total=" + page.Total + " returned=" + page.Returned
+                + " truncated=" + (page.Truncated ? "true" : "false")
+                + " afterSeq=" + (afterSeq?.ToString() ?? "-")
+                + " loaded=" + _workflowTraceEvents.Count
+                + " redactionPolicy=" + (page.RedactionInfo?.Policy ?? "-"));
+            SetWorkflowFeedback("run.trace: available=" + (page.Available ? "true" : "false")
+                + " · returned=" + page.Returned + " · total=" + page.Total
+                + " · truncated=" + (page.Truncated ? "true" : "false")
+                + (string.IsNullOrEmpty(page.Reason) ? "" : " · reason=" + page.Reason)
+                + " · loaded=" + _workflowTraceEvents.Count, page.Available ? "#BFE3C9" : "#F1C56A");
+            return true;
+        }
+        catch (Exception exception)
+        {
+            SetWorkflowFeedback("run.trace 失败：" + DescribeWorkflowError(exception), "#FF9AA2");
+            System.Console.WriteLine("[app] workflow.run.trace failed: " + ConsoleStartupSession.DescribeError(exception));
+            return false;
+        }
+        finally
+        {
+            _workflowBusy = false;
+            Render();
+        }
+    }
+
+    private async void OnWorkflowValidateClick(object? sender, RoutedEventArgs e) => await ValidateWorkflowFromUiAsync();
+    private async void OnWorkflowRunClick(object? sender, RoutedEventArgs e) => await StartWorkflowFromUiAsync();
+    private async void OnWorkflowRefreshStatusClick(object? sender, RoutedEventArgs e) => await RefreshWorkflowStatusFromUiAsync();
+    private async void OnWorkflowCancelClick(object? sender, RoutedEventArgs e) => await CancelWorkflowFromUiAsync();
+    private async void OnWorkflowTraceClick(object? sender, RoutedEventArgs e) => await LoadWorkflowTraceFromUiAsync(append: false);
+    private async void OnWorkflowTraceMoreClick(object? sender, RoutedEventArgs e) => await LoadWorkflowTraceFromUiAsync(append: true);
 
     private static string? ReadString(JsonElement element, string propertyName) =>
         element.TryGetProperty(propertyName, out var property) && property.ValueKind == JsonValueKind.String

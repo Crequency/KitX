@@ -295,7 +295,48 @@ public sealed record NodeApprovalView(
     long? ResolvedAtMs,
     NodeApprovalResolution? Resolution,
     string CardDigest,
-    NodeAuthorizationScope? AuthorizationScope = null
+    NodeAuthorizationScope? AuthorizationScope = null,
+    NodeWorkflowApprovalMaterial? Workflow = null
+);
+
+/// <summary>Sanitized workflow approval material: summaries only, no input plaintext.</summary>
+public sealed record NodeWorkflowApprovalInput(
+    string Node,
+    string Port,
+    string? Type,
+    string? Source,
+    bool Resolved,
+    string? Digest,
+    string? Description
+);
+
+public sealed record NodeWorkflowApprovalResource(
+    string Node,
+    string Port,
+    string? FileId,
+    string? MediaType,
+    string? Size,
+    string? Revision,
+    string? Digest
+);
+
+/// <summary>
+/// Workflow approval card material (approvals.list workflow object): prompt, gates, inputs summaries,
+/// resources, permissions/effects, materialDigest. No raw input/output; authorizationScope is null for workflow.
+/// </summary>
+public sealed record NodeWorkflowApprovalMaterial(
+    string? ApprovalId,
+    string? RunId,
+    string? TraceId,
+    string? NodeId,
+    string? Prompt,
+    string? Capability,
+    string? MaterialDigest,
+    IReadOnlyList<string> Permissions,
+    IReadOnlyList<string> Effects,
+    IReadOnlyList<string> Gates,
+    IReadOnlyList<NodeWorkflowApprovalInput> Inputs,
+    IReadOnlyList<NodeWorkflowApprovalResource> Resources
 );
 
 /// <summary>run.authorize response constraints (narrow: maxCalls, expiresAtMs, requireApproval).</summary>
@@ -357,7 +398,14 @@ public sealed record NodeAgentRunStatus(
     int? ExitCode,
     string? Error,
     int PendingApprovals,
-    bool CancelRequested
+    bool CancelRequested,
+    string? Kind = null,
+    string? WorkflowId = null,
+    long? WorkflowRevision = null,
+    int? StepCount = null,
+    IReadOnlyList<NodeWorkflowStep>? Steps = null,
+    JsonElement? ErrorDetail = null,
+    JsonElement? Usage = null
 );
 
 public sealed record NodeAgentRunCancelResult(
@@ -367,4 +415,110 @@ public sealed record NodeAgentRunCancelResult(
     int PendingApprovalsCancelled,
     string Status,
     string Note
+);
+
+// ---------------------------------------------------------------------------
+// Workflow (PROTOCOL.md §3.7: workflow.validate / run.start kind=workflow / run.trace)
+// ---------------------------------------------------------------------------
+
+public sealed record NodeWorkflowIssue(
+    string Code,
+    string Severity,
+    string Message,
+    string? NodeId,
+    string? EdgeId,
+    string? Path
+);
+
+public sealed record NodeWorkflowRequirements(
+    IReadOnlyList<string> Capabilities,
+    IReadOnlyList<string> Permissions,
+    IReadOnlyList<string> Effects,
+    IReadOnlyList<string> Resources,
+    IReadOnlyList<string> Approvals,
+    IReadOnlyList<string> ContractApproval,
+    IReadOnlyList<string> Unresolved
+);
+
+/// <summary>One workflow.validate availability entry: capability, available, testOnly, reason.</summary>
+public sealed record NodeWorkflowAvailability(
+    string Capability,
+    bool Available,
+    bool TestOnly,
+    string? Reason
+);
+
+/// <summary>workflow.validate result: static validation only (no run, no authorize).</summary>
+public sealed record NodeWorkflowValidateResult(
+    string WorkflowId,
+    long WorkflowRevision,
+    bool Valid,
+    int ErrorCount,
+    int WarningCount,
+    IReadOnlyList<NodeWorkflowIssue> Issues,
+    IReadOnlyList<string> Order,
+    NodeWorkflowRequirements Requirements,
+    long NormalizedEdges,
+    IReadOnlyList<NodeWorkflowAvailability> Availability,
+    bool Runnable
+);
+
+/// <summary>
+/// run.start kind=workflow request. Workflow is an inline IR object (or JSON text string);
+/// Inputs is an optional object keyed by declared workflow input names. No principal/policy overrides.
+/// </summary>
+public sealed record NodeWorkflowRunStartRequest(
+    JsonElement Workflow,
+    JsonElement? Inputs = null,
+    string? RunId = null,
+    string? TraceId = null,
+    long? DeadlineMs = null
+);
+
+public sealed record NodeWorkflowRunStartResult(
+    string RunId,
+    string TraceId,
+    string Status,
+    string? WorkflowId,
+    long? WorkflowRevision
+);
+
+/// <summary>One workflow step summary from run.status (no outputs/inputs).</summary>
+public sealed record NodeWorkflowStep(
+    string NodeId,
+    string Status,
+    long? DurationMs,
+    string? ErrorCode,
+    string? Capability,
+    string? SkippedReason
+);
+
+/// <summary>A sanitized workflow trace event (backend redacted; never raw input/output).</summary>
+public sealed record NodeWorkflowTraceEvent(
+    long Seq,
+    long AtMs,
+    string? RunId,
+    string? TraceId,
+    string Kind,
+    string? NodeId,
+    string? Capability,
+    JsonElement? Detail,
+    string? DetailDigest
+);
+
+public sealed record NodeWorkflowTraceRedaction(string? Policy, IReadOnlyList<string> Fields);
+
+/// <summary>run.trace page: sanitized workflow trace compatibility view.</summary>
+public sealed record NodeWorkflowTraceResult(
+    string RunId,
+    string TraceId,
+    bool Available,
+    string? Reason,
+    IReadOnlyList<NodeWorkflowTraceEvent> Events,
+    long Total,
+    int Returned,
+    bool Truncated,
+    JsonElement? Redaction,
+    long? AfterSeq,
+    NodeWorkflowTraceRedaction? RedactionInfo
 );

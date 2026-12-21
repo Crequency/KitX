@@ -67,6 +67,7 @@ internal static class Program
             await RunPermissionDeniedFlowAsync(nodePath);
             await RunConsoleApiFlowAsync(nodePath);
             await RunApprovalsRunFlowAsync();
+            await RunWorkflowFlowAsync();
             await RunPendingRegressionFlowAsync();
         }
         catch (Exception exception)
@@ -739,6 +740,150 @@ internal static class Program
                 Require(client.State == NodeConnectionState.Disconnected, "disconnected after fake approvals-run flow");
             }
         );
+    }
+
+    private static async Task RunWorkflowFlowAsync()
+    {
+        var options = FakeNodeOptions("workflow-run");
+        await using var client = new NodeIpcClient(options);
+        using var workflowDocument = JsonDocument.Parse(
+            "{\"schema\":\"kitx.workflow/1\",\"id\":\"wf-cli-system-info\",\"revision\":1,\"nodes\":[]}");
+        var workflow = workflowDocument.RootElement.Clone();
+
+        await Case(
+            "workflow.validate (fake): valid/issues/order/requirements/availability + JSON text overload",
+            async () =>
+            {
+                await client.ConnectAsync(Seconds(20));
+                var validation = await client.ValidateWorkflowAsync(workflow, Seconds(20));
+                System.Console.WriteLine("[workflow.validate] workflowId=" + validation.WorkflowId
+                    + " valid=" + validation.Valid + " runnable=" + validation.Runnable
+                    + " issues=" + validation.Issues.Count + " order=" + string.Join(",", validation.Order)
+                    + " availability=" + validation.Availability.Count);
+                Require(validation.WorkflowId == "wf-cli-system-info" && validation.WorkflowRevision == 1, "workflowId/revision");
+                Require(validation.Valid && validation.Runnable && validation.ErrorCount == 0 && validation.WarningCount == 0, "valid/runnable counts");
+                Require(validation.NormalizedEdges == 3, "normalizedEdges parsed");
+                Require(validation.Issues.Count == 1 && validation.Issues[0].Code == "workflow.normalized"
+                    && validation.Issues[0].Severity == "info" && validation.Issues[0].Message == "fake normalized info", "issues parsed");
+                Require(validation.Order.SequenceEqual(new[] { "info", "has_cpu", "gate", "info_again" }), "order parsed");
+                Require(validation.Requirements.Capabilities.SequenceEqual(new[] { "kitx.system.info@1" }), "requirements capabilities");
+                Require(validation.Requirements.Effects.SequenceEqual(new[] { "pure" }), "requirements effects");
+                Require(validation.Requirements.Permissions.Count == 0 && validation.Requirements.Approvals.Count == 0
+                    && validation.Requirements.Unresolved.Count == 0 && validation.Requirements.ContractApproval.Count == 0, "requirements empty lists");
+                Require(validation.Availability.Count == 1 && validation.Availability[0].Capability == "kitx.system.info@1"
+                    && validation.Availability[0].Available && !validation.Availability[0].TestOnly
+                    && validation.Availability[0].Reason is null, "availability parsed");
+
+                var fromText = await client.ValidateWorkflowAsync(
+                    "{\"schema\":\"kitx.workflow/1\",\"id\":\"wf-cli-system-info\",\"revision\":1,\"nodes\":[]}", Seconds(20));
+                Require(fromText.Valid && fromText.WorkflowId == validation.WorkflowId, "workflow.validate string overload accepted");
+            }
+        );
+
+        await Case(
+            "run.start kind=workflow → workflow run.status steps → run.trace afterSeq paging",
+            async () =>
+            {
+                using var inputsDocument = JsonDocument.Parse("{\"includeProcess\":true}");
+                var started = await client.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(
+                    workflow, inputsDocument.RootElement.Clone()), Seconds(20));
+                System.Console.WriteLine("[workflow.run.start] runId=" + started.RunId + " workflowId=" + started.WorkflowId);
+                Require(started.RunId == "run-fake-workflow-0001" && started.TraceId == "tr-fake-workflow-0001"
+                    && started.Status == "running", "workflow run.start result");
+                Require(started.WorkflowId == "wf-cli-system-info" && started.WorkflowRevision == 1, "workflow run.start workflowId/revision");
+
+                var status = await client.GetRunStatusAsync(started.RunId, Seconds(20));
+                System.Console.WriteLine("[workflow.run.status] kind=" + (status.Kind ?? "-") + " status=" + status.Status
+                    + " exitCode=" + (status.ExitCode?.ToString() ?? "-") + " steps=" + (status.Steps?.Count.ToString() ?? "null"));
+                Require(status.Kind == "workflow" && status.Status == "succeeded" && status.ExitCode == 0
+                    && status.PendingApprovals == 0 && !status.CancelRequested, "workflow status basics");
+                Require(status.WorkflowId == "wf-cli-system-info" && status.WorkflowRevision == 1
+                    && status.StepCount == 4 && status.Steps is { Count: 4 }, "workflow status workflowId/revision/stepCount");
+                var infoStep = status.Steps![0];
+                Require(infoStep.NodeId == "info" && infoStep.Status == "succeeded" && infoStep.DurationMs == 1
+                    && infoStep.ErrorCode is null && infoStep.Capability == "kitx.system.info@1", "step info parsed");
+                var skipped = status.Steps[3];
+                Require(skipped.NodeId == "info_again" && skipped.Status == "skipped"
+                    && skipped.DurationMs is null && skipped.SkippedReason == "condition_false", "skippedReason parsed");
+                Require(status.Usage is { ValueKind: JsonValueKind.Object } usage && usage.GetProperty("calls").GetInt32() == 1, "workflow usage parsed");
+
+                var trace = await client.GetWorkflowTraceAsync(started.RunId, null, 2, Seconds(20));
+                System.Console.WriteLine("[workflow.run.trace] available=" + trace.Available + " total=" + trace.Total
+                    + " returned=" + trace.Returned + " truncated=" + trace.Truncated + " events=" + trace.Events.Count);
+                Require(trace.Available && trace.Total == 7 && trace.Returned == 2 && trace.Events.Count == 2 && trace.Truncated,
+                    "trace first page metadata");
+                Require(trace.Redaction is not null && trace.RedactionInfo is { Policy: "fake-redact-policy" }
+                    && trace.RedactionInfo.Fields.Count == 1, "trace redaction parsed");
+                Require(trace.Events[0].Seq == 1 && trace.Events[0].Kind == "run.started"
+                    && trace.Events[1].Seq == 2 && trace.Events[1].NodeId == "info"
+                    && trace.Events[1].Capability == "kitx.system.info", "trace event parsed");
+                Require(trace.Events[1].Detail is not null && trace.Events[1].DetailDigest == "sha256:fake-trace-digest-2", "trace detail/detailDigest parsed");
+
+                var next = await client.GetWorkflowTraceAsync(started.RunId, trace.Events[^1].Seq, 2, Seconds(20));
+                System.Console.WriteLine("[workflow.run.trace.next] afterSeq=" + (next.AfterSeq?.ToString() ?? "-")
+                    + " firstSeq=" + (next.Events.Count > 0 ? next.Events[0].Seq.ToString() : "-") + " returned=" + next.Returned);
+                Require(next.AfterSeq == 2 && next.Events.Count == 2 && next.Events[0].Seq == 3 && next.Events[1].Seq == 4
+                    && next.Events.All(e => e.Seq > 2), "trace afterSeq paging advances seq");
+
+                var missing = await RequireThrowsAsync<NodeIpcException>(() => client.GetWorkflowTraceAsync("run-none", null, 10, Seconds(20)));
+                Require(missing.Code == "run.not_found", "run.trace unknown runId -> run.not_found");
+            }
+        );
+
+        await Case(
+            "workflow approval card (fake): workflow material parsed, no authorizationScope, run.authorize ineligible, approve",
+            async () =>
+            {
+                var pending = await client.GetApprovalsAsync(new NodeApprovalsListQuery(Status: "pending"), Seconds(20));
+                Require(pending.Total == 1 && pending.Pending == 1 && pending.Approvals.Count == 1, "one workflow pending card");
+                var card = pending.Approvals[0];
+                System.Console.WriteLine("[workflow.approval] card=" + card.ApprovalId + " source=" + card.Source
+                    + " kind=" + card.Kind + " capability=" + (card.Capability ?? "-") + " nodeId=" + (card.NodeId ?? "-"));
+                Require(card.Source == "workflow" && card.Kind == "workflow_approval" && card.Status == "pending", "workflow card source/kind/status");
+                Require(card.RunId == "run-fake-workflow-0001" && card.NodeId == "approve"
+                    && card.Capability == "kitx.desktop.set-wallpaper@1" && card.RequiresApproval, "workflow card ids/capability");
+                Require(card.AuthorizationScope is null, "workflow card has no authorizationScope");
+                var material = card.Workflow ?? throw new InvalidOperationException("workflow approval material missing");
+                System.Console.WriteLine("[workflow.approval] material prompt=" + material.Prompt + " gates=" + string.Join(",", material.Gates)
+                    + " inputs=" + material.Inputs.Count + " resources=" + material.Resources.Count + " digest=" + material.MaterialDigest);
+                Require(material.Prompt == "fake workflow approval prompt" && material.Gates.SequenceEqual(new[] { "wallpaper" })
+                    && material.Permissions.SequenceEqual(new[] { "desktop.wallpaper.write" })
+                    && material.Effects.SequenceEqual(new[] { "writes" }) && material.MaterialDigest == "sha256:fake-workflow-material-digest", "workflow material summary parsed");
+                Require(material.Inputs.Count == 1 && material.Inputs[0].Node == "wallpaper" && material.Inputs[0].Port == "image"
+                    && material.Inputs[0].Type == "resourceRef" && material.Inputs[0].Source == "style.image"
+                    && material.Inputs[0].Resolved && material.Inputs[0].Digest == "sha256:fake-input-digest"
+                    && material.Inputs[0].Description == "resourceRef - image/png - 2048 bytes", "workflow material inputs parsed");
+                Require(material.Resources.Count == 1 && material.Resources[0].Node == "wallpaper"
+                    && material.Resources[0].FileId == "file-fake-1" && material.Resources[0].MediaType == "image/png"
+                    && material.Resources[0].Size == "2048" && material.Resources[0].Revision == "r1"
+                    && material.Resources[0].Digest == "sha256:fake-resource-digest", "workflow material resources parsed");
+                Require(!JsonSerializer.Serialize(card).Contains("extraCardNoise", StringComparison.Ordinal), "unknown workflow card noise ignored");
+
+                var ineligible = await RequireThrowsAsync<NodeIpcException>(() =>
+                    client.AuthorizeRunAsync("run-fake-workflow-0001", "apr-wf-approve-1", "sha256:fake-workflow-approval-digest", Seconds(20)));
+                Require(ineligible.Code == "invalid_argument"
+                    && ineligible.Error?.Details is { } ineligibleDetails
+                    && ineligibleDetails.TryGetProperty("reason", out var ineligibleReason)
+                    && ineligibleReason.ValueKind == JsonValueKind.String
+                    && ineligibleReason.GetString() == "run.authorize_not_eligible", "workflow approval is run.authorize ineligible");
+
+                var stale = await RequireThrowsAsync<NodeIpcException>(() =>
+                    client.ResolveApprovalAsync("apr-wf-approve-1", "approve", null, "sha256:wrong-wf-digest", Seconds(20)));
+                Require(stale.Code == "approval.stale", "workflow approval wrong digest -> approval.stale");
+                var resolved = await client.ResolveApprovalAsync(
+                    "apr-wf-approve-1", "approve", "smoke workflow approve", "sha256:fake-workflow-approval-digest", Seconds(20));
+                System.Console.WriteLine("[workflow.approval.resolve] status=" + resolved.Status + " decision=" + (resolved.Decision ?? "-"));
+                Require(resolved.Status == "approved" && resolved.Decision == "approve" && !resolved.AlreadyResolved, "workflow approval approve result");
+                var after = await client.GetApprovalsAsync(new NodeApprovalsListQuery(Status: "pending"), Seconds(20));
+                Require(after.Total == 0 && after.Pending == 0, "workflow pending cleared after approve");
+                var all = await client.GetApprovalsAsync(new NodeApprovalsListQuery(Status: "all"), Seconds(20));
+                Require(all.Total == 1 && all.Approvals[0].Status == "approved"
+                    && all.Approvals[0].Resolution?.Decision == "approve", "workflow approved card retained");
+            }
+        );
+
+        await client.DisconnectAsync(Seconds(20));
+        Require(client.State == NodeConnectionState.Disconnected, "disconnected after workflow-run fake flow");
     }
 
     private static async Task RunPendingRegressionFlowAsync()

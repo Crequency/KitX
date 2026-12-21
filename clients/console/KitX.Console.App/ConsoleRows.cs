@@ -312,6 +312,10 @@ public sealed class ApprovalRow
 
     public NodeAuthorizationScope? AuthorizationScope { get; init; }
 
+    public NodeWorkflowApprovalMaterial? Workflow { get; init; }
+
+    public bool IsWorkflowCard => Workflow is not null;
+
     public bool IsAuthorizationEligible => AuthorizationScope is { Eligible: true };
 
     public required string Status { get; init; }
@@ -353,6 +357,8 @@ public sealed class ApprovalRow
             .Append(" · requiresApproval: ").Append(item.RequiresApproval ? "true" : "false").Append('\n');
         builder.Append("cardDigest: ").Append(ConsoleText.Optional(item.CardDigest)).Append('\n');
         builder.Append(DescribeAuthorizationScope(item.AuthorizationScope)).Append('\n');
+        if (item.Workflow is { } workflow)
+            builder.Append(DescribeWorkflowMaterial(workflow)).Append('\n');
 
         if (item.Resolution is { } resolution)
         {
@@ -376,6 +382,7 @@ public sealed class ApprovalRow
             RunId = item.RunId,
             CardDigest = item.CardDigest,
             AuthorizationScope = item.AuthorizationScope,
+            Workflow = item.Workflow,
             Status = item.Status,
             CanResolve = item.Status == "pending",
             StatusText = item.Status,
@@ -425,6 +432,43 @@ public sealed class ApprovalRow
                 + (string.IsNullOrEmpty(resource.Spec) ? "" : " [" + resource.Spec + "]"))));
         text.Append("\n  maxCalls: ").Append(scope.MaxCalls.ToString(CultureInfo.InvariantCulture))
             .Append(" · expiresAt: ").Append(ConsoleText.Time(scope.ExpiresAtMs));
+        return text.ToString();
+    }
+
+    /// <summary>
+    /// Display-only rendering of workflow approval material (sanitized summaries only; the backend
+    /// never sends raw input values). Workflow cards have no authorizationScope and cannot use run.authorize.
+    /// </summary>
+    public static string DescribeWorkflowMaterial(NodeWorkflowApprovalMaterial material)
+    {
+        var text = new StringBuilder();
+        text.Append("workflow approval 材料（已脱敏；authorizationScope 不适用于 workflow；不调用 run.authorize）:");
+        text.Append("\n  prompt: ").Append(ConsoleText.Optional(material.Prompt));
+        text.Append("\n  capability: ").Append(ConsoleText.Optional(material.Capability))
+            .Append(" · materialDigest: ").Append(ConsoleText.Optional(material.MaterialDigest));
+        text.Append("\n  gates: ").Append(material.Gates.Count == 0 ? "—" : string.Join(", ", material.Gates));
+        text.Append("\n  permissions: ").Append(material.Permissions.Count == 0 ? "—" : string.Join(", ", material.Permissions));
+        text.Append(" · effects: ").Append(material.Effects.Count == 0 ? "—" : string.Join(", ", material.Effects));
+        text.Append("\n  inputs (").Append(material.Inputs.Count).Append("):");
+        foreach (var input in material.Inputs)
+        {
+            text.Append("\n    ").Append(ConsoleText.Optional(input.Node)).Append('.').Append(ConsoleText.Optional(input.Port))
+                .Append(" · type=").Append(ConsoleText.Optional(input.Type))
+                .Append(" · source=").Append(ConsoleText.Optional(input.Source))
+                .Append(" · resolved=").Append(input.Resolved ? "true" : "false");
+            if (!string.IsNullOrEmpty(input.Digest)) text.Append(" · digest=").Append(input.Digest);
+            if (!string.IsNullOrEmpty(input.Description)) text.Append(" · description=").Append(input.Description);
+        }
+        text.Append("\n  resources (").Append(material.Resources.Count).Append("):");
+        foreach (var resource in material.Resources)
+        {
+            text.Append("\n    ").Append(ConsoleText.Optional(resource.Node)).Append('.').Append(ConsoleText.Optional(resource.Port));
+            if (!string.IsNullOrEmpty(resource.MediaType)) text.Append(" · mediaType=").Append(resource.MediaType);
+            if (!string.IsNullOrEmpty(resource.Size)) text.Append(" · size=").Append(resource.Size);
+            if (!string.IsNullOrEmpty(resource.Revision)) text.Append(" · revision=").Append(resource.Revision);
+            if (!string.IsNullOrEmpty(resource.FileId)) text.Append(" · fileId=").Append(resource.FileId);
+            if (!string.IsNullOrEmpty(resource.Digest)) text.Append(" · digest=").Append(resource.Digest);
+        }
         return text.ToString();
     }
 }

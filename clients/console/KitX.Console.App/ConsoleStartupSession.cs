@@ -1,3 +1,4 @@
+using System.Text.Json;
 using KitX.Console.Node;
 
 namespace KitX.Console.App;
@@ -407,6 +408,74 @@ public sealed class ConsoleStartupSession : IAsyncDisposable
             RaiseChanged();
             return null;
         }
+    }
+
+    // ------------------------------------------------------------------ workflow (PROTOCOL §3.7)
+
+    public async Task<NodeWorkflowValidateResult> ValidateWorkflowAsync(JsonElement definition, CancellationToken cancellationToken = default)
+    {
+        var client = _client;
+        if (client is null || State != NodeConnectionState.Connected)
+            throw new NodeIpcException("transport.closed", "尚未连接 Node，无法校验工作流。");
+        var result = await client.ValidateWorkflowAsync(definition, cancellationToken).ConfigureAwait(false);
+        RaiseChanged();
+        return result;
+    }
+
+    public async Task<NodeWorkflowValidateResult> ValidateWorkflowAsync(string definitionJsonText, CancellationToken cancellationToken = default)
+    {
+        var client = _client;
+        if (client is null || State != NodeConnectionState.Connected)
+            throw new NodeIpcException("transport.closed", "尚未连接 Node，无法校验工作流。");
+        var result = await client.ValidateWorkflowAsync(definitionJsonText, cancellationToken).ConfigureAwait(false);
+        RaiseChanged();
+        return result;
+    }
+
+    public async Task<NodeWorkflowRunStartResult> StartWorkflowRunAsync(
+        NodeWorkflowRunStartRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        var client = _client;
+        if (client is null || State != NodeConnectionState.Connected)
+            throw new NodeIpcException("transport.closed", "尚未连接 Node，无法启动 Workflow run。");
+        var result = await client.StartWorkflowRunAsync(request, cancellationToken).ConfigureAwait(false);
+        RaiseChanged();
+        return result;
+    }
+
+    public async Task<NodeAgentRunStatus> GetWorkflowRunStatusAsync(string runId, CancellationToken cancellationToken = default)
+    {
+        var client = _client;
+        if (client is null || State != NodeConnectionState.Connected)
+            throw new NodeIpcException("transport.closed", "尚未连接 Node，无法刷新 Workflow run 状态。");
+        var result = await client.GetRunStatusAsync(runId, cancellationToken).ConfigureAwait(false);
+        RaiseChanged();
+        return result;
+    }
+
+    public async Task<NodeWorkflowTraceResult> GetWorkflowTraceAsync(
+        string runId,
+        long? afterSeq = null,
+        int? limit = null,
+        CancellationToken cancellationToken = default)
+    {
+        var client = _client;
+        if (client is null || State != NodeConnectionState.Connected)
+            throw new NodeIpcException("transport.closed", "尚未连接 Node，无法获取 Workflow trace。");
+        var result = await client.GetWorkflowTraceAsync(runId, afterSeq, limit, cancellationToken).ConfigureAwait(false);
+        RaiseChanged();
+        return result;
+    }
+
+    public async Task<NodeAgentRunCancelResult> CancelWorkflowRunAsync(string runId, CancellationToken cancellationToken = default)
+    {
+        var client = _client;
+        if (client is null || State != NodeConnectionState.Connected)
+            throw new NodeIpcException("transport.closed", "尚未连接 Node，无法取消 Workflow run。");
+        var result = await client.CancelAgentRunAsync(runId, cancellationToken).ConfigureAwait(false);
+        RaiseChanged();
+        return result;
     }
 
     public async Task DisconnectAsync(CancellationToken cancellationToken = default)

@@ -51,6 +51,9 @@ internal static class FakeNode
         var runStatusPolls = 0;
         // scenario "approvals-run": fake run.authorize grant state (test only).
         var fakeAuthorizeGrantIssued = false;
+        // scenario "workflow-run": fake workflow approval state (test only).
+        var workflowApprovalResolved = false;
+        var workflowApprovalDecision = "";
 
         string? line;
         while ((line = System.Console.In.ReadLine()) is not null)
@@ -183,6 +186,113 @@ internal static class FakeNode
 
                 case "approvals.list":
                 {
+                    if (scenario == "workflow-run")
+                    {
+                        var wfListStatus = "pending";
+                        if (hasParams && paramsProperty.TryGetProperty("status", out var wfListStatusProperty)
+                            && wfListStatusProperty.ValueKind == JsonValueKind.String)
+                            wfListStatus = wfListStatusProperty.GetString() ?? "pending";
+                        var wfCardStatus = workflowApprovalResolved
+                            ? (workflowApprovalDecision == "approve" ? "approved" : "denied")
+                            : "pending";
+                        var wfIncludeCard = wfListStatus == "all" || wfListStatus == wfCardStatus;
+                        var wfCards = new List<object>();
+                        if (wfIncludeCard)
+                        {
+                            wfCards.Add(new Dictionary<string, object?>
+                            {
+                                ["approvalId"] = "apr-wf-approve-1",
+                                ["requestId"] = "apr-wf-approve-1",
+                                ["source"] = "workflow",
+                                ["kind"] = "workflow_approval",
+                                ["status"] = wfCardStatus,
+                                ["runId"] = "run-fake-workflow-0001",
+                                ["traceId"] = "tr-fake-workflow-0001",
+                                ["nodeId"] = "approve",
+                                ["capability"] = "kitx.desktop.set-wallpaper@1",
+                                ["provider"] = null,
+                                ["summary"] = "fake workflow approval prompt",
+                                ["reason"] = "",
+                                ["permissions"] = new List<string> { "desktop.wallpaper.write" },
+                                ["effects"] = "writes",
+                                ["requiresApproval"] = true,
+                                ["createdAtMs"] = 1700000400000L,
+                                ["expiresAtMs"] = 1700000500000L,
+                                ["resolvedAtMs"] = workflowApprovalResolved ? 1700000490000L : null,
+                                ["resolution"] = workflowApprovalResolved
+                                    ? new Dictionary<string, object?>
+                                    {
+                                        ["approvalId"] = "apr-wf-approve-1",
+                                        ["status"] = wfCardStatus,
+                                        ["decision"] = workflowApprovalDecision,
+                                        ["scope"] = "once",
+                                        ["resolvedAtMs"] = 1700000490000L,
+                                        ["resolvedBy"] = "local-stdio",
+                                        ["reason"] = approvalReason,
+                                        ["alreadyResolved"] = false,
+                                    }
+                                    : null,
+                                ["cardDigest"] = "sha256:fake-workflow-approval-digest",
+                                ["action"] = null,
+                                ["authorizationScope"] = null,
+                                ["workflow"] = new Dictionary<string, object?>
+                                {
+                                    ["approvalId"] = "apr-wf-approve-1",
+                                    ["runId"] = "run-fake-workflow-0001",
+                                    ["traceId"] = "tr-fake-workflow-0001",
+                                    ["nodeId"] = "approve",
+                                    ["prompt"] = "fake workflow approval prompt",
+                                    ["capability"] = "kitx.desktop.set-wallpaper@1",
+                                    ["materialDigest"] = "sha256:fake-workflow-material-digest",
+                                    ["permissions"] = new List<string> { "desktop.wallpaper.write" },
+                                    ["effects"] = new List<string> { "writes" },
+                                    ["gates"] = new List<string> { "wallpaper" },
+                                    ["inputs"] = new List<object>
+                                    {
+                                        new Dictionary<string, object?>
+                                        {
+                                            ["node"] = "wallpaper",
+                                            ["port"] = "image",
+                                            ["type"] = "resourceRef",
+                                            ["source"] = "style.image",
+                                            ["resolved"] = true,
+                                            ["digest"] = "sha256:fake-input-digest",
+                                            ["description"] = "resourceRef - image/png - 2048 bytes",
+                                        },
+                                    },
+                                    ["resources"] = new List<object>
+                                    {
+                                        new Dictionary<string, object?>
+                                        {
+                                            ["node"] = "wallpaper",
+                                            ["port"] = "image",
+                                            ["fileId"] = "file-fake-1",
+                                            ["mediaType"] = "image/png",
+                                            ["size"] = "2048",
+                                            ["revision"] = "r1",
+                                            ["digest"] = "sha256:fake-resource-digest",
+                                        },
+                                    },
+                                },
+                                ["extraCardNoise"] = "ignored-by-dto",
+                            });
+                        }
+                        Write(output, new Dictionary<string, object?>
+                        {
+                            ["protocol"] = 1,
+                            ["id"] = id,
+                            ["result"] = new Dictionary<string, object?>
+                            {
+                                ["approvals"] = wfCards,
+                                ["total"] = wfCards.Count,
+                                ["pending"] = wfCardStatus == "pending" ? 1 : 0,
+                                ["nowUnixMs"] = 1700000495000L,
+                                ["hasMore"] = false,
+                                ["retention"] = new Dictionary<string, object?> { ["terminal"] = 256, ["maxPending"] = 64 },
+                            },
+                        });
+                        break;
+                    }
                     if (scenario == "approvals-many" || scenario == "approvals-slow")
                     {
                         var manyStatus = "pending";
@@ -399,6 +509,74 @@ internal static class FakeNode
 
                 case "approvals.resolve":
                 {
+                    if (scenario == "workflow-run")
+                    {
+                        var wfResolveApprovalId = hasParams && paramsProperty.TryGetProperty("approvalId", out var wfResolveApprovalProp)
+                            && wfResolveApprovalProp.ValueKind == JsonValueKind.String
+                            ? wfResolveApprovalProp.GetString() ?? string.Empty : string.Empty;
+                        var wfResolveDecision = hasParams && paramsProperty.TryGetProperty("decision", out var wfResolveDecisionProp)
+                            && wfResolveDecisionProp.ValueKind == JsonValueKind.String
+                            ? wfResolveDecisionProp.GetString() ?? string.Empty : string.Empty;
+                        var wfResolveDigest = hasParams && paramsProperty.TryGetProperty("expectedCardDigest", out var wfResolveDigestProp)
+                            && wfResolveDigestProp.ValueKind == JsonValueKind.String
+                            ? wfResolveDigestProp.GetString() : null;
+                        var wfResolveReason = hasParams && paramsProperty.TryGetProperty("reason", out var wfResolveReasonProp)
+                            && wfResolveReasonProp.ValueKind == JsonValueKind.String
+                            ? wfResolveReasonProp.GetString() : null;
+                        if (wfResolveApprovalId != "apr-wf-approve-1")
+                        {
+                            WriteError(output, id, "approval.not_found", "permission", "approval not found: " + wfResolveApprovalId,
+                                new Dictionary<string, object?> { ["reason"] = "approval.not_found" });
+                            break;
+                        }
+                        if (wfResolveDecision is not ("approve" or "deny"))
+                        {
+                            WriteError(output, id, "invalid_argument", "protocol", "approvals.resolve params.decision must be approve or deny",
+                                new Dictionary<string, object?> { ["reason"] = "approvals.resolve.invalid_decision" });
+                            break;
+                        }
+                        if (!string.IsNullOrEmpty(wfResolveDigest) && wfResolveDigest != "sha256:fake-workflow-approval-digest")
+                        {
+                            WriteError(output, id, "approval.stale", "permission", "approval card digest mismatch",
+                                new Dictionary<string, object?> { ["reason"] = "approval.stale" });
+                            break;
+                        }
+                        if (workflowApprovalResolved && wfResolveDecision != workflowApprovalDecision)
+                        {
+                            WriteError(output, id, "approval.already_resolved", "permission", "approval already resolved with the other decision",
+                                new Dictionary<string, object?>
+                                {
+                                    ["reason"] = "approval.already_resolved",
+                                    ["status"] = workflowApprovalDecision == "approve" ? "approved" : "denied",
+                                });
+                            break;
+                        }
+                        var wfAlready = workflowApprovalResolved;
+                        if (!workflowApprovalResolved)
+                        {
+                            workflowApprovalResolved = true;
+                            workflowApprovalDecision = wfResolveDecision;
+                            approvalReason = wfResolveReason;
+                        }
+                        var wfResolvedStatus = workflowApprovalDecision == "approve" ? "approved" : "denied";
+                        Write(output, new Dictionary<string, object?>
+                        {
+                            ["protocol"] = 1,
+                            ["id"] = id,
+                            ["result"] = new Dictionary<string, object?>
+                            {
+                                ["approvalId"] = "apr-wf-approve-1",
+                                ["status"] = wfResolvedStatus,
+                                ["decision"] = workflowApprovalDecision,
+                                ["scope"] = "once",
+                                ["resolvedAtMs"] = 1700000490000L,
+                                ["resolvedBy"] = "local-stdio",
+                                ["reason"] = approvalReason,
+                                ["alreadyResolved"] = wfAlready,
+                            },
+                        });
+                        break;
+                    }
                     if (scenario != "approvals-run")
                     {
                         WriteUnsupported(output, id, method);
@@ -482,6 +660,13 @@ internal static class FakeNode
 
                 case "run.authorize":
                 {
+                    if (scenario == "workflow-run")
+                    {
+                        WriteError(output, id, "invalid_argument", "protocol",
+                            "run.authorize is not eligible for workflow approval cards",
+                            new Dictionary<string, object?> { ["reason"] = "run.authorize_not_eligible" });
+                        break;
+                    }
                     if (scenario != "approvals-run")
                     {
                         WriteUnsupported(output, id, method);
@@ -586,6 +771,39 @@ internal static class FakeNode
 
                 case "run.start":
                 {
+                    if (scenario == "workflow-run")
+                    {
+                        var wfKind = hasParams && paramsProperty.TryGetProperty("kind", out var wfKindProperty)
+                            && wfKindProperty.ValueKind == JsonValueKind.String
+                            ? wfKindProperty.GetString() ?? string.Empty : string.Empty;
+                        if (wfKind != "workflow")
+                        {
+                            WriteError(output, id, "invalid_argument", "protocol", "workflow-run fake only accepts kind=workflow",
+                                new Dictionary<string, object?> { ["reason"] = "run.start.invalid_kind" });
+                            break;
+                        }
+                        var wfId = "wf-cli-system-info";
+                        if (hasParams && paramsProperty.TryGetProperty("workflow", out var wfProperty))
+                        {
+                            if (wfProperty.ValueKind == JsonValueKind.Object && wfProperty.TryGetProperty("id", out var wfIdProperty)
+                                && wfIdProperty.ValueKind == JsonValueKind.String)
+                                wfId = wfIdProperty.GetString() ?? wfId;
+                        }
+                        Write(output, new Dictionary<string, object?>
+                        {
+                            ["protocol"] = 1,
+                            ["id"] = id,
+                            ["result"] = new Dictionary<string, object?>
+                            {
+                                ["runId"] = "run-fake-workflow-0001",
+                                ["traceId"] = "tr-fake-workflow-0001",
+                                ["status"] = "running",
+                                ["workflowId"] = wfId,
+                                ["workflowRevision"] = 1,
+                            },
+                        });
+                        break;
+                    }
                     if (scenario != "approvals-run" && scenario != "agentrun-polls")
                     {
                         WriteUnsupported(output, id, method);
@@ -631,6 +849,48 @@ internal static class FakeNode
 
                 case "run.status":
                 {
+                    if (scenario == "workflow-run")
+                    {
+                        var wfStatusRunId = hasParams && paramsProperty.TryGetProperty("runId", out var wfStatusRunProperty)
+                            && wfStatusRunProperty.ValueKind == JsonValueKind.String
+                            ? wfStatusRunProperty.GetString() ?? string.Empty : string.Empty;
+                        if (wfStatusRunId != "run-fake-workflow-0001")
+                        {
+                            WriteError(output, id, "run.not_found", "lifecycle", "run not found: " + wfStatusRunId,
+                                new Dictionary<string, object?> { ["reason"] = "run.not_found", ["runId"] = wfStatusRunId });
+                            break;
+                        }
+                        Write(output, new Dictionary<string, object?>
+                        {
+                            ["protocol"] = 1,
+                            ["id"] = id,
+                            ["result"] = new Dictionary<string, object?>
+                            {
+                                ["kind"] = "workflow",
+                                ["runId"] = "run-fake-workflow-0001",
+                                ["traceId"] = "tr-fake-workflow-0001",
+                                ["status"] = "succeeded",
+                                ["startedAtMs"] = 1700000400100L,
+                                ["endedAtMs"] = 1700000400200L,
+                                ["exitCode"] = 0,
+                                ["error"] = null,
+                                ["pendingApprovals"] = 0,
+                                ["cancelRequested"] = false,
+                                ["workflowId"] = "wf-cli-system-info",
+                                ["workflowRevision"] = 1,
+                                ["stepCount"] = 4,
+                                ["steps"] = new List<object>
+                                {
+                                    new Dictionary<string, object?> { ["nodeId"] = "info", ["status"] = "succeeded", ["durationMs"] = 1, ["errorCode"] = null, ["capability"] = "kitx.system.info@1" },
+                                    new Dictionary<string, object?> { ["nodeId"] = "has_cpu", ["status"] = "succeeded", ["durationMs"] = 0, ["errorCode"] = null, ["capability"] = null },
+                                    new Dictionary<string, object?> { ["nodeId"] = "gate", ["status"] = "succeeded", ["durationMs"] = 0, ["errorCode"] = null, ["capability"] = null },
+                                    new Dictionary<string, object?> { ["nodeId"] = "info_again", ["status"] = "skipped", ["durationMs"] = null, ["errorCode"] = null, ["capability"] = "kitx.system.info@1", ["skippedReason"] = "condition_false" },
+                                },
+                                ["usage"] = new Dictionary<string, object?> { ["calls"] = 1 },
+                            },
+                        });
+                        break;
+                    }
                     if (scenario != "approvals-run" && scenario != "agentrun-polls")
                     {
                         WriteUnsupported(output, id, method);
@@ -839,6 +1099,161 @@ internal static class FakeNode
                             ["offset"] = invOffset,
                             ["hasMore"] = invOffset + invPage.Count < invFiltered.Count,
                         },
+                    });
+                    break;
+                }
+
+                case "workflow.validate":
+                {
+                    if (scenario != "workflow-run")
+                    {
+                        WriteUnsupported(output, id, method);
+                        break;
+                    }
+                    if (!hasParams || !paramsProperty.TryGetProperty("workflow", out var validateWorkflowProperty)
+                        || validateWorkflowProperty.ValueKind is not (JsonValueKind.Object or JsonValueKind.String))
+                    {
+                        WriteError(output, id, "invalid_argument", "protocol", "workflow.validate requires workflow (object or JSON text)",
+                            new Dictionary<string, object?> { ["reason"] = "workflow_parse_error" });
+                        break;
+                    }
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = new Dictionary<string, object?>
+                        {
+                            ["workflowId"] = "wf-cli-system-info",
+                            ["workflowRevision"] = 1,
+                            ["valid"] = true,
+                            ["errorCount"] = 0,
+                            ["warningCount"] = 0,
+                            ["issues"] = new List<object>
+                            {
+                                new Dictionary<string, object?>
+                                {
+                                    ["code"] = "workflow.normalized",
+                                    ["severity"] = "info",
+                                    ["message"] = "fake normalized info",
+                                    ["nodeId"] = null,
+                                    ["edgeId"] = null,
+                                    ["path"] = null,
+                                },
+                            },
+                            ["order"] = new List<string> { "info", "has_cpu", "gate", "info_again" },
+                            ["requirements"] = new Dictionary<string, object?>
+                            {
+                                ["capabilities"] = new List<string> { "kitx.system.info@1" },
+                                ["permissions"] = new List<string>(),
+                                ["effects"] = new List<string> { "pure" },
+                                ["resources"] = new List<string>(),
+                                ["approvals"] = new List<string>(),
+                                ["contractApproval"] = new List<string>(),
+                                ["unresolved"] = new List<string>(),
+                            },
+                            ["normalizedEdges"] = 3,
+                            ["availability"] = new List<object>
+                            {
+                                new Dictionary<string, object?>
+                                {
+                                    ["capability"] = "kitx.system.info@1",
+                                    ["available"] = true,
+                                    ["testOnly"] = false,
+                                    ["reason"] = null,
+                                },
+                            },
+                            ["runnable"] = true,
+                        },
+                    });
+                    break;
+                }
+
+                case "run.trace":
+                {
+                    if (scenario != "workflow-run")
+                    {
+                        WriteUnsupported(output, id, method);
+                        break;
+                    }
+                    var traceRunId = hasParams && paramsProperty.TryGetProperty("runId", out var traceRunProperty)
+                        && traceRunProperty.ValueKind == JsonValueKind.String
+                        ? traceRunProperty.GetString() ?? string.Empty : string.Empty;
+                    if (traceRunId != "run-fake-workflow-0001")
+                    {
+                        WriteError(output, id, "run.not_found", "lifecycle", "run not found: " + traceRunId,
+                            new Dictionary<string, object?> { ["reason"] = "run.not_found", ["runId"] = traceRunId });
+                        break;
+                    }
+                    var traceAfterSeq = 0L;
+                    var traceHasAfterSeq = false;
+                    var traceLimit = 50;
+                    if (hasParams)
+                    {
+                        if (paramsProperty.TryGetProperty("afterSeq", out var traceAfterProperty)
+                            && traceAfterProperty.ValueKind == JsonValueKind.Number
+                            && traceAfterProperty.TryGetInt64(out var traceAfterValue) && traceAfterValue >= 0)
+                        {
+                            traceAfterSeq = traceAfterValue;
+                            traceHasAfterSeq = true;
+                        }
+                        if (paramsProperty.TryGetProperty("limit", out var traceLimitProperty)
+                            && traceLimitProperty.ValueKind == JsonValueKind.Number
+                            && traceLimitProperty.TryGetInt32(out var traceLimitValue) && traceLimitValue > 0)
+                            traceLimit = Math.Min(traceLimitValue, 2000);
+                    }
+
+                    var allTraceEvents = new List<Dictionary<string, object?>>();
+                    for (var traceIndex = 1; traceIndex <= 7; traceIndex++)
+                    {
+                        var traceKind = traceIndex switch
+                        {
+                            1 => "run.started",
+                            2 => "node.started",
+                            3 => "node.succeeded",
+                            4 => "node.started",
+                            5 => "node.succeeded",
+                            6 => "node.started",
+                            _ => "run.finished",
+                        };
+                        var traceNodeId = traceIndex switch { 2 or 3 => "info", 4 or 5 => "has_cpu", 6 => "gate", _ => (string?)null };
+                        var traceCapability = traceIndex is 2 or 3 ? "kitx.system.info" : null;
+                        allTraceEvents.Add(new Dictionary<string, object?>
+                        {
+                            ["seq"] = traceIndex,
+                            ["atMs"] = 1700000400100L + traceIndex * 10L,
+                            ["runId"] = "run-fake-workflow-0001",
+                            ["traceId"] = "tr-fake-workflow-0001",
+                            ["kind"] = traceKind,
+                            ["nodeId"] = traceNodeId,
+                            ["capability"] = traceCapability,
+                            ["detail"] = new Dictionary<string, object?> { ["sanitized"] = "fake-trace-detail-" + traceIndex },
+                            ["detailDigest"] = "sha256:fake-trace-digest-" + traceIndex,
+                        });
+                    }
+                    var traceFiltered = allTraceEvents.Where(e => Convert.ToInt64(e["seq"]) > traceAfterSeq).ToList();
+                    var tracePage = traceFiltered.Take(traceLimit).ToList();
+                    var traceResult = new Dictionary<string, object?>
+                    {
+                        ["runId"] = "run-fake-workflow-0001",
+                        ["traceId"] = "tr-fake-workflow-0001",
+                        ["available"] = true,
+                        ["events"] = tracePage,
+                        ["total"] = allTraceEvents.Count,
+                        ["returned"] = tracePage.Count,
+                        ["truncated"] = traceFiltered.Count > tracePage.Count,
+                        ["redaction"] = new Dictionary<string, object?>
+                        {
+                            ["policy"] = "fake-redact-policy",
+                            ["fields"] = new List<string> { "/events/0/detail" },
+                        },
+                    };
+                    if (traceHasAfterSeq)
+                        traceResult["afterSeq"] = traceAfterSeq;
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = traceResult,
                     });
                     break;
                 }
