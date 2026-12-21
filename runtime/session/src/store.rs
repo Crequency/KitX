@@ -869,11 +869,12 @@ impl SessionHandle {
             Some(existing) => existing.turn_seq.max(self.meta.last_turn_seq),
             None => self.meta.last_turn_seq,
         };
-        let next_turn_seq = next_turn_seq.checked_add(1).ok_or_else(|| {
-            SessionError::TurnLeaseConflict {
-                detail: "turnSeq overflow: cannot allocate a new turn sequence".to_string(),
-            }
-        })?;
+        let next_turn_seq =
+            next_turn_seq
+                .checked_add(1)
+                .ok_or_else(|| SessionError::TurnLeaseConflict {
+                    detail: "turnSeq overflow: cannot allocate a new turn sequence".to_string(),
+                })?;
         let lease = ActiveTurnLease {
             lease_id: format!("lease_{}", fresh_hex(24)),
             turn_seq: next_turn_seq,
@@ -911,10 +912,7 @@ impl SessionHandle {
         };
         if current.lease_id != lease_id {
             return Err(SessionError::TurnLeaseConflict {
-                detail: format!(
-                    "leaseId mismatch: active lease is {}",
-                    current.lease_id
-                ),
+                detail: format!("leaseId mismatch: active lease is {}", current.lease_id),
             });
         }
         if now < current.acquired_at_unix_ms {
@@ -960,10 +958,7 @@ impl SessionHandle {
         };
         if current.lease_id != lease_id {
             return Err(SessionError::TurnLeaseConflict {
-                detail: format!(
-                    "leaseId mismatch: active lease is {}",
-                    current.lease_id
-                ),
+                detail: format!("leaseId mismatch: active lease is {}", current.lease_id),
             });
         }
         self.set_active_turn_lease(None)
@@ -999,10 +994,7 @@ impl SessionHandle {
         };
         if current.lease_id != lease_id {
             return Err(SessionError::TurnLeaseConflict {
-                detail: format!(
-                    "leaseId mismatch: active lease is {}",
-                    current.lease_id
-                ),
+                detail: format!("leaseId mismatch: active lease is {}", current.lease_id),
             });
         }
         if !current.is_valid_at(now) {
@@ -1104,11 +1096,11 @@ fn checked_lease_expiry(now_unix_ms: u64, ttl_ms: u64) -> Result<u64, SessionErr
             "ttl_ms must be greater than 0".to_string(),
         ));
     }
-    let expires_at = now_unix_ms
-        .checked_add(ttl_ms)
-        .ok_or_else(|| SessionError::InvalidArgument(format!(
+    let expires_at = now_unix_ms.checked_add(ttl_ms).ok_or_else(|| {
+        SessionError::InvalidArgument(format!(
             "ttl_ms {ttl_ms} overflows timestamp at now {now_unix_ms}"
-        )))?;
+        ))
+    })?;
     if expires_at > i64::MAX as u64 {
         return Err(SessionError::InvalidArgument(format!(
             "lease expiry {expires_at} exceeds i64::MAX"

@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use kitx_agent_runtime::{
     AgentError, AgentResult, BudgetSnapshot, CapabilityCard as AgentCapabilityCard, Goal,
-    ModelClient, ModelDecision, ModelLocation, ModelRequest as AgentModelRequest,
-    ModelRequirement, ModelTurn, ModelUsage, ToolFailure, ToolOutcome, TranscriptEntry,
+    ModelClient, ModelDecision, ModelLocation, ModelRequest as AgentModelRequest, ModelRequirement,
+    ModelTurn, ModelUsage, ToolFailure, ToolOutcome, TranscriptEntry,
 };
 use kitx_capability_index::{
     sanitize_untrusted_text, CapabilityKey, IsolatedToolSchema, ToolSetBudget, DATA_ONLY_NOTICE,
@@ -29,8 +29,8 @@ use kitx_capability_index::{
 use kitx_model_gateway::{
     CallControl, ContentPart, LocationEvidence, Message, Modality, ModelBackend, ModelDescriptor,
     ModelGateway, ModelLocality, ModelRef, ModelRequest as GatewayModelRequest, ModelTarget,
-    OpenAiCompatBackend, OpenAiCompatConfig, PrivacyClass, Role, SystemClock, ToolCall,
-    ToolChoice, ToolDefinition, ToolSchema,
+    OpenAiCompatBackend, OpenAiCompatConfig, PrivacyClass, Role, SystemClock, ToolCall, ToolChoice,
+    ToolDefinition, ToolSchema,
 };
 use kitx_standard::json::{parse_json, to_json_string, JsonValue};
 
@@ -135,8 +135,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 /// 是唯一且无歧义的主版本分隔符。超过主流 API 64 字节限制时 fail-closed。
 pub fn encode_tool_name(capability: &str, major: u32) -> AgentResult<String> {
     validate_capability_parts(capability, major)?;
-    let mut encoded =
-        String::with_capacity(TOOL_NAME_PREFIX.len() + capability.len() * 2 + 8);
+    let mut encoded = String::with_capacity(TOOL_NAME_PREFIX.len() + capability.len() * 2 + 8);
     encoded.push_str(TOOL_NAME_PREFIX);
     for &byte in capability.as_bytes() {
         if byte.is_ascii_alphanumeric() || byte == b'-' {
@@ -185,10 +184,7 @@ fn decode_escaped_capability(encoded: &str) -> AgentResult<String> {
             index += 3;
         } else {
             if !(byte.is_ascii_alphanumeric() || byte == b'-') {
-                return Err(bridge_error(
-                    "tool_name_invalid_char",
-                    "工具名含非法字符",
-                ));
+                return Err(bridge_error("tool_name_invalid_char", "工具名含非法字符"));
             }
             decoded.push(byte);
             index += 1;
@@ -291,11 +287,8 @@ pub fn isolated_tool_to_gateway_schema(tool: &IsolatedToolSchema) -> AgentResult
             format!("工具 {raw_capability_id} 的 input schema 必须是 JSON 对象"),
         ));
     }
-    let summary = sanitize_untrusted_text(
-        &tool.sanitized_summary.text,
-        DEFAULT_SUMMARY_MAX_CHARS,
-    )
-    .text;
+    let summary =
+        sanitize_untrusted_text(&tool.sanitized_summary.text, DEFAULT_SUMMARY_MAX_CHARS).text;
     let notice_source = if tool.data_only_notice.trim().is_empty() {
         DATA_ONLY_NOTICE
     } else {
@@ -387,11 +380,7 @@ fn record_sanitized(state: &mut SanitizeState, was_truncated: bool, patterns: &[
     }
 }
 
-fn sanitize_text_with_state(
-    raw: &str,
-    max_chars: usize,
-    state: &mut SanitizeState,
-) -> String {
+fn sanitize_text_with_state(raw: &str, max_chars: usize, state: &mut SanitizeState) -> String {
     let sanitized = sanitize_untrusted_text(raw, max_chars);
     record_sanitized(state, sanitized.was_truncated, &sanitized.flagged_patterns);
     sanitized.text
@@ -426,10 +415,7 @@ fn is_sensitive_key(key: &str) -> bool {
 
 fn looks_like_sensitive_value(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    if lower.starts_with("bearer ")
-        || lower.contains("bearer ")
-        || lower.starts_with("basic ")
-    {
+    if lower.starts_with("bearer ") || lower.contains("bearer ") || lower.starts_with("basic ") {
         return true;
     }
     if lower.contains("-----begin") && lower.contains("private key") {
@@ -485,10 +471,7 @@ fn sanitize_json_with_state(
                     let sanitized_key = sanitize_text_with_state(key, 128, state);
                     if is_sensitive_key(key) {
                         record_pattern(state, "sensitive_key_redacted");
-                        (
-                            sanitized_key,
-                            JsonValue::String("[REDACTED]".to_string()),
-                        )
+                        (sanitized_key, JsonValue::String("[REDACTED]".to_string()))
                     } else {
                         (
                             sanitized_key,
@@ -519,10 +502,7 @@ fn prune_json_to_budget(value: &JsonValue, max_bytes: usize) -> (JsonValue, bool
     match value {
         JsonValue::String(text) => {
             let budget = max_bytes.saturating_sub(2);
-            (
-                JsonValue::String(text.chars().take(budget).collect()),
-                true,
-            )
+            (JsonValue::String(text.chars().take(budget).collect()), true)
         }
         JsonValue::Array(items) => {
             let mut output = Vec::new();
@@ -624,10 +604,7 @@ fn observation_payload(
                 "message".to_string(),
                 JsonValue::String(failure.message.clone()),
             ),
-            (
-                "retryable".to_string(),
-                JsonValue::Bool(failure.retryable),
-            ),
+            ("retryable".to_string(), JsonValue::Bool(failure.retryable)),
             (
                 "details".to_string(),
                 failure.details.clone().unwrap_or(JsonValue::Null),
@@ -640,14 +617,8 @@ fn observation_payload(
             "invocationId".to_string(),
             JsonValue::String(invocation_id.to_string()),
         ),
-        (
-            "status".to_string(),
-            JsonValue::String(status.to_string()),
-        ),
-        (
-            "succeeded".to_string(),
-            JsonValue::Bool(succeeded),
-        ),
+        ("status".to_string(), JsonValue::String(status.to_string())),
+        ("succeeded".to_string(), JsonValue::Bool(succeeded)),
         (
             "summary".to_string(),
             JsonValue::String(summary.to_string()),
@@ -741,10 +712,7 @@ fn build_observation_model_text(
                 "status".to_string(),
                 JsonValue::String(input.status.to_string()),
             ),
-            (
-                "succeeded".to_string(),
-                JsonValue::Bool(input.succeeded),
-            ),
+            ("succeeded".to_string(), JsonValue::Bool(input.succeeded)),
             (
                 "summary".to_string(),
                 JsonValue::String(truncate_chars(input.summary, string_cap)),
@@ -763,10 +731,7 @@ fn build_observation_model_text(
                 JsonValue::String(input.status.to_string()),
             ));
         }
-        pairs.push((
-            "succeeded".to_string(),
-            JsonValue::Bool(input.succeeded),
-        ));
+        pairs.push(("succeeded".to_string(), JsonValue::Bool(input.succeeded)));
         let text = to_json_string(&JsonValue::Object(pairs));
         if text.len() <= budget {
             return text;
@@ -786,8 +751,7 @@ pub fn format_tool_observation(
     let invocation_id = sanitize_text_with_state(&outcome.invocation_id, 128, &mut state);
     let failure = outcome.failure.as_ref().map(|failure| {
         let code = sanitize_text_with_state(&failure.code, max_detail_chars, &mut state);
-        let message =
-            sanitize_text_with_state(&failure.message, max_detail_chars, &mut state);
+        let message = sanitize_text_with_state(&failure.message, max_detail_chars, &mut state);
         let details = failure.details.as_ref().map(|details| {
             let sanitized = sanitize_json_with_state(details, max_detail_chars, &mut state);
             let (pruned, truncated) = prune_json_to_budget(&sanitized, max_detail_chars);
@@ -830,8 +794,7 @@ pub fn format_tool_observation(
         failure: failure.as_ref(),
         output: output.as_ref(),
     };
-    let model_text =
-        build_observation_model_text(&model_input, max_detail_chars, &mut state);
+    let model_text = build_observation_model_text(&model_input, max_detail_chars, &mut state);
     let mut flagged_patterns = state.flagged_patterns;
     flagged_patterns.sort();
     flagged_patterns.dedup();
@@ -1064,9 +1027,7 @@ impl ToolCallBatch {
             if !mounted_tools.contains(&key) {
                 return Err(bridge_error(
                     "native_tool_call_unmounted_capability",
-                    format!(
-                        "工具 {capability}@{major} 未在当前轮挂载的 ToolSet 中"
-                    ),
+                    format!("工具 {capability}@{major} 未在当前轮挂载的 ToolSet 中"),
                 ));
             }
             let tool_call_id = if call.id.trim().is_empty() {
@@ -1087,16 +1048,12 @@ impl ToolCallBatch {
                 let parsed = parse_json(trimmed).map_err(|error| {
                     bridge_error(
                         "native_tool_call_invalid_arguments",
-                        format!(
-                            "tool_call {tool_call_id} 参数不是合法 JSON：{error}"
-                        ),
+                        format!("tool_call {tool_call_id} 参数不是合法 JSON：{error}"),
                     )
                 })?;
                 (parsed, trimmed.to_string())
             };
-            let reason = format!(
-                "native tool_call {tool_call_id} 请求调用 {capability}@{major}"
-            );
+            let reason = format!("native tool_call {tool_call_id} 请求调用 {capability}@{major}");
             parsed.push(BridgedToolCall {
                 tool_call_id,
                 tool_name: call.name.clone(),
@@ -1159,9 +1116,7 @@ impl ToolCallBatch {
                 self.expected_previous_call = None;
                 return Err(bridge_error(
                     "native_tool_call_unmounted_capability",
-                    format!(
-                        "工具 {capability}@{major} 未在当前轮挂载的 ToolSet 中"
-                    ),
+                    format!("工具 {capability}@{major} 未在当前轮挂载的 ToolSet 中"),
                 ));
             }
         }
@@ -1202,14 +1157,8 @@ fn push_policy_note_message(
     )));
 }
 
-fn decision_matches_call(
-    summary: &str,
-    reason: &str,
-    call: &BridgedToolCall,
-) -> bool {
-    summary.trim() == call.summary()
-        && reason == call.reason
-        && reason.contains(&call.tool_call_id)
+fn decision_matches_call(summary: &str, reason: &str, call: &BridgedToolCall) -> bool {
+    summary.trim() == call.summary() && reason == call.reason && reason.contains(&call.tool_call_id)
 }
 
 fn observation_message_text(
@@ -1221,8 +1170,8 @@ fn observation_message_text(
 ) -> String {
     let mut state = SanitizeState::default();
     let summary_text = sanitize_text_with_state(summary, max_detail_chars, &mut state);
-    let detail_value = detail
-        .map(|value| sanitize_json_with_state(value, max_detail_chars, &mut state));
+    let detail_value =
+        detail.map(|value| sanitize_json_with_state(value, max_detail_chars, &mut state));
     let observation = JsonValue::Object(vec![
         (
             "kind".to_string(),
@@ -1232,14 +1181,8 @@ fn observation_message_text(
             "step".to_string(),
             JsonValue::Number(kitx_standard::json::Number::new(step.to_string())),
         ),
-        (
-            "succeeded".to_string(),
-            JsonValue::Bool(succeeded),
-        ),
-        (
-            "summary".to_string(),
-            JsonValue::String(summary_text),
-        ),
+        ("succeeded".to_string(), JsonValue::Bool(succeeded)),
+        ("summary".to_string(), JsonValue::String(summary_text)),
         (
             "detail".to_string(),
             detail_value.unwrap_or(JsonValue::Null),
@@ -1299,8 +1242,7 @@ pub fn build_gateway_messages(
             } => {
                 let trimmed_summary = summary.trim();
                 let matched = issued_calls.iter().enumerate().find(|(call_index, call)| {
-                    !used_calls[*call_index]
-                        && decision_matches_call(trimmed_summary, reason, call)
+                    !used_calls[*call_index] && decision_matches_call(trimmed_summary, reason, call)
                 });
                 if let Some((call_index, call)) = matched {
                     used_calls[call_index] = true;
@@ -1341,9 +1283,9 @@ pub fn build_gateway_messages(
                         }
                         consumed[policy_index] = true;
                     }
-                    messages.push(Message::assistant_tool_calls(vec![
-                        call.gateway_tool_call(),
-                    ]));
+                    messages.push(Message::assistant_tool_calls(
+                        vec![call.gateway_tool_call()],
+                    ));
                     if let Some(obs_index) = observation_index {
                         if let TranscriptEntry::Observation {
                             step: obs_step,
@@ -1359,10 +1301,7 @@ pub fn build_gateway_messages(
                                 detail.as_ref(),
                                 max_detail_chars,
                             );
-                            messages.push(Message::tool_result(
-                                call.tool_call_id.clone(),
-                                text,
-                            ));
+                            messages.push(Message::tool_result(call.tool_call_id.clone(), text));
                         }
                         consumed[obs_index] = true;
                         index = cursor;
@@ -1373,10 +1312,7 @@ pub fn build_gateway_messages(
                             max_detail_chars,
                             &mut state,
                         );
-                        messages.push(Message::tool_result(
-                            call.tool_call_id.clone(),
-                            text,
-                        ));
+                        messages.push(Message::tool_result(call.tool_call_id.clone(), text));
                         index = cursor.max(index + 1);
                     }
                     continue;
@@ -1405,12 +1341,7 @@ pub fn build_gateway_messages(
                 messages.push(Message::user(format!("[observation] {text}")));
             }
             TranscriptEntry::PolicyNote { step, text } => {
-                push_policy_note_message(
-                    &mut messages,
-                    *step,
-                    text,
-                    max_detail_chars,
-                );
+                push_policy_note_message(&mut messages, *step, text, max_detail_chars);
             }
         }
         index += 1;
@@ -1497,16 +1428,10 @@ fn openai_messages_json(messages: &[Message]) -> AgentResult<JsonValue> {
         entry.push(("role", JsonValue::String(role.to_string())));
         if message.role == Role::Tool {
             let tool_call_id = message.tool_call_id.as_deref().ok_or_else(|| {
-                bridge_error(
-                    "tool_call_id_missing",
-                    "tool message 缺少 tool_call_id",
-                )
+                bridge_error("tool_call_id_missing", "tool message 缺少 tool_call_id")
             })?;
             entry.push(("content", JsonValue::String(text)));
-            entry.push((
-                "tool_call_id",
-                JsonValue::String(tool_call_id.to_string()),
-            ));
+            entry.push(("tool_call_id", JsonValue::String(tool_call_id.to_string())));
             if let Some(name) = &message.name {
                 entry.push(("name", JsonValue::String(name.clone())));
             }
@@ -1530,10 +1455,7 @@ fn openai_messages_json(messages: &[Message]) -> AgentResult<JsonValue> {
                             "function",
                             openai_object(vec![
                                 ("name", JsonValue::String(call.name.clone())),
-                                (
-                                    "arguments",
-                                    JsonValue::String(call.arguments_json.clone()),
-                                ),
+                                ("arguments", JsonValue::String(call.arguments_json.clone())),
                             ]),
                         ),
                     ])
@@ -1575,10 +1497,7 @@ fn openai_tools_json(tools: &[ToolDefinition]) -> AgentResult<JsonValue> {
                 "function",
                 openai_object(vec![
                     ("name", JsonValue::String(tool.name.clone())),
-                    (
-                        "description",
-                        JsonValue::String(tool.description.clone()),
-                    ),
+                    ("description", JsonValue::String(tool.description.clone())),
                     ("parameters", schema),
                 ]),
             ),
@@ -1679,13 +1598,11 @@ pub fn enforce_gateway_context_budget(
     let max_messages = max_messages.max(1);
     while conversation_block_count(messages) > max_messages
         && drop_oldest_conversation_block(messages)
-    {
-    }
+    {}
     while gateway_context_chars(messages, tools) > max_context_chars
         && conversation_block_count(messages) > 1
         && drop_oldest_conversation_block(messages)
-    {
-    }
+    {}
     let chars = gateway_context_chars(messages, tools);
     if chars > max_context_chars {
         return Err(bridge_error(
@@ -1711,11 +1628,9 @@ pub fn enforce_serialized_gateway_context_budget(
     let max_messages = max_messages.max(1);
     while conversation_block_count(messages) > max_messages
         && drop_oldest_conversation_block(messages)
-    {
-    }
+    {}
     loop {
-        let chars =
-            serialized_gateway_request_chars(model_id, messages, tools, tool_choice)?;
+        let chars = serialized_gateway_request_chars(model_id, messages, tools, tool_choice)?;
         if chars <= max_context_chars {
             return Ok(());
         }
@@ -1766,11 +1681,7 @@ pub struct NativeToolCallGatewayModel {
     last_evidence: Option<LocationEvidence>,
 }
 
-fn native_model_descriptor(
-    node_id: &str,
-    model_id: &str,
-    provider_id: &str,
-) -> ModelDescriptor {
+fn native_model_descriptor(node_id: &str, model_id: &str, provider_id: &str) -> ModelDescriptor {
     ModelDescriptor::new(
         model_id.to_string(),
         provider_id.to_string(),
@@ -1838,9 +1749,7 @@ fn previous_call_succeeded(transcript: &[TranscriptEntry], call: &BridgedToolCal
                     step,
                     summary,
                     reason,
-                } if decision_matches_call(summary, reason, call) => {
-                    Some((index, *step))
-                }
+                } if decision_matches_call(summary, reason, call) => Some((index, *step)),
                 _ => None,
             })
     else {
@@ -1856,9 +1765,7 @@ fn previous_call_succeeded(transcript: &[TranscriptEntry], call: &BridgedToolCal
                 }
             }
             TranscriptEntry::Observation {
-                step,
-                succeeded,
-                ..
+                step, succeeded, ..
             } => {
                 if *step != decision_step {
                     return false;
@@ -1965,15 +1872,13 @@ impl NativeToolCallGatewayModel {
                     error.message()
                 )
             })?;
-        gateway
-            .register_backend(backend)
-            .map_err(|error| {
-                format!(
-                    "native model gateway 注册 backend 失败：{}: {}",
-                    error.code_str(),
-                    error.message()
-                )
-            })?;
+        gateway.register_backend(backend).map_err(|error| {
+            format!(
+                "native model gateway 注册 backend 失败：{}: {}",
+                error.code_str(),
+                error.message()
+            )
+        })?;
         Ok(Self {
             gateway,
             model_id: model_id.to_string(),
@@ -1994,10 +1899,7 @@ impl NativeToolCallGatewayModel {
         })
     }
 
-    pub fn with_capability_index(
-        mut self,
-        index: kitx_capability_index::CapabilityIndex,
-    ) -> Self {
+    pub fn with_capability_index(mut self, index: kitx_capability_index::CapabilityIndex) -> Self {
         self.tool_index = Some(index);
         self
     }
@@ -2108,8 +2010,8 @@ impl NativeToolCallGatewayModel {
                 true,
             )
         });
-        let mut turn = ModelTurn::new(call.to_model_decision(), location)
-            .with_usage(ModelUsage::default());
+        let mut turn =
+            ModelTurn::new(call.to_model_decision(), location).with_usage(ModelUsage::default());
         if let Some(evidence) = self.last_evidence.clone() {
             turn = turn.with_evidence(evidence);
         }
@@ -2125,11 +2027,7 @@ impl NativeToolCallGatewayModel {
             .gateway_id()
             .unwrap_or(TOOL_CALL_BRIDGE_GATEWAY_ID)
             .to_string();
-        let node = response
-            .binding
-            .device_id()
-            .unwrap_or("local")
-            .to_string();
+        let node = response.binding.device_id().unwrap_or("local").to_string();
         let local = response.binding.locality() == ModelLocality::Local;
         let location = ModelLocation::new(
             gateway_id,
@@ -2150,10 +2048,8 @@ impl ModelClient for NativeToolCallGatewayModel {
     fn respond(&mut self, request: AgentModelRequest<'_>) -> AgentResult<ModelTurn> {
         let isolated_tools = self.isolated_tools_for_request(&request)?;
         let schemas = isolated_tools_to_gateway_schemas(&isolated_tools)?;
-        let definitions: Vec<ToolDefinition> = schemas
-            .iter()
-            .map(ToolSchema::to_tool_definition)
-            .collect();
+        let definitions: Vec<ToolDefinition> =
+            schemas.iter().map(ToolSchema::to_tool_definition).collect();
         let mounted_tools = mounted_tool_keys(&isolated_tools);
         let context_fingerprint = model_context_fingerprint(&self.trace_id, &request);
         if let Some(call) =
@@ -2254,13 +2150,11 @@ impl ModelClient for NativeToolCallGatewayModel {
             ));
         }
         let decision_value = parse_json(text).map_err(|_| {
-            bridge_error(
-                "gateway_decision_invalid_json",
-                "网关文本决定不是合法 JSON",
-            )
+            bridge_error("gateway_decision_invalid_json", "网关文本决定不是合法 JSON")
         })?;
-        let decision = parse_scripted_decision(&decision_value)
-            .map_err(|message| AgentError::model_failed(format!("gateway_decision_invalid: {message}")))?;
+        let decision = parse_scripted_decision(&decision_value).map_err(|message| {
+            AgentError::model_failed(format!("gateway_decision_invalid: {message}"))
+        })?;
         if matches!(decision, ModelDecision::CallTool { .. }) {
             return Err(bridge_error(
                 "native_text_tool_call_forbidden",

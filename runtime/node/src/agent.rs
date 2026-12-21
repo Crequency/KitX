@@ -34,9 +34,8 @@ pub use kitx_agent_runtime::{
     ActionClass, AutonomyLevel, AutonomyPolicy, RevocationFacts, RunLimits, SignatureFacts,
 };
 use kitx_capability_index::{
-    sanitize_untrusted_text, CapabilityKey, CapabilityOffer, ContractRecord,
-    IsolatedToolSchema, OfferOrigin, ToolSet, ToolSetBudget, TrustOrigin,
-    DEFAULT_SUMMARY_MAX_CHARS,
+    sanitize_untrusted_text, CapabilityKey, CapabilityOffer, ContractRecord, IsolatedToolSchema,
+    OfferOrigin, ToolSet, ToolSetBudget, TrustOrigin, DEFAULT_SUMMARY_MAX_CHARS,
 };
 use kitx_kernel::{BindingRequest, Kernel, Principal};
 use kitx_model_gateway::{
@@ -1173,10 +1172,7 @@ impl GatewayDecisionModel {
         })
     }
 
-    fn with_capability_index(
-        mut self,
-        index: kitx_capability_index::CapabilityIndex,
-    ) -> Self {
+    fn with_capability_index(mut self, index: kitx_capability_index::CapabilityIndex) -> Self {
         self.tool_index = Some(index);
         self
     }
@@ -4061,9 +4057,7 @@ mod tests {
             .expect("messages array");
         let user = messages
             .iter()
-            .find(|message| {
-                message.lookup("role").and_then(JsonValue::as_str) == Some("user")
-            })
+            .find(|message| message.lookup("role").and_then(JsonValue::as_str) == Some("user"))
             .expect("user message");
         let content = user
             .lookup("content")
@@ -4155,9 +4149,7 @@ mod tests {
             output_schema.lookup("type").and_then(JsonValue::as_str),
             Some("object")
         );
-        let sanitized = tool
-            .lookup("sanitizedSummary")
-            .expect("sanitized summary");
+        let sanitized = tool.lookup("sanitizedSummary").expect("sanitized summary");
         assert!(sanitized.lookup("text").is_some());
         assert!(sanitized.lookup("flaggedPatterns").is_some());
     }
@@ -4190,14 +4182,8 @@ mod tests {
             (
                 "platform",
                 wire::object(vec![
-                    (
-                        "os",
-                        JsonValue::Array(vec![wire::string("windows")]),
-                    ),
-                    (
-                        "arch",
-                        JsonValue::Array(vec![wire::string("x86_64")]),
-                    ),
+                    ("os", JsonValue::Array(vec![wire::string("windows")])),
+                    ("arch", JsonValue::Array(vec![wire::string("x86_64")])),
                 ]),
             ),
             (
@@ -4235,7 +4221,9 @@ mod tests {
             transcript: &[],
             budget: &budget,
         };
-        model.respond(request).expect("respond with malicious card summary");
+        model
+            .respond(request)
+            .expect("respond with malicious card summary");
         let payload = captured_payload(&server);
         let cards_json = payload
             .lookup("cards")
@@ -4398,8 +4386,8 @@ mod tests {
                 .and_then(JsonValue::as_bool),
             Some(true)
         );
-        let minimal_total = SCRIPT_SYSTEM_PROMPT.chars().count()
-            + to_json_string(&minimal).chars().count();
+        let minimal_total =
+            SCRIPT_SYSTEM_PROMPT.chars().count() + to_json_string(&minimal).chars().count();
         assert!(minimal_total > 1);
         let limit = minimal_total - 1;
 
@@ -4407,12 +4395,9 @@ mod tests {
         let config = openai_compat_config(format!("http://{}/v1", server.addr))
             .with_tool_schemas(false)
             .with_context_budget(limit, 1);
-        let mut model = GatewayDecisionModel::new(
-            "node-final-budget",
-            "trace-final-budget",
-            config,
-        )
-        .expect("gateway model");
+        let mut model =
+            GatewayDecisionModel::new("node-final-budget", "trace-final-budget", config)
+                .expect("gateway model");
         let error = model
             .respond(request)
             .expect_err("final serialized payload over max_context_chars must fail closed");
@@ -4434,8 +4419,8 @@ mod tests {
             ("result", wire::object(Vec::new())),
         ]));
         let server = spawn_chat_server(vec![decision]);
-        let config = openai_compat_config(format!("http://{}/v1", server.addr))
-            .with_tool_schemas(false);
+        let config =
+            openai_compat_config(format!("http://{}/v1", server.addr)).with_tool_schemas(false);
         let mut model = GatewayDecisionModel::new("node-tool-off", "trace-tool-off", config)
             .expect("gateway model")
             .with_capability_index(index.clone());
@@ -4475,9 +4460,8 @@ mod tests {
         assert_eq!(over_budget_server.requests.load(Ordering::SeqCst), 0);
 
         let context_server = spawn_chat_server(Vec::new());
-        let context_config =
-            openai_compat_config(format!("http://{}/v1", context_server.addr))
-                .with_context_budget(500, 8);
+        let context_config = openai_compat_config(format!("http://{}/v1", context_server.addr))
+            .with_context_budget(500, 8);
         let mut context_model =
             GatewayDecisionModel::new("node-tool-context", "trace-tool-context", context_config)
                 .expect("gateway model")

@@ -197,7 +197,8 @@ impl ToolSet {
                 .get(key)
                 .copied()
                 .unwrap_or(TrustOrigin::ThirdPartyManifest);
-            let sanitized_summary = sanitize_untrusted_text(&schema.description, DEFAULT_SUMMARY_MAX_CHARS);
+            let sanitized_summary =
+                sanitize_untrusted_text(&schema.description, DEFAULT_SUMMARY_MAX_CHARS);
             let isolated = IsolatedToolSchema {
                 definition: schema.tool_definition(),
                 output_schema_json: schema.output_schema_json(),

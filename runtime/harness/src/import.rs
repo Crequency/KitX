@@ -125,27 +125,51 @@ impl ImportedRun {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportError {
-    InvalidJson { detail: String },
-    UnsupportedSchema { schema: String },
+    InvalidJson {
+        detail: String,
+    },
+    UnsupportedSchema {
+        schema: String,
+    },
     MissingRunEnvelope,
     MissingRunId,
     EmptyRun,
-    TooManyNodes { found: usize, limit: usize },
-    UnknownStatus { status: String, node_id: String },
+    TooManyNodes {
+        found: usize,
+        limit: usize,
+    },
+    UnknownStatus {
+        status: String,
+        node_id: String,
+    },
     /// Agent Trace 缺少必需字段（fail-closed）。
-    MissingField { field: String },
+    MissingField {
+        field: String,
+    },
     /// Agent Trace 里出现无法识别的事件 kind（fail-closed）。
-    UnsupportedEventKind { kind: String },
+    UnsupportedEventKind {
+        kind: String,
+    },
     /// 同一个 JSONL 流里混用了 workflow.run 与 agent.trace 信封。
     MixedTraceKinds,
     /// 输入总字节数超过导入上限。
-    InputTooLarge { bytes: usize, limit: usize },
+    InputTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
     /// Agent Trace 事件数超过导入上限。
-    TooManyEvents { found: usize, limit: usize },
+    TooManyEvents {
+        found: usize,
+        limit: usize,
+    },
     /// 没有匹配 ToolCallStarted 的孤立成功 ToolCallFinished。
-    OrphanToolCallFinished { invocation_id: String },
+    OrphanToolCallFinished {
+        invocation_id: String,
+    },
     /// 审批状态冲突（同一审批同时拒批/批准或被重复解析）。
-    ApprovalConflict { detail: String },
+    ApprovalConflict {
+        detail: String,
+    },
 }
 
 impl ImportError {
@@ -521,10 +545,7 @@ fn agent_envelope_from_document_item(value: &JsonValue) -> Result<AgentEventEnve
     }
     let at_ms = required_timestamp(value, "atMs", "envelopes[].atMs")?;
     let payload = match value.lookup("payload") {
-        Some(JsonValue::Object(_)) => value
-            .lookup("payload")
-            .cloned()
-            .unwrap_or(JsonValue::Null),
+        Some(JsonValue::Object(_)) => value.lookup("payload").cloned().unwrap_or(JsonValue::Null),
         _ => {
             return Err(ImportError::MissingField {
                 field: "envelopes[].payload".to_string(),
@@ -553,10 +574,7 @@ fn agent_envelope_from_trace_envelope(
     }
     let at_ms = required_timestamp(value, "atMs", "atMs")?;
     let payload = match value.lookup("payload") {
-        Some(JsonValue::Object(_)) => value
-            .lookup("payload")
-            .cloned()
-            .unwrap_or(JsonValue::Null),
+        Some(JsonValue::Object(_)) => value.lookup("payload").cloned().unwrap_or(JsonValue::Null),
         _ => {
             return Err(ImportError::MissingField {
                 field: "payload".to_string(),
@@ -703,9 +721,7 @@ fn build_agent_trace(
         {
             if incoming != trace_id {
                 return Err(ImportError::InvalidJson {
-                    detail: format!(
-                        "Agent Trace 事件 traceId 不一致：{trace_id} vs {incoming}"
-                    ),
+                    detail: format!("Agent Trace 事件 traceId 不一致：{trace_id} vs {incoming}"),
                 });
             }
         }
@@ -823,8 +839,7 @@ fn build_agent_trace(
                     Some(format!("{id}@{major}"))
                 });
                 let action_class = string_field(action, "class");
-                let requested_at_ms =
-                    u64_field(request, "requestedAtMs").unwrap_or(envelope.at_ms);
+                let requested_at_ms = u64_field(request, "requestedAtMs").unwrap_or(envelope.at_ms);
                 if pending_approvals.contains_key(&approval_id)
                     || resolved_approval_outcomes.contains_key(&approval_id)
                 {
@@ -905,9 +920,7 @@ fn build_agent_trace(
                 };
                 span.approval = Some(approval.clone());
                 if outcome == ApprovalOutcome::Approved {
-                    if let Some(capability_key) =
-                        pending.and_then(|entry| entry.capability_key)
-                    {
+                    if let Some(capability_key) = pending.and_then(|entry| entry.capability_key) {
                         resolved_approvals
                             .entry(capability_key)
                             .or_default()
@@ -952,9 +965,9 @@ fn build_agent_trace(
                 );
                 span.ended_ms = envelope.at_ms;
                 match string_field(&envelope.payload, "purpose") {
-                    Some(purpose) => span
-                        .notes
-                        .push(format!("模型轮次（仅元信息，不进入草稿）：purpose={purpose}")),
+                    Some(purpose) => span.notes.push(format!(
+                        "模型轮次（仅元信息，不进入草稿）：purpose={purpose}"
+                    )),
                     None => span
                         .notes
                         .push("模型轮次（仅元信息，不进入草稿）".to_string()),
@@ -1181,11 +1194,8 @@ fn agent_tool_span(
                     if was_redacted {
                         redacted += 1;
                     }
-                    span.inputs.push(TraceInput::literal(
-                        "input",
-                        value,
-                        InputSource::Constant,
-                    ));
+                    span.inputs
+                        .push(TraceInput::literal("input", value, InputSource::Constant));
                 }
             }
         }

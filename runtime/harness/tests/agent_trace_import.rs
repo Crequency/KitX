@@ -18,9 +18,7 @@ use kitx_harness::value::Value;
 use kitx_harness::SpanKind;
 use kitx_model_gateway::observability::REDACTED;
 use kitx_workflow::kitx_standard::json::{parse_json, to_json_string, JsonValue};
-use kitx_workflow::{
-    CapabilitySignature, PortType, RecordField, StaticCatalog,
-};
+use kitx_workflow::{CapabilitySignature, PortType, RecordField, StaticCatalog};
 
 fn resource_type() -> PortType {
     PortType::resource_ref(Some("image/*"))
@@ -326,20 +324,24 @@ fn normal_agent_trace_imports_and_extracts_pending_draft() {
         "model turn must not become capability"
     );
 
-    let draft = WorkflowDraft::extract(
-        &imported.trace,
-        &index(),
-        &ExtractionOptions::default(),
-    );
+    let draft = WorkflowDraft::extract(&imported.trace, &index(), &ExtractionOptions::default());
     assert_eq!(draft.nodes.len(), 1);
     assert_eq!(draft.nodes[0].capability, "kitx.image.styleTransfer");
-    assert!(!draft.is_blocking(), "clean trace must not block: {:?}", draft.diagnostics);
+    assert!(
+        !draft.is_blocking(),
+        "clean trace must not block: {:?}",
+        draft.diagnostics
+    );
 
     // 确认凭证门禁正常放行（证明导入的草稿是可用 pending 草稿）。
     let authority = DemoConfirmationAuthority::new(Rc::new(ManualClock::new(1_797_552_000_000)));
     let credential = authority.issue(&draft.draft_id, "user:test", 60_000, true);
     let workflow = draft
-        .confirm(&ConfirmRequest::new(&credential, &authority, 1_797_552_000_000))
+        .confirm(&ConfirmRequest::new(
+            &credential,
+            &authority,
+            1_797_552_000_000,
+        ))
         .expect("clean draft confirm");
     assert_eq!(workflow.from_draft, draft.draft_id);
     let _ = catalog();
@@ -371,11 +373,7 @@ fn redacted_agent_trace_keeps_redacted_marker_and_blocks_confirm() {
         "serialized value must keep Redacted marker"
     );
 
-    let draft = WorkflowDraft::extract(
-        &imported.trace,
-        &index(),
-        &ExtractionOptions::default(),
-    );
+    let draft = WorkflowDraft::extract(&imported.trace, &index(), &ExtractionOptions::default());
     assert!(draft.is_blocking(), "Redacted param must block draft");
     let style = draft
         .nodes
@@ -400,12 +398,18 @@ fn redacted_agent_trace_keeps_redacted_marker_and_blocks_confirm() {
     let authority = DemoConfirmationAuthority::new(Rc::new(ManualClock::new(1_797_552_000_000)));
     let credential = authority.issue(&draft.draft_id, "user:test", 60_000, true);
     let error = draft
-        .confirm(&ConfirmRequest::new(&credential, &authority, 1_797_552_000_000))
+        .confirm(&ConfirmRequest::new(
+            &credential,
+            &authority,
+            1_797_552_000_000,
+        ))
         .expect_err("confirm must reject Redacted params");
     match error {
         DraftError::BlockingDiagnostics(items) => {
             assert!(
-                items.iter().any(|item| item.contains("脱敏") || item.contains("redacted")),
+                items
+                    .iter()
+                    .any(|item| item.contains("脱敏") || item.contains("redacted")),
                 "blocking message should mention redaction: {items:?}"
             );
         }
@@ -455,8 +459,7 @@ fn invalid_agent_trace_fails_closed() {
     let error = import_agent_trace_json(unknown_event, &options).expect_err("unknown event kind");
     assert!(matches!(error, ImportError::UnsupportedEventKind { .. }));
 
-    let error =
-        import_agent_trace_jsonl("{not-json\n", &options).expect_err("invalid JSONL");
+    let error = import_agent_trace_jsonl("{not-json\n", &options).expect_err("invalid JSONL");
     assert!(matches!(error, ImportError::InvalidJson { .. }));
 }
 
@@ -480,13 +483,10 @@ fn agent_trace_jsonl_and_unified_entry_work_via_agent_trace_kind() {
         .lookup("envelopes")
         .and_then(|value| value.as_array())
         .expect("envelopes array");
-    let lines: Vec<String> = envelopes
-        .iter()
-        .map(to_json_string)
-        .collect();
+    let lines: Vec<String> = envelopes.iter().map(to_json_string).collect();
     let jsonl = lines.join("\n");
-    let imported_events = import_agent_trace_jsonl(&jsonl, &options)
-        .expect("per-event envelope JSONL imports");
+    let imported_events =
+        import_agent_trace_jsonl(&jsonl, &options).expect("per-event envelope JSONL imports");
     assert_eq!(imported_events.report.run_id, "tr-agent-normal");
     assert_eq!(imported_events.report.capability_spans, 1);
 
@@ -497,8 +497,8 @@ fn agent_trace_jsonl_and_unified_entry_work_via_agent_trace_kind() {
 
 #[test]
 fn workflow_run_jsonl_import_path_is_unchanged() {
-    let payload = parse_json(include_str!("fixtures/scenario-select-run.json"))
-        .expect("scenario fixture");
+    let payload =
+        parse_json(include_str!("fixtures/scenario-select-run.json")).expect("scenario fixture");
     let compact = to_json_string(&payload);
     let envelope = format!(
         r#"{{"schema":"kitx.trace/v1","schemaVersion":1,"kind":"workflow.run","atMs":2000,"payload":{},"redaction":{{}}}}"#,
@@ -515,12 +515,14 @@ fn workflow_run_jsonl_import_path_is_unchanged() {
     assert_eq!(imported.report.control_spans, 1);
     assert_eq!(imported.report.approvals, 1);
 
-    let error =
-        import_trace_jsonl("{\"schema\":\"kitx.trace/v1\",\"kind\":\"other\"}", None, &ImportOptions::default())
-            .expect_err("no workflow.run envelope still MissingRunEnvelope");
+    let error = import_trace_jsonl(
+        "{\"schema\":\"kitx.trace/v1\",\"kind\":\"other\"}",
+        None,
+        &ImportOptions::default(),
+    )
+    .expect_err("no workflow.run envelope still MissingRunEnvelope");
     assert_eq!(error, ImportError::MissingRunEnvelope);
 }
-
 
 fn normal_agent_trace_compact() -> String {
     let doc = parse_json(NORMAL_AGENT_TRACE).expect("fixture JSON");
@@ -537,10 +539,7 @@ fn normal_agent_envelope_lines() -> Vec<String> {
         .collect()
 }
 
-fn mutate_agent_envelopes(
-    source: &str,
-    mutate: impl FnOnce(&mut Vec<JsonValue>),
-) -> String {
+fn mutate_agent_envelopes(source: &str, mutate: impl FnOnce(&mut Vec<JsonValue>)) -> String {
     let mut doc = parse_json(source).expect("fixture JSON");
     if let JsonValue::Object(pairs) = &mut doc {
         if let Some((_, JsonValue::Array(items))) =
@@ -588,11 +587,7 @@ fn resource_ref_with_redacted_digest_maps_to_redacted_and_blocks_confirm() {
         image_input.value
     );
 
-    let draft = WorkflowDraft::extract(
-        &imported.trace,
-        &index(),
-        &ExtractionOptions::default(),
-    );
+    let draft = WorkflowDraft::extract(&imported.trace, &index(), &ExtractionOptions::default());
     assert!(draft.is_blocking(), "redacted resource must block draft");
     let node = draft
         .nodes
@@ -613,7 +608,11 @@ fn resource_ref_with_redacted_digest_maps_to_redacted_and_blocks_confirm() {
     let authority = DemoConfirmationAuthority::new(Rc::new(ManualClock::new(1_797_552_000_000)));
     let credential = authority.issue(&draft.draft_id, "user:test", 60_000, true);
     let error = draft
-        .confirm(&ConfirmRequest::new(&credential, &authority, 1_797_552_000_000))
+        .confirm(&ConfirmRequest::new(
+            &credential,
+            &authority,
+            1_797_552_000_000,
+        ))
         .expect_err("confirm must reject redacted resource");
     assert!(matches!(error, DraftError::BlockingDiagnostics(_)));
     assert!(!authority.is_consumed(&credential.confirmation_id));
@@ -627,8 +626,8 @@ fn trace_jsonl_stream_validation_rejects_mixed_corrupt_inconsistent_and_oversize
     let agent_jsonl = envelope_lines.join("\n");
 
     // 混合 workflow.run + agent.trace：两种入口都 fail-closed。
-    let workflow_payload = parse_json(include_str!("fixtures/scenario-select-run.json"))
-        .expect("scenario fixture");
+    let workflow_payload =
+        parse_json(include_str!("fixtures/scenario-select-run.json")).expect("scenario fixture");
     let workflow_compact = to_json_string(&workflow_payload);
     let workflow_envelope = format!(
         r#"{{"schema":"kitx.trace/v1","schemaVersion":1,"kind":"workflow.run","atMs":2000,"payload":{},"redaction":{{}}}}"#,

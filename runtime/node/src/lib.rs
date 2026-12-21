@@ -28,11 +28,11 @@ pub mod protocol;
 pub mod server;
 pub mod session_bridge;
 pub mod time;
+pub mod toolcall_bridge;
 pub mod ulid;
 pub mod wire;
 pub mod workflow;
 pub mod workflow_run;
-pub mod toolcall_bridge;
 
 pub use account::{AccountResolver, ReplicaAccountResolver};
 pub use lap::{LapStore, LAP_STATE_FILE, LAP_STATUS_SCHEMA};

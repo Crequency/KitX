@@ -52,8 +52,8 @@ pub use draft::{
 pub use export::{export_graph, ExportError};
 pub use harness::{Agent, Harness, Intent, KeywordAgent, Plan, PlanExecution};
 pub use import::{
-    card_from_engine_signature, import_agent_trace_json, import_agent_trace_jsonl,
-    import_run_json, import_run_result, import_trace_jsonl, index_for_trace, index_for_workflow,
+    card_from_engine_signature, import_agent_trace_json, import_agent_trace_jsonl, import_run_json,
+    import_run_result, import_trace_jsonl, index_for_trace, index_for_workflow,
     CatalogCapabilityIndex, ImportError, ImportOptions, ImportReport, ImportedRun,
     AGENT_TRACE_ENVELOPE_KIND,
 };

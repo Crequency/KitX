@@ -21,9 +21,7 @@ use kitx_governance::{
     RevokeOutcome,
 };
 use kitx_kernel::{Kernel, Principal};
-use kitx_model_gateway::observability::{
-    DEFAULT_REDACTION_POLICY_ID, TRACE_SCHEMA_ID,
-};
+use kitx_model_gateway::observability::{DEFAULT_REDACTION_POLICY_ID, TRACE_SCHEMA_ID};
 use kitx_standard::json::{to_json_string, JsonValue, Number};
 
 use crate::session_bridge::redact_free_text;
@@ -1913,8 +1911,7 @@ mod tests {
                 ("envelopes", JsonValue::Array(envelopes)),
             ]),
         )]);
-        let view = build_agent_trace_view("tr-unit", &payload, 3, 1024 * 1024)
-            .expect("trace view");
+        let view = build_agent_trace_view("tr-unit", &payload, 3, 1024 * 1024).expect("trace view");
         assert_eq!(view.events.len(), 3);
         assert_eq!(view.total_events, 5);
         assert!(view.storage_truncated);

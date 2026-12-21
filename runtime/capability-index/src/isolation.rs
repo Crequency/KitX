@@ -305,9 +305,7 @@ fn delimiter_match(chars: &[char], start: usize) -> Option<usize> {
         let matches = delimiter_chars
             .iter()
             .enumerate()
-            .all(|(offset, expected)| {
-                chars[start + offset].to_ascii_lowercase() == *expected
-            });
+            .all(|(offset, expected)| chars[start + offset].to_ascii_lowercase() == *expected);
         if matches {
             return Some(delimiter_chars.len());
         }

@@ -134,10 +134,7 @@ impl ActiveTurnLease {
         let mut pairs: Vec<(&str, JsonValue)> = vec![
             ("leaseId", string(self.lease_id.as_str())),
             ("turnSeq", u64_value(self.turn_seq)),
-            (
-                "ownerHostNodeId",
-                string(self.owner_host_node_id.as_str()),
-            ),
+            ("ownerHostNodeId", string(self.owner_host_node_id.as_str())),
             ("acquiredAtUnixMs", u64_value(self.acquired_at_unix_ms)),
             ("expiresAtUnixMs", u64_value(self.expires_at_unix_ms)),
         ];

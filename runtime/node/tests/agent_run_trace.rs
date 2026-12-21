@@ -14,9 +14,7 @@ use kitx_model_gateway::observability::REDACTED;
 use kitx_node::agent::RunLimits;
 use kitx_node::agent_run::{AgentRunHost, AgentRunHostConfig, NoopRecorderRoute};
 use kitx_node::approvals::ApprovalRegistry;
-use kitx_node::protocol::{
-    ApprovalsListWire, ApprovalsResolveWire, RunStartWire, RunTraceWire,
-};
+use kitx_node::protocol::{ApprovalsListWire, ApprovalsResolveWire, RunStartWire, RunTraceWire};
 use kitx_node::{Node, NodeConfig};
 use kitx_standard::contract::Standard;
 use kitx_standard::json::{parse_json, to_json_string, JsonValue, Number};
@@ -176,9 +174,7 @@ fn agent_run_trace_is_redacted_paginated_and_unknown_is_not_found() {
         Some(false)
     );
     assert_eq!(
-        running_trace
-            .lookup("reason")
-            .and_then(JsonValue::as_str),
+        running_trace.lookup("reason").and_then(JsonValue::as_str),
         Some("run_running")
     );
 
@@ -203,7 +199,10 @@ fn agent_run_trace_is_redacted_paginated_and_unknown_is_not_found() {
         {
             break card;
         }
-        assert!(Instant::now() < deadline, "agent run did not reach approval");
+        assert!(
+            Instant::now() < deadline,
+            "agent run did not reach approval"
+        );
         std::thread::sleep(Duration::from_millis(10));
     };
     let approval_id = card
@@ -265,7 +264,10 @@ fn agent_run_trace_is_redacted_paginated_and_unknown_is_not_found() {
         .lookup("events")
         .and_then(JsonValue::as_array)
         .expect("events");
-    assert!(!events.is_empty(), "agent run must retain redacted trace events");
+    assert!(
+        !events.is_empty(),
+        "agent run must retain redacted trace events"
+    );
     let total = full
         .lookup("total")
         .and_then(JsonValue::as_integer)
@@ -328,7 +330,9 @@ fn agent_run_trace_is_redacted_paginated_and_unknown_is_not_found() {
         .expect("page1 events");
     assert_eq!(page1_events.len(), 1);
     assert_eq!(
-        page1_events[0].lookup("seq").and_then(JsonValue::as_integer),
+        page1_events[0]
+            .lookup("seq")
+            .and_then(JsonValue::as_integer),
         Some(1)
     );
 
@@ -352,7 +356,9 @@ fn agent_run_trace_is_redacted_paginated_and_unknown_is_not_found() {
         .and_then(JsonValue::as_array)
         .expect("page2 events");
     assert_eq!(
-        page2_events[0].lookup("seq").and_then(JsonValue::as_integer),
+        page2_events[0]
+            .lookup("seq")
+            .and_then(JsonValue::as_integer),
         Some(2)
     );
 
@@ -366,7 +372,6 @@ fn agent_run_trace_is_redacted_paginated_and_unknown_is_not_found() {
         .expect_err("unknown runId");
     assert_eq!(error.code, "run.not_found");
 }
-
 
 #[test]
 fn agent_run_trace_redacts_free_text_secret_patterns() {
@@ -545,10 +550,7 @@ fn agent_run_trace_retention_limits_truncate_and_keep_pagination() {
             script: Some(JsonValue::Array(vec![object(vec![
                 ("kind", text("finish")),
                 ("summary", text("done")),
-                (
-                    "result",
-                    object(vec![("blob", text(&"x".repeat(4096)))]),
-                ),
+                ("result", object(vec![("blob", text(&"x".repeat(4096)))])),
             ])])),
             workflow: None,
             inputs: None,
