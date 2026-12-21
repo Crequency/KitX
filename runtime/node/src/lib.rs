@@ -26,6 +26,7 @@ pub mod operator_grant;
 pub mod package;
 pub mod protocol;
 pub mod server;
+pub mod session_bridge;
 pub mod time;
 pub mod ulid;
 pub mod wire;
@@ -41,6 +42,10 @@ pub use node::{
     ShutdownReport,
 };
 pub use package::{NoPackageHost, PackageHost};
+pub use session_bridge::{
+    agent_event_kind_to_session_kind, load_session_context_window, record_agent_run_to_session,
+    trace_event_to_new_entry, AgentRunSessionReport, AgentSessionRecorder, SESSION_EVENT_SCHEMA,
+};
 pub use toolcall_bridge::{
     build_gateway_messages, decode_tool_name, encode_tool_name, enforce_gateway_context_budget,
     evaluate_tool_failure, format_tool_observation, gateway_context_chars,

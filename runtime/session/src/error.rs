@@ -39,6 +39,13 @@ pub enum SessionError {
     },
     /// 同一 entryId 重放，但 kind / payload / group 等不一致。
     IdempotencyConflict { entry_id: String },
+    /// active turn lease 冲突 / 缺失 / 过期 / leaseId 不匹配；fail-closed。
+    TurnLeaseConflict { detail: String },
+    /// 复合失败：主操作失败且清理动作也失败，保留双错上下文（code 沿用主错）。
+    Compound {
+        primary: Box<SessionError>,
+        secondary: Box<SessionError>,
+    },
     /// expected_revision 与当前时间线不一致。
     RevisionConflict { expected: u64, actual: u64 },
     /// 工作流草稿确认状态不允许该动作（例如已确认后再拒绝）。
@@ -74,6 +81,8 @@ impl SessionError {
             SessionError::LockTimeout { .. } => "session.lock_timeout",
             SessionError::Corrupt { .. } => "session.corrupt",
             SessionError::IdempotencyConflict { .. } => "session.idempotency_conflict",
+            SessionError::TurnLeaseConflict { .. } => "session.turn_lease_conflict",
+            SessionError::Compound { primary, .. } => primary.code(),
             SessionError::RevisionConflict { .. } => "session.revision_conflict",
             SessionError::InvalidTransition { .. } => "memory.invalid_transition",
             SessionError::ConfirmationRejected { .. } => "session.confirmation_rejected",
@@ -95,16 +104,18 @@ impl SessionError {
         match self {
             // `self` 是引用：字段绑定会多一层引用，解引用后类型才是 &'static str。
             SessionError::ConfirmationRejected { reason, .. } => Some(*reason),
+            SessionError::Compound { primary, .. } => primary.confirmation_reason(),
             _ => None,
         }
     }
 
     /// 是否属于锁竞争类错误（可直接重试）。
     pub fn is_lock_contention(&self) -> bool {
-        matches!(
-            self,
-            SessionError::Locked { .. } | SessionError::LockTimeout { .. }
-        )
+        match self {
+            SessionError::Locked { .. } | SessionError::LockTimeout { .. } => true,
+            SessionError::Compound { primary, .. } => primary.is_lock_contention(),
+            _ => false,
+        }
     }
 }
 
@@ -152,6 +163,12 @@ impl fmt::Display for SessionError {
             SessionError::IdempotencyConflict { entry_id } => {
                 write!(f, "entryId {entry_id:?} was reused with different content")
             }
+            SessionError::TurnLeaseConflict { detail } => {
+                write!(f, "turn lease conflict: {detail}")
+            }
+            SessionError::Compound { primary, secondary } => {
+                write!(f, "{primary}; additionally: {secondary}")
+            }
             SessionError::RevisionConflict { expected, actual } => {
                 write!(f, "revision conflict: expected {expected}, actual {actual}")
             }
@@ -175,6 +192,7 @@ impl std::error::Error for SessionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             SessionError::Io { source, .. } => Some(source),
+            SessionError::Compound { primary, .. } => primary.source(),
             _ => None,
         }
     }

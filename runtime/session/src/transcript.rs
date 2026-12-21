@@ -103,10 +103,100 @@ pub fn validate_title(title: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 一次活动回合租约（session.json 的可选 `activeTurnLease` 字段）。
+///
+/// 用于跨重启 / 多前端协调：同一会话同一时刻只允许一个未过期的活动回合持有者追加记录。
+/// 旧版 session.json 缺少该字段时解码为 None，保持向后兼容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTurnLease {
+    /// 不透明租约 id（lease_ 前缀 + 随机材料）。
+    pub lease_id: String,
+    /// 回合序号；从 1 开始，过期租约被接管时递增、不重置。
+    pub turn_seq: u64,
+    /// 持有租约的 host Node 标识。
+    pub owner_host_node_id: String,
+    /// 获取时间（Unix 毫秒）。
+    pub acquired_at_unix_ms: u64,
+    /// 过期时间（Unix 毫秒）；now >= expires_at 即失效。
+    pub expires_at_unix_ms: u64,
+    /// 可选运行 id（例如 Agent runId / traceId）。
+    pub run_id: Option<String>,
+}
+
+impl ActiveTurnLease {
+    /// 在当前时间下是否仍然有效（严格早于过期时间）。
+    pub fn is_valid_at(&self, now_unix_ms: u64) -> bool {
+        now_unix_ms < self.expires_at_unix_ms
+    }
+
+    /// 编码为 JsonValue。
+    pub fn to_json(&self) -> JsonValue {
+        let mut pairs: Vec<(&str, JsonValue)> = vec![
+            ("leaseId", string(self.lease_id.as_str())),
+            ("turnSeq", u64_value(self.turn_seq)),
+            (
+                "ownerHostNodeId",
+                string(self.owner_host_node_id.as_str()),
+            ),
+            ("acquiredAtUnixMs", u64_value(self.acquired_at_unix_ms)),
+            ("expiresAtUnixMs", u64_value(self.expires_at_unix_ms)),
+        ];
+        if let Some(run_id) = &self.run_id {
+            pairs.push(("runId", string(run_id.as_str())));
+        }
+        object(pairs)
+    }
+
+    /// 从 JsonValue 解码（严格校验必填字段）。
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        require_object(value, "active turn lease")?;
+        let lease_id = req_str(value, "leaseId")?.to_string();
+        validate_lease_field("leaseId", &lease_id, 128)?;
+        let turn_seq = req_u64(value, "turnSeq")?;
+        if turn_seq == 0 {
+            return Err("turnSeq must be >= 1".to_string());
+        }
+        let owner_host_node_id = req_str(value, "ownerHostNodeId")?.to_string();
+        validate_lease_field("ownerHostNodeId", &owner_host_node_id, 128)?;
+        let acquired_at_unix_ms = req_u64(value, "acquiredAtUnixMs")?;
+        let expires_at_unix_ms = req_u64(value, "expiresAtUnixMs")?;
+        if expires_at_unix_ms < acquired_at_unix_ms {
+            return Err("expiresAtUnixMs must be >= acquiredAtUnixMs".to_string());
+        }
+        let run_id = match opt_str(value, "runId")? {
+            Some(run_id) => {
+                validate_lease_field("runId", run_id, 256)?;
+                Some(run_id.to_string())
+            }
+            None => None,
+        };
+        Ok(Self {
+            lease_id,
+            turn_seq,
+            owner_host_node_id,
+            acquired_at_unix_ms,
+            expires_at_unix_ms,
+            run_id,
+        })
+    }
+}
+
+fn validate_lease_field(name: &str, value: &str, max_chars: usize) -> Result<(), String> {
+    if value.trim().is_empty() || value.chars().count() > max_chars {
+        return Err(format!(
+            "{name} must be a non-blank string of at most {max_chars} chars"
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{name} must not contain control characters"));
+    }
+    Ok(())
+}
+
 /// 会话元数据（session.json 的内容）。
 ///
 /// 时间线与 entry 元数据（revision = entries.len()）是权威状态；本文件只保存创建时的信息与
-/// 可变的 UI title。任何 append 都不必回写 session.json，避免“追加成功但元数据没写”的裂口。
+/// 可变的 UI title / activeTurnLease。任何 append 都不必回写 session.json，避免“追加成功但元数据没写”的裂口。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionMeta {
     /// 格式版本，目前固定 1。
@@ -119,6 +209,10 @@ pub struct SessionMeta {
     pub host_node_id: Option<String>,
     /// 创建时间（Unix 毫秒）。
     pub created_at_unix_ms: i64,
+    /// 可选的活动回合租约（旧文件缺省为 None）。
+    pub active_turn_lease: Option<ActiveTurnLease>,
+    /// 已分配过的最大回合序号（旧文件缺省 0）；用于清理过期租约后仍单调递增 turn_seq。
+    pub last_turn_seq: u64,
 }
 
 impl SessionMeta {
@@ -135,18 +229,27 @@ impl SessionMeta {
             title,
             host_node_id,
             created_at_unix_ms,
+            active_turn_lease: None,
+            last_turn_seq: 0,
         }
     }
 
     /// 编码为 JsonValue。
     pub fn to_json(&self) -> JsonValue {
-        object(vec![
+        let mut pairs: Vec<(&str, JsonValue)> = vec![
             ("schemaVersion", u32_value(self.schema_version)),
             ("id", string(self.id.as_str())),
             ("title", opt_str_json(self.title.as_deref())),
             ("hostNodeId", opt_str_json(self.host_node_id.as_deref())),
             ("createdAtUnixMs", i64_value(self.created_at_unix_ms)),
-        ])
+        ];
+        if let Some(lease) = &self.active_turn_lease {
+            pairs.push(("activeTurnLease", lease.to_json()));
+        }
+        if self.last_turn_seq > 0 {
+            pairs.push(("lastTurnSeq", u64_value(self.last_turn_seq)));
+        }
+        object(pairs)
     }
 
     /// 从 JsonValue 解码（严格校验版本与必填字段）。
@@ -173,12 +276,19 @@ impl SessionMeta {
             }
         }
         let created_at_unix_ms = req_i64(value, "createdAtUnixMs")?;
+        let active_turn_lease = match value.lookup("activeTurnLease") {
+            None | Some(JsonValue::Null) => None,
+            Some(lease_value) => Some(ActiveTurnLease::from_json(lease_value)?),
+        };
+        let last_turn_seq = opt_u64(value, "lastTurnSeq")?.unwrap_or(0);
         Ok(Self {
             schema_version: SESSION_SCHEMA_VERSION,
             id,
             title,
             host_node_id,
             created_at_unix_ms,
+            active_turn_lease,
+            last_turn_seq,
         })
     }
 }
@@ -309,6 +419,9 @@ pub struct AppendRequest {
     /// 调用方给出的 token 估算（None = 使用 payload 的粗略估算）。
     pub token_estimate: Option<u32>,
 }
+
+/// 追加一条时间线记录的新条目（与 [`AppendRequest`] 同义，供租约校验的追加接口使用）。
+pub type NewEntry = AppendRequest;
 
 impl AppendRequest {
     /// 新建追加请求（entryId 自动生成）。
@@ -567,6 +680,8 @@ mod tests {
             title: Some("水彩画".to_string()),
             host_node_id: Some("node-demo".to_string()),
             created_at_unix_ms: 42,
+            active_turn_lease: None,
+            last_turn_seq: 0,
         };
         let encoded = meta.to_json();
         let decoded = SessionMeta::from_json(&encoded).expect("decode");
