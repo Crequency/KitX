@@ -4,6 +4,9 @@ namespace KitX.Console.App;
 
 internal static class Program
 {
+    /// <summary>Window auto-smoke hard-assertion failure flag; folded into the process exit code.</summary>
+    internal static int SmokeExitCode { get; set; }
+
     [STAThread]
     public static int Main(string[] args)
     {
@@ -34,10 +37,13 @@ internal static class Program
         if (cli.ProbeApproval)
             return ProbeRunner.RunApprovalProbeAsync(cli).GetAwaiter().GetResult();
 
+        if (cli.ProbeApprovalApprove)
+            return ProbeRunner.RunApprovalApproveProbeAsync(cli).GetAwaiter().GetResult();
+
         try
         {
-            BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
-            return 0;
+            var lifetimeExitCode = BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+            return SmokeExitCode != 0 ? SmokeExitCode : lifetimeExitCode;
         }
         catch (Exception exception)
         {

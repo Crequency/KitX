@@ -589,4 +589,218 @@ internal static class ProbeRunner
         await session.DisconnectAsync(timeout.Token);
         return 0;
     }
+
+
+    // ------------------------------------------------------------------ --probe-approval-approve (dev-test identity, real Node)
+
+    /// <summary>
+    /// --probe-approval-approve (requires KITX_CONSOLE_SMOKE=1 + --dev-test-identity): same real
+    /// pending script as --probe-approval, but resolve APPROVE with expectedCardDigest and report
+    /// the actual outcome. Known current blocker: the isolated wildcard grant is for local_user
+    /// u-kitx-test-..., while the agent invokes as agent_session:run-... onBehalfOf local_user;
+    /// after approval governance returns permission.denied (audit deny 1, invocations 0, grant
+    /// usage unchanged) and run ends completed/exitCode=8. If an allow audit + invocation appears
+    /// this prints outcome=success. Anything else is exit1.
+    /// </summary>
+    public static async Task<int> RunApprovalApproveProbeAsync(AppCli cli)
+    {
+        var nodePath = cli.ResolveNodePath();
+        if (string.IsNullOrWhiteSpace(nodePath))
+        {
+            System.Console.Error.WriteLine("[probe-approval-approve] no node path: pass --node <path> or set KITX_NODE_PATH.");
+            return 2;
+        }
+
+        System.Console.WriteLine("[probe-approval-approve] node=" + nodePath);
+        System.Console.WriteLine("[probe-approval-approve] identity=DEV/TEST isolated test identity via --identity "
+            + (cli.DevTestIdentityLabel ?? "?"));
+
+        await using var session = new ConsoleStartupSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        if (!await session.ConnectAsync(cli.CreateNodeOptions(nodePath), timeout.Token))
+        {
+            System.Console.Error.WriteLine("[probe-approval-approve] connect failed: " + (session.LastErrorText ?? "unknown"));
+            return 1;
+        }
+
+        var ready = session.ReadyInfo;
+        System.Console.WriteLine("[probe-approval-approve] ready principal=" + (ready?.Principal?.Kind ?? "?") + "/" + (ready?.Principal?.Id ?? "?")
+            + " grants=" + (ready?.GrantCount?.ToString() ?? "?")
+            + " isolatedTestIdentity=" + (ready?.IsolatedTestIdentity ?? false));
+
+        async Task<int> FailAsync(string message)
+        {
+            System.Console.WriteLine("[probe-approval-approve][FAIL] " + message);
+            await session.DisconnectAsync(timeout.Token);
+            return 1;
+        }
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        var grantsBefore = session.Grants?.Grants.Sum(g => g.Usage.CallsUsed) ?? -1;
+        System.Console.WriteLine("[probe-approval-approve] grants before: total=" + (session.Grants?.Total.ToString() ?? "null")
+            + " callsUsed=" + grantsBefore);
+
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", Limit: 20), timeout.Token);
+        if (session.Approvals is null)
+            return await FailAsync("initial approvals.list failed: " + (session.ApprovalsErrorText ?? "unknown"));
+        System.Console.WriteLine("[probe-approval-approve] approvals.list before run: total=" + session.Approvals.Total
+            + " pending=" + session.Approvals.Pending);
+        if (session.Approvals.Pending != 0)
+            return await FailAsync("expected no pending approval before starting the run");
+
+        using var scriptDocument = JsonDocument.Parse(string.Join("\n", new[]
+        {
+            "[",
+            "  {\"kind\":\"search_capabilities\",\"query\":\"system info\",\"reason\":\"console approval approve probe\"},",
+            "  {\"kind\":\"call_tool\",\"capability\":\"kitx.system.info\",\"major\":1,\"input\":{\"includeProcess\":true},\"reason\":\"console approval approve probe call\"},",
+            "  {\"kind\":\"finish\",\"summary\":\"console approval approve probe finish\",\"result\":{\"ok\":true}}",
+            "]",
+        }));
+        var started = await session.StartAgentRunAsync(
+            new NodeAgentRunStartRequest("console approval approve probe (search -> system.info -> finish)", scriptDocument.RootElement.Clone()),
+            timeout.Token);
+        if (started is null)
+            return await FailAsync("run.start failed: " + (session.AgentRunErrorText ?? "unknown"));
+        System.Console.WriteLine("[probe-approval-approve] run.start runId=" + started.RunId + " traceId=" + started.TraceId
+            + " status=" + started.Status);
+
+        NodeAgentRunStatus? pendingStatus = null;
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            await Task.Delay(100, timeout.Token);
+            if (!await session.RefreshAgentRunStatusAsync(timeout.Token))
+                return await FailAsync("run.status failed before approval: " + (session.AgentRunErrorText ?? "unknown"));
+            var status = session.AgentRunStatus;
+            if (status is null)
+                continue;
+            if (status.PendingApprovals > 0)
+            {
+                pendingStatus = status;
+                break;
+            }
+            if (status.Status is "completed" or "failed" or "cancelled" or "blocked")
+                break;
+        }
+        if (pendingStatus is null)
+            return await FailAsync("dev-test identity run did not produce a pending approval (no pending to approve)");
+        System.Console.WriteLine("[probe-approval-approve] run.status pendingApprovals=" + pendingStatus.PendingApprovals
+            + " status=" + pendingStatus.Status + " exitCode=" + (pendingStatus.ExitCode?.ToString() ?? "-"));
+
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", Limit: 20), timeout.Token);
+        var card = session.Approvals?.Approvals.FirstOrDefault(a => a.RunId == started.RunId && a.Status == "pending");
+        if (card is null)
+            return await FailAsync("approvals.list pending has no card for the started run");
+        var cardJson = JsonSerializer.Serialize(card);
+        System.Console.WriteLine("[probe-approval-approve] pending card: approvalId=" + card.ApprovalId
+            + " status=" + card.Status + " capability=" + (card.Capability ?? "-")
+            + " cardDigest=" + card.CardDigest
+            + " dtoHasNoInputField=" + (!cardJson.Contains("input", StringComparison.OrdinalIgnoreCase) ? "true" : "false"));
+        if (cardJson.Contains("input", StringComparison.OrdinalIgnoreCase))
+            return await FailAsync("approval DTO unexpectedly contains an input field");
+
+        await Task.Delay(500, timeout.Token);
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", Limit: 20), timeout.Token);
+        await session.RefreshAgentRunStatusAsync(timeout.Token);
+        var stillPending = session.Approvals?.Approvals.FirstOrDefault(a => a.ApprovalId == card.ApprovalId);
+        System.Console.WriteLine("[probe-approval-approve] after 500ms without a decision: cardStatus="
+            + (stillPending?.Status ?? "missing") + " runStatus=" + (session.AgentRunStatus?.Status ?? "null")
+            + " pendingApprovals=" + (session.AgentRunStatus?.PendingApprovals.ToString() ?? "null"));
+        if (stillPending?.Status != "pending" || session.AgentRunStatus?.PendingApprovals != 1)
+            return await FailAsync("pending card changed without any Console decision");
+
+        var approved = await session.ResolveApprovalAsync(card.ApprovalId, "approve", "console approval probe approve", card.CardDigest, timeout.Token);
+        System.Console.WriteLine("[probe-approval-approve] approvals.resolve decision=approve approvalId=" + approved.ApprovalId
+            + " status=" + approved.Status + " decision=" + (approved.Decision ?? "-")
+            + " scope=" + approved.Scope + " resolvedBy=" + approved.ResolvedBy
+            + " alreadyResolved=" + (approved.AlreadyResolved ? "true" : "false"));
+        if (approved.Status != "approved" || approved.Decision != "approve" || approved.AlreadyResolved)
+            return await FailAsync("approvals.resolve approve result was not approved/alreadyResolved=false");
+
+        NodeAgentRunStatus? terminal = null;
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            await Task.Delay(100, timeout.Token);
+            if (!await session.RefreshAgentRunStatusAsync(timeout.Token))
+                return await FailAsync("run.status failed after approve: " + (session.AgentRunErrorText ?? "unknown"));
+            var status = session.AgentRunStatus;
+            if (status is null)
+                continue;
+            if (status.Status is "completed" or "failed" or "cancelled" or "blocked")
+            {
+                terminal = status;
+                break;
+            }
+        }
+        if (terminal is null)
+            return await FailAsync("run did not reach a terminal state after approve");
+
+        System.Console.WriteLine("[probe-approval-approve] run after approve: status=" + terminal.Status
+            + " exitCode=" + (terminal.ExitCode?.ToString() ?? "-")
+            + " pendingApprovals=" + terminal.PendingApprovals
+            + " cancelRequested=" + (terminal.CancelRequested ? "true" : "false")
+            + " error=" + (terminal.Error ?? "-"));
+
+        await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "all", Limit: 20), timeout.Token);
+        var resolved = session.Approvals?.Approvals.FirstOrDefault(a => a.ApprovalId == card.ApprovalId);
+        if (resolved is null || resolved.Status != "approved" || resolved.Resolution is null)
+            return await FailAsync("approvals.list(all) did not show the approved card with resolution");
+        System.Console.WriteLine("[probe-approval-approve] approvals.list(all): status=" + resolved.Status
+            + " resolutionDecision=" + (resolved.Resolution.Decision ?? "-")
+            + " resolvedBy=" + resolved.Resolution.ResolvedBy
+            + " scope=" + resolved.Resolution.Scope);
+
+        await session.RefreshAuditAsync(200, 0, timeout.Token);
+        await session.RefreshInvocationsAsync(new NodeInvocationListQuery(Limit: 20), timeout.Token);
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Audit is null || session.Invocations is null)
+            return await FailAsync("audit/invocations list failed after approve");
+
+        var grantsAfter = session.Grants?.Grants.Sum(g => g.Usage.CallsUsed) ?? -1;
+        System.Console.WriteLine("[probe-approval-approve] after approve: audit.total=" + session.Audit.Total
+            + " invocations.total=" + session.Invocations.Total
+            + " grantUsage.callsUsed before=" + grantsBefore + " after=" + grantsAfter);
+
+        foreach (var record in session.Audit.Records)
+        {
+            System.Console.WriteLine("  audit decision=" + record.Decision
+                + " errorCode=" + (record.ErrorCode ?? "-")
+                + " capability=" + record.Capability + "@" + record.Major
+                + " grantId=" + (record.GrantId ?? "-")
+                + " missing=[" + string.Join(",", record.Missing) + "]"
+                + " principal=" + record.Principal.Kind + "/" + record.Principal.Id
+                + " onBehalfOf=[" + string.Join(",", record.Principal.OnBehalfOf) + "]");
+        }
+        foreach (var invocation in session.Invocations.Invocations)
+            System.Console.WriteLine("  invocation " + invocation.InvocationId + " status=" + invocation.Status
+                + " capability=" + invocation.Capability + "@" + invocation.Major);
+
+        var allowAudit = session.Audit.Records.Any(r => r.Decision == "allow" && r.Capability == "kitx.system.info");
+        var denyAudit = session.Audit.Total == 1 && session.Audit.Records.Count == 1
+            && session.Audit.Records[0].Decision == "deny"
+            && session.Audit.Records[0].ErrorCode == "permission.denied"
+            && session.Audit.Records[0].Missing.Contains("kitx.system.info@1");
+
+        if (terminal.Status == "completed" && terminal.ExitCode == 0 && allowAudit && session.Invocations.Total >= 1)
+        {
+            System.Console.WriteLine("[probe-approval-approve] outcome=success: approved then governance allowed; audit Allow + invocation present");
+            await session.DisconnectAsync(timeout.Token);
+            return 0;
+        }
+
+        if (denyAudit && session.Invocations.Total == 0 && grantsAfter == grantsBefore)
+        {
+            System.Console.WriteLine("[probe-approval-approve] outcome=governance_denied: card was approved but the agent_session principal is still permission.denied;");
+            System.Console.WriteLine("[probe-approval-approve] BLOCKER CONFIRMED: audit total=1 decision=deny(errorCode=permission.denied missing=kitx.system.info@1), invocations=0, wildcard grantUsage unchanged ("
+                + grantsBefore + "->" + grantsAfter + "), run terminal status=" + terminal.Status + " exitCode=" + (terminal.ExitCode?.ToString() ?? "-"));
+            await session.DisconnectAsync(timeout.Token);
+            return 0;
+        }
+
+        System.Console.WriteLine("[probe-approval-approve][FAIL] unexpected outcome after approve: terminal.exitCode="
+            + (terminal.ExitCode?.ToString() ?? "-") + " audit.total=" + session.Audit.Total
+            + " invocations.total=" + session.Invocations.Total + " allowAudit=" + (allowAudit ? "true" : "false")
+            + " grantsBefore=" + grantsBefore + " grantsAfter=" + grantsAfter);
+        await session.DisconnectAsync(timeout.Token);
+        return 1;
+    }
 }

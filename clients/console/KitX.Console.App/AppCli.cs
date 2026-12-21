@@ -21,6 +21,9 @@ public sealed record AppCli
     /// <summary>Headless real-Node approval flow (requires KITX_CONSOLE_SMOKE=1): run.start → pending → deny.</summary>
     public bool ProbeApproval { get; init; }
 
+    /// <summary>Headless real-Node approval APPROVE flow (dev-test identity + KITX_CONSOLE_SMOKE=1): records the actual outcome.</summary>
+    public bool ProbeApprovalApprove { get; init; }
+
     /// <summary>--probe-expect denied|succeeded: explicitly assert the system.info invoke outcome (optional).</summary>
     public string? ProbeExpect { get; init; }
 
@@ -79,6 +82,7 @@ public sealed record AppCli
         string? devLabel = null;
         var probe = false;
         var probeApproval = false;
+        var probeApprovalApprove = false;
         int? autoCloseMs = null;
         var autoInvoke = false;
         var autoPages = false;
@@ -102,6 +106,9 @@ public sealed record AppCli
                     break;
                 case "--probe-approval":
                     probeApproval = true;
+                    break;
+                case "--probe-approval-approve":
+                    probeApprovalApprove = true;
                     break;
                 case "--probe-expect":
                     probeExpect = NextValue(args, ref index, "--probe-expect");
@@ -141,6 +148,12 @@ public sealed record AppCli
             throw new ArgumentException("--probe-approval cannot be combined with --probe.");
         if (probeApproval && !SmokeGateEnabled)
             throw new ArgumentException("--probe-approval requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+        if (probeApprovalApprove && !SmokeGateEnabled)
+            throw new ArgumentException("--probe-approval-approve requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+        if (probeApprovalApprove && (probe || probeApproval))
+            throw new ArgumentException("--probe-approval-approve cannot be combined with --probe or --probe-approval.");
+        if (probeApprovalApprove && string.IsNullOrWhiteSpace(devLabel))
+            throw new ArgumentException("--probe-approval-approve requires --dev-test-identity <label>.");
         if ((autoCloseMs is not null || autoInvoke || autoPages || autoAgent || autoApproval) && !SmokeGateEnabled)
             throw new ArgumentException("--auto-* flags require environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
 
@@ -150,6 +163,7 @@ public sealed record AppCli
             DevTestIdentityLabel = devLabel,
             Probe = probe,
             ProbeApproval = probeApproval,
+            ProbeApprovalApprove = probeApprovalApprove,
             ProbeExpect = probeExpect,
             AutoCloseMs = autoCloseMs,
             AutoInvoke = autoInvoke,
@@ -200,6 +214,13 @@ public sealed record AppCli
                                     card; assert its DTO has no input field; do NOT auto-approve;
                                     deny once with expectedCardDigest; verify denied + run terminal
                                     and that no invocation/audit allow occurred (tool not executed).
+          --probe-approval-approve  TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1 and
+                                    --dev-test-identity <label>): same real pending script, then
+                                    resolve approve with expectedCardDigest and report the actual
+                                    outcome. Current observed blocker: approved, but agent_session
+                                    governance still permission.denied (audit deny 1, invocations 0,
+                                    grant usage unchanged) -> prints outcome=governance_denied.
+                                    A real success (Allow audit + invocation) prints outcome=success.
           --help                    Show this help.
 
         TEST / SMOKE-ONLY flags (--auto-* require KITX_CONSOLE_SMOKE=1; otherwise exit 2):
