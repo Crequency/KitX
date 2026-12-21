@@ -1233,10 +1233,37 @@ impl Node {
         host.validate_definition(&query.workflow)
     }
 
-    /// run.trace：workflow run 的脱敏 trace 视图（fat trace 不塞 run.status）。未知 runId → run.not_found。
+    /// run.trace：与 run.status / run.cancel 保持同一路由顺序（Agent 表优先，再 workflow 表）；
+    /// Agent run 返回已脱敏 `kitx.trace/v1` 事件页（支持 afterSeq / limit），workflow run 返回
+    /// 既有脱敏 trace 视图。未知 runId → run.not_found；两个宿主都未注入 → lifecycle.unsupported_operation。
     pub fn run_trace(&self, query: &crate::protocol::RunTraceWire) -> Result<JsonValue, WireError> {
-        let host = self.workflow_run_host()?;
-        host.trace(&query.run_id, query.after_seq, query.limit)
+        let agent_runtime = self.console_run_runtime_opt();
+        let workflow_host = self.workflow_run_host_opt();
+        if agent_runtime.is_none() && workflow_host.is_none() {
+            return match self.console_run_runtime() {
+                Err(error) => Err(error),
+                Ok(_) => Err(WireError::lifecycle(
+                    "lifecycle.unsupported_operation",
+                    "run.trace is unavailable: no run host attached to this node",
+                )),
+            };
+        }
+        if let Some(runtime) = agent_runtime {
+            if let Some(value) = runtime
+                .runs
+                .trace(&query.run_id, query.after_seq, query.limit)
+            {
+                return Ok(value);
+            }
+        }
+        if let Some(host) = &workflow_host {
+            match host.trace(&query.run_id, query.after_seq, query.limit) {
+                Ok(value) => return Ok(value),
+                Err(error) if error.code == "run.not_found" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(run_not_found_error(&query.run_id))
     }
 
     /// run.authorize：按 pending card.source 分发到 AgentRunHost（Agent 普通工具卡）或

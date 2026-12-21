@@ -229,7 +229,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 /// 自由文本值级模式遮密（大小写不敏感）：
 /// `Bearer <token>`、`sk-[A-Za-z0-9_-]+`、`password|token|secret\s*[:=]\s*\S+`、
 /// `api[_-]?key\s*[:=]\s*\S+` 命中片段统一替换为 `[REDACTED]`。
-fn redact_free_text(text: &str) -> String {
+pub(crate) fn redact_free_text(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let lower_bytes = lower.as_bytes();
     let mut output = String::with_capacity(text.len());
