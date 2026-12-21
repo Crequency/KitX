@@ -19,13 +19,18 @@
 
 mod error;
 mod index;
+mod isolation;
 mod model;
 mod schema;
 mod search;
 mod selection;
+mod toolset;
 
 pub use error::{IndexError, SchemaError};
 pub use index::{parse_contract_text, CapabilityIndex, ManifestIngest, RemoteSyncReport};
+pub use isolation::{
+    sanitize_untrusted_text, IsolatedToolSchema, SanitizedText, TrustOrigin, DATA_ONLY_NOTICE,
+};
 pub use model::{
     tool_name_for, CapabilityCard, CapabilityEntry, CapabilityKey, CapabilityOffer,
     CapabilitySchema, ContractRecord, DeviceInfo, DeviceKind, Effects, FieldBrief, Location,
@@ -36,6 +41,10 @@ pub use search::{
     DEFAULT_SEARCH_LIMIT,
 };
 pub use selection::{AuthorizationView, OfferAssessment, SelectionOutcome, SelectionRequest};
+pub use toolset::{
+    MountReport, ToolSet, ToolSetBudget, ToolSetBudgetKind, ToolSetError, DEFAULT_MAX_SCHEMA_BYTES,
+    DEFAULT_MAX_TOOLS, DEFAULT_SUMMARY_MAX_CHARS, TOOLSET_FORMAT,
+};
 
 /// 本模块（记录/代码）使用的版本标识。
 pub const CAPABILITY_INDEX_VERSION: &str = "0.1.0-m4";
