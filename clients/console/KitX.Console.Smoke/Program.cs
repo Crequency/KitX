@@ -587,6 +587,61 @@ internal static class Program
         );
 
         await Case(
+            "invocations.list (fake): agentRunId parsed, ordinary invocation nil, agentRunId filter ANDed",
+            async () =>
+            {
+                var all = await client.GetInvocationsAsync(new NodeInvocationListQuery(Limit: 20), Seconds(20));
+                System.Console.WriteLine("[invocations.fake] total=" + all.Total + " shown=" + all.Invocations.Count
+                    + " agent=" + all.Invocations.Count(i => i.AgentRunId is not null));
+                Require(all.Available && all.Total == 3 && all.Invocations.Count == 3, "fake fixture: 3 mixed invocations");
+                Require(all.MaxRetained == 200 && all.Source == "in-memory", "fake invocations metadata");
+
+                var agentInvocation = all.Invocations.FirstOrDefault(i => i.InvocationId == "inv-fake-agent-0001")
+                    ?? throw new InvalidOperationException("agent invocation fixture missing");
+                Require(agentInvocation.AgentRunId == "run-fake-0001", "agentRunId parsed from optional JSON field");
+                Require(agentInvocation.Status == "succeeded" && agentInvocation.Capability == "kitx.system.info"
+                    && agentInvocation.Major == 1, "agent invocation summary fields");
+                Require(agentInvocation.TraceId == "tr-fake-agent-0001" && agentInvocation.RequestId == "agent-inv-fake-agent-0001",
+                    "agent invocation traceId/requestId");
+                Require(agentInvocation.Principal is { ValueKind: JsonValueKind.Object } agentPrincipal
+                    && agentPrincipal.GetProperty("kind").GetString() == "agent_session", "agent invocation principal kind");
+
+                var ordinary = all.Invocations.FirstOrDefault(i => i.InvocationId == "inv-fake-normal-0002")
+                    ?? throw new InvalidOperationException("ordinary invocation fixture missing");
+                Require(ordinary.AgentRunId is null, "ordinary invocation has no agentRunId (null)");
+                Require(ordinary.Status == "succeeded" && ordinary.TraceId == "tr-fake-normal-0002", "ordinary invocation fields");
+                var failed = all.Invocations.FirstOrDefault(i => i.InvocationId == "inv-fake-failed-0003")
+                    ?? throw new InvalidOperationException("failed invocation fixture missing");
+                Require(failed.AgentRunId is null && failed.Status == "failed" && failed.ErrorCode == "permission.denied",
+                    "failed ordinary invocation keeps nil agentRunId/errorCode");
+
+                var byAgent = await client.GetInvocationsAsync(
+                    new NodeInvocationListQuery(AgentRunId: "run-fake-0001"), Seconds(20));
+                System.Console.WriteLine("[invocations.fake] agentRunId=run-fake-0001 -> total=" + byAgent.Total);
+                Require(byAgent.Total == 1 && byAgent.Invocations.Count == 1
+                    && byAgent.Invocations[0].InvocationId == "inv-fake-agent-0001"
+                    && byAgent.Invocations[0].AgentRunId == "run-fake-0001", "agentRunId filter returns only the agent invocation");
+                var byUnknownAgent = await client.GetInvocationsAsync(
+                    new NodeInvocationListQuery(AgentRunId: "run-none"), Seconds(20));
+                Require(byUnknownAgent.Total == 0 && byUnknownAgent.Invocations.Count == 0, "unknown agentRunId -> 0");
+                var agentAndStatus = await client.GetInvocationsAsync(
+                    new NodeInvocationListQuery(AgentRunId: "run-fake-0001", Status: "failed"), Seconds(20));
+                Require(agentAndStatus.Total == 0, "agentRunId AND status filter");
+                var agentAndCapability = await client.GetInvocationsAsync(
+                    new NodeInvocationListQuery(AgentRunId: "run-fake-0001", Capability: "kitx.system.info"), Seconds(20));
+                Require(agentAndCapability.Total == 1, "agentRunId AND capability filter");
+                var byStatus = await client.GetInvocationsAsync(new NodeInvocationListQuery(Status: "failed"), Seconds(20));
+                Require(byStatus.Total == 1 && byStatus.Invocations[0].InvocationId == "inv-fake-failed-0003", "status filter still works");
+                var byCapability = await client.GetInvocationsAsync(
+                    new NodeInvocationListQuery(Capability: "kitx.system.info"), Seconds(20));
+                Require(byCapability.Total == 2, "capability filter still works (agent + normal)");
+                var byTrace = await client.GetInvocationsAsync(
+                    new NodeInvocationListQuery(TraceId: "tr-fake-agent-0001"), Seconds(20));
+                Require(byTrace.Total == 1 && byTrace.Invocations[0].AgentRunId == "run-fake-0001", "traceId filter still works");
+            }
+        );
+
+        await Case(
             "approvals.resolve (fake): stale → approve → repeat alreadyResolved → conflict → resolved list",
             async () =>
             {

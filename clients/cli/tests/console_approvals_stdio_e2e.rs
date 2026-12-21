@@ -735,7 +735,10 @@ fn stdio_ndjson_approval_success_executes_tool() {
     // round21：invocations.list 真实 NDJSON 帧能看到 AgentRunHost 的 kernel tool call（observer→同一 ring）。
     let invocations_response = server.request_ok(
         "invocations.list",
-        Some(wire::object(vec![("limit", wire::number(200))])),
+        Some(wire::object(vec![
+            ("limit", wire::number(200)),
+            ("agentRunId", wire::string(&run_id)),
+        ])),
     );
     let all_invocations = invocations_response
         .lookup("invocations")
@@ -747,6 +750,13 @@ fn stdio_ndjson_approval_success_executes_tool() {
             entry.lookup("agentRunId").and_then(JsonValue::as_str) == Some(run_id.as_str())
         })
         .collect();
+    assert_eq!(
+        invocations_response
+            .lookup("total")
+            .and_then(JsonValue::as_integer),
+        Some(1),
+        "agentRunId filter must narrow total to this run's one invocation: {invocations_response:?}"
+    );
     assert_eq!(
         agent_invocations.len(),
         1,
@@ -1001,19 +1011,24 @@ fn stdio_ndjson_deny_and_cancel_never_execute_tool() {
         );
         let invocations = server.request_ok(
             "invocations.list",
-            Some(wire::object(vec![("limit", wire::number(200))])),
+            Some(wire::object(vec![
+                ("limit", wire::number(200)),
+                ("agentRunId", wire::string(&run_id)),
+            ])),
         );
-        let denied_entries = invocations
-            .lookup("invocations")
-            .and_then(JsonValue::as_array)
-            .expect("invocations")
-            .iter()
-            .filter(|entry| {
-                entry.lookup("agentRunId").and_then(JsonValue::as_str) == Some(run_id.as_str())
-            })
-            .count();
         assert_eq!(
-            denied_entries, 0,
+            invocations
+                .lookup("total")
+                .and_then(JsonValue::as_integer),
+            Some(0),
+            "({mode}) agentRunId filter must return an empty result before kernel invoke: {invocations:?}"
+        );
+        assert_eq!(
+            invocations
+                .lookup("invocations")
+                .and_then(JsonValue::as_array)
+                .map(|entries| entries.len()),
+            Some(0),
             "({mode}) approval denied/cancelled before kernel invoke must not fabricate an agent invocation summary: {invocations:?}"
         );
 

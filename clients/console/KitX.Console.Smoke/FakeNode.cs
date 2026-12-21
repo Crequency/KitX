@@ -724,6 +724,125 @@ internal static class FakeNode
                     break;
                 }
 
+                case "invocations.list":
+                {
+                    if (scenario != "approvals-run")
+                    {
+                        WriteUnsupported(output, id, method);
+                        break;
+                    }
+                    string? invStatus = null;
+                    string? invCapability = null;
+                    string? invTraceId = null;
+                    string? invAgentRunId = null;
+                    int? invMajor = null;
+                    var invLimit = 50;
+                    var invOffset = 0;
+                    if (hasParams)
+                    {
+                        if (paramsProperty.TryGetProperty("status", out var invStatusProp) && invStatusProp.ValueKind == JsonValueKind.String)
+                            invStatus = invStatusProp.GetString();
+                        if (paramsProperty.TryGetProperty("capability", out var invCapProp) && invCapProp.ValueKind == JsonValueKind.String)
+                            invCapability = invCapProp.GetString();
+                        if (paramsProperty.TryGetProperty("traceId", out var invTraceProp) && invTraceProp.ValueKind == JsonValueKind.String)
+                            invTraceId = invTraceProp.GetString();
+                        if (paramsProperty.TryGetProperty("agentRunId", out var invAgentProp) && invAgentProp.ValueKind == JsonValueKind.String)
+                            invAgentRunId = invAgentProp.GetString();
+                        if (paramsProperty.TryGetProperty("major", out var invMajorProp) && invMajorProp.ValueKind == JsonValueKind.Number && invMajorProp.TryGetInt32(out var invMajorValue))
+                            invMajor = invMajorValue;
+                        if (paramsProperty.TryGetProperty("limit", out var invLimitProp) && invLimitProp.ValueKind == JsonValueKind.Number && invLimitProp.TryGetInt32(out var invLimitValue) && invLimitValue > 0)
+                            invLimit = Math.Min(invLimitValue, 200);
+                        if (paramsProperty.TryGetProperty("offset", out var invOffsetProp) && invOffsetProp.ValueKind == JsonValueKind.Number && invOffsetProp.TryGetInt32(out var invOffsetValue) && invOffsetValue >= 0)
+                            invOffset = invOffsetValue;
+                    }
+
+                    var invAll = new List<Dictionary<string, object?>>
+                    {
+                        new()
+                        {
+                            ["invocationId"] = "inv-fake-agent-0001",
+                            ["requestId"] = "agent-inv-fake-agent-0001",
+                            ["capability"] = "kitx.system.info",
+                            ["major"] = 1,
+                            ["status"] = "succeeded",
+                            ["traceId"] = "tr-fake-agent-0001",
+                            ["principal"] = new Dictionary<string, object?>
+                            {
+                                ["kind"] = "agent_session",
+                                ["id"] = "run-fake-0001",
+                                ["onBehalfOf"] = new Dictionary<string, object?> { ["kind"] = "local_user", ["id"] = "u-fake" },
+                            },
+                            ["startedAtUnixMs"] = 1700000100000L,
+                            ["timing"] = new Dictionary<string, object?> { ["durationMs"] = 7 },
+                            ["replayed"] = false,
+                            ["agentRunId"] = "run-fake-0001",
+                        },
+                        new()
+                        {
+                            ["invocationId"] = "inv-fake-normal-0002",
+                            ["requestId"] = "smoke-invoke-normal",
+                            ["capability"] = "kitx.system.info",
+                            ["major"] = 1,
+                            ["status"] = "succeeded",
+                            ["traceId"] = "tr-fake-normal-0002",
+                            ["principal"] = new Dictionary<string, object?> { ["kind"] = "local_user", ["id"] = "u-fake" },
+                            ["startedAtUnixMs"] = 1700000000000L,
+                            ["timing"] = new Dictionary<string, object?> { ["durationMs"] = 3 },
+                            ["replayed"] = false,
+                        },
+                        new()
+                        {
+                            ["invocationId"] = "inv-fake-failed-0003",
+                            ["requestId"] = "smoke-invoke-failed",
+                            ["capability"] = "kitx.tmpfs.read",
+                            ["major"] = 1,
+                            ["status"] = "failed",
+                            ["traceId"] = "tr-fake-failed-0003",
+                            ["principal"] = new Dictionary<string, object?> { ["kind"] = "local_user", ["id"] = "u-fake" },
+                            ["startedAtUnixMs"] = 1699999900000L,
+                            ["timing"] = new Dictionary<string, object?> { ["durationMs"] = 1 },
+                            ["replayed"] = false,
+                            ["errorCode"] = "permission.denied",
+                        },
+                    };
+
+                    bool InvMatches(Dictionary<string, object?> item)
+                    {
+                        if (invStatus is not null && !string.Equals(item["status"] as string, invStatus, StringComparison.Ordinal))
+                            return false;
+                        if (invCapability is not null && !string.Equals(item["capability"] as string, invCapability, StringComparison.Ordinal))
+                            return false;
+                        if (invTraceId is not null && !string.Equals(item.TryGetValue("traceId", out var traceValue) ? traceValue as string : null, invTraceId, StringComparison.Ordinal))
+                            return false;
+                        if (invAgentRunId is not null && !string.Equals(item.TryGetValue("agentRunId", out var agentValue) ? agentValue as string : null, invAgentRunId, StringComparison.Ordinal))
+                            return false;
+                        if (invMajor is not null && !Equals(item["major"], invMajor.Value))
+                            return false;
+                        return true;
+                    }
+
+                    var invFiltered = invAll.Where(InvMatches).ToList();
+                    var invPage = invFiltered.Skip(invOffset).Take(invLimit).ToList();
+                    Write(output, new Dictionary<string, object?>
+                    {
+                        ["protocol"] = 1,
+                        ["id"] = id,
+                        ["result"] = new Dictionary<string, object?>
+                        {
+                            ["available"] = true,
+                            ["source"] = "in-memory",
+                            ["retention"] = "in-memory; newest MAX_RECENT_INVOCATIONS; cleared on node restart",
+                            ["maxRetained"] = 200,
+                            ["invocations"] = invPage,
+                            ["total"] = invFiltered.Count,
+                            ["limit"] = invLimit,
+                            ["offset"] = invOffset,
+                            ["hasMore"] = invOffset + invPage.Count < invFiltered.Count,
+                        },
+                    });
+                    break;
+                }
+
                 default:
                     Write(output, new Dictionary<string, object?>
                     {

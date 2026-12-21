@@ -1089,7 +1089,18 @@ internal static class ProbeRunner
         }
         foreach (var invocation in session.Invocations.Invocations)
             System.Console.WriteLine("  invocation " + invocation.InvocationId + " status=" + invocation.Status
-                + " capability=" + invocation.Capability + "@" + invocation.Major + " traceId=" + (invocation.TraceId ?? "-"));
+                + " capability=" + invocation.Capability + "@" + invocation.Major
+                + " traceId=" + (invocation.TraceId ?? "-")
+                + " agentRunId=" + (invocation.AgentRunId ?? "-"));
+
+        var agentInvocations = session.Invocations.Invocations.Where(i => i.AgentRunId == started.RunId).ToList();
+        if (session.Invocations.Total != 1 || agentInvocations.Count != 1
+            || agentInvocations[0].Status != "succeeded" || agentInvocations[0].Capability != "kitx.system.info")
+            return await FailAsync("expected exactly 1 succeeded kitx.system.info invocation with agentRunId=" + started.RunId
+                + " after authorized agent run, total=" + session.Invocations.Total
+                + " agentRunMatches=" + agentInvocations.Count);
+        System.Console.WriteLine("[probe-approval-authorize] invocation history: total=1 agentRunId=" + agentInvocations[0].AgentRunId
+            + " status=" + agentInvocations[0].Status + " (agent path is recorded in the shared invocations ring)");
 
         var allowRecords = session.Audit.Records.Where(r => r.Decision == "allow").ToList();
         if (allowRecords.Count != 1)
@@ -1101,7 +1112,7 @@ internal static class ProbeRunner
             return await FailAsync("audit Allow record is not for kitx.system.info@1 with the authorized grantId");
         System.Console.WriteLine("[probe-approval-authorize] audit Allow records exactly=1 (other records: " + (session.Audit.Total - allowRecords.Count)
             + " e.g. waiting_for_approval); invocations.total=" + session.Invocations.Total
-            + " (Node invocations ring does not count this agent path; evidence is the Allow record + usage)");
+            + " (agent invocation has agentRunId; evidence also includes the Allow record + usage)");
 
         await session.RefreshGrantsAsync(timeout.Token);
         var usedGrant = session.Grants?.Grants.FirstOrDefault(g => g.GrantId == authorization.GrantId);
@@ -1116,7 +1127,7 @@ internal static class ProbeRunner
         if (usedGrant.RevokedAtUnixMs is null)
             return await FailAsync("expected run-bound grant revokedAt non-null after run terminal");
 
-        System.Console.WriteLine("[probe-approval-authorize] PASS: pending scope eligible (system.info@1, maxCalls=1) -> stale digest no grant -> run.authorize narrow agent_session grant -> approve -> completed exitCode=0 -> audit Allow=1 grantId matches -> callsUsed=1 -> revokedAt non-null");
+        System.Console.WriteLine("[probe-approval-authorize] PASS: pending scope eligible (system.info@1, maxCalls=1) -> stale digest no grant -> run.authorize narrow agent_session grant -> approve -> completed exitCode=0 -> audit Allow=1 grantId matches -> callsUsed=1 -> revokedAt non-null -> invocation agentRunId=" + started.RunId);
         await session.DisconnectAsync(timeout.Token);
         return 0;
     }

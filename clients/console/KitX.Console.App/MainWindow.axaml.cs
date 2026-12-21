@@ -71,6 +71,7 @@ public partial class MainWindow : Window
     private TextBox _invStatusFilterBox = null!;
     private TextBox _invCapabilityFilterBox = null!;
     private TextBox _invTraceFilterBox = null!;
+    private TextBox _invAgentRunFilterBox = null!;
     private TextBlock _invocationsSummaryText = null!;
     private TextBlock _invocationsErrorText = null!;
     private TextBlock _invocationsPageText = null!;
@@ -229,6 +230,7 @@ public partial class MainWindow : Window
         _invStatusFilterBox = FindRequired<TextBox>("InvStatusFilterBox");
         _invCapabilityFilterBox = FindRequired<TextBox>("InvCapabilityFilterBox");
         _invTraceFilterBox = FindRequired<TextBox>("InvTraceFilterBox");
+        _invAgentRunFilterBox = FindRequired<TextBox>("InvAgentRunFilterBox");
         _invocationsSummaryText = FindRequired<TextBlock>("InvocationsSummaryText");
         _invocationsErrorText = FindRequired<TextBlock>("InvocationsErrorText");
         _invocationsPageText = FindRequired<TextBlock>("InvocationsPageText");
@@ -1397,7 +1399,8 @@ public partial class MainWindow : Window
             Offset: _invocationsOffset,
             Status: BlankToNull(_invStatusFilterBox.Text),
             Capability: BlankToNull(_invCapabilityFilterBox.Text),
-            TraceId: BlankToNull(_invTraceFilterBox.Text)
+            TraceId: BlankToNull(_invTraceFilterBox.Text),
+            AgentRunId: BlankToNull(_invAgentRunFilterBox.Text)
         );
         await _session.RefreshInvocationsAsync(query);
         if (_session.Invocations is { } result)
@@ -1432,6 +1435,7 @@ public partial class MainWindow : Window
         _invStatusFilterBox.Text = string.Empty;
         _invCapabilityFilterBox.Text = string.Empty;
         _invTraceFilterBox.Text = string.Empty;
+        _invAgentRunFilterBox.Text = string.Empty;
         await RefreshInvocationsAsync(resetOffset: true);
     }
 

@@ -183,6 +183,12 @@ public sealed class InvocationRow
 
     public required string Details { get; init; }
 
+    public string? AgentRunId { get; init; }
+
+    public bool HasAgentRunId => !string.IsNullOrEmpty(AgentRunId);
+
+    public string AgentRunText => HasAgentRunId ? "agent: " + AgentRunId : string.Empty;
+
     public static InvocationRow From(NodeInvocationSummary item)
     {
         var (background, foreground) = item.Status switch
@@ -198,6 +204,8 @@ public sealed class InvocationRow
         builder.Append("principal: ").Append(ConsoleText.Principal(item.Principal)).Append('\n');
         builder.Append("startedAt: ").Append(ConsoleText.Time(item.StartedAtUnixMs)).Append('\n');
         builder.Append("traceId: ").Append(ConsoleText.Optional(item.TraceId)).Append('\n');
+        if (!string.IsNullOrEmpty(item.AgentRunId))
+            builder.Append("agentRunId: ").Append(item.AgentRunId).Append('\n');
         builder.Append("invocationId: ").Append(ConsoleText.Optional(item.InvocationId)).Append('\n');
         builder.Append("requestId: ").Append(ConsoleText.Optional(item.RequestId)).Append('\n');
         builder.Append("duration: ").Append(ConsoleText.DurationMs(item.Timing))
@@ -213,6 +221,7 @@ public sealed class InvocationRow
             StatusForeground = foreground,
             TitleText = item.Capability + "@" + item.Major.ToString(CultureInfo.InvariantCulture),
             Details = builder.ToString(),
+            AgentRunId = item.AgentRunId,
         };
     }
 }

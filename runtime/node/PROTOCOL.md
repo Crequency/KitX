@@ -244,8 +244,8 @@ ControlResult.result:
 
 #### invocations.list
 
-Request: {"protocol":1,"id":"i-1","method":"invocations.list","params":{"limit":50,"offset":0,"status":"succeeded","capability":"kitx.system.info","major":1,"traceId":"trace-x"}}
-所有 params 可省；limit 缺省 50、范围 1..=200；status/capability/major/traceId 是可选过滤（全部 AND）。
+Request: {"protocol":1,"id":"i-1","method":"invocations.list","params":{"limit":50,"offset":0,"status":"succeeded","capability":"kitx.system.info","major":1,"traceId":"trace-x","agentRunId":"run-..."}}
+所有 params 可省；limit 缺省 50、范围 1..=200；status/capability/major/traceId/agentRunId 是可选过滤（全部 AND）。agentRunId 精确匹配 AgentRunHost observer 条目（普通 invoke 该字段为 None → 永不匹配）；未知 run 值返回真实空列表（total=0, invocations=[], hasMore=false），不是错误；空字符串/非字符串与其它可选 string filter 同口径 validation 拒绝（protocol.error）。total/limit/offset/hasMore 均按过滤后的集合计算。
 ControlResult.result:
     {"available":true,"source":"in-memory",
      "retention":"in-memory; newest MAX_RECENT_INVOCATIONS; cleared on node restart","maxRetained":200,

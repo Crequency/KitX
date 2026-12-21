@@ -205,7 +205,8 @@ public sealed record NodeInvocationListQuery(
     string? Status = null,
     string? Capability = null,
     int? Major = null,
-    string? TraceId = null
+    string? TraceId = null,
+    string? AgentRunId = null
 );
 
 public sealed record NodeInvocationsListResult(
@@ -236,7 +237,8 @@ public sealed record NodeInvocationSummary(
     JsonElement? Timing,
     bool Replayed,
     string? ParentInvocationId,
-    string? ErrorCode
+    string? ErrorCode,
+    string? AgentRunId = null
 );
 
 // ---------------------------------------------------------------------------

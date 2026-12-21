@@ -226,21 +226,32 @@ fn find_grant<'a>(grants_list: &'a JsonValue, grant_id: &str) -> &'a JsonValue {
 }
 
 fn invocations_for_run(node: &Node, run_id: &str) -> Vec<JsonValue> {
-    node.invocations_list(&InvocationsListWire {
+    // round22：用 invocations.list 的 agentRunId filter（AND 其它过滤），不再拿全量后客户端再筛。
+    let list = node.invocations_list(&InvocationsListWire {
         limit: 200,
         offset: 0,
         status: None,
         capability: None,
         major: None,
         trace_id: None,
-    })
-    .lookup("invocations")
-    .and_then(JsonValue::as_array)
-    .expect("invocations array")
-    .iter()
-    .filter(|entry| entry.lookup("agentRunId").and_then(JsonValue::as_str) == Some(run_id))
-    .cloned()
-    .collect()
+        agent_run_id: Some(run_id.to_string()),
+    });
+    let invocations = list
+        .lookup("invocations")
+        .and_then(JsonValue::as_array)
+        .expect("invocations array");
+    assert_eq!(
+        list.lookup("total").and_then(JsonValue::as_integer),
+        Some(invocations.len() as i128),
+        "agentRunId filter total must equal returned count"
+    );
+    assert!(
+        invocations.iter().all(|entry| {
+            entry.lookup("agentRunId").and_then(JsonValue::as_str) == Some(run_id)
+        }),
+        "agentRunId filter must not return another run or a regular invocation"
+    );
+    invocations.clone()
 }
 
 #[test]

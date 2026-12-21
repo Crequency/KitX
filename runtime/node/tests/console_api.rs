@@ -381,6 +381,7 @@ fn invocation_query(
         capability: capability.map(str::to_string),
         major: None,
         trace_id: trace_id.map(str::to_string),
+        agent_run_id: None,
     }
 }
 

@@ -459,6 +459,8 @@ public sealed class NodeIpcClient : IAsyncDisposable
             parameters["major"] = query.Major.Value;
         if (!string.IsNullOrWhiteSpace(query.TraceId))
             parameters["traceId"] = query.TraceId;
+        if (!string.IsNullOrWhiteSpace(query.AgentRunId))
+            parameters["agentRunId"] = query.AgentRunId;
 
         var frame = await SendRequestAsync(
                 NewRequestId("console-invocations"),
@@ -1490,7 +1492,8 @@ public sealed class NodeIpcClient : IAsyncDisposable
             item.TryGetProperty("timing", out var timing) && timing.ValueKind == JsonValueKind.Object ? timing.Clone() : null,
             GetBool(item, "replayed"),
             ReadString(item, "parentInvocationId"),
-            ReadString(item, "errorCode")
+            ReadString(item, "errorCode"),
+            ReadString(item, "agentRunId")
         );
 
 

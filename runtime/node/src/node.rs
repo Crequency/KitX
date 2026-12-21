@@ -1158,7 +1158,7 @@ impl Node {
     }
 
     /// invocations.list：Node 内存保留的最近 MAX_RECENT_INVOCATIONS 条 invocation 摘要。
-    /// 新→旧；支持 limit/offset 与 status/capability/major/traceId 过滤；重启即清空。
+    /// 新→旧；支持 limit/offset 与 status/capability/major/traceId/agentRunId 过滤（AND）；重启即清空。
     pub fn invocations_list(&self, query: &InvocationsListWire) -> JsonValue {
         let recent = self
             .core
@@ -1181,6 +1181,9 @@ impl Node {
                         .trace_id
                         .as_deref()
                         .map_or(true, |trace_id| entry.trace_id.as_str() == trace_id)
+                    && query.agent_run_id.as_deref().map_or(true, |agent_run_id| {
+                        entry.agent_run_id.as_deref() == Some(agent_run_id)
+                    })
             })
             .collect();
         let total = filtered.len();
@@ -1449,6 +1452,7 @@ mod cancel_race_tests {
             capability: None,
             major: None,
             trace_id: None,
+            agent_run_id: None,
         });
         assert_eq!(
             list.lookup("total").and_then(JsonValue::as_integer),
@@ -1489,5 +1493,245 @@ mod cancel_race_tests {
                 && entry.lookup("input").is_none()
                 && entry.lookup("output").is_none()
         }));
+    }
+
+    #[test]
+    fn invocations_list_agent_run_id_filter_is_and_with_existing_filters_and_paging() {
+        let kernel = Arc::new(Kernel::new("node-invocation-agent-filter"));
+        let node = Node::new(Arc::clone(&kernel), NodeConfig::default());
+        node.start().expect("start node");
+        let observer = NodeInvocationObserver {
+            core: Arc::downgrade(&node.core),
+        };
+        let record = |run_id: &str,
+                      invocation_id: &str,
+                      capability: &str,
+                      major: u32,
+                      status: &str,
+                      trace_id: &str,
+                      started_at_unix_ms: u64,
+                      duration_ms: u64,
+                      error_code: Option<&str>| {
+            let summary = crate::agent_run::AgentInvocationSummary {
+                run_id: run_id.to_string(),
+                trace_id: trace_id.to_string(),
+                invocation_id: invocation_id.to_string(),
+                request_id: format!("agent-{invocation_id}"),
+                capability: capability.to_string(),
+                major,
+                principal: wire::object(vec![
+                    ("kind", wire::string("agent_session")),
+                    ("id", wire::string(run_id)),
+                ]),
+                status: status.to_string(),
+                started_at_unix_ms,
+                duration_ms,
+                error_code: error_code.map(str::to_string),
+                replayed: false,
+            };
+            crate::agent_run::AgentInvocationObserver::record(&observer, &summary);
+        };
+        // 两个 agent run：A 两条（一条 succeeded 一条 failed），B 一条。
+        record(
+            "run-filter-a",
+            "inv-agent-a-1",
+            "kitx.system.info",
+            1,
+            "succeeded",
+            "trace-filter-a",
+            100,
+            5,
+            None,
+        );
+        record(
+            "run-filter-a",
+            "inv-agent-a-2",
+            "kitx.other.tool",
+            2,
+            "failed",
+            "trace-filter-a",
+            200,
+            7,
+            Some("permission.denied"),
+        );
+        record(
+            "run-filter-b",
+            "inv-agent-b-1",
+            "kitx.system.info",
+            1,
+            "succeeded",
+            "trace-filter-b",
+            300,
+            3,
+            None,
+        );
+        // 一条普通 invoke（没有 agentRunId）必须永远不被 agentRunId filter 命中。
+        let _ = node
+            .invoke_blocking(
+                "req-filter-regular",
+                InvokeWire {
+                    capability: "kitx.console.missing.agent-filter-regular".to_string(),
+                    major: 1,
+                    input: JsonValue::Object(Vec::new()),
+                    principal: None,
+                    timeout_ms: Some(500),
+                    deadline: None,
+                    budget: None,
+                    binding: None,
+                    idempotency_key: None,
+                    expected_contract_digest: None,
+                    trace_id: Some("trace-filter-regular".to_string()),
+                    parent_invocation_id: None,
+                },
+            )
+            .expect("regular invoke accepted");
+
+        let query =
+            |limit: usize, offset: usize, agent_run_id: Option<&str>, status: Option<&str>| {
+                InvocationsListWire {
+                    limit,
+                    offset,
+                    status: status.map(str::to_string),
+                    capability: None,
+                    major: None,
+                    trace_id: None,
+                    agent_run_id: agent_run_id.map(str::to_string),
+                }
+            };
+        let entries = |value: &JsonValue| -> Vec<JsonValue> {
+            value
+                .lookup("invocations")
+                .and_then(JsonValue::as_array)
+                .expect("invocations array")
+                .clone()
+        };
+
+        // 不加 filter 保持旧行为：普通 invoke + 两个 agent run 的 3 条都在，新→旧。
+        let all = node.invocations_list(&query(50, 0, None, None));
+        assert_eq!(all.lookup("total").and_then(JsonValue::as_integer), Some(4));
+        let all_entries = entries(&all);
+        assert_eq!(all_entries.len(), 4);
+        assert_eq!(
+            all_entries[0]
+                .lookup("requestId")
+                .and_then(JsonValue::as_str),
+            Some("req-filter-regular")
+        );
+        assert!(all_entries[0].lookup("agentRunId").is_none());
+
+        // 只拿到 run A：仅 A 的两条（含 failed），无 B，也无普通 invoke。
+        let run_a = node.invocations_list(&query(50, 0, Some("run-filter-a"), None));
+        assert_eq!(
+            run_a.lookup("total").and_then(JsonValue::as_integer),
+            Some(2)
+        );
+        let a_entries = entries(&run_a);
+        assert_eq!(a_entries.len(), 2);
+        assert_eq!(
+            a_entries[0]
+                .lookup("invocationId")
+                .and_then(JsonValue::as_str),
+            Some("inv-agent-a-2")
+        );
+        assert_eq!(
+            a_entries[1]
+                .lookup("invocationId")
+                .and_then(JsonValue::as_str),
+            Some("inv-agent-a-1")
+        );
+        assert!(a_entries.iter().all(|entry| {
+            entry.lookup("agentRunId").and_then(JsonValue::as_str) == Some("run-filter-a")
+                && entry.lookup("requestId").and_then(JsonValue::as_str)
+                    != Some("req-filter-regular")
+        }));
+        let run_b = node.invocations_list(&query(50, 0, Some("run-filter-b"), None));
+        assert_eq!(
+            run_b.lookup("total").and_then(JsonValue::as_integer),
+            Some(1)
+        );
+        assert_eq!(
+            entries(&run_b)[0]
+                .lookup("invocationId")
+                .and_then(JsonValue::as_str),
+            Some("inv-agent-b-1")
+        );
+
+        // AND：agentRunId + status，只留 A 的 succeeded 那条（failed 那条被排除）。
+        let run_a_succeeded =
+            node.invocations_list(&query(50, 0, Some("run-filter-a"), Some("succeeded")));
+        assert_eq!(
+            run_a_succeeded
+                .lookup("total")
+                .and_then(JsonValue::as_integer),
+            Some(1)
+        );
+        assert_eq!(
+            entries(&run_a_succeeded)[0]
+                .lookup("invocationId")
+                .and_then(JsonValue::as_str),
+            Some("inv-agent-a-1")
+        );
+
+        // 未知 run 值：真实空结果（不是错误，也不是全部），total/count/hasMore 都为 0/false。
+        let unknown = node.invocations_list(&query(50, 0, Some("run-does-not-exist"), None));
+        assert_eq!(
+            unknown.lookup("total").and_then(JsonValue::as_integer),
+            Some(0)
+        );
+        assert!(entries(&unknown).is_empty());
+        assert_eq!(
+            unknown.lookup("hasMore").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        // count/offset/hasMore 按 agentRunId 过滤后的 total=2 计算。
+        let page_one = node.invocations_list(&query(1, 0, Some("run-filter-a"), None));
+        assert_eq!(
+            page_one.lookup("total").and_then(JsonValue::as_integer),
+            Some(2)
+        );
+        assert_eq!(
+            page_one.lookup("hasMore").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(entries(&page_one).len(), 1);
+        assert_eq!(
+            entries(&page_one)[0]
+                .lookup("invocationId")
+                .and_then(JsonValue::as_str),
+            Some("inv-agent-a-2")
+        );
+        let page_two = node.invocations_list(&query(1, 1, Some("run-filter-a"), None));
+        assert_eq!(
+            page_two.lookup("total").and_then(JsonValue::as_integer),
+            Some(2)
+        );
+        assert_eq!(
+            page_two.lookup("hasMore").and_then(JsonValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(entries(&page_two).len(), 1);
+        assert_eq!(
+            entries(&page_two)[0]
+                .lookup("invocationId")
+                .and_then(JsonValue::as_str),
+            Some("inv-agent-a-1")
+        );
+        let page_after_end = node.invocations_list(&query(1, 2, Some("run-filter-a"), None));
+        assert_eq!(
+            page_after_end
+                .lookup("total")
+                .and_then(JsonValue::as_integer),
+            Some(2)
+        );
+        assert!(entries(&page_after_end).is_empty());
+        assert_eq!(
+            page_after_end
+                .lookup("hasMore")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        let _ = node.shutdown(Duration::from_millis(500));
     }
 }

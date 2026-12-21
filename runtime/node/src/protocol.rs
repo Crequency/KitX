@@ -77,6 +77,8 @@ pub struct InvocationsListWire {
     pub capability: Option<String>,
     pub major: Option<u32>,
     pub trace_id: Option<String>,
+    /// 只匹配 AgentRunHost observer 写入的 agent tool call；普通 invoke 的 None 不匹配。
+    pub agent_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -696,6 +698,7 @@ fn parse_invocations_list(
     let status = read_optional_text("status")?;
     let capability = read_optional_text("capability")?;
     let trace_id = read_optional_text("traceId")?;
+    let agent_run_id = read_optional_text("agentRunId")?;
     let major = match object.and_then(|object| lookup(object, "major")) {
         None => None,
         Some(value) => match value.as_integer() {
@@ -715,6 +718,7 @@ fn parse_invocations_list(
         capability,
         major,
         trace_id,
+        agent_run_id,
     })
 }
 
@@ -1062,7 +1066,7 @@ mod tests {
     #[test]
     fn parses_invocations_list_with_filters_and_enforces_limit() {
         let parsed = parse(
-            r#"{"protocol":1,"id":"i-1","method":"invocations.list","params":{"limit":10,"offset":2,"status":"succeeded","capability":"kitx.system.info","major":1,"traceId":"trace-x"}}"#,
+            r#"{"protocol":1,"id":"i-1","method":"invocations.list","params":{"limit":10,"offset":2,"status":"succeeded","capability":"kitx.system.info","major":1,"traceId":"trace-x","agentRunId":"run-x"}}"#,
         )
         .unwrap();
         match parsed.request {
@@ -1073,9 +1077,28 @@ mod tests {
                 assert_eq!(query.capability.as_deref(), Some("kitx.system.info"));
                 assert_eq!(query.major, Some(1));
                 assert_eq!(query.trace_id.as_deref(), Some("trace-x"));
+                assert_eq!(query.agent_run_id.as_deref(), Some("run-x"));
             }
             other => panic!("unexpected: {other:?}"),
         }
+        // 无 agentRunId 时保持 None（不改变原有过滤器行为）。
+        let without =
+            parse(r#"{"protocol":1,"id":"i-3","method":"invocations.list","params":{"limit":5}}"#)
+                .unwrap();
+        match without.request {
+            Request::InvocationsList(query) => {
+                assert!(query.agent_run_id.is_none());
+                assert_eq!(query.limit, 5);
+                assert_eq!(query.offset, 0);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // 空字符串与其它可选 string filter 同口径拒绝（不是通配/全部）。
+        let empty_agent = parse(
+            r#"{"protocol":1,"id":"i-4","method":"invocations.list","params":{"agentRunId":""}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(empty_agent.error.code, "protocol.error");
         let too_large = parse(
             r#"{"protocol":1,"id":"i-2","method":"invocations.list","params":{"limit":201}}"#,
         )

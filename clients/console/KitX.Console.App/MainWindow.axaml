@@ -244,6 +244,10 @@
                         <TextBlock Text="traceId（可选）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
                         <TextBox x:Name="InvTraceFilterBox" Width="220" FontSize="12"/>
                     </StackPanel>
+                    <StackPanel Spacing="2" Margin="0,0,12,6">
+                        <TextBlock Text="agentRunId（可选，如 run-...）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
+                        <TextBox x:Name="InvAgentRunFilterBox" Width="250" FontSize="12" Watermark="run-..."/>
+                    </StackPanel>
                     <Button x:Name="InvocationsApplyFilterButton" Content="应用筛选" Margin="0,18,8,0" VerticalAlignment="Top"/>
                     <Button x:Name="InvocationsClearFilterButton" Content="清空筛选" Margin="0,18,0,0" VerticalAlignment="Top"/>
                 </WrapPanel>
@@ -269,6 +273,9 @@
                                         </Border>
                                         <StackPanel Grid.Column="1" Margin="10,0,0,0" Spacing="3">
                                             <TextBlock Text="{Binding TitleText}" FontSize="13" FontWeight="SemiBold" Foreground="#E6EDF6"/>
+                                            <Border Background="#263449" CornerRadius="4" Padding="6,1" HorizontalAlignment="Left" IsVisible="{Binding HasAgentRunId}">
+                                                <TextBlock Text="{Binding AgentRunText}" FontSize="10" Foreground="#B7CDE6"/>
+                                            </Border>
                                             <TextBlock Text="{Binding Details}" FontSize="12" Foreground="#A9B8C9" TextWrapping="Wrap"/>
                                         </StackPanel>
                                     </Grid>
