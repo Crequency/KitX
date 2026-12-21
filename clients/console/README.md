@@ -9,7 +9,7 @@
 |---|---|
 | `KitX.Console.Node/` | 纯 BCL（net10.0）的本地 Node IPC 适配层：`NodeIpcClient`、协议 1 DTO、`NodeIpcOptions`、`NodeIpcException` |
 | `KitX.Console.Smoke/` | 无头（headless）vertical slice：连接 Node → ready/ping → capabilities → invoke `kitx.system.info@1` → 错误 / permission 拒绝 |
-| `KitX.Console.App/` | Avalonia 应用（11.3.22）：启动页（连接/ready/capabilities/invoke）+ 授权·审批（grants + 撤销二次确认）/ 运行历史（invocations）/ 审计（audit）页面。`--probe` 为同一会话逻辑的无头模式 |
+| `KitX.Console.App/` | Avalonia 应用（11.3.22）：启动页（连接/ready/capabilities/invoke）+ 授权（grants）/ 审批（approvals）/ Agent 运行（run.*）/ 运行历史（invocations）/ 审计（audit）页面。`--probe` 为同一会话逻辑的无头模式 |
 
 Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见下）；设计评估与后续页面依赖见
 `.meta/crequency/kitx/relaunch/records/2026-12-21-console-startup-design.md`。
@@ -64,7 +64,10 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
 - **新页面**（侧栏按钮切换；未连接时显示「尚未连接 Node」）：
   - **授权**：`grants.list` 列表（grantId + 生效中/已撤销徽标 + subject/issuer/capabilities/resources/constraints/usage/remaining/delegable/revokedAt）。选中一条生效中的 Grant → 点「撤销所选的 Grant…」→ 展开橙色二次确认面板 → **只有再点「确认撤销（不可恢复）」才调用 `grants.revoke`**（取消/改选会清掉 pending）；成功后刷新列表并显示 revokedAt/alreadyRevoked，失败显示 error code/message/details。不能签发 Grant。
   - **审批**：`approvals.list`（默认 pending；勾选「包含已处理（all）」切到 status=all）列表显示 approvalId/runId/traceId/kind/capability/summary/effects/permissions/createdAt/expiresAt/status/cardDigest/requiresApproval/provider/reason/resolvedBy/resolution（含 alreadyResolved）——全部来自上面的脱敏 DTO，**不含也不展示任何 input 原文**。选中 pending 卡 → Approve… 或 Deny… → 橙色二次确认面板（显示 approvalId / cardDigest，并有可选 reason 输入）→ 只有点「确认（一次性）」才调 `approvals.resolve`（携带 expectedCardDigest）；取消 / 改选 / 刷新会清 pending。成功后显示 status/decision/scope/resolvedBy/alreadyResolved 等并刷新（若有 run 也刷新 run.status）；失败显示 error.code/layer/details，并针对 approval.already_resolved（conflict）/ approval.stale / approval.not_pending / approval.expired / approval.not_found 给中文解释。
+    - 分页/过滤：每页 limit=50；上一页/下一页按 offset±50，显示「显示 a–b / 共 total 条 · offset · limit · hasMore」。runId / source 两个过滤输入框 + 「应用筛选 / 清空筛选」；复选框 all/pending 切换会把 offset 复位到 0；applied filter snapshot 由 Apply/Clear 更新（timer 不会偷用尚未 Apply 的输入）。
+    - 自动刷新：审批 pending>0 且停留在审批页时，UI 线程 DispatcherTimer 每 2s 调 approvals.list（当前 applied filter）；有选中卡/二次确认中暂停，离开页面、断开、pending 归零或后台刷新失败（error 文本）时停止；无弹窗，手动刷新/按钮保留。
   - **Agent 运行**：goal 输入 + script JSON 文本框（默认内置 finish-only 示例，可改；本地先检查 JSON 数组）。「启动 Agent run（kind=agent）」→ `run.start` → 显示 runId / traceId（内存保留最近一次 start）；「刷新状态」→ `run.status` 显示 state / exitCode / pendingApprovals / cancelRequested / endedAt / error；「取消 run」→ `run.cancel` 显示 cancelled / cancelRequested / pendingApprovalsCancelled / status / note。只显示状态摘要与错误，不回显 input/output 原文；不提供 principal / policy / grant 覆盖。失败（agent.script_invalid / agent.governance_missing / agent.provider_runtime_missing / lifecycle.unsupported_operation）显示结构化 error code。
+    - 自动刷新：run 未到终态（非 completed/failed/cancelled/blocked）且停留在 Agent 运行页时，DispatcherTimer 每 2s 调 run.status；离开页面、断开、终态或刷新失败（error 文本）即停止；失败不弹窗、手动按钮保留。
   - **运行历史**：`invocations.list` 列表：status 徽标 + capability@major + principal + startedAt + traceId + invocationId + requestId + duration + replayed + errorCode；有 status / capability / traceId 三个可选过滤框与「应用筛选 / 清空筛选」；上一页/下一页（limit 50 / offset）；显示 total、hasMore、source、retention、maxRetained。
   - **审计**：`audit.list`（limit 200, offset 0, newestFirst）列表：decision 徽标（**allow 绿 / deny 红 / revoked 紫 + 「Grant 已撤销 · revoked」**，revoked 不与 allow 混淆）+ at + principal/onBehalfOf + capability@major + grantId + capabilityPattern + errorCode/reason + matched/requested resources + missing + approvalId + inputDigest + binding + traceId/runId/nodeId；明确标注「只有摘要，无 input/output 原文」。
   - 默认 u-local 无 grant 时：grants 列表正常显示 total=0 的空列表；若已触发过一次被拒绝的 invoke，audit/invocations 各自出现 deny / failed(permission.denied) 的记录——不需要 dev-test 身份。
@@ -77,13 +80,14 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
   |---|---|
   | `--node <path>` | 指定 kitx-node(.exe) 路径（相对当前目录） |
   | `--dev-test-identity <label>` | **仅 dev/test**：给子进程加 `--identity <label>`；UI 显示 DEV/TEST 横幅 |
-  | `--probe` | 不弹窗；用同一个 `ConsoleStartupSession` 连接 → ping/capabilities → invoke system.info，并验证 grants.list/audit.list/invocations.list；带 `--dev-test-identity` 时还会撤销该临时 Node 的隔离 test grant（其内存态随进程丢弃）并验证/断言 permission.revoked；probe 同时真正断言 revoke 返回值（首次 revoked=true/alreadyRevoked=false、重复 alreadyRevoked=true）、AuditRow.DecisionText 含「Grant 已撤销」+ revoked、重复 revoke 后 revoked 审计仍只有 1 条；任何断言失败 exit 1；另含真实 Node 的 approvals.list 与 finish-only run.start→run.status→run.cancel 断言 |
+  | `--probe` | 不弹窗；用同一个 `ConsoleStartupSession` 连接 → ping/capabilities → invoke system.info，并验证 grants.list/audit.list/invocations.list；带 `--dev-test-identity` 时还会撤销该临时 Node 的隔离 test grant（其内存态随进程丢弃）并验证/断言 permission.revoked；probe 同时真正断言 revoke 返回值（首次 revoked=true/alreadyRevoked=false、重复 alreadyRevoked=true）、AuditRow.DecisionText 含「Grant 已撤销」+ revoked、重复 revoke 后 revoked 审计仍只有 1 条；任何断言失败 exit 1；另含真实 Node 的 approvals.list 与 finish-only run.start→run.status→run.cancel 断言。输出明确「[probe] invoke outcome=succeeded|denied · identity=…」；**exit0 只代表全部探测检查跑完，不等于 invoke 成功**。可选 --probe-expect denied|succeeded 严格断言（不匹配 exit1） |
+  | `--probe-expect denied|succeeded` | 仅可配 `--probe`：显式断言 system.info 的 outcome（default u-local → denied；--dev-test-identity console-ui → succeeded）；不匹配 exit1。退出码 2 表示参数错误。 |
   | `--auto-close-ms <ms>` | 短 UI smoke：窗口到点自动关闭（会走 session Dispose / graceful shutdown） |
   | `--auto-invoke` | 短 UI smoke：连接成功后自动调用一次 `kitx.system.info@1` |
 | `--auto-pages` | 短 UI smoke：连接后按导航 handler 依次打开 grants → approvals → agentrun → audit → invocations → 返回启动页并打印各列表 total |
   | `--help` | 用法 |
 
-  注：`--probe`、`--auto-close-ms`、`--auto-invoke`、`--auto-pages` 是 **测试 / 冒烟用 flags**（仅自动化或开发验证；保留可用、未加 gate）。
+  注：`--auto-close-ms` / `--auto-invoke` / `--auto-pages` 是 **仅测试 / 冒烟用 flags**，并受 **KITX_CONSOLE_SMOKE=1 gate** 保护：未设该环境变量（或值不是 `1`）时 AppCli.Parse 直接报错，进程 **exit 2**（不创建窗口、不连接 Node）。只有显式 `$env:KITX_CONSOLE_SMOKE = '1'` 才接受。`--probe` / `--probe-expect` 是 headless 自动检查，不在此 UI gate 内（它们不自动操作 UI）。
 
   示例（仓库根；先构建）：
 
@@ -93,10 +97,17 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
   & $app --node 'target/debug/kitx-node.exe'
   # 仅 dev/test：显式测试身份（UI 有 DEV/TEST 横幅）
   & $app --node 'target/debug/kitx-node.exe' --dev-test-identity console-ui
-  # 无头流程（同一套 ConsoleStartupSession）
+  # 无头流程（同一套 ConsoleStartupSession）；exit0 仅代表检查跑完，看 invoke outcome
   & $app --probe --node 'target/debug/kitx-node.exe'
-  # 短 UI smoke：自动 invoke，3.5s 自动关闭
+  # 严格断言 outcome（default → denied；dev-test → succeeded）
+  & $app --probe --node 'target/debug/kitx-node.exe' --probe-expect denied
+  & $app --probe --node 'target/debug/kitx-node.exe' --dev-test-identity console-ui --probe-expect succeeded
+  # 短 UI smoke（--auto-* 必须 gate）：自动 invoke，3.5s 自动关闭
+  $env:KITX_CONSOLE_SMOKE = '1'
   & $app --node 'target/debug/kitx-node.exe' --dev-test-identity console-ui --auto-invoke --auto-close-ms 3500
+  # 不设 KITX_CONSOLE_SMOKE 的 --auto-* 会被拒绝：exit 2
+  Remove-Item Env:KITX_CONSOLE_SMOKE
+  & $app --node 'target/debug/kitx-node.exe' --auto-close-ms 100   # exit 2
   ```
 
   源码：`KitX.Console.App/` = csproj、Program.cs、App.axaml(.cs)、MainWindow.axaml(.cs)、ConsoleStartupSession.cs、AppCli.cs、CapabilityRow.cs、ConsoleRows.cs（GrantRow/InvocationRow/AuditRow/ApprovalRow）、ProbeRunner.cs。

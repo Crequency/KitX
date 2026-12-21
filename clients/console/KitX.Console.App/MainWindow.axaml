@@ -317,7 +317,7 @@
                 <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
                     <StackPanel Spacing="3">
                         <TextBlock Text="审批（approvals）" FontSize="23" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
-                        <TextBlock Text="approvals.list — 默认 pending；勾选「包含已处理」看 all。卡片是脱敏投影：无 input 原文，只有摘要 / permissions / effects / inputDigest 等。approve / deny 为一次性（scope=once），resolve 带 expectedCardDigest。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                        <TextBlock Text="approvals.list — 默认 pending；每页 50 条，可上一页/下一页；可按 runId / source 过滤；勾选「包含已处理」看 all。pending>0 时每 2 秒自动刷新（选中卡/确认中暂停；离开页面、断开或 pending 归零停止）。卡片是脱敏投影：无 input 原文。approve / deny 为一次性（scope=once），resolve 带 expectedCardDigest。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
                     </StackPanel>
                     <Button x:Name="ApprovalsRefreshButton" Grid.Column="1" Content="刷新 approvals" Margin="12,0,0,0" Classes="primary" VerticalAlignment="Center"/>
                 </Grid>
@@ -327,8 +327,25 @@
                         <CheckBox x:Name="ApprovalsIncludeResolvedCheckBox" Content="包含已处理（all）" FontSize="12"/>
                         <TextBlock Text="未勾选＝仅 pending（Node 默认）；勾选后 status=all，包含已终结的审批。" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
                     </StackPanel>
+                    <WrapPanel>
+                        <StackPanel Spacing="2" Margin="0,0,12,6">
+                            <TextBlock Text="runId 过滤（可选）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
+                            <TextBox x:Name="ApprovalsRunIdFilterBox" Width="220" FontSize="12" Watermark="run-..."/>
+                        </StackPanel>
+                        <StackPanel Spacing="2" Margin="0,0,12,6">
+                            <TextBlock Text="source 过滤（可选，如 agent）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
+                            <TextBox x:Name="ApprovalsSourceFilterBox" Width="150" FontSize="12" Watermark="agent"/>
+                        </StackPanel>
+                        <Button x:Name="ApprovalsApplyFilterButton" Content="应用筛选" Margin="0,18,8,0" VerticalAlignment="Top"/>
+                        <Button x:Name="ApprovalsClearFilterButton" Content="清空筛选" Margin="0,18,0,0" VerticalAlignment="Top"/>
+                    </WrapPanel>
                     <TextBlock x:Name="ApprovalsSummaryText" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
                     <TextBlock x:Name="ApprovalsErrorText" FontSize="12" Foreground="#FF9AA2" TextWrapping="Wrap" IsVisible="False"/>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="ApprovalsPrevButton" Content="上一页"/>
+                        <Button x:Name="ApprovalsNextButton" Content="下一页"/>
+                        <TextBlock x:Name="ApprovalsPageText" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
+                    </StackPanel>
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <Button x:Name="ApprovalApproveSelectedButton" Content="Approve…" IsEnabled="False"/>
                         <Button x:Name="ApprovalDenySelectedButton" Content="Deny…" IsEnabled="False"/>

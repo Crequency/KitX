@@ -18,6 +18,15 @@ public sealed record AppCli
     /// <summary>Headless startup flow (no window) for automated smoke.</summary>
     public bool Probe { get; init; }
 
+    /// <summary>--probe-expect denied|succeeded: explicitly assert the system.info invoke outcome (optional).</summary>
+    public string? ProbeExpect { get; init; }
+
+    /// <summary>KITX_CONSOLE_SMOKE=1 is required before any --auto-* smoke flag is accepted.</summary>
+    public const string SmokeGateVariable = "KITX_CONSOLE_SMOKE";
+
+    public static bool SmokeGateEnabled =>
+        string.Equals(Environment.GetEnvironmentVariable(SmokeGateVariable)?.Trim(), "1", StringComparison.Ordinal);
+
     /// <summary>Close the window after this many milliseconds (short UI smoke only).</summary>
     public int? AutoCloseMs { get; init; }
 
@@ -64,6 +73,7 @@ public sealed record AppCli
         var autoInvoke = false;
         var autoPages = false;
         var help = false;
+        string? probeExpect = null;
 
         for (var index = 0; index < args.Length; index++)
         {
@@ -77,6 +87,11 @@ public sealed record AppCli
                     break;
                 case "--probe":
                     probe = true;
+                    break;
+                case "--probe-expect":
+                    probeExpect = NextValue(args, ref index, "--probe-expect");
+                    if (probeExpect is not ("denied" or "succeeded"))
+                        throw new ArgumentException("--probe-expect must be denied or succeeded.");
                     break;
                 case "--auto-invoke":
                     autoInvoke = true;
@@ -99,11 +114,17 @@ public sealed record AppCli
             }
         }
 
+        if (probeExpect is not null && !probe)
+            throw new ArgumentException("--probe-expect requires --probe.");
+        if ((autoCloseMs is not null || autoInvoke || autoPages) && !SmokeGateEnabled)
+            throw new ArgumentException("--auto-* flags require environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+
         return new AppCli
         {
             NodePath = nodePath,
             DevTestIdentityLabel = devLabel,
             Probe = probe,
+            ProbeExpect = probeExpect,
             AutoCloseMs = autoCloseMs,
             AutoInvoke = autoInvoke,
             AutoPages = autoPages,
@@ -138,10 +159,16 @@ public sealed record AppCli
                                     test Grant (isolatedTestIdentity=true) and the page shows a
                                     permanent DEV/TEST banner. Not a production identity.
           --probe                   Run the same startup flow headless (no window), print the
-                                    ready / capabilities / system.info result, then exit.
+                                    ready / capabilities / system.info result, then exit. Prints
+                                    the system.info outcome (succeeded|denied). Exit 0 means the
+                                    checks ran; use --probe-expect for a strict outcome assertion.
+          --probe-expect denied|succeeded
+                                    Optional with --probe: assert system.info outcome is denied
+                                    (default u-local path) or succeeded (dev-test identity path).
+                                    Mismatch exits 1.
           --help                    Show this help.
 
-        TEST / SMOKE-ONLY flags (automation convenience, not needed for normal use):
+        TEST / SMOKE-ONLY flags (--auto-* require KITX_CONSOLE_SMOKE=1; otherwise exit 2):
           --auto-close-ms <ms>      Short UI smoke: close the window after <ms> milliseconds.
           --auto-invoke             Short UI smoke: after connect, invoke kitx.system.info@1 once.
           --auto-pages              Short UI smoke: after connect, visit the grants / approvals /
@@ -150,7 +177,9 @@ public sealed record AppCli
           --probe                   Headless flow; with --dev-test-identity it also revokes the
                                     isolated test grant of the throwaway Node it spawned. Also
                                     checks approvals.list and a finish-only run.start/status/cancel.
-        These flags stay available (no gate); they are documented as test/smoke only.
+        --auto-* flags are refused (exit 2) unless environment variable KITX_CONSOLE_SMOKE=1.
+        --probe is an automated check and is not gated; exit 0 covers all checks, not system.info
+        success — use --probe-expect for the explicit outcome. They are test/smoke only.
 
         Default identity is the plain u-local principal (grants:0): every invoke is expected to
         be refused with permission.denied. That is the Node's secure default, not a UI error.

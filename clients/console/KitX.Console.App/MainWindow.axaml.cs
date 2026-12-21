@@ -103,6 +103,17 @@ public partial class MainWindow : Window
     private string? _pendingApprovalDecision;
     private string? _pendingApprovalCardDigest;
     private bool _approvalBusy;
+    private TextBox _approvalsRunIdFilterBox = null!;
+    private TextBox _approvalsSourceFilterBox = null!;
+    private Button _approvalsApplyFilterButton = null!;
+    private Button _approvalsClearFilterButton = null!;
+    private Button _approvalsPrevButton = null!;
+    private Button _approvalsNextButton = null!;
+    private TextBlock _approvalsPageText = null!;
+    private int _approvalsOffset;
+    private string? _appliedApprovalsRunId;
+    private string? _appliedApprovalsSource;
+    private const int ApprovalsPageSize = 50;
 
     // --- Agent 运行（run.start / run.status / run.cancel）：只存最近一次 start 的 run ---
     private Grid _agentRunPanel = null!;
@@ -117,6 +128,11 @@ public partial class MainWindow : Window
     private TextBlock _agentRunSummaryText = null!;
     private TextBlock _agentRunStatusDetailsText = null!;
     private bool _agentBusy;
+
+    // Lightweight UI-thread auto-refresh: 2s approvals (pending>0) / agentrun (non-terminal).
+    private readonly DispatcherTimer _autoRefreshTimer = new() { Interval = TimeSpan.FromSeconds(2) };
+    private bool _autoRefreshBusy;
+    private string _currentPage = "startup";
 
     private static readonly string DefaultAgentScript = string.Join("\n", new[]
     {
@@ -226,6 +242,13 @@ public partial class MainWindow : Window
         _confirmApprovalButton = FindRequired<Button>("ConfirmApprovalButton");
         _cancelApprovalButton = FindRequired<Button>("CancelApprovalButton");
         _approvalsFeedbackText = FindRequired<TextBlock>("ApprovalsFeedbackText");
+        _approvalsRunIdFilterBox = FindRequired<TextBox>("ApprovalsRunIdFilterBox");
+        _approvalsSourceFilterBox = FindRequired<TextBox>("ApprovalsSourceFilterBox");
+        _approvalsApplyFilterButton = FindRequired<Button>("ApprovalsApplyFilterButton");
+        _approvalsClearFilterButton = FindRequired<Button>("ApprovalsClearFilterButton");
+        _approvalsPrevButton = FindRequired<Button>("ApprovalsPrevButton");
+        _approvalsNextButton = FindRequired<Button>("ApprovalsNextButton");
+        _approvalsPageText = FindRequired<TextBlock>("ApprovalsPageText");
 
         _agentRunPanel = FindRequired<Grid>("AgentRunPanel");
         _navAgentRunButton = FindRequired<Button>("NavAgentRunButton");
@@ -268,6 +291,11 @@ public partial class MainWindow : Window
         _approvalDenySelectedButton.Click += OnApprovalDenySelectedClick;
         _confirmApprovalButton.Click += OnConfirmApprovalClick;
         _cancelApprovalButton.Click += OnCancelApprovalClick;
+        _approvalsApplyFilterButton.Click += OnApprovalsApplyFilterClick;
+        _approvalsClearFilterButton.Click += OnApprovalsClearFilterClick;
+        _approvalsPrevButton.Click += OnApprovalsPrevClick;
+        _approvalsNextButton.Click += OnApprovalsNextClick;
+        _autoRefreshTimer.Tick += OnAutoRefreshTimerTick;
         _agentStartButton.Click += OnAgentStartClick;
         _agentRefreshStatusButton.Click += OnAgentRefreshStatusClick;
         _agentCancelButton.Click += OnAgentCancelClick;
@@ -322,6 +350,7 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         _closed = true;
+        _autoRefreshTimer.Stop();
         base.OnClosed(e);
     }
 
@@ -635,6 +664,7 @@ public partial class MainWindow : Window
         RenderAudit();
         RenderApprovals();
         RenderAgentRun();
+        UpdateAutoRefreshTimer();
     }
 
     private void RenderInvoke()
@@ -724,6 +754,7 @@ public partial class MainWindow : Window
 
     private async Task ShowPageAsync(string page)
     {
+        _currentPage = page;
         _startupPanel.IsVisible = page == "startup";
         _grantsPanel.IsVisible = page == "grants";
         _approvalsPanel.IsVisible = page == "approvals";
@@ -1097,14 +1128,19 @@ public partial class MainWindow : Window
         var includeResolved = _approvalsIncludeResolvedCheckBox.IsChecked == true;
         return new NodeApprovalsListQuery(
             Status: includeResolved ? "all" : "pending",
+            RunId: _appliedApprovalsRunId,
+            Source: _appliedApprovalsSource,
             IncludeResolved: includeResolved ? true : null,
-            Limit: 200,
-            Offset: 0
+            Limit: ApprovalsPageSize,
+            Offset: _approvalsOffset
         );
     }
 
-    private async Task RefreshApprovalsAsync()
+    private async Task RefreshApprovalsAsync(bool resetOffset = false)
     {
+        if (resetOffset)
+            _approvalsOffset = 0;
+
         if (_session.State != NodeConnectionState.Connected)
         {
             Render();
@@ -1112,6 +1148,11 @@ public partial class MainWindow : Window
         }
 
         await _session.RefreshApprovalsAsync(BuildApprovalsQuery());
+        if (_session.Approvals is { Total: > 0, Approvals.Count: 0 } && _approvalsOffset > 0)
+        {
+            _approvalsOffset = 0;
+            await _session.RefreshApprovalsAsync(BuildApprovalsQuery());
+        }
         Render();
     }
 
@@ -1120,9 +1161,143 @@ public partial class MainWindow : Window
     private async void OnApprovalsIncludeResolvedChanged(object? sender, RoutedEventArgs e)
     {
         if (_session.State == NodeConnectionState.Connected)
-            await RefreshApprovalsAsync();
+            await RefreshApprovalsAsync(resetOffset: true);
         else
             Render();
+    }
+
+    private void ApplyApprovalFiltersFromBoxes()
+    {
+        _appliedApprovalsRunId = BlankToNull(_approvalsRunIdFilterBox.Text);
+        _appliedApprovalsSource = BlankToNull(_approvalsSourceFilterBox.Text);
+    }
+
+    private async void OnApprovalsApplyFilterClick(object? sender, RoutedEventArgs e)
+    {
+        ApplyApprovalFiltersFromBoxes();
+        await RefreshApprovalsAsync(resetOffset: true);
+    }
+
+    private async void OnApprovalsClearFilterClick(object? sender, RoutedEventArgs e)
+    {
+        _approvalsRunIdFilterBox.Text = string.Empty;
+        _approvalsSourceFilterBox.Text = string.Empty;
+        _appliedApprovalsRunId = null;
+        _appliedApprovalsSource = null;
+        await RefreshApprovalsAsync(resetOffset: true);
+    }
+
+    private async void OnApprovalsPrevClick(object? sender, RoutedEventArgs e)
+    {
+        if (_approvalsOffset <= 0)
+            return;
+        _approvalsOffset = Math.Max(0, _approvalsOffset - ApprovalsPageSize);
+        await RefreshApprovalsAsync();
+    }
+
+    private async void OnApprovalsNextClick(object? sender, RoutedEventArgs e)
+    {
+        if (_session.Approvals?.HasMore != true)
+            return;
+        _approvalsOffset += ApprovalsPageSize;
+        await RefreshApprovalsAsync();
+    }
+
+    // ------------------------------------------------------------------ light auto-refresh (UI thread)
+
+    private static bool IsTerminalAgentRunStatus(string? status) =>
+        status is "completed" or "failed" or "cancelled" or "blocked";
+
+    private bool IsAutoRefreshWanted()
+    {
+        if (_closed || _session.State != NodeConnectionState.Connected)
+            return false;
+
+        if (_currentPage == "approvals")
+        {
+            return !_approvalBusy
+                && _pendingApprovalId is null
+                && string.IsNullOrEmpty(_session.ApprovalsErrorText)
+                && _session.Approvals is { Pending: > 0 };
+        }
+
+        if (_currentPage == "agentrun")
+        {
+            if (_agentBusy || _session.AgentRunStarted is null)
+                return false;
+            var status = _session.AgentRunStatus?.Status ?? _session.AgentRunStarted.Status;
+            return !IsTerminalAgentRunStatus(status) && string.IsNullOrEmpty(_session.AgentRunErrorText);
+        }
+
+        return false;
+    }
+
+    private void UpdateAutoRefreshTimer()
+    {
+        var wanted = IsAutoRefreshWanted();
+        if (wanted)
+        {
+            if (!_autoRefreshTimer.IsEnabled)
+                _autoRefreshTimer.Start();
+        }
+        else if (_autoRefreshTimer.IsEnabled)
+        {
+            _autoRefreshTimer.Stop();
+        }
+    }
+
+    private async void OnAutoRefreshTimerTick(object? sender, EventArgs e)
+    {
+        if (_autoRefreshBusy || _closed)
+            return;
+
+        if (_session.State != NodeConnectionState.Connected)
+        {
+            _autoRefreshTimer.Stop();
+            return;
+        }
+
+        // Do not move the user's selection / pending confirmation out from under them.
+        if (_currentPage == "approvals"
+            && (_pendingApprovalId is not null || _approvalBusy || _approvalsListBox.SelectedItem is not null))
+        {
+            return;
+        }
+
+        if (!IsAutoRefreshWanted())
+        {
+            UpdateAutoRefreshTimer();
+            return;
+        }
+
+        _autoRefreshBusy = true;
+        try
+        {
+            if (_currentPage == "approvals")
+            {
+                await _session.RefreshApprovalsAsync(BuildApprovalsQuery(), CancellationToken.None);
+                if (_session.Approvals is { Total: > 0, Approvals.Count: 0 } && _approvalsOffset > 0)
+                {
+                    _approvalsOffset = 0;
+                    await _session.RefreshApprovalsAsync(BuildApprovalsQuery(), CancellationToken.None);
+                }
+            }
+            else if (_currentPage == "agentrun")
+            {
+                await _session.RefreshAgentRunStatusAsync(CancellationToken.None);
+            }
+        }
+        catch (Exception exception)
+        {
+            // No dialogs for background refresh: stop and keep the manual buttons usable.
+            _autoRefreshTimer.Stop();
+            System.Console.WriteLine("[app] auto-refresh error: " + exception.Message);
+        }
+        finally
+        {
+            _autoRefreshBusy = false;
+            Render();
+        }
     }
 
     private void OnApprovalSelectionChanged(object? sender, SelectionChangedEventArgs e)
@@ -1216,6 +1391,7 @@ public partial class MainWindow : Window
                 + " · resolvedAt=" + ConsoleText.Time(result.ResolvedAtMs)
                 + (string.IsNullOrEmpty(result.Reason) ? "" : " · reason=" + result.Reason);
 
+            _approvalsOffset = 0;
             await _session.RefreshApprovalsAsync(BuildApprovalsQuery(), timeout.Token);
             if (_session.AgentRunStarted is not null)
                 await _session.RefreshAgentRunStatusAsync(timeout.Token);
@@ -1234,6 +1410,7 @@ public partial class MainWindow : Window
             try
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                _approvalsOffset = 0;
                 await _session.RefreshApprovalsAsync(BuildApprovalsQuery(), timeout.Token);
             }
             catch
@@ -1332,24 +1509,44 @@ public partial class MainWindow : Window
         var connected = _session.State == NodeConnectionState.Connected;
         _approvalsRefreshButton.IsEnabled = connected;
         _approvalsIncludeResolvedCheckBox.IsEnabled = connected;
+        _approvalsApplyFilterButton.IsEnabled = connected;
+        _approvalsClearFilterButton.IsEnabled = connected;
 
         if (result is null)
         {
             _approvalsSummaryText.Text = connected
                 ? "尚未加载 approvals：点击「刷新 approvals」。"
                 : "尚未连接 Node：请先在「启动」页连接。";
+            _approvalsPageText.Text = string.Empty;
+            _approvalsPrevButton.IsEnabled = false;
+            _approvalsNextButton.IsEnabled = false;
             RenderApprovalsSelection();
             return;
         }
 
+        var first = result.Approvals.Count == 0 ? 0 : _approvalsOffset + 1;
+        var last = _approvalsOffset + result.Approvals.Count;
+        _approvalsPageText.Text = "显示 " + first + "–" + last + " / 共 " + result.Total + " 条"
+            + " · offset=" + _approvalsOffset + " · limit=" + ApprovalsPageSize
+            + " · hasMore=" + (result.HasMore ? "true" : "false")
+            + (result.HasMore ? " · 还有下一页" : " · 已到末页");
+        _approvalsPrevButton.IsEnabled = connected && _approvalsOffset > 0;
+        _approvalsNextButton.IsEnabled = connected && result.HasMore;
+
         _approvalsSummaryText.Text = "共 " + result.Total + " 条（过滤后） · pending " + result.Pending
             + " · 本页 " + result.Approvals.Count + " 条"
+            + " · limit=" + ApprovalsPageSize + " · offset=" + _approvalsOffset
             + " · hasMore=" + (result.HasMore ? "true" : "false")
             + " · nowUnixMs=" + result.NowUnixMs
             + " · retention: terminal=" + result.Retention.Terminal + " / maxPending=" + result.Retention.MaxPending
             + "\n当前列表：" + (_approvalsIncludeResolvedCheckBox.IsChecked == true ? "all（含已处理）" : "pending only")
+            + (string.IsNullOrEmpty(_appliedApprovalsRunId) ? "" : " · runId=" + _appliedApprovalsRunId)
+            + (string.IsNullOrEmpty(_appliedApprovalsSource) ? "" : " · source=" + _appliedApprovalsSource)
             + " · 卡片不含 input 原文"
-            + (result.Approvals.Count == 0 ? " · 当前没有符合条件的审批卡。" : "");
+            + (result.Approvals.Count == 0 ? " · 当前没有符合条件的审批卡。" : "")
+            + (result.Pending > 0 && _approvalsListBox.SelectedItem is null
+                ? " · 自动刷新：每 2 秒（pending>0）"
+                : "");
 
         RenderApprovalsSelection();
     }

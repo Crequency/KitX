@@ -115,6 +115,29 @@ internal static class ProbeRunner
             System.Console.WriteLine("[probe] error=" + error.Code + " layer=" + error.Layer + " message=" + error.Message
                 + " details=" + (error.Details?.GetRawText() ?? "null"));
 
+        var invokeOutcome = result.IsSuccess
+            ? "succeeded"
+            : result.Error?.Code == "permission.denied"
+                ? "denied"
+                : "error:" + (result.Error?.Code ?? result.Status);
+        System.Console.WriteLine("[probe] invoke outcome=" + invokeOutcome
+            + " identity=" + (cli.UsesDevTestIdentity ? "dev-test" : "default-u-local"));
+        if (cli.ProbeExpect is { } expectedOutcome)
+        {
+            var expectationMatched = expectedOutcome == invokeOutcome;
+            System.Console.WriteLine("[probe] probe-expect expected=" + expectedOutcome + " actual=" + invokeOutcome
+                + " " + (expectationMatched ? "PASS" : "FAIL"));
+            if (!expectationMatched)
+            {
+                await session.DisconnectAsync(timeout.Token);
+                return 1;
+            }
+        }
+        else
+        {
+            System.Console.WriteLine("[probe] probe-expect unset (no outcome assertion; exit 0 only means all probe checks ran)");
+        }
+
         // --- the same Console local API after the invoke --------------------------------------------
         await session.RefreshInvocationsAsync(new NodeInvocationListQuery(Limit: 5), timeout.Token);
         if (session.Invocations is { } invocationsAfter)
@@ -354,6 +377,8 @@ internal static class ProbeRunner
             && session.Approvals is not null;
         System.Console.WriteLine("[probe] console-api lists loaded=" + (allListsLoaded ? "true" : "false"));
         System.Console.WriteLine("[probe] revoke assertions: " + revokeAssertionState);
+        System.Console.WriteLine("[probe] outcome summary: invoke=" + invokeOutcome
+            + " probe-expect=" + (cli.ProbeExpect ?? "unset"));
 
         await session.DisconnectAsync(timeout.Token);
         return allListsLoaded ? 0 : 1;
