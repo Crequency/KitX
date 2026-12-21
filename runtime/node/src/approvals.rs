@@ -456,6 +456,32 @@ impl ApprovalResolutionView {
     }
 }
 
+/// `authorizationScope`：只给 UI 的只读提示，绝不参与 `cardDigest`。
+/// 真正签发时 `run.authorize` 必须重新从 card + contract 派生，不能信任此值。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuthorizationScopeHint {
+    pub eligible: bool,
+    pub reason: Option<String>,
+    pub subject: Option<JsonValue>,
+    pub capabilities: Vec<String>,
+    pub resources: Vec<JsonValue>,
+    pub max_calls: u64,
+    pub expires_at_ms: u64,
+}
+
+impl AuthorizationScopeHint {
+    pub fn to_json(&self) -> JsonValue {
+        object(vec![
+            ("eligible", JsonValue::Bool(self.eligible)),
+            ("reason", opt_text(self.reason.as_deref())),
+            ("subject", self.subject.clone().unwrap_or(JsonValue::Null)),
+            ("capabilities", string_array(&self.capabilities)),
+            ("resources", JsonValue::Array(self.resources.clone())),
+            ("maxCalls", number(self.max_calls)),
+            ("expiresAtMs", number(self.expires_at_ms)),
+        ])
+    }
+}
 /// 可上 Console wire 的审批卡。公开构造器只有 `from_agent_card` /
 /// `from_workflow_request` / `for_test`；它们都会生成 `cardDigest`。
 #[derive(Clone)]
@@ -485,6 +511,8 @@ pub struct ApprovalView {
     pub action: Option<JsonValue>,
     /// Workflow ApprovalRequest.to_json（本身只含摘要）；Agent 时为 None。
     pub workflow: Option<JsonValue>,
+    /// 只读 UI hint；不参与 digest，不作为签发依据。
+    pub authorization_scope: Option<AuthorizationScopeHint>,
 }
 
 impl std::fmt::Debug for ApprovalView {
@@ -509,6 +537,16 @@ impl std::fmt::Debug for ApprovalView {
 }
 
 impl ApprovalView {
+    /// 只读 UI hint；不参与 `cardDigest`，不作为签发依据。
+    pub fn with_authorization_scope(mut self, hint: AuthorizationScopeHint) -> Self {
+        self.authorization_scope = Some(hint);
+        self
+    }
+
+    pub fn authorization_scope(&self) -> Option<&AuthorizationScopeHint> {
+        self.authorization_scope.as_ref()
+    }
+
     /// 从 Agent `approval_card_json`（`run_agent` 传给 decide 的 JSON）构造脱敏卡。
     ///
     /// **安全约束**：action 只按 `sanitize_agent_action` 的显式白名单投影，
@@ -520,10 +558,13 @@ impl ApprovalView {
         created_at_ms: u64,
         expires_at_ms: u64,
     ) -> Result<Self, String> {
-        let approval_id = string_field(card, "approvalId")
+        let raw_approval_id = string_field(card, "approvalId")
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| "approval card 缺少 approvalId".to_string())?
             .to_string();
+        // Agent runtime 的 approvalId 是每 run 的 apr-NNNN，跨 run 会重复；Node 的
+        // ApprovalRegistry 是全局表，必须把 runId 并入 wire id 才能并发多个 run。
+        let approval_id = format!("{raw_approval_id}-{run_id}");
         let action = card
             .lookup("action")
             .and_then(JsonValue::as_object)
@@ -566,6 +607,7 @@ impl ApprovalView {
             resolution: None,
             card_digest: String::new(),
             action: Some(action_json),
+            authorization_scope: None,
             workflow: None,
         };
         view.card_digest = view.compute_digest();
@@ -600,6 +642,7 @@ impl ApprovalView {
             resolution: None,
             card_digest: String::new(),
             action: None,
+            authorization_scope: None,
             workflow: sanitize_workflow_card(&request.to_json()),
         };
         view.card_digest = view.compute_digest();
@@ -636,6 +679,7 @@ impl ApprovalView {
             resolution: None,
             card_digest: String::new(),
             action: None,
+            authorization_scope: None,
             workflow: None,
         };
         view.card_digest = view.compute_digest();
@@ -713,6 +757,17 @@ impl ApprovalView {
                     .unwrap_or(JsonValue::Null),
             ),
             ("cardDigest", text(&self.card_digest)),
+            (
+                "authorizationScope",
+                if self.status == ApprovalStatus::Pending {
+                    self.authorization_scope
+                        .as_ref()
+                        .map(AuthorizationScopeHint::to_json)
+                        .unwrap_or(JsonValue::Null)
+                } else {
+                    JsonValue::Null
+                },
+            ),
             (
                 "action",
                 self.action
@@ -808,6 +863,14 @@ impl ApprovalPage {
     }
 }
 
+/// `authorize_pending` 的结果（不表示 Ask 已批准）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalAuthorization {
+    pub approval_id: String,
+    pub grant_id: String,
+    pub reused: bool,
+}
+
 /// 结构化错误；server 映射成 ErrorFrame（details.reason 使用 `code()`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApprovalError {
@@ -865,6 +928,7 @@ struct PendingEntry {
     sender: mpsc::Sender<WaitDecision>,
     expires_at_ms: u64,
     run_id: String,
+    authorized_grant_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -937,6 +1001,7 @@ impl ApprovalRegistry {
                 sender,
                 expires_at_ms,
                 run_id,
+                authorized_grant_id: None,
             },
         );
         Ok(ApprovalWait {
@@ -1281,6 +1346,142 @@ impl ApprovalRegistry {
             }
             None => false,
         }
+    }
+
+    /// 带 expiry 判定的 pending 快照；terminal 返回 NotPending/Expired，供 authorize 预推导 scope。
+    pub fn pending_view_checked(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<ApprovalView, ApprovalError> {
+        let mut inner = self.inner.lock().map_err(|_| ApprovalError::Invalid {
+            message: "approval registry lock poisoned".to_string(),
+        })?;
+        if !inner.pending.contains_key(approval_id) {
+            if let Some(view) = inner
+                .terminal
+                .iter()
+                .find(|view| view.approval_id == approval_id)
+            {
+                if view.status == ApprovalStatus::Expired {
+                    return Err(ApprovalError::Expired);
+                }
+                return Err(ApprovalError::NotPending {
+                    status: view.status,
+                });
+            }
+            return Err(ApprovalError::NotFound);
+        }
+        let due = inner
+            .pending
+            .get(approval_id)
+            .map(|entry| entry.expires_at_ms <= now_ms)
+            .unwrap_or(false);
+        if due {
+            let view =
+                expire_one_locked(&mut inner, approval_id, now_ms).ok_or(ApprovalError::Expired)?;
+            push_terminal(&mut inner, view);
+            return Err(ApprovalError::Expired);
+        }
+        inner
+            .pending
+            .get(approval_id)
+            .map(|entry| entry.view.clone())
+            .ok_or(ApprovalError::NotFound)
+    }
+
+    /// 只读 pending 卡快照（含 UI hint）；授权/决议仍必须走对应方法，不能用它绕过状态机。
+    pub fn pending_view(&self, approval_id: &str) -> Option<ApprovalView> {
+        self.inner
+            .lock()
+            .ok()?
+            .pending
+            .get(approval_id)
+            .map(|entry| entry.view.clone())
+    }
+
+    /// 在 registry 锁内原子完成：pending/digest/expiry 复核 → issue（通常 GrantStore insert）→ 记录 grantId。
+    /// 同一 pending card 已授权时直接返回原 grantId（reused=true），不重复 issue；
+    /// terminal/expired 不返回 reused，而是 NotPending/Expired。`issue` 必须只做内存操作，不得回调本 registry。
+    pub fn authorize_pending<F>(
+        &self,
+        approval_id: &str,
+        expected_card_digest: &str,
+        now_ms: u64,
+        issue: F,
+    ) -> Result<ApprovalAuthorization, ApprovalError>
+    where
+        F: FnOnce(&ApprovalView) -> Result<String, ApprovalError>,
+    {
+        let mut inner = self.inner.lock().map_err(|_| ApprovalError::Invalid {
+            message: "approval registry lock poisoned".to_string(),
+        })?;
+        if !inner.pending.contains_key(approval_id) {
+            if let Some(view) = inner
+                .terminal
+                .iter()
+                .find(|view| view.approval_id == approval_id)
+            {
+                if view.status == ApprovalStatus::Expired {
+                    return Err(ApprovalError::Expired);
+                }
+                return Err(ApprovalError::NotPending {
+                    status: view.status,
+                });
+            }
+            return Err(ApprovalError::NotFound);
+        }
+        let due = inner
+            .pending
+            .get(approval_id)
+            .map(|entry| entry.expires_at_ms <= now_ms)
+            .unwrap_or(false);
+        if due {
+            let view =
+                expire_one_locked(&mut inner, approval_id, now_ms).ok_or(ApprovalError::Expired)?;
+            push_terminal(&mut inner, view);
+            return Err(ApprovalError::Expired);
+        }
+        let actual_digest = inner
+            .pending
+            .get(approval_id)
+            .map(|entry| entry.view.card_digest.clone())
+            .unwrap_or_default();
+        if expected_card_digest != actual_digest {
+            return Err(ApprovalError::Stale);
+        }
+        if let Some(grant_id) = inner
+            .pending
+            .get(approval_id)
+            .and_then(|entry| entry.authorized_grant_id.clone())
+        {
+            return Ok(ApprovalAuthorization {
+                approval_id: approval_id.to_string(),
+                grant_id,
+                reused: true,
+            });
+        }
+        let view = inner
+            .pending
+            .get(approval_id)
+            .map(|entry| entry.view.clone())
+            .ok_or(ApprovalError::NotFound)?;
+        let grant_id = issue(&view)?;
+        if grant_id.trim().is_empty() {
+            return Err(ApprovalError::Invalid {
+                message: "authorize issue returned empty grantId".to_string(),
+            });
+        }
+        if let Some(entry) = inner.pending.get_mut(approval_id) {
+            entry.authorized_grant_id = Some(grant_id.clone());
+        } else {
+            return Err(ApprovalError::NotFound);
+        }
+        Ok(ApprovalAuthorization {
+            approval_id: approval_id.to_string(),
+            grant_id,
+            reused: false,
+        })
     }
 
     pub fn pending_count(&self) -> usize {
@@ -1699,5 +1900,115 @@ mod tests {
                 1_000
             )
             .is_ok());
+    }
+
+    #[test]
+    fn authorization_scope_hint_is_not_part_of_card_digest() {
+        let mut view = view("apr-scope", "run-scope", "apr-scope", 1_000, 301_000);
+        let digest = view.card_digest.clone();
+        let digest_before = view.compute_digest();
+        view.authorization_scope = Some(AuthorizationScopeHint {
+            eligible: true,
+            reason: None,
+            subject: Some(object(vec![
+                ("kind", text("agent_session")),
+                ("id", text("run-scope")),
+            ])),
+            capabilities: vec!["kitx.test.echo@1".to_string()],
+            resources: vec![object(vec![("spec", text("SECRET-HINT-RESOURCE"))])],
+            max_calls: 1,
+            expires_at_ms: 301_000,
+        });
+        assert_eq!(view.card_digest, digest);
+        assert_eq!(view.compute_digest(), digest_before);
+        let json = to_json_string(&view.to_json());
+        assert!(json.contains("authorizationScope"));
+        assert!(json.contains("kitx.test.echo@1"));
+        assert!(!format!("{:?}", view).contains("SECRET-HINT-RESOURCE"));
+    }
+
+    #[test]
+    fn authorize_pending_is_idempotent_and_terminal_not_reused() {
+        let registry = ApprovalRegistry::new();
+        let _wait = registry
+            .register(
+                view("apr-auth", "run-auth", "apr-auth", 1_000, 301_000),
+                1_000,
+            )
+            .expect("register");
+        let card = registry.pending_view("apr-auth").expect("pending view");
+        let first = registry
+            .authorize_pending("apr-auth", &card.card_digest, 1_000, |_| {
+                Ok("grant-auth-1".to_string())
+            })
+            .expect("first authorize");
+        assert!(!first.reused);
+        assert_eq!(first.grant_id, "grant-auth-1");
+        let second = registry
+            .authorize_pending("apr-auth", &card.card_digest, 1_001, |_| {
+                panic!("reused authorize must not issue a second grant")
+            })
+            .expect("idempotent authorize");
+        assert!(second.reused);
+        assert_eq!(second.grant_id, first.grant_id);
+        registry
+            .resolve(
+                "apr-auth",
+                ApprovalDecision::Approve,
+                None,
+                Some(&card.card_digest),
+                1_002,
+            )
+            .expect("resolve");
+        let error = registry
+            .authorize_pending("apr-auth", &card.card_digest, 1_003, |_| {
+                Ok("grant-should-not-exist".to_string())
+            })
+            .expect_err("terminal card must not be reused");
+        assert!(matches!(
+            error,
+            ApprovalError::NotPending {
+                status: ApprovalStatus::Approved
+            }
+        ));
+    }
+
+    #[test]
+    fn authorize_pending_rejects_stale_and_expired_cards() {
+        let registry = ApprovalRegistry::new();
+        let _wait = registry
+            .register(
+                view("apr-stale", "run-stale", "apr-stale", 1_000, 301_000),
+                1_000,
+            )
+            .expect("register");
+        let error = registry
+            .authorize_pending("apr-stale", "sha256:wrong", 1_001, |_| {
+                Ok("grant-stale".to_string())
+            })
+            .expect_err("digest mismatch");
+        assert_eq!(error, ApprovalError::Stale);
+
+        let _wait = registry
+            .register(
+                view(
+                    "apr-expired-auth",
+                    "run-exp",
+                    "apr-expired-auth",
+                    1_000,
+                    1_100,
+                ),
+                1_000,
+            )
+            .expect("register");
+        let card = registry
+            .pending_view("apr-expired-auth")
+            .expect("pending view");
+        let error = registry
+            .authorize_pending("apr-expired-auth", &card.card_digest, 1_200, |_| {
+                Ok("grant-expired".to_string())
+            })
+            .expect_err("expired card");
+        assert_eq!(error, ApprovalError::Expired);
     }
 }

@@ -1092,6 +1092,24 @@ impl Node {
         }
     }
 
+    /// run.authorize：对当前 pending 的 Agent 普通工具卡签发一条 run 绑定、单次、窄范围 Grant。
+    /// 不是批准（Ask 仍需另行 approvals.resolve）；scope 由 AgentRunHost 从 pending card + contract 派生。
+    pub fn run_authorize(
+        &self,
+        query: &crate::protocol::RunAuthorizeWire,
+    ) -> Result<JsonValue, WireError> {
+        let runtime = self.console_run_runtime()?;
+        let request = crate::agent_run::AgentRunAuthorizeRequest {
+            run_id: query.run_id.clone(),
+            approval_id: query.approval_id.clone(),
+            expected_card_digest: query.expected_card_digest.clone(),
+        };
+        match runtime.runs.authorize(&request) {
+            Ok(authorization) => Ok(authorization.to_json()),
+            Err(error) => Err(agent_run_authorize_error_to_wire(error, &request.run_id)),
+        }
+    }
+
     /// invocations.list：Node 内存保留的最近 MAX_RECENT_INVOCATIONS 条 invocation 摘要。
     /// 新→旧；支持 limit/offset 与 status/capability/major/traceId 过滤；重启即清空。
     pub fn invocations_list(&self, query: &InvocationsListWire) -> JsonValue {
@@ -1198,6 +1216,37 @@ fn agent_run_error_to_wire(error: crate::agent_run::AgentRunError) -> WireError 
     let code = error.code;
     WireError::new(code, "lifecycle", false, error.message)
         .with_details(wire::object(vec![("reason", wire::string(code))]))
+}
+
+fn agent_run_authorize_error_to_wire(
+    error: crate::agent_run::AgentRunAuthorizeError,
+    run_id: &str,
+) -> WireError {
+    use crate::agent_run::AgentRunAuthorizeError;
+    match error {
+        AgentRunAuthorizeError::Approval(inner) => approval_error_to_wire(inner),
+        other => {
+            let code = other.code();
+            let message = other.message();
+            let mut pairs: Vec<(&str, JsonValue)> =
+                vec![("reason", wire::string(other.reason().unwrap_or(code)))];
+            match &other {
+                AgentRunAuthorizeError::RunNotRunning { status } => {
+                    pairs.push(("status", wire::string(status)));
+                }
+                AgentRunAuthorizeError::RunNotFound => {
+                    pairs.push(("runId", wire::string(run_id)));
+                }
+                _ => {}
+            }
+            let wire_error = if code == "invalid_argument" {
+                WireError::from_code(code, message)
+            } else {
+                WireError::new(code, "lifecycle", false, message)
+            };
+            wire_error.with_details(wire::object(pairs))
+        }
+    }
 }
 
 fn run_not_found_error(run_id: &str) -> WireError {

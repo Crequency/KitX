@@ -5,9 +5,9 @@
 //! 测试从 Node 的 approvals.list/resolve/run.status 驱动；审批通过后，per-run RuntimeApprovalRecorder
 //! 必须让 governance 的 ApprovalRequired 走 Allowed，Provider 才可能执行、run 才是 exit 0/completed。
 //!
-//! 说明：Console 没有 grants.create（人工审批并不能凭空签发 Grant）。所以测试在 pending 卡出现后，
-//! 为该 run 的 agent_session 主体插入一条窄范围 Grant（等价于宿主已有授权），然后才 approve 工具卡；
-//! 这正验证「authorize 需要逐次人工 approval → per-run recorder ↗ dispatcher」而不是跳过 governance。
+//! 说明：不再 test-only 直接 insert Grant；pending 卡出现后走真实 run.authorize（host 从 pending card
+//! + kernel contract 派生 run 绑定一次性窄 Grant），再 approvals.resolve(approve)。这验证
+//!「governance 需要逐次人工 approval → per-run recorder ↗ dispatcher」的完整宿主授权链。
 
 use std::fs;
 use std::path::PathBuf;
@@ -17,10 +17,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kitx_cli::assembly::{build_assembled, HeadlessOptions};
 use kitx_governance::{
-    AuditDecision, Authorizer, Constraints, Grant, GrantStore, IsolatedIdentity,
-    Principal as GovernancePrincipal,
+    AuditDecision, Authorizer, GrantStore, IsolatedIdentity, Principal as GovernancePrincipal,
 };
-use kitx_node::protocol::{ApprovalsListWire, ApprovalsResolveWire, RunStartWire};
+use kitx_node::protocol::{
+    ApprovalsListWire, ApprovalsResolveWire, RunAuthorizeWire, RunStartWire,
+};
 use kitx_node::Node;
 use kitx_standard::json::{parse_json, JsonValue};
 
@@ -76,7 +77,7 @@ fn harness(label: &str) -> Harness {
 
     let mut options = HeadlessOptions::default();
     options.identity = Some(label.to_string());
-    // 不给默认 identity wildcard Grant：这个 run 的唯一 Grant 是 pending 后测试按 run 主体插入的窄 grant。
+    // 不给默认 identity wildcard Grant：这个 run 的唯一 Grant 是 pending 后由真实 run.authorize 从 card+contract 派生的窄 grant。
     options.grant_patterns = vec!["none".to_string()];
     options.state_dir = Some(state_dir.clone());
 
@@ -212,31 +213,16 @@ fn audit_records_for_system_info(governance: &Authorizer) -> Vec<kitx_governance
         .collect()
 }
 
-fn insert_narrow_agent_grant(harness: &Harness, run_id: &str) -> String {
-    // 与 AgentRunHost worker 里的 principal 完全一致：agent_session(runId).with_on_behalf_of(default)。
-    let subject = GovernancePrincipal::agent_session(run_id.to_string())
-        .with_on_behalf_of(harness.identity.clone());
-    let grant_id = format!("grant-console-approval-e2e-{run_id}");
-    let now_ms = kitx_node::ulid::now_unix_ms() as i64;
-    let grant = Grant::new(
-        grant_id.clone(),
-        harness.identity.clone(),
-        subject,
-        vec![SYSTEM_INFO_PATTERN.to_string()],
-        Vec::new(),
-    )
-    .with_constraints(Constraints {
-        expires_at: Some(now_ms + 120_000),
-        // 关键：让 governance 也返回 ApprovalRequired，从而真正走到 RecorderGovernanceApproval
-        // 按 runId/traceId 查 per-run RuntimeApprovalRecorder 的 dispatcher 路径。
-        require_approval: true,
-        ..Default::default()
-    });
-    harness
-        .store
-        .insert(grant)
-        .expect("insert per-run narrow agent grant");
-    grant_id
+fn find_grant<'a>(grants_list: &'a JsonValue, grant_id: &str) -> &'a JsonValue {
+    grants_list
+        .lookup("grants")
+        .and_then(JsonValue::as_array)
+        .and_then(|grants| {
+            grants
+                .iter()
+                .find(|grant| grant.lookup("grantId").and_then(JsonValue::as_str) == Some(grant_id))
+        })
+        .expect("grantId in grants.list")
 }
 
 #[test]
@@ -276,8 +262,181 @@ fn console_agent_run_approval_through_real_assembly_executes_tool_success() {
         .and_then(|action| action.lookup("input"))
         .is_none());
 
-    // 同 assembly 的 governance 使用同一 GrantStore；该 run 的 agent_session 主体在此获得窄授权。
-    let grant_id = insert_narrow_agent_grant(&h, &run_id);
+    // 真实 run.authorize：host 从 pending card + kernel contract 派生一次性窄 Grant。
+    assert!(h.store.list().is_empty(), "no Grant before run.authorize");
+    let scope = card
+        .lookup("authorizationScope")
+        .expect("pending eligible tool card has authorizationScope hint");
+    assert_eq!(
+        scope.lookup("eligible").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        scope
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .and_then(|items| items.first())
+            .and_then(JsonValue::as_str),
+        Some(SYSTEM_INFO_PATTERN)
+    );
+    assert_eq!(
+        scope.lookup("maxCalls").and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        scope
+            .lookup("resources")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.len()),
+        Some(0),
+        "system.info contract has no resource requirement: empty resources allowed"
+    );
+    let card_expires = card
+        .lookup("expiresAtMs")
+        .and_then(JsonValue::as_integer)
+        .expect("card expiresAtMs");
+    let authorized = h
+        .node
+        .run_authorize(&RunAuthorizeWire {
+            run_id: run_id.clone(),
+            approval_id: approval_id.clone(),
+            expected_card_digest: digest.clone(),
+        })
+        .expect("run.authorize");
+    assert_eq!(
+        authorized.lookup("runId").and_then(JsonValue::as_str),
+        Some(run_id.as_str())
+    );
+    assert_eq!(
+        authorized.lookup("approvalId").and_then(JsonValue::as_str),
+        Some(approval_id.as_str())
+    );
+    let grant_id = authorized
+        .lookup("grantId")
+        .and_then(JsonValue::as_str)
+        .expect("run.authorize grantId")
+        .to_string();
+    assert!(grant_id.starts_with("grant-"), "grantId: {grant_id}");
+    assert_eq!(
+        authorized.lookup("reused").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        authorized
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .and_then(|items| items.first())
+            .and_then(JsonValue::as_str),
+        Some(SYSTEM_INFO_PATTERN)
+    );
+    assert_eq!(
+        authorized
+            .lookup("resources")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.len()),
+        Some(0)
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("maxCalls"))
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("requireApproval"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("expiresAtMs"))
+            .and_then(JsonValue::as_integer),
+        Some(card_expires)
+    );
+    assert_eq!(
+        authorized
+            .lookup("issuer")
+            .and_then(|issuer| issuer.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some(h.identity.id.as_str())
+    );
+    assert_eq!(
+        authorized
+            .lookup("subject")
+            .and_then(|subject| subject.lookup("kind"))
+            .and_then(JsonValue::as_str),
+        Some("agent_session")
+    );
+    assert_eq!(
+        authorized
+            .lookup("subject")
+            .and_then(|subject| subject.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some(run_id.as_str())
+    );
+    assert_eq!(
+        authorized
+            .lookup("subject")
+            .and_then(|subject| subject.lookup("onBehalfOf"))
+            .and_then(|parent| parent.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some(h.identity.id.as_str())
+    );
+
+    // 同 pending card + digest 的重复 run.authorize 幂等：reused=true、同 grantId、不新增 Grant。
+    let authorized_again = h
+        .node
+        .run_authorize(&RunAuthorizeWire {
+            run_id: run_id.clone(),
+            approval_id: approval_id.clone(),
+            expected_card_digest: digest.clone(),
+        })
+        .expect("run.authorize idempotent retry");
+    assert_eq!(
+        authorized_again
+            .lookup("reused")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        authorized_again
+            .lookup("grantId")
+            .and_then(JsonValue::as_str),
+        Some(grant_id.as_str())
+    );
+    assert_eq!(h.store.list().len(), 1, "idempotent authorize: one Grant");
+
+    let grants = h
+        .node
+        .grants_list()
+        .expect("grants.list after run.authorize");
+    let grant_view = find_grant(&grants, &grant_id);
+    assert_eq!(
+        grant_view
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("maxCalls"))
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        grant_view
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("requireApproval"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        grant_view
+            .lookup("usage")
+            .and_then(|usage| usage.lookup("callsUsed"))
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(grant_view.lookup("revokedAt"), Some(&JsonValue::Null));
     let resolved = h
         .node
         .approvals_resolve(&ApprovalsResolveWire {
@@ -344,9 +503,19 @@ fn console_agent_run_approval_through_real_assembly_executes_tool_success() {
     assert_eq!(allowed.len(), 1, "audit records: {audits:?}");
     assert_eq!(allowed[0].grant_id.as_deref(), Some(grant_id.as_str()));
     let usage = h.store.usage(&grant_id).expect("grant usage after success");
+    assert_eq!(
+        usage.calls_used, 1,
+        "run.authorize grant is maxCalls=1 and governance must consume it exactly once: {usage:?}"
+    );
+    // run 终态自动 revoke 本 run 的 grant；GrantStore 留 revokedAt 墓碑。
+    let grants_after = h.node.grants_list().expect("grants.list after completion");
+    let revoked_view = find_grant(&grants_after, &grant_id);
     assert!(
-        usage.calls_used >= 1,
-        "governance must consume the grant: {usage:?}"
+        revoked_view
+            .lookup("revokedAt")
+            .and_then(JsonValue::as_integer)
+            .is_some(),
+        "run terminal must revoke its run.authorize grant: {revoked_view:?}"
     );
 
     // 审批终态/审计：status approved、scope once、resolvedBy local-stdio，digest 不变，无 input 原文。
@@ -565,5 +734,261 @@ fn console_agent_run_cancelled_approval_does_not_execute_tool() {
             .lookup("total")
             .and_then(JsonValue::as_integer),
         Some(0)
+    );
+}
+
+#[test]
+fn run_authorize_rejects_stale_digest_and_cross_run_approval() {
+    let h = harness("authorize-reject");
+    let run_a = run_start(&h.node, "trace-authorize-reject-a", ONE_CALL_SCRIPT);
+    let card_a = wait_for_pending(&h.node, &run_a);
+    let approval_a = card_a
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("approvalId A")
+        .to_string();
+    let digest_a = card_a
+        .lookup("cardDigest")
+        .and_then(JsonValue::as_str)
+        .expect("cardDigest A")
+        .to_string();
+
+    // 1) digest 不匹配 → approval.stale，不签发 Grant。
+    let stale = h
+        .node
+        .run_authorize(&RunAuthorizeWire {
+            run_id: run_a.clone(),
+            approval_id: approval_a.clone(),
+            expected_card_digest:
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_string(),
+        })
+        .expect_err("stale digest must be rejected");
+    assert_eq!(stale.code, "approval.stale");
+    assert!(
+        h.store.list().is_empty(),
+        "stale digest must not insert any Grant"
+    );
+
+    let unknown_run = h
+        .node
+        .run_authorize(&RunAuthorizeWire {
+            run_id: "run-does-not-exist".to_string(),
+            approval_id: approval_a.clone(),
+            expected_card_digest: digest_a.clone(),
+        })
+        .expect_err("unknown run must be rejected");
+    assert_eq!(unknown_run.code, "run.not_found");
+
+    // 2) 跨 run：拿 run A 的 approvalId + digest 去授权 run B → invalid_argument / run_id_mismatch。
+    let run_b = run_start(&h.node, "trace-authorize-reject-b", ONE_CALL_SCRIPT);
+    let card_b = wait_for_pending(&h.node, &run_b);
+    let approval_b = card_b
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("approvalId B")
+        .to_string();
+    let digest_b = card_b
+        .lookup("cardDigest")
+        .and_then(JsonValue::as_str)
+        .expect("cardDigest B")
+        .to_string();
+    assert_ne!(run_a, run_b);
+    assert_ne!(approval_a, approval_b);
+    assert_ne!(digest_a, digest_b);
+    let cross = h
+        .node
+        .run_authorize(&RunAuthorizeWire {
+            run_id: run_b.clone(),
+            approval_id: approval_a.clone(),
+            expected_card_digest: digest_a.clone(),
+        })
+        .expect_err("cross-run approval must be rejected");
+    assert_eq!(cross.code, "invalid_argument");
+    assert_eq!(
+        cross
+            .details
+            .as_ref()
+            .and_then(|details| details.lookup("reason"))
+            .and_then(JsonValue::as_str),
+        Some("run_id_mismatch")
+    );
+    assert!(
+        h.store.list().is_empty(),
+        "cross-run authorize must not insert any Grant"
+    );
+
+    // 3) 同一 run 的卡，但拿另一个 pending card 的 digest（capability/card 不匹配）→ stale。
+    let wrong_digest = h
+        .node
+        .run_authorize(&RunAuthorizeWire {
+            run_id: run_b.clone(),
+            approval_id: approval_b.clone(),
+            expected_card_digest: digest_a.clone(),
+        })
+        .expect_err("wrong card digest must be rejected");
+    assert_eq!(wrong_digest.code, "approval.stale");
+    assert!(h.store.list().is_empty());
+
+    // 4) 正常 authorize run A 后恰好一条 Grant；不会因为失败尝试多出来。
+    let authorized_a = h
+        .node
+        .run_authorize(&RunAuthorizeWire {
+            run_id: run_a.clone(),
+            approval_id: approval_a.clone(),
+            expected_card_digest: digest_a,
+        })
+        .expect("valid run A authorize");
+    assert_eq!(
+        authorized_a.lookup("reused").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(h.store.list().len(), 1);
+    let _ = h.node.run_cancel(&run_a);
+    let _ = h.node.run_cancel(&run_b);
+    let _ = wait_for_run_terminal(&h.node, &run_a);
+    let _ = wait_for_run_terminal(&h.node, &run_b);
+}
+
+#[test]
+fn approval_without_run_authorize_is_denied_by_governance() {
+    let h = harness("authorize-missing");
+    let run_id = run_start(&h.node, "trace-authorize-missing", ONE_CALL_SCRIPT);
+    let card = wait_for_pending(&h.node, &run_id);
+    let approval_id = card
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("approvalId")
+        .to_string();
+    let digest = card
+        .lookup("cardDigest")
+        .and_then(JsonValue::as_str)
+        .expect("cardDigest")
+        .to_string();
+    assert!(h.store.list().is_empty());
+
+    // 仅批准、不 run.authorize：Ask 被解除，但治理没有 Grant 必须拒绝（高级入口负例）。
+    let resolved = h
+        .node
+        .approvals_resolve(&ApprovalsResolveWire {
+            approval_id: approval_id.clone(),
+            decision: "approve".to_string(),
+            reason: Some("authorize-missing negative e2e".to_string()),
+            expected_card_digest: Some(digest.clone()),
+        })
+        .expect("approvals.resolve approve without authorize");
+    assert_eq!(
+        resolved.lookup("status").and_then(JsonValue::as_str),
+        Some("approved")
+    );
+
+    let terminal = wait_for_run_terminal(&h.node, &run_id);
+    assert_ne!(
+        terminal.lookup("exitCode").and_then(JsonValue::as_integer),
+        Some(0),
+        "approval without run.authorize must fail governance (exit8 comparison): {terminal:?}"
+    );
+    let audits = audit_records_for_system_info(&h.governance);
+    assert!(
+        !audits.is_empty(),
+        "no-grant call must hit governance: {audits:?}"
+    );
+    assert!(
+        audits
+            .iter()
+            .all(|record| record.decision != AuditDecision::Allow),
+        "no Grant means no Allow: {audits:?}"
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|record| record.decision == AuditDecision::Deny),
+        "no Grant should produce governance Deny: {audits:?}"
+    );
+    assert!(
+        h.store.list().is_empty(),
+        "approve alone must not issue a Grant"
+    );
+
+    let all = all_approvals_for_run(&h.node, &run_id);
+    let view = find_approval(&all, &approval_id);
+    assert_eq!(
+        view.lookup("status").and_then(JsonValue::as_str),
+        Some("approved")
+    );
+}
+
+#[test]
+fn run_cancel_after_authorize_revokes_grant_and_never_executes_tool() {
+    let h = harness("authorize-cancel");
+    let run_id = run_start(&h.node, "trace-authorize-cancel", CALL_TWICE_SCRIPT);
+    let card = wait_for_pending(&h.node, &run_id);
+    let approval_id = card
+        .lookup("approvalId")
+        .and_then(JsonValue::as_str)
+        .expect("approvalId")
+        .to_string();
+    let digest = card
+        .lookup("cardDigest")
+        .and_then(JsonValue::as_str)
+        .expect("cardDigest")
+        .to_string();
+
+    let authorized = h
+        .node
+        .run_authorize(&RunAuthorizeWire {
+            run_id: run_id.clone(),
+            approval_id: approval_id.clone(),
+            expected_card_digest: digest,
+        })
+        .expect("run.authorize before cancel");
+    let grant_id = authorized
+        .lookup("grantId")
+        .and_then(JsonValue::as_str)
+        .expect("grantId")
+        .to_string();
+    let before = h.node.grants_list().expect("grants.list before cancel");
+    assert_eq!(
+        find_grant(&before, &grant_id).lookup("revokedAt"),
+        Some(&JsonValue::Null)
+    );
+
+    let cancelled = h.node.run_cancel(&run_id).expect("run.cancel");
+    assert_eq!(
+        cancelled
+            .lookup("pendingApprovalsCancelled")
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    let after = h.node.grants_list().expect("grants.list after cancel");
+    let revoked = find_grant(&after, &grant_id);
+    assert!(
+        revoked
+            .lookup("revokedAt")
+            .and_then(JsonValue::as_integer)
+            .is_some(),
+        "run.cancel must revoke the run.authorize grant: {revoked:?}"
+    );
+    let usage = h.store.usage(&grant_id).expect("usage after cancel");
+    assert_eq!(usage.calls_used, 0, "cancelled before tool call: no use");
+
+    let terminal = wait_for_run_terminal(&h.node, &run_id);
+    assert_ne!(
+        terminal.lookup("exitCode").and_then(JsonValue::as_integer),
+        Some(0),
+        "cancelled run must not exit 0: {terminal:?}"
+    );
+    let audits = audit_records_for_system_info(&h.governance);
+    assert!(
+        audits
+            .iter()
+            .all(|record| record.decision != AuditDecision::Allow),
+        "after cancel no governance Allow: {audits:?}"
+    );
+    let all = all_approvals_for_run(&h.node, &run_id);
+    let view = find_approval(&all, &approval_id);
+    assert_eq!(
+        view.lookup("status").and_then(JsonValue::as_str),
+        Some("cancelled")
     );
 }

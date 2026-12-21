@@ -14,9 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kitx_cli::assembly::{build_assembled, HeadlessOptions};
-use kitx_governance::{
-    Authorizer, Constraints, Grant, GrantStore, IsolatedIdentity, Principal as GovernancePrincipal,
-};
+use kitx_governance::{Authorizer, GrantStore, IsolatedIdentity, Principal as GovernancePrincipal};
 use kitx_node::server::serve_stdio_io;
 use kitx_node::{wire, Node, NodeError};
 use kitx_standard::json::{parse_json, to_json_string, JsonValue};
@@ -425,31 +423,6 @@ fn find_approval<'a>(items: &'a [JsonValue], approval_id: &str) -> &'a JsonValue
         .expect("approvalId in approvals.list")
 }
 
-fn insert_narrow_agent_grant(world: &World, run_id: &str) -> String {
-    let subject = GovernancePrincipal::agent_session(run_id.to_string())
-        .with_on_behalf_of(world.identity.clone());
-    let grant_id = format!("grant-console-stdio-e2e-{run_id}");
-    let now_ms = kitx_node::ulid::now_unix_ms() as i64;
-    let grant = Grant::new(
-        grant_id.clone(),
-        world.identity.clone(),
-        subject,
-        vec![SYSTEM_INFO_PATTERN.to_string()],
-        Vec::new(),
-    )
-    .with_constraints(Constraints {
-        expires_at: Some(now_ms + 120_000),
-        // 关键：让 governance 也发 ApprovalRequired，真正走到 per-run recorder dispatcher。
-        require_approval: true,
-        ..Default::default()
-    });
-    world
-        .store
-        .insert(grant)
-        .expect("insert per-run narrow agent grant");
-    grant_id
-}
-
 fn audit_records_for_system_info_via_stdio(server: &mut StdioServer) -> Vec<JsonValue> {
     let audit = server.request_ok(
         "audit.list",
@@ -537,7 +510,177 @@ fn stdio_ndjson_approval_success_executes_tool() {
         Some(true)
     );
 
-    let grant_id = insert_narrow_agent_grant(&world, &run_id);
+    // authorizationScope 是 server 派生只读 hint（不入 digest）；形状来自 pending card。
+    let scope = card
+        .lookup("authorizationScope")
+        .expect("pending eligible tool card authorizationScope hint");
+    assert_eq!(
+        scope.lookup("eligible").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        scope
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .and_then(|items| items.first())
+            .and_then(JsonValue::as_str),
+        Some(SYSTEM_INFO_PATTERN)
+    );
+    assert_eq!(
+        scope.lookup("maxCalls").and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        scope
+            .lookup("resources")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.len()),
+        Some(0)
+    );
+
+    // 真实 NDJSON run.authorize：严格三字段 params → ControlResult 窄 Grant 摘要。
+    let authorize_params = || {
+        wire::object(vec![
+            ("runId", wire::string(&run_id)),
+            ("approvalId", wire::string(&approval_id)),
+            ("expectedCardDigest", wire::string(&digest)),
+        ])
+    };
+    let authorized = server.request_ok("run.authorize", Some(authorize_params()));
+    assert_eq!(
+        authorized.lookup("runId").and_then(JsonValue::as_str),
+        Some(run_id.as_str())
+    );
+    assert_eq!(
+        authorized.lookup("approvalId").and_then(JsonValue::as_str),
+        Some(approval_id.as_str())
+    );
+    let grant_id = authorized
+        .lookup("grantId")
+        .and_then(JsonValue::as_str)
+        .expect("run.authorize grantId")
+        .to_string();
+    assert!(grant_id.starts_with("grant-"), "grantId: {grant_id}");
+    assert_eq!(
+        authorized.lookup("reused").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        authorized
+            .lookup("capabilities")
+            .and_then(JsonValue::as_array)
+            .and_then(|items| items.first())
+            .and_then(JsonValue::as_str),
+        Some(SYSTEM_INFO_PATTERN)
+    );
+    assert_eq!(
+        authorized
+            .lookup("resources")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.len()),
+        Some(0)
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("maxCalls"))
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("requireApproval"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        authorized
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("expiresAtMs"))
+            .and_then(JsonValue::as_integer),
+        card.lookup("expiresAtMs").and_then(JsonValue::as_integer)
+    );
+    assert_eq!(
+        authorized
+            .lookup("issuer")
+            .and_then(|issuer| issuer.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some(world.identity.id.as_str())
+    );
+    assert_eq!(
+        authorized
+            .lookup("subject")
+            .and_then(|subject| subject.lookup("kind"))
+            .and_then(JsonValue::as_str),
+        Some("agent_session")
+    );
+    assert_eq!(
+        authorized
+            .lookup("subject")
+            .and_then(|subject| subject.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some(run_id.as_str())
+    );
+    assert_eq!(
+        authorized
+            .lookup("subject")
+            .and_then(|subject| subject.lookup("onBehalfOf"))
+            .and_then(|parent| parent.lookup("id"))
+            .and_then(JsonValue::as_str),
+        Some(world.identity.id.as_str())
+    );
+
+    // 同 pending card + digest 的 run.authorize 幂等：reused=true、同 grantId。
+    let authorized_again = server.request_ok("run.authorize", Some(authorize_params()));
+    assert_eq!(
+        authorized_again
+            .lookup("reused")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        authorized_again
+            .lookup("grantId")
+            .and_then(JsonValue::as_str),
+        Some(grant_id.as_str())
+    );
+    // grants.list 真实帧显示该窄 grant：maxCalls1 / requireApproval / usage0 / 未撤销。
+    let grants_after_authorize = server.request_ok("grants.list", None);
+    let grants = grants_after_authorize
+        .lookup("grants")
+        .and_then(JsonValue::as_array)
+        .expect("grants array");
+    assert_eq!(grants.len(), 1, "one run-bound Grant after run.authorize");
+    let grant_view = grants
+        .iter()
+        .find(|grant| {
+            grant.lookup("grantId").and_then(JsonValue::as_str) == Some(grant_id.as_str())
+        })
+        .expect("grantId in grants.list");
+    assert_eq!(
+        grant_view
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("maxCalls"))
+            .and_then(JsonValue::as_integer),
+        Some(1)
+    );
+    assert_eq!(
+        grant_view
+            .lookup("constraints")
+            .and_then(|constraints| constraints.lookup("requireApproval"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        grant_view
+            .lookup("usage")
+            .and_then(|usage| usage.lookup("callsUsed"))
+            .and_then(JsonValue::as_integer),
+        Some(0)
+    );
+    assert_eq!(grant_view.lookup("revokedAt"), Some(&JsonValue::Null));
+
     let resolved = server.request_ok(
         "approvals.resolve",
         Some(wire::object(vec![
@@ -604,9 +747,27 @@ fn stdio_ndjson_approval_success_executes_tool() {
         .store
         .usage(&grant_id)
         .expect("grant usage after stdio success");
+    assert_eq!(
+        usage.calls_used, 1,
+        "maxCalls=1 run.authorize grant consumed exactly once: {usage:?}"
+    );
+    // terminal 自动 revoke：grants.list 仍是真实 NDJSON response，revokedAt 已设。
+    let grants_after_terminal = server.request_ok("grants.list", None);
+    let terminal_grant = grants_after_terminal
+        .lookup("grants")
+        .and_then(JsonValue::as_array)
+        .and_then(|grants| {
+            grants.iter().find(|grant| {
+                grant.lookup("grantId").and_then(JsonValue::as_str) == Some(grant_id.as_str())
+            })
+        })
+        .expect("grant in grants.list after run terminal");
     assert!(
-        usage.calls_used >= 1,
-        "governance must consume the grant: {usage:?}"
+        terminal_grant
+            .lookup("revokedAt")
+            .and_then(JsonValue::as_integer)
+            .is_some(),
+        "run terminal must revoke run.authorize grant: {terminal_grant:?}"
     );
 
     // status=all 的终态 approval 走真实 approvals.list response。

@@ -260,6 +260,10 @@ where
                 Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
                 Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
             },
+            Request::RunAuthorize(query) => match node.run_authorize(&query) {
+                Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
+                Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
+            },
             Request::RunStatus { run_id } => match node.run_status(&run_id) {
                 Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
                 Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),

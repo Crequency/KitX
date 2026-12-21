@@ -107,6 +107,13 @@ pub struct RunStartWire {
 }
 
 #[derive(Debug, Clone)]
+pub struct RunAuthorizeWire {
+    pub run_id: String,
+    pub approval_id: String,
+    pub expected_card_digest: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum Request {
     Invoke(InvokeWire),
     Cancel(CancelTarget),
@@ -125,6 +132,7 @@ pub enum Request {
     ApprovalsList(ApprovalsListWire),
     ApprovalsResolve(ApprovalsResolveWire),
     RunStart(RunStartWire),
+    RunAuthorize(RunAuthorizeWire),
     RunStatus {
         run_id: String,
     },
@@ -261,6 +269,7 @@ pub fn parse_request(line: &str) -> Result<Envelope, Rejection> {
         "approvals.list" => Request::ApprovalsList(parse_approvals_list(&id, params)?),
         "approvals.resolve" => Request::ApprovalsResolve(parse_approvals_resolve(&id, params)?),
         "run.start" => Request::RunStart(parse_run_start(&id, params)?),
+        "run.authorize" => Request::RunAuthorize(parse_run_authorize(&id, params)?),
         "run.status" => Request::RunStatus {
             run_id: parse_run_id(&id, params, "run.status")?,
         },
@@ -850,6 +859,44 @@ fn parse_approvals_resolve(
     })
 }
 
+fn parse_run_authorize(
+    id: &str,
+    params: Option<&JsonValue>,
+) -> Result<RunAuthorizeWire, Rejection> {
+    let object = params_object(id, params, "run.authorize")?;
+    // 严格 allow-list：只有 runId / approvalId / expectedCardDigest；其它任何 key（包括
+    // capabilities/resources/subject/issuer/expiry/maxCalls/principal/policy/reason）一律拒绝。
+    for (key, _) in object {
+        if !matches!(key.as_str(), "runId" | "approvalId" | "expectedCardDigest") {
+            return Err(invalid_argument(
+                id,
+                format!("run.authorize does not accept field: {key}"),
+            ));
+        }
+    }
+    let required = |key: &str, max_chars: usize| -> Result<String, Rejection> {
+        match text(object, key) {
+            Some(value) if !value.is_empty() && value.chars().count() <= max_chars => {
+                Ok(value.to_string())
+            }
+            _ => Err(invalid_argument(
+                id,
+                format!(
+                    "run.authorize.params.{key} must be a non-empty string (<= {max_chars} chars)"
+                ),
+            )),
+        }
+    };
+    let run_id = required("runId", 128)?;
+    let approval_id = required("approvalId", 128)?;
+    let expected_card_digest = required("expectedCardDigest", 256)?;
+    Ok(RunAuthorizeWire {
+        run_id,
+        approval_id,
+        expected_card_digest,
+    })
+}
+
 fn parse_run_start(id: &str, params: Option<&JsonValue>) -> Result<RunStartWire, Rejection> {
     let object = params_object(id, params, "run.start")?;
     for forbidden in [
@@ -1149,5 +1196,51 @@ mod tests {
         let missing =
             parse(r#"{"protocol":1,"id":"r-6","method":"run.status","params":{}}"#).unwrap_err();
         assert_eq!(missing.error.code, "invalid_argument");
+    }
+
+    #[test]
+    fn run_authorize_accepts_only_the_three_required_fields() {
+        let valid = parse(
+            r#"{"protocol":1,"id":"g-1","method":"run.authorize","params":{"runId":"run-1","approvalId":"apr-1","expectedCardDigest":"sha256:abc"}}"#,
+        )
+        .unwrap();
+        match valid.request {
+            Request::RunAuthorize(query) => {
+                assert_eq!(query.run_id, "run-1");
+                assert_eq!(query.approval_id, "apr-1");
+                assert_eq!(query.expected_card_digest, "sha256:abc");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        for field in [
+            "\"capabilities\":[\"*\"]",
+            "\"resources\":[]",
+            "\"subject\":{}",
+            "\"issuer\":{}",
+            "\"expiry\":1",
+            "\"maxCalls\":1",
+            "\"principal\":{}",
+            "\"policy\":{}",
+            "\"reason\":\"x\"",
+        ] {
+            let line = format!(
+                "{{\"protocol\":1,\"id\":\"g-2\",\"method\":\"run.authorize\",\"params\":{{\"runId\":\"run-1\",\"approvalId\":\"apr-1\",\"expectedCardDigest\":\"sha256:abc\",{field}"
+            ) + "}}";
+            let rejected = parse(&line).unwrap_err();
+            assert_eq!(
+                rejected.error.code, "invalid_argument",
+                "field {field} must be rejected"
+            );
+        }
+        let missing = parse(
+            r#"{"protocol":1,"id":"g-3","method":"run.authorize","params":{"runId":"run-1","approvalId":"apr-1"}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(missing.error.code, "invalid_argument");
+        let empty_digest = parse(
+            r#"{"protocol":1,"id":"g-4","method":"run.authorize","params":{"runId":"run-1","approvalId":"apr-1","expectedCardDigest":""}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(empty_digest.error.code, "invalid_argument");
     }
 }

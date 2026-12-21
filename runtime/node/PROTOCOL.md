@@ -90,7 +90,7 @@
 - `protocol`：**必须**为 1。缺失 → `protocol.error`；其它值 → `protocol.version_unsupported` 并关闭连接。
 - `id`：调用方生成的关联串，1–128 字符，不可解析；Node 原样带回。
 - `method`：`invoke` / `cancel` / `status` / `capabilities` / `ping` / `shutdown` / `resolve_approval`（已 deprecated，映射见 §3.7）；`approvals.*` / `run.*` 见 §3.7。
-- Console 本地 API（协议 1 additive）：`grants.list` / `grants.revoke` / `audit.list` / `invocations.list`，见 §3.6；`approvals.list` / `approvals.resolve` / `run.start` / `run.status` / `run.cancel` 见 §3.7。
+- Console 本地 API（协议 1 additive）：`grants.list` / `grants.revoke` / `audit.list` / `invocations.list`，见 §3.6；`approvals.list` / `approvals.resolve` / `run.start` / `run.status` / `run.cancel` / `run.authorize` 见 §3.7。
 
 ### 3.1 `invoke`
 
@@ -264,7 +264,7 @@ ControlResult.result:
 
 ### 3.7 Console approvals 与 Agent run（协议 1 additive）
 
-新增本地控制面方法：approvals.list / approvals.resolve / run.start / run.status / run.cancel。全部走 ControlResult / ErrorFrame，不是 invoke 信封；只在 stdio 控制面使用（Remote listener 不暴露）。信任边界见 §0（无 caller auth，stdin owner authority）。Node 未注入 Agent run host 时这些方法回 lifecycle.unsupported_operation（不伪造空）。
+新增本地控制面方法：approvals.list / approvals.resolve / run.start / run.status / run.cancel / run.authorize。全部走 ControlResult / ErrorFrame，不是 invoke 信封；只在 stdio 控制面使用（Remote listener 不暴露）。信任边界见 §0（无 caller auth，stdin owner authority）。Node 未注入 Agent run host 时这些方法回 lifecycle.unsupported_operation（不伪造空）。
 
 #### approvals.list
 
@@ -282,6 +282,7 @@ ControlResult.result:
 - 卡片一律来自 ApprovalRegistry 的 ApprovalView 投影：**绝不包含 ActionRequest.input 原文/文件内容/token**；只含 inputDigest、summary、permissions/effects/baseline 等白名单字段。
 - 默认只 pending；终态保留（in-memory，最多 256 条 terminal）。pending 按 expiresAtMs asc/createdAtMs asc；resolved 按 resolvedAtMs desc。total 是过滤后总数，pending 是过滤后 pending 总数。
 - 空列表是合法真实空（没有 pending 时 approvals=[]）。状态过期由服务端读取时结算；没有 producer 时不会伪造对象。
+- **authorizationScope（只读 hint）**：pending 的 eligible Agent 普通工具卡可带 `authorizationScope` 对象 `{eligible:true,reason:null,subject,capabilities:[...],resources:[{kind,pattern,spec}],maxCalls:1,expiresAtMs}`；非 eligible / 非 pending 卡为 null。它由 Node 从 card + kernel contract 派生，**不参与 cardDigest**，客户端不能传、服务端签发时也不信任它（run.authorize 重新派生）。
 
 #### approvals.resolve
 
@@ -303,6 +304,24 @@ ControlResult.result:
 - run.start 立即返回（worker 在线程中推进）；stdio 主循环不阻塞。缺少 Agent run host 时 lifecycle.unsupported_operation。
 - {"protocol":1,"id":"r-2","method":"run.status","params":{"runId":"run-..."}} → result: {runId,traceId,status,startedAtMs,endedAtMs?,exitCode?,error?,pendingApprovals,cancelRequested}（status 例：running|completed|failed|blocked|cancelled）。未知 runId → ErrorFrame run.not_found。
 - {"protocol":1,"id":"r-3","method":"run.cancel","params":{"runId":"run-..."}} → result: {runId,cancelled,cancelRequested,pendingApprovalsCancelled,status,note}。只取消该 run 的 pending approval 并置 cancelRequested；不冒充完整 cooperative cancel（正在执行的模型/工具不一定可中断）。未知 runId → run.not_found。
+
+#### run.authorize（显式 run 绑定窄授权；不是批准）
+
+{"protocol":1,"id":"g-1","method":"run.authorize","params":{"runId":"run-...","approvalId":"apr-...","expectedCardDigest":"sha256:..."}}
+
+- params 必须**恰好**这三个非空字符串 key；任何其它 key（capabilities/resources/subject/issuer/expiry/maxCalls/principal/policy/reason 等）→ invalid_argument。requestId 不是别名。
+- 只对当前 run 的 pending Agent 普通工具卡（source=agent、kind=read_only_tool|side_effect_tool、可解析 capability）生效；GrantRequest/Install/Workflow 卡 → invalid_argument details.reason=run.authorize_not_eligible。
+- scope 由 host 从 pending card + kernel.contract 重新派生（授权从不由 authorizationScope 字段决定）：subject=agent_session(runId).on_behalf_of(default user)；issuer=grant_issuer（local_user/account）；capabilities=[id@major]；resources=kernel.contract.permissions[].resource（contract 只有 scope、无 resource 时为空数组）；constraints={maxCalls:1, expiresAtMs:min(card.expiresAtMs, run deadline), requireApproval:true}；delegable=false。
+- 原子性：与 approvals.resolve / expire / cancel 共享 ApprovalRegistry 同一锁；terminal/expired → 不再 reused。同 pending card + digest 的重复 run.authorize → 原 grantId + reused:true，不二次签发；digest 不匹配 → approval.stale；未知 approval → approval.not_found；已 terminal → approval.not_pending(details.status)；expired → approval.expired；run 未知 → run.not_found；run 非 running/cancel_requested → run.authorize.run_not_running；contract 缺失/资源无效 → invalid_argument details.reason=contract_missing|resource_invalid；其它 run.authorize.*。
+- ControlResult.result 形状：
+    {"runId":"...","approvalId":"...","grantId":"grant-...","reused":false,
+     "issuer":{"kind":"local_user","id":"..."},
+     "subject":{"kind":"agent_session","id":"run-...","onBehalfOf":{"kind":"local_user","id":"..."}},
+     "capabilities":["kitx.system.info@1"],"resources":[],
+     "constraints":{"maxCalls":1,"expiresAtMs":1790000000000,"requireApproval":true}}
+- **这不是 approvals.resolve**：仍必须另行 approvals.resolve(approve, expectedCardDigest) 解除 AgentRuntime 的 Ask。常规 UI 顺序是 run.authorize → approvals.resolve；只 approve 不 authorize 的 run 仍会因 governance 无 Grant 被 Deny（高级负例）。require_approval=true 的治理 challenge 由同一次 per-run recorder 满足，不产生第二张人工卡。
+- 生命周期：Grant 写入共享 GrantStore（in-memory）；run 终态 completed/failed/cancelled、run.cancel、或 expiry 会自动 revoke 本 run 的所有 run.authorize Grant；不能跨 run 复用、不能续期、不持久化；不自动继承 local_user wildcard；不是通用 grants.create（grants.* 仍无 create）。
+- 审计：AgentRunHost 另记独立的 grant.issued / grant.revoked 事件（不是 governance allow/deny；当前未提供独立 wire 查询方法）。
 
 审批 TTL 默认 300000 ms（5 分钟），实际 expiresAtMs = min(now+TTL, run deadline)。终态 pending→approved|denied|expired|cancelled 一次且不可变；stdin EOF / shutdown 会把 pending 标 cancelled(node_shutdown) 并唤醒 worker。审批审计保留在 ApprovalRegistry（非 governance AuditRecord 的 allow/deny 判定）。
 

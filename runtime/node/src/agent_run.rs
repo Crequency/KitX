@@ -15,12 +15,21 @@ use std::thread;
 use std::time::Duration;
 
 use kitx_agent_runtime::{is_valid_trace_id, RunLimits};
+use kitx_governance::kernel_adapter::{permission_resources, principal_from_kernel};
+use kitx_governance::{
+    Constraints, Grant, Principal as GovernancePrincipal, PrincipalKind, ResourcePattern,
+    RevokeOutcome,
+};
 use kitx_kernel::{Kernel, Principal};
 use kitx_standard::json::{JsonValue, Number};
 
 use crate::agent::{run_agent, AgentApprovalChoice, AgentRunOptions};
 use crate::approval::RuntimeApprovalRecorder;
-use crate::approvals::{ApprovalRegistry, ApprovalView, WaitDecision, DEFAULT_APPROVAL_TTL_MS};
+use crate::approvals::{
+    ApprovalError, ApprovalRegistry, ApprovalStatus, ApprovalView, AuthorizationScopeHint,
+    WaitDecision, DEFAULT_APPROVAL_TTL_MS,
+};
+use crate::console_api::{principal_to_json, resource_pattern_to_json};
 use crate::ulid::ulid;
 
 /// 单次 run 的脚本条数上限。
@@ -167,6 +176,153 @@ impl AgentRunCancel {
     }
 }
 
+/// `run.authorize` 请求；只允许这三个字段，scope 由 host 派生。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRunAuthorizeRequest {
+    pub run_id: String,
+    pub approval_id: String,
+    pub expected_card_digest: String,
+}
+
+/// 一次显式 run 授权的可审计结果（不表示 Ask 已批准）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentRunAuthorization {
+    pub run_id: String,
+    pub approval_id: String,
+    pub grant_id: String,
+    pub reused: bool,
+    pub issuer: GovernancePrincipal,
+    pub subject: GovernancePrincipal,
+    pub capabilities: Vec<String>,
+    pub resources: Vec<ResourcePattern>,
+    pub max_calls: u64,
+    pub expires_at_ms: u64,
+    pub require_approval: bool,
+}
+
+impl AgentRunAuthorization {
+    pub fn to_json(&self) -> JsonValue {
+        object(vec![
+            ("runId", text(&self.run_id)),
+            ("approvalId", text(&self.approval_id)),
+            ("grantId", text(&self.grant_id)),
+            ("reused", JsonValue::Bool(self.reused)),
+            ("issuer", principal_to_json(&self.issuer)),
+            ("subject", principal_to_json(&self.subject)),
+            ("capabilities", string_array(&self.capabilities)),
+            (
+                "resources",
+                JsonValue::Array(
+                    self.resources
+                        .iter()
+                        .map(resource_pattern_to_json)
+                        .collect(),
+                ),
+            ),
+            (
+                "constraints",
+                object(vec![
+                    ("maxCalls", number(self.max_calls)),
+                    ("expiresAtMs", number(self.expires_at_ms)),
+                    ("requireApproval", JsonValue::Bool(self.require_approval)),
+                ]),
+            ),
+        ])
+    }
+}
+
+/// `run.authorize` 的结构化错误；`Approval` 保留 registry 的 approval.* 语义。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentRunAuthorizeError {
+    Approval(ApprovalError),
+    RunNotFound,
+    RunNotRunning {
+        status: String,
+    },
+    Invalid {
+        reason: &'static str,
+        message: String,
+    },
+    Governance {
+        code: &'static str,
+        message: String,
+    },
+}
+
+impl AgentRunAuthorizeError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Approval(error) => error.code(),
+            Self::RunNotFound => "run.not_found",
+            Self::RunNotRunning { .. } => "run.authorize.run_not_running",
+            Self::Invalid { .. } => "invalid_argument",
+            Self::Governance { code, .. } => *code,
+        }
+    }
+
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Invalid { reason, .. } => Some(*reason),
+            _ => None,
+        }
+    }
+
+    pub fn approval_status(&self) -> Option<ApprovalStatus> {
+        match self {
+            Self::Approval(ApprovalError::NotPending { status })
+            | Self::Approval(ApprovalError::AlreadyResolved { status }) => Some(*status),
+            Self::Approval(ApprovalError::Expired) => Some(ApprovalStatus::Expired),
+            _ => None,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Approval(error) => error.message(),
+            Self::RunNotFound => "run 不存在或已清理".to_string(),
+            Self::RunNotRunning { status } => {
+                format!("run 已不是 running（{status}），不能再授权")
+            }
+            Self::Invalid { message, .. } | Self::Governance { message, .. } => message.clone(),
+        }
+    }
+}
+
+/// 独立于 governance allow/deny 的 grant 生命周期审计事件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentGrantAuditEvent {
+    pub event: &'static str,
+    pub run_id: String,
+    pub approval_id: Option<String>,
+    pub grant_id: String,
+    pub at_ms: u64,
+    pub reason: Option<String>,
+    pub capability: Option<String>,
+    pub max_calls: Option<u64>,
+    pub expires_at_ms: Option<u64>,
+}
+
+impl AgentGrantAuditEvent {
+    pub fn to_json(&self) -> JsonValue {
+        object(vec![
+            ("event", text(self.event)),
+            ("runId", text(&self.run_id)),
+            ("approvalId", opt_text(self.approval_id.as_deref())),
+            ("grantId", text(&self.grant_id)),
+            ("atMs", number(self.at_ms)),
+            ("reason", opt_text(self.reason.as_deref())),
+            ("capability", opt_text(self.capability.as_deref())),
+            (
+                "maxCalls",
+                self.max_calls.map(number).unwrap_or(JsonValue::Null),
+            ),
+            (
+                "expiresAtMs",
+                self.expires_at_ms.map(number).unwrap_or(JsonValue::Null),
+            ),
+        ])
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentRunError {
     pub code: &'static str,
@@ -184,6 +340,10 @@ impl AgentRunError {
 
 fn text(value: &str) -> JsonValue {
     JsonValue::String(value.to_string())
+}
+
+fn string_array(values: &[String]) -> JsonValue {
+    JsonValue::Array(values.iter().map(|value| text(value)).collect())
 }
 
 fn number(value: u64) -> JsonValue {
@@ -226,9 +386,19 @@ struct RunTable {
     finished_order: VecDeque<String>,
 }
 
+#[derive(Clone, Debug)]
+struct RunGrantBinding {
+    grant_id: String,
+    approval_id: String,
+    expires_at_ms: i64,
+    capability: Option<String>,
+}
+
 struct HostInner {
     config: AgentRunHostConfig,
     runs: Mutex<RunTable>,
+    authorizations: Mutex<HashMap<String, Vec<RunGrantBinding>>>,
+    grant_audit: Mutex<VecDeque<AgentGrantAuditEvent>>,
 }
 
 /// Agent run 管理器；clone 共享同一张 run 表与 registry。
@@ -237,12 +407,146 @@ pub struct AgentRunHost {
     inner: Arc<HostInner>,
 }
 
+/// 只对 pending 的 Agent 普通工具卡派生可授权 scope；其他卡返回 run.authorize_not_eligible。
+fn resolve_authorization_scope(
+    kernel: &Kernel,
+    view: &ApprovalView,
+) -> Result<(String, Vec<ResourcePattern>), &'static str> {
+    if view.source != "agent"
+        || !matches!(view.kind.as_str(), "read_only_tool" | "side_effect_tool")
+    {
+        return Err("run.authorize_not_eligible");
+    }
+    let capability = view
+        .capability
+        .as_deref()
+        .ok_or("run.authorize_not_eligible")?;
+    let (id, major_text) = capability
+        .rsplit_once('@')
+        .ok_or("run.authorize_not_eligible")?;
+    let major = major_text
+        .parse::<u32>()
+        .map_err(|_| "run.authorize_not_eligible")?;
+    let contract = kernel.contract(id, major).ok_or("contract_missing")?;
+    let resources = permission_resources(&contract).map_err(|_| "resource_invalid")?;
+    Ok((format!("{id}@{major}"), resources))
+}
+
+fn authorization_scope_hint(
+    kernel: &Kernel,
+    view: &ApprovalView,
+    subject: &GovernancePrincipal,
+) -> Option<AuthorizationScopeHint> {
+    let (capability, resources) = resolve_authorization_scope(kernel, view).ok()?;
+    Some(AuthorizationScopeHint {
+        eligible: true,
+        reason: None,
+        subject: Some(principal_to_json(subject)),
+        capabilities: vec![capability],
+        resources: resources.iter().map(resource_pattern_to_json).collect(),
+        max_calls: 1,
+        expires_at_ms: view.expires_at_ms,
+    })
+}
+impl HostInner {
+    fn push_grant_audit(&self, event: AgentGrantAuditEvent) {
+        if let Ok(mut log) = self.grant_audit.lock() {
+            log.push_back(event);
+            while log.len() > 256 {
+                log.pop_front();
+            }
+        }
+    }
+
+    fn revoke_run_grants(&self, run_id: &str, reason: &str) -> usize {
+        let bindings = self
+            .authorizations
+            .lock()
+            .map(|mut map| map.remove(run_id).unwrap_or_default())
+            .unwrap_or_default();
+        let Some(store) = self.config.grant_store.as_ref() else {
+            return 0;
+        };
+        let now = now_ms();
+        let mut revoked = 0usize;
+        for binding in bindings {
+            if store.revoke_with_outcome(&binding.grant_id, now as i64)
+                == RevokeOutcome::NewlyRevoked
+            {
+                revoked += 1;
+                self.push_grant_audit(AgentGrantAuditEvent {
+                    event: "grant.revoked",
+                    run_id: run_id.to_string(),
+                    approval_id: Some(binding.approval_id),
+                    grant_id: binding.grant_id,
+                    at_ms: now,
+                    reason: Some(reason.to_string()),
+                    capability: binding.capability,
+                    max_calls: Some(1),
+                    expires_at_ms: Some(binding.expires_at_ms as u64),
+                });
+            }
+        }
+        revoked
+    }
+
+    fn sweep_expired_grants(&self, now_ms: u64) -> usize {
+        let Some(store) = self.config.grant_store.as_ref() else {
+            return 0;
+        };
+        let mut expired: Vec<(String, RunGrantBinding)> = Vec::new();
+        if let Ok(mut map) = self.authorizations.lock() {
+            let run_ids: Vec<String> = map.keys().cloned().collect();
+            for run_id in run_ids {
+                let empty = if let Some(bindings) = map.get_mut(&run_id) {
+                    let mut keep = Vec::new();
+                    for binding in bindings.drain(..) {
+                        if binding.expires_at_ms <= now_ms as i64 {
+                            expired.push((run_id.clone(), binding));
+                        } else {
+                            keep.push(binding);
+                        }
+                    }
+                    *bindings = keep;
+                    bindings.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    map.remove(&run_id);
+                }
+            }
+        }
+        let mut revoked = 0usize;
+        for (run_id, binding) in expired {
+            if store.revoke_with_outcome(&binding.grant_id, now_ms as i64)
+                == RevokeOutcome::NewlyRevoked
+            {
+                revoked += 1;
+                self.push_grant_audit(AgentGrantAuditEvent {
+                    event: "grant.revoked",
+                    run_id,
+                    approval_id: Some(binding.approval_id),
+                    grant_id: binding.grant_id,
+                    at_ms: now_ms,
+                    reason: Some("grant_expired".to_string()),
+                    capability: binding.capability,
+                    max_calls: Some(1),
+                    expires_at_ms: Some(binding.expires_at_ms as u64),
+                });
+            }
+        }
+        revoked
+    }
+}
 impl AgentRunHost {
     pub fn new(config: AgentRunHostConfig) -> Self {
         Self {
             inner: Arc::new(HostInner {
                 config,
                 runs: Mutex::new(RunTable::default()),
+                authorizations: Mutex::new(HashMap::new()),
+                grant_audit: Mutex::new(VecDeque::new()),
             }),
         }
     }
@@ -378,6 +682,7 @@ impl AgentRunHost {
     }
 
     pub fn status(&self, run_id: &str) -> Option<AgentRunStatus> {
+        self.inner.sweep_expired_grants(now_ms());
         let pending_approvals = self.inner.config.registry.pending_count_for_run(run_id);
         let table = self.inner.runs.lock().ok()?;
         let entry = table.runs.get(run_id)?;
@@ -394,6 +699,218 @@ impl AgentRunHost {
         })
     }
 
+    /// 显式授权当前 pending Agent 普通工具卡：签发 run 绑定、单次、窄范围 Grant。
+    /// 不是批准；调用方仍需 approvals.resolve 解除 Ask。
+    pub fn authorize(
+        &self,
+        request: &AgentRunAuthorizeRequest,
+    ) -> Result<AgentRunAuthorization, AgentRunAuthorizeError> {
+        let now = now_ms();
+        self.inner.sweep_expired_grants(now);
+        {
+            let table = self
+                .inner
+                .runs
+                .lock()
+                .map_err(|_| AgentRunAuthorizeError::Governance {
+                    code: "internal",
+                    message: "run table lock poisoned".to_string(),
+                })?;
+            let Some(entry) = table.runs.get(&request.run_id) else {
+                return Err(AgentRunAuthorizeError::RunNotFound);
+            };
+            if entry.status != "running" || entry.cancel_requested {
+                return Err(AgentRunAuthorizeError::RunNotRunning {
+                    status: entry.status.clone(),
+                });
+            }
+        }
+        let Some(store) = self.inner.config.grant_store.as_ref() else {
+            return Err(AgentRunAuthorizeError::Governance {
+                code: "agent.governance_missing",
+                message: "没有注入 governance GrantStore".to_string(),
+            });
+        };
+        let Some(issuer) = self.inner.config.grant_issuer.clone() else {
+            return Err(AgentRunAuthorizeError::Governance {
+                code: "agent.governance_missing",
+                message: "没有注入 grant_issuer".to_string(),
+            });
+        };
+        if !matches!(
+            issuer.kind,
+            PrincipalKind::LocalUser | PrincipalKind::Account
+        ) {
+            return Err(AgentRunAuthorizeError::Governance {
+                code: "agent.authorization_failed",
+                message: "grant_issuer 必须是 local_user 或 account".to_string(),
+            });
+        }
+        let subject = GovernancePrincipal::agent_session(request.run_id.clone())
+            .with_on_behalf_of(principal_from_kernel(&self.inner.config.default_principal));
+        let view = self
+            .inner
+            .config
+            .registry
+            .pending_view_checked(&request.approval_id, now)
+            .map_err(AgentRunAuthorizeError::Approval)?;
+        if view.card_digest != request.expected_card_digest {
+            return Err(AgentRunAuthorizeError::Approval(ApprovalError::Stale));
+        }
+        if view.run_id != request.run_id {
+            return Err(AgentRunAuthorizeError::Invalid {
+                reason: "run_id_mismatch",
+                message: "approval card 不属于该 run".to_string(),
+            });
+        }
+        let (capability, resources) = resolve_authorization_scope(&self.inner.config.kernel, &view)
+            .map_err(|reason| AgentRunAuthorizeError::Invalid {
+                reason,
+                message: match reason {
+                    "run.authorize_not_eligible" => "该卡不是可授权的 Agent 普通工具卡".to_string(),
+                    "contract_missing" => "找不到该 capability 的契约".to_string(),
+                    _ => "契约资源要求无效".to_string(),
+                },
+            })?;
+        if view.expires_at_ms <= now {
+            return Err(AgentRunAuthorizeError::Approval(ApprovalError::Expired));
+        }
+        let grant_id = format!("grant-console-{}", ulid());
+        let expires_at_ms = view.expires_at_ms;
+        let grant = Grant::new(
+            grant_id.clone(),
+            issuer.clone(),
+            subject.clone(),
+            vec![capability.clone()],
+            resources.clone(),
+        )
+        .with_constraints(Constraints {
+            expires_at: Some(expires_at_ms as i64),
+            max_calls: Some(1),
+            require_approval: true,
+            ..Default::default()
+        });
+        let issue_grant = grant.clone();
+        let issue_grant_id = grant_id.clone();
+        let expected_capability = capability.clone();
+        let issue_store = Arc::clone(store);
+        let outcome = self
+            .inner
+            .config
+            .registry
+            .authorize_pending(
+                &request.approval_id,
+                &request.expected_card_digest,
+                now,
+                move |card| {
+                    if card.capability.as_deref() != Some(expected_capability.as_str()) {
+                        return Err(ApprovalError::Stale);
+                    }
+                    issue_store
+                        .insert(issue_grant)
+                        .map_err(|error| ApprovalError::Invalid {
+                            message: format!("grant insert failed: {}", error.message()),
+                        })?;
+                    Ok(issue_grant_id)
+                },
+            )
+            .map_err(AgentRunAuthorizeError::Approval)?;
+        let outcome_approval_id = outcome.approval_id.clone();
+        let outcome_reused = outcome.reused;
+        let Some(final_grant) = store.get(&outcome.grant_id) else {
+            return Err(AgentRunAuthorizeError::Governance {
+                code: "agent.authorization_failed",
+                message: "签发后无法从 GrantStore 读回 grant".to_string(),
+            });
+        };
+        if final_grant.revoked_at.is_some() {
+            return Err(AgentRunAuthorizeError::Governance {
+                code: "agent.authorization_revoked",
+                message: "该 run 的 grant 已撤销".to_string(),
+            });
+        }
+        if !outcome_reused {
+            let binding = RunGrantBinding {
+                grant_id: final_grant.grant_id.clone(),
+                approval_id: outcome_approval_id.clone(),
+                expires_at_ms: final_grant
+                    .constraints
+                    .as_ref()
+                    .and_then(|constraints| constraints.expires_at)
+                    .unwrap_or(expires_at_ms as i64),
+                capability: Some(capability.clone()),
+            };
+            let tracked = self.inner.authorizations.lock().map(|mut map| {
+                map.entry(request.run_id.clone()).or_default().push(binding);
+            });
+            if tracked.is_err() {
+                store.revoke(&final_grant.grant_id, now as i64);
+                return Err(AgentRunAuthorizeError::Governance {
+                    code: "internal",
+                    message: "authorization table lock poisoned".to_string(),
+                });
+            }
+            self.inner.push_grant_audit(AgentGrantAuditEvent {
+                event: "grant.issued",
+                run_id: request.run_id.clone(),
+                approval_id: Some(outcome_approval_id.clone()),
+                grant_id: final_grant.grant_id.clone(),
+                at_ms: now,
+                reason: None,
+                capability: Some(capability.clone()),
+                max_calls: Some(1),
+                expires_at_ms: Some(expires_at_ms),
+            });
+        }
+        let still_running = self
+            .inner
+            .runs
+            .lock()
+            .map(|table| {
+                table
+                    .runs
+                    .get(&request.run_id)
+                    .map(|entry| entry.status == "running" && !entry.cancel_requested)
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !still_running {
+            self.inner
+                .revoke_run_grants(&request.run_id, "run_finished");
+            return Err(AgentRunAuthorizeError::RunNotRunning {
+                status: "not_running".to_string(),
+            });
+        }
+        let constraints = final_grant.constraints.as_ref();
+        Ok(AgentRunAuthorization {
+            run_id: request.run_id.clone(),
+            approval_id: outcome_approval_id,
+            grant_id: final_grant.grant_id.clone(),
+            reused: outcome_reused,
+            issuer: final_grant.issuer.clone(),
+            subject: final_grant.subject.clone(),
+            capabilities: final_grant.capabilities.clone(),
+            resources: final_grant.resources.clone(),
+            max_calls: constraints.and_then(|value| value.max_calls).unwrap_or(1),
+            expires_at_ms: constraints
+                .and_then(|value| value.expires_at)
+                .map(|value| value as u64)
+                .unwrap_or(expires_at_ms),
+            require_approval: constraints
+                .map(|value| value.require_approval)
+                .unwrap_or(true),
+        })
+    }
+
+    /// 独立 grant 生命周期审计；调用时会顺带 revoke 已过期的 run grant。
+    pub fn authorization_audit(&self) -> Vec<AgentGrantAuditEvent> {
+        self.inner.sweep_expired_grants(now_ms());
+        self.inner
+            .grant_audit
+            .lock()
+            .map(|log| log.iter().cloned().collect())
+            .unwrap_or_default()
+    }
     /// Phase 2 的 cancel 只取消该 run 的 pending approval；正在执行的模型/工具不在本函数内
     /// 强制中断（`run_agent` 尚无外部 cooperative cancel handle）。
     pub fn cancel(&self, run_id: &str) -> Option<AgentRunCancel> {
@@ -410,6 +927,7 @@ impl AgentRunHost {
             .config
             .registry
             .cancel_run(run_id, "run_cancelled", now_ms());
+        self.inner.revoke_run_grants(run_id, "run_cancelled");
         Some(AgentRunCancel {
             run_id: run_id.to_string(),
             cancelled: status == "running",
@@ -435,6 +953,7 @@ impl AgentRunHost {
                 table.finished_order.push_back(run_id.to_string());
             }
         }
+        self.inner.revoke_run_grants(run_id, "run_failed");
     }
 }
 
@@ -465,6 +984,18 @@ fn run_worker(
     script: Vec<JsonValue>,
 ) {
     let config = inner.config.clone();
+    let hint_subject = GovernancePrincipal::agent_session(run_id.clone())
+        .with_on_behalf_of(principal_from_kernel(&config.default_principal));
+    let hint_available = config
+        .grant_issuer
+        .as_ref()
+        .map(|issuer| {
+            matches!(
+                issuer.kind,
+                PrincipalKind::LocalUser | PrincipalKind::Account
+            )
+        })
+        .unwrap_or(false);
     let recorder = Arc::new(RuntimeApprovalRecorder::new());
     config
         .recorder_route
@@ -506,7 +1037,7 @@ fn run_worker(
             .saturating_add(ttl)
             .min(deadline_ms)
             .max(now.saturating_add(1));
-        let view = match ApprovalView::from_agent_card(
+        let mut view = match ApprovalView::from_agent_card(
             card,
             &approval_run_id,
             &approval_trace_id,
@@ -516,6 +1047,11 @@ fn run_worker(
             Ok(view) => view,
             Err(_) => return AgentApprovalChoice::Deny,
         };
+        if hint_available {
+            if let Some(hint) = authorization_scope_hint(&config.kernel, &view, &hint_subject) {
+                view = view.with_authorization_scope(hint);
+            }
+        }
         let approval_id = view.approval_id.clone();
         let wait = match registry.register(view, now) {
             Ok(wait) => wait,
@@ -562,6 +1098,7 @@ fn run_worker(
     };
     let result = run_agent(&kernel, options, &mut decide);
     let now = now_ms();
+    inner.revoke_run_grants(&run_id, "run_finished");
     if let Ok(mut table) = inner.runs.lock() {
         if let Some(entry) = table.runs.get_mut(&run_id) {
             entry.finished_at_ms = Some(now);
@@ -869,5 +1406,202 @@ mod tests {
                 .and_then(JsonValue::as_integer),
             Some(1)
         );
+    }
+}
+
+#[cfg(test)]
+mod authorize_tests {
+    use super::*;
+    use kitx_governance::{GrantStore, Principal as GovernancePrincipal};
+    use kitx_standard::contract::Standard;
+    use std::path::PathBuf;
+
+    fn host_with_run(run_id: &str) -> (AgentRunHost, Arc<GrantStore>, Arc<ApprovalRegistry>) {
+        let standard =
+            Standard::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../standard"));
+        let kernel = Arc::new(Kernel::new("node-agent-authorize-test"));
+        kernel
+            .load_standard_contracts(&standard)
+            .expect("standard contracts");
+        let registry = ApprovalRegistry::new();
+        let store = Arc::new(GrantStore::new());
+        let host = AgentRunHost::new(AgentRunHostConfig {
+            kernel,
+            provider_manifests: vec![object(vec![("schema", text("test"))])],
+            default_principal: Principal::local_user("u-test"),
+            grant_store: Some(Arc::clone(&store)),
+            grant_issuer: Some(GovernancePrincipal::local_user("u-test")),
+            registry: Arc::clone(&registry),
+            recorder_route: Arc::new(NoopRecorderRoute),
+            limits: RunLimits::default(),
+            include_test_only: false,
+            approval_ttl_ms: DEFAULT_APPROVAL_TTL_MS,
+        });
+        {
+            let mut table = host.inner.runs.lock().expect("runs");
+            table.runs.insert(
+                run_id.to_string(),
+                RunEntry {
+                    trace_id: run_id.to_string(),
+                    status: "running".to_string(),
+                    started_at_ms: 1_000,
+                    finished_at_ms: None,
+                    exit_code: None,
+                    error: None,
+                    cancel_requested: false,
+                },
+            );
+        }
+        (host, store, registry)
+    }
+
+    #[test]
+    fn authorize_issues_narrow_grant_and_terminal_is_not_reused() {
+        let run_id = "run-authorize-unit";
+        let (host, store, registry) = host_with_run(run_id);
+        let now = now_ms();
+        let expires_at_ms = now.saturating_add(300_000);
+        let mut card =
+            ApprovalView::for_test("apr-authorize", run_id, "apr-authorize", now, expires_at_ms);
+        card.kind = "side_effect_tool".to_string();
+        card.capability = Some("kitx.system.info@1".to_string());
+        let digest = card.card_digest.clone();
+        let _wait = registry.register(card, now).expect("register");
+
+        let authorization = host
+            .authorize(&AgentRunAuthorizeRequest {
+                run_id: run_id.to_string(),
+                approval_id: "apr-authorize".to_string(),
+                expected_card_digest: digest.clone(),
+            })
+            .expect("authorize");
+        assert!(!authorization.reused);
+        assert_eq!(authorization.capabilities, vec!["kitx.system.info@1"]);
+        assert!(authorization.resources.is_empty());
+        assert_eq!(authorization.max_calls, 1);
+        assert_eq!(authorization.expires_at_ms, expires_at_ms);
+        assert!(authorization.require_approval);
+        assert_eq!(authorization.subject.kind, PrincipalKind::AgentSession);
+        assert_eq!(authorization.subject.id, run_id);
+        assert_eq!(authorization.issuer.kind, PrincipalKind::LocalUser);
+        let stored = store.get(&authorization.grant_id).expect("stored grant");
+        assert_eq!(stored.capabilities, vec!["kitx.system.info@1"]);
+        assert_eq!(
+            stored
+                .constraints
+                .as_ref()
+                .and_then(|value| value.max_calls),
+            Some(1)
+        );
+
+        let reused = host
+            .authorize(&AgentRunAuthorizeRequest {
+                run_id: run_id.to_string(),
+                approval_id: "apr-authorize".to_string(),
+                expected_card_digest: digest.clone(),
+            })
+            .expect("idempotent authorize");
+        assert!(reused.reused);
+        assert_eq!(reused.grant_id, authorization.grant_id);
+
+        registry
+            .resolve(
+                "apr-authorize",
+                crate::approvals::ApprovalDecision::Approve,
+                None,
+                Some(&digest),
+                now + 1,
+            )
+            .expect("resolve");
+        let error = host
+            .authorize(&AgentRunAuthorizeRequest {
+                run_id: run_id.to_string(),
+                approval_id: "apr-authorize".to_string(),
+                expected_card_digest: digest,
+            })
+            .expect_err("resolved card must not re-authorize");
+        assert_eq!(error.code(), "approval.not_pending");
+
+        host.cancel(run_id).expect("cancel");
+        assert!(store
+            .get(&authorization.grant_id)
+            .expect("grant after cancel")
+            .revoked_at
+            .is_some());
+        let audit = host.authorization_audit();
+        assert!(audit.iter().any(|event| event.event == "grant.issued"));
+        assert!(audit.iter().any(|event| event.event == "grant.revoked"));
+    }
+
+    #[test]
+    fn authorize_rejects_ineligible_card_and_stale_digest() {
+        let run_id = "run-authorize-reject";
+        let (host, _store, registry) = host_with_run(run_id);
+        let now = now_ms();
+        let mut card = ApprovalView::for_test(
+            "apr-ineligible",
+            run_id,
+            "apr-ineligible",
+            now,
+            now.saturating_add(300_000),
+        );
+        card.kind = "grant_request".to_string();
+        let digest = card.card_digest.clone();
+        let _wait = registry.register(card, now).expect("register");
+        let error = host
+            .authorize(&AgentRunAuthorizeRequest {
+                run_id: run_id.to_string(),
+                approval_id: "apr-ineligible".to_string(),
+                expected_card_digest: digest.clone(),
+            })
+            .expect_err("GrantRequest card is not eligible");
+        assert_eq!(error.code(), "invalid_argument");
+        assert_eq!(error.reason(), Some("run.authorize_not_eligible"));
+
+        let error = host
+            .authorize(&AgentRunAuthorizeRequest {
+                run_id: run_id.to_string(),
+                approval_id: "apr-ineligible".to_string(),
+                expected_card_digest: "sha256:wrong".to_string(),
+            })
+            .expect_err("stale digest");
+        assert_eq!(error.code(), "approval.stale");
+    }
+
+    #[test]
+    fn authorization_audit_revokes_expired_grant() {
+        let run_id = "run-authorize-expiry";
+        let (host, store, registry) = host_with_run(run_id);
+        let now = now_ms();
+        let mut card = ApprovalView::for_test(
+            "apr-expiry",
+            run_id,
+            "apr-expiry",
+            now,
+            now.saturating_add(300_000),
+        );
+        card.kind = "side_effect_tool".to_string();
+        card.capability = Some("kitx.system.info@1".to_string());
+        let digest = card.card_digest.clone();
+        let _wait = registry.register(card, now).expect("register");
+        let authorization = host
+            .authorize(&AgentRunAuthorizeRequest {
+                run_id: run_id.to_string(),
+                approval_id: "apr-expiry".to_string(),
+                expected_card_digest: digest,
+            })
+            .expect("authorize");
+        {
+            let mut map = host.inner.authorizations.lock().expect("authorizations");
+            let bindings = map.get_mut(run_id).expect("run binding");
+            bindings[0].expires_at_ms = 0;
+        }
+        let audit = host.authorization_audit();
+        assert!(audit.iter().any(|event| event.event == "grant.revoked"));
+        assert!(store
+            .get(&authorization.grant_id)
+            .expect("grant after expiry")
+            .revoked_at
+            .is_some());
     }
 }
