@@ -1231,6 +1231,21 @@ internal static class ProbeRunner
             return await FailAsync("requirements.capabilities missing kitx.system.info@1");
         if (!validation.Availability.Any(a => a.Capability == "kitx.system.info@1" && a.Available))
             return await FailAsync("availability missing available kitx.system.info@1");
+        var authorizationPlan = validation.AuthorizationPlan;
+        if (authorizationPlan is null)
+            return await FailAsync("validate returned no authorizationPlan: " + (validation.AuthorizationPlanError ?? "(no error)"));
+        System.Console.WriteLine("[probe-workflow] authorizationPlan schema=" + authorizationPlan.Schema + " planDigest=" + authorizationPlan.PlanDigest
+            + " workflowId=" + authorizationPlan.WorkflowId + " workflowRevision=" + authorizationPlan.WorkflowRevision
+            + " empty=" + authorizationPlan.Empty + " entries=" + authorizationPlan.Entries.Count + " gated=[" + string.Join(",", authorizationPlan.Gated) + "]");
+        foreach (var entry in authorizationPlan.Entries)
+            System.Console.WriteLine("[probe-workflow] plan entry " + entry.Capability + " resources=[" + string.Join(",", entry.Resources)
+                + "] maxCalls=" + entry.MaxCalls + " requireApproval=" + entry.RequireApproval);
+        if (authorizationPlan.Schema != "kitx.workflow-authorization-plan/1" || authorizationPlan.WorkflowId != validation.WorkflowId
+            || authorizationPlan.WorkflowRevision != validation.WorkflowRevision || authorizationPlan.Empty
+            || authorizationPlan.Entries.Count != 1 || authorizationPlan.Entries[0].Capability != "kitx.system.info@1"
+            || authorizationPlan.Entries[0].MaxCalls != 2 || authorizationPlan.Entries[0].RequireApproval
+            || authorizationPlan.Gated.Count != 0 || string.IsNullOrEmpty(authorizationPlan.PlanDigest))
+            return await FailAsync("system-info authorizationPlan shape unexpected");
 
         using var inputsDocument = JsonDocument.Parse(WorkflowExamples.SystemInfoInputsJson);
         NodeWorkflowRunStartResult? started = null;
@@ -1238,7 +1253,8 @@ internal static class ProbeRunner
         try
         {
             started = await session.StartWorkflowRunAsync(
-                new NodeWorkflowRunStartRequest(definition, inputsDocument.RootElement.Clone()), timeout.Token);
+                new NodeWorkflowRunStartRequest(definition, inputsDocument.RootElement.Clone(),
+                    AuthorizationPlanDigest: cli.UsesDevTestIdentity ? authorizationPlan.PlanDigest : null), timeout.Token);
         }
         catch (NodeIpcException exception)
         {
@@ -1303,9 +1319,14 @@ internal static class ProbeRunner
             return await FailAsync("run.start(kind=workflow) returned null");
         System.Console.WriteLine("[probe-workflow] run.start: runId=" + started.RunId + " traceId=" + started.TraceId
             + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
-            + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-"));
+            + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-")
+            + " authorizationPlanDigest=" + (started.AuthorizationPlanDigest ?? "-")
+            + " authorizationGrants=" + started.AuthorizationGrants);
         if (started.WorkflowId != validation.WorkflowId || started.WorkflowRevision != validation.WorkflowRevision)
             return await FailAsync("run.start workflowId/workflowRevision mismatch");
+        if (started.AuthorizationPlanDigest != authorizationPlan.PlanDigest || started.AuthorizationGrants <= 0
+            || started.AuthorizationGrants != authorizationPlan.Entries.Count)
+            return await FailAsync("dev-test run.start must consent with planDigest and install authorizationGrants == entries count");
 
         NodeAgentRunStatus? terminal = null;
         for (var attempt = 0; attempt < 200; attempt++)
@@ -1344,6 +1365,15 @@ internal static class ProbeRunner
                 + " skippedReason=" + (step.SkippedReason ?? "-"));
         if (!terminal.Steps.Any(s => s.NodeId == "info" && s.Status == "succeeded"))
             return await FailAsync("steps missing succeeded info node");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null)
+            return await FailAsync("grants.list failed after terminal");
+        var planGrantsAfter = session.Grants.Grants.Where(g => g.GrantId.StartsWith("grant-workflow-plan-", StringComparison.Ordinal)).ToList();
+        System.Console.WriteLine("[probe-workflow] plan grants after terminal: " + planGrantsAfter.Count + " revoked="
+            + planGrantsAfter.Count(g => g.RevokedAtUnixMs is not null) + "/" + planGrantsAfter.Count);
+        if (planGrantsAfter.Count != started.AuthorizationGrants || planGrantsAfter.Any(g => g.RevokedAtUnixMs is null))
+            return await FailAsync("dev-test plan grants must all be revoked after terminal");
 
         NodeWorkflowTraceResult trace;
         try
@@ -1404,13 +1434,13 @@ internal static class ProbeRunner
 
     /// <summary>
     /// --probe-workflow-approval (requires KITX_CONSOLE_SMOKE=1 + --dev-test-identity +
-    /// --dev-test-scenarios): real Node scenario-wallpaper workflow. Validate (testOnly providers
-    /// available) -> run.start kind=workflow -> pending workflow approval card (no
-    /// authorizationScope; material present) -> advanced approve-only via approvals.resolve
-    /// (never run.authorize) -> terminal succeeded exit0, steps approve/wallpaper succeeded,
-    /// trace approval.decided + node.succeeded(wallpaper) + run.finished, governance audit
-    /// Allow for kitx.desktop.set-wallpaper exactly 1. Then a second run is denied: terminal
-    /// failed with error workflow.approval_denied, wallpaper not succeeded, no new Allow.
+    /// --dev-test-scenarios): real dev-test scenario-wallpaper workflow after round27/28.
+    /// Validate authorizationPlan -> run.start with planDigest (authorizationGrants=2) ->
+    /// pending workflow approval card with eligible authorizationScope -> run.authorize gated
+    /// grant -> approvals.resolve approve -> terminal succeeded exit0, steps approve/wallpaper
+    /// succeeded, trace approval.decided + node.succeeded(wallpaper) + run.finished, audit
+    /// Allow exactly 1, plan+card grants revoked. Then a second run (also planDigest) is denied:
+    /// failed workflow.approval_denied, no new Allow.
     /// </summary>
     public static async Task<int> RunWorkflowApprovalProbeAsync(AppCli cli)
     {
@@ -1532,11 +1562,29 @@ internal static class ProbeRunner
             return await FailAsync("validation requirements missing set-wallpaper capability");
         if (!validation.Availability.Any(a => a.Capability.Contains("set-wallpaper", StringComparison.Ordinal) && a.Available))
             return await FailAsync("validation availability did not expose an available set-wallpaper provider (scenario opt-in missing?)");
+        var authorizationPlan = validation.AuthorizationPlan;
+        if (authorizationPlan is null)
+            return await FailAsync("scenario-wallpaper validate returned no authorizationPlan: " + (validation.AuthorizationPlanError ?? "(no error)"));
+        System.Console.WriteLine("[probe-workflow-approval] authorizationPlan planDigest=" + authorizationPlan.PlanDigest
+            + " empty=" + authorizationPlan.Empty + " entries=[" + string.Join(",", authorizationPlan.Entries.Select(e => e.Capability))
+            + "] gated=[" + string.Join(",", authorizationPlan.Gated) + "]");
+        if (authorizationPlan.Entries.Count != 2
+            || !authorizationPlan.Entries.Select(e => e.Capability).OrderBy(c => c, StringComparer.Ordinal)
+                .SequenceEqual(new[] { "kitx.gallery.latest-image@1", "kitx.image.style-transfer@1" })
+            || !authorizationPlan.Gated.SequenceEqual(new[] { "kitx.desktop.set-wallpaper@1" })
+            || string.IsNullOrEmpty(authorizationPlan.PlanDigest))
+            return await FailAsync("scenario authorizationPlan entries/gated/digest mismatch");
 
-        var started = await session.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(definition), timeout.Token);
+        var started = await session.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(
+            definition, AuthorizationPlanDigest: authorizationPlan.PlanDigest), timeout.Token);
         System.Console.WriteLine("[probe-workflow-approval] run.start(approve) runId=" + started.RunId + " traceId=" + started.TraceId
             + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
-            + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-"));
+            + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-")
+            + " authorizationPlanDigest=" + (started.AuthorizationPlanDigest ?? "-")
+            + " authorizationGrants=" + started.AuthorizationGrants);
+        if (started.AuthorizationPlanDigest != authorizationPlan.PlanDigest || started.AuthorizationGrants <= 0
+            || started.AuthorizationGrants != authorizationPlan.Entries.Count)
+            return await FailAsync("dev-test approval run.start must use planDigest and install authorizationGrants == entries count");
 
         var approveCard = await WaitForPendingCardAsync(started.RunId);
         if (approveCard is null)
@@ -1556,17 +1604,30 @@ internal static class ProbeRunner
             return await FailAsync("pending workflow approval card source/kind/status mismatch");
         if (approveCard.Capability != "kitx.desktop.set-wallpaper@1" || approveCard.NodeId != "approve")
             return await FailAsync("workflow approval card capability/nodeId mismatch");
-        if (approveCard.AuthorizationScope is not null)
-            return await FailAsync("workflow approval card unexpectedly exposes authorizationScope");
+        if (approveCard.AuthorizationScope is not { Eligible: true } workflowScope
+            || !workflowScope.Capabilities.SequenceEqual(new[] { "kitx.desktop.set-wallpaper@1" })
+            || workflowScope.MaxCalls != 1 || workflowScope.Resources.Count != 1
+            || workflowScope.Resources[0].Spec != "media:image/*")
+            return await FailAsync("workflow approval card must expose eligible gated authorizationScope (set-wallpaper, maxCalls=1)");
         if (string.IsNullOrEmpty(approveCard.CardDigest) || string.IsNullOrEmpty(material.Prompt)
             || string.IsNullOrEmpty(material.MaterialDigest) || material.Gates.Count == 0
             || material.Permissions.Count == 0 || material.Effects.Count == 0
             || material.Inputs.Count == 0 || material.Resources.Count == 0)
             return await FailAsync("workflow approval material incomplete (prompt/gates/permissions/effects/inputs/resources/materialDigest)");
 
-        // Advanced approve-only path: no run.authorize call for workflow (unsupported); the
-        // authorizationScope hint is null. Only approvals.resolve approve.
-        System.Console.WriteLine("[probe-workflow-approval] approve-only: no run.authorize (workflow card has no authorizationScope; authorize not eligible)");
+        // round27 workflow authorization: eligible card -> run.authorize gated narrow grant,
+        // then approvals.resolve approve (two keys). This is not the old approve-only path.
+        var authorization = await session.AuthorizeRunAsync(started.RunId, approveCard.ApprovalId, approveCard.CardDigest, timeout.Token);
+        System.Console.WriteLine("[probe-workflow-approval] run.authorize: grantId=" + authorization.GrantId + " reused=" + authorization.Reused
+            + " capabilities=[" + string.Join(",", authorization.Capabilities) + "] requireApproval=" + authorization.Constraints.RequireApproval
+            + " maxCalls=" + authorization.Constraints.MaxCalls + " subject=" + (authorization.Subject?.Kind ?? "-") + "/" + (authorization.Subject?.Id ?? "-"));
+        if (!authorization.GrantId.StartsWith("grant-workflow-", StringComparison.Ordinal)
+            || authorization.GrantId.StartsWith("grant-workflow-plan-", StringComparison.Ordinal) || authorization.Reused
+            || !authorization.Capabilities.SequenceEqual(new[] { "kitx.desktop.set-wallpaper@1" })
+            || !authorization.Constraints.RequireApproval || authorization.Constraints.MaxCalls != 1
+            || authorization.Resources.Count != 1 || authorization.Resources[0].Spec != "media:image/*"
+            || authorization.Subject?.Kind != "local_user" || authorization.Subject?.Id != ready?.Principal?.Id)
+            return await FailAsync("workflow run.authorize gated grant shape mismatch");
         var approved = await session.ResolveApprovalAsync(
             approveCard.ApprovalId, "approve", "console workflow approval probe approve", approveCard.CardDigest, timeout.Token);
         System.Console.WriteLine("[probe-workflow-approval] approve resolve: status=" + approved.Status
@@ -1612,6 +1673,18 @@ internal static class ProbeRunner
         if (approvedAllows.Count != 1)
             return await FailAsync("expected exactly 1 governance Allow for kitx.desktop.set-wallpaper after approved run, actual=" + approvedAllows.Count);
 
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null)
+            return await FailAsync("grants.list failed after approved terminal");
+        var workflowGrantsAfter = session.Grants.Grants.Where(g => g.GrantId.StartsWith("grant-workflow-", StringComparison.Ordinal)).ToList();
+        System.Console.WriteLine("[probe-workflow-approval] workflow grants after terminal: " + workflowGrantsAfter.Count + " revoked="
+            + workflowGrantsAfter.Count(g => g.RevokedAtUnixMs is not null) + "/" + workflowGrantsAfter.Count
+            + " includesCardGrant=" + workflowGrantsAfter.Any(g => g.GrantId == authorization.GrantId));
+        if (workflowGrantsAfter.Count != authorizationPlan.Entries.Count + 1
+            || workflowGrantsAfter.Any(g => g.RevokedAtUnixMs is null)
+            || !workflowGrantsAfter.Any(g => g.GrantId == authorization.GrantId))
+            return await FailAsync("approved dev-test workflow must have all plan+card grants revoked after terminal");
+
         var approvedEvents = await LoadAllTraceAsync(started.RunId);
         if (!approvedEvents.Any(e => e.Kind == "approval.decided"))
             return await FailAsync("approved trace missing approval.decided");
@@ -1623,15 +1696,17 @@ internal static class ProbeRunner
             + " kinds=[" + string.Join(",", approvedEvents.Select(e => e.Kind).Distinct()) + "]");
 
         // -------------------- second run: deny path --------------------
-        var deniedRun = await session.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(definition), timeout.Token);
-        System.Console.WriteLine("[probe-workflow-approval] run.start(deny) runId=" + deniedRun.RunId + " traceId=" + deniedRun.TraceId);
+        var deniedRun = await session.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(
+            definition, AuthorizationPlanDigest: authorizationPlan.PlanDigest), timeout.Token);
+        System.Console.WriteLine("[probe-workflow-approval] run.start(deny) runId=" + deniedRun.RunId + " traceId=" + deniedRun.TraceId
+            + " authorizationGrants=" + deniedRun.AuthorizationGrants);
         if (deniedRun.RunId == started.RunId)
             return await FailAsync("second scenario run unexpectedly reused the first runId");
         var denyCard = await WaitForPendingCardAsync(deniedRun.RunId);
         if (denyCard is null)
             return await FailAsync("no pending workflow approval card for the deny run");
-        if (denyCard.AuthorizationScope is not null || denyCard.Workflow is null)
-            return await FailAsync("deny-run workflow card must have no authorizationScope and present workflow material");
+        if (denyCard.Workflow is null || denyCard.AuthorizationScope is { Eligible: false })
+            return await FailAsync("deny-run workflow card must present workflow material and an eligible (or absent) authorizationScope hint");
         var denied = await session.ResolveApprovalAsync(
             denyCard.ApprovalId, "deny", "console workflow approval probe deny", denyCard.CardDigest, timeout.Token);
         System.Console.WriteLine("[probe-workflow-approval] deny resolve: status=" + denied.Status
@@ -1684,7 +1759,7 @@ internal static class ProbeRunner
         System.Console.WriteLine("[probe-workflow-approval] denied trace: events=" + deniedEvents.Count
             + " no wallpaper node.succeeded; kinds=[" + string.Join(",", deniedEvents.Select(e => e.Kind).Distinct()) + "]");
 
-        System.Console.WriteLine("[probe-workflow-approval] PASS: real scenario-wallpaper approve (approve-only, no run.authorize) -> succeeded exit0, wallpaper succeeded, audit Allow exactly 1, trace approval.decided/wallpaper node.succeeded/run.finished; deny -> failed exit!=0 workflow.approval_denied, no new Allow");
+        System.Console.WriteLine("[probe-workflow-approval] PASS: real dev-test scenario-wallpaper validate plan -> run.start planDigest/authorizationGrants -> pending eligible authorizationScope -> run.authorize gated -> approvals.resolve approve -> succeeded exit0, wallpaper succeeded, audit Allow exactly 1, trace wallpaper node.succeeded/run.finished, plan+card grants revoked; deny -> failed exit!=0 workflow.approval_denied, no new Allow");
         await session.DisconnectAsync(timeout.Token);
         return 0;
     }
@@ -1833,7 +1908,7 @@ internal static class ProbeRunner
             + " status=" + card.Status + " materialDigest=" + (card.Workflow?.MaterialDigest ?? "-"));
         if (card.Source != "workflow" || card.Kind != "workflow_approval" || card.Status != "pending"
             || card.NodeId != "approve" || card.Capability != "kitx.desktop.set-wallpaper@1"
-            || card.AuthorizationScope is not null || card.Workflow is null)
+            || card.Workflow is null)
             return await FailAsync("pending workflow approval card preconditions mismatch");
 
         var pendingStatus = await session.GetWorkflowRunStatusAsync(started.RunId, timeout.Token);
@@ -1846,7 +1921,8 @@ internal static class ProbeRunner
             return await FailAsync("probe expected no earlier approvals.resolve before run.cancel");
 
         // Pending workflow cancel path: call run.cancel only. Do NOT call approvals.resolve and do
-        // not call run.authorize (workflow approval cards have no authorizationScope).
+        // not call run.authorize (round27 workflow card may expose an eligible authorizationScope
+        // hint, but cancel-while-pending must not authorize it).
         var cancelled = await session.CancelWorkflowRunAsync(started.RunId, timeout.Token);
         System.Console.WriteLine("[probe-workflow-cancel] run.cancel response: kind=" + (cancelled.Kind ?? "-")
             + " runId=" + cancelled.RunId + " cancelled=" + (cancelled.Cancelled ? "true" : "false")
@@ -1934,6 +2010,463 @@ internal static class ProbeRunner
             System.Console.WriteLine("  trace " + evt.Kind + " nodeId=" + (evt.NodeId ?? "-") + " detail=" + (evt.Detail?.GetRawText() ?? "-"));
 
         System.Console.WriteLine("[probe-workflow-cancel] PASS: real scenario-wallpaper run.cancel while pending -> kind=workflow cancelled exitCode=6 pending0, approval=cancelled, no wallpaper executed, zero set-wallpaper Allow audit, trace cancel/failed semantics + redaction, no wallpaper success");
+        await session.DisconnectAsync(timeout.Token);
+        return 0;
+    }
+
+    // ------------------------------------------------------------------ --probe-workflow-plan (default u-local plan consent, system-info)
+
+    /// <summary>
+    /// --probe-workflow-plan (requires KITX_CONSOLE_SMOKE=1; default u-local, grants=0, no
+    /// dev-test identity): real Node system-info workflow. validate returns the server-derived
+    /// authorizationPlan -> the probe's explicit consent is the validated planDigest passed as
+    /// run.start authorizationPlanDigest -> plan grants install (authorizationGrants>0) ->
+    /// terminal succeeded exit0 steps -> governance Allow -> plan grants expired/revoked at
+    /// terminal -> trace. Fail closed: no run.authorize is used; gated scope is not involved.
+    /// </summary>
+    public static async Task<int> RunWorkflowPlanProbeAsync(AppCli cli)
+    {
+        var nodePath = cli.ResolveNodePath();
+        if (string.IsNullOrWhiteSpace(nodePath))
+        {
+            System.Console.Error.WriteLine("[probe-workflow-plan] no node path: pass --node <path> or set KITX_NODE_PATH.");
+            return 2;
+        }
+        System.Console.WriteLine("[probe-workflow-plan] node=" + nodePath);
+        System.Console.WriteLine("[probe-workflow-plan] identity=default u-local (no dev-test identity; production plan consent path)");
+
+        await using var session = new ConsoleStartupSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        if (!await session.ConnectAsync(cli.CreateNodeOptions(nodePath), timeout.Token))
+        {
+            System.Console.Error.WriteLine("[probe-workflow-plan] connect failed: " + (session.LastErrorText ?? "unknown"));
+            return 1;
+        }
+        var ready = session.ReadyInfo;
+        System.Console.WriteLine("[probe-workflow-plan] ready principal=" + (ready?.Principal?.Kind ?? "?") + "/" + (ready?.Principal?.Id ?? "?")
+            + " grants=" + (ready?.GrantCount?.ToString() ?? "?") + " isolatedTestIdentity=" + (ready?.IsolatedTestIdentity ?? false));
+
+        async Task<int> FailAsync(string message)
+        {
+            System.Console.WriteLine("[probe-workflow-plan][FAIL] " + message);
+            await session.DisconnectAsync(timeout.Token);
+            return 1;
+        }
+
+        if (cli.UsesDevTestIdentity)
+            return await FailAsync("probe-workflow-plan requires default u-local identity (do not pass --dev-test-identity)");
+        if (ready?.Principal?.Id != "u-local" || ready.IsolatedTestIdentity == true || (ready.GrantCount ?? 0) != 0)
+            return await FailAsync("expected default u-local with grants=0 and isolatedTestIdentity=false");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null)
+            return await FailAsync("grants.list failed before plan run");
+        if (session.Grants.Grants.Count != 0 || session.Grants.Total != 0)
+            return await FailAsync("production baseline must have zero Grants before plan consent");
+
+        using var definitionDocument = JsonDocument.Parse(WorkflowExamples.SystemInfoJson);
+        var definition = definitionDocument.RootElement.Clone();
+        NodeWorkflowValidateResult validation;
+        try
+        {
+            validation = await session.ValidateWorkflowAsync(definition, timeout.Token);
+        }
+        catch (Exception exception)
+        {
+            return await FailAsync("workflow.validate failed: " + ConsoleStartupSession.DescribeError(exception));
+        }
+        System.Console.WriteLine("[probe-workflow-plan] validate workflowId=" + validation.WorkflowId + " revision=" + validation.WorkflowRevision
+            + " valid=" + validation.Valid + " runnable=" + validation.Runnable + " errorCount=" + validation.ErrorCount
+            + " warningCount=" + validation.WarningCount + " issues=" + validation.Issues.Count);
+        if (!validation.Valid || !validation.Runnable || validation.ErrorCount != 0
+            || validation.WorkflowId != "wf-cli-system-info" || validation.WorkflowRevision != 1)
+            return await FailAsync("system-info validate must be valid/runnable wf-cli-system-info rev1 errorCount0");
+        if (!validation.Availability.Any(a => a.Capability == "kitx.system.info@1" && a.Available))
+            return await FailAsync("availability missing available kitx.system.info@1");
+
+        var plan = validation.AuthorizationPlan;
+        if (plan is null)
+            return await FailAsync("system-info validate returned no authorizationPlan: " + (validation.AuthorizationPlanError ?? "(no error)"));
+        System.Console.WriteLine("[probe-workflow-plan] authorizationPlan schema=" + plan.Schema + " planDigest=" + plan.PlanDigest
+            + " workflowId=" + plan.WorkflowId + " workflowRevision=" + plan.WorkflowRevision
+            + " empty=" + (plan.Empty ? "true" : "false") + " entries=" + plan.Entries.Count + " gated=[" + string.Join(",", plan.Gated) + "]");
+        foreach (var entry in plan.Entries)
+            System.Console.WriteLine("[probe-workflow-plan] plan entry " + entry.Capability + " resources=[" + string.Join(",", entry.Resources)
+                + "] maxCalls=" + entry.MaxCalls + " requireApproval=" + (entry.RequireApproval ? "true" : "false"));
+
+        if (plan.Schema != "kitx.workflow-authorization-plan/1" || plan.WorkflowId != validation.WorkflowId
+            || plan.WorkflowRevision != validation.WorkflowRevision || plan.Empty || plan.Entries.Count != 1
+            || plan.Entries[0].Capability != "kitx.system.info@1" || plan.Entries[0].Resources.Count != 0
+            || plan.Entries[0].MaxCalls != 2 || plan.Entries[0].RequireApproval || plan.Gated.Count != 0)
+            return await FailAsync("system-info authorizationPlan shape mismatch (need one ungated kitx.system.info@1 entry maxCalls=2 requireApproval=false, gated=[])");
+        if (string.IsNullOrEmpty(plan.PlanDigest) || !plan.PlanDigest.StartsWith("sha256:", StringComparison.Ordinal) || plan.PlanDigest.Length != 71)
+            return await FailAsync("planDigest must be sha256:<64 hex>");
+
+        System.Console.WriteLine("[probe-workflow-plan] consent: explicit planDigest (server-derived) -> run.start authorizationPlanDigest");
+        using var inputsDocument = JsonDocument.Parse(WorkflowExamples.SystemInfoInputsJson);
+        var started = await session.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(
+            definition, inputsDocument.RootElement.Clone(), AuthorizationPlanDigest: plan.PlanDigest), timeout.Token);
+        System.Console.WriteLine("[probe-workflow-plan] run.start runId=" + started.RunId + " traceId=" + started.TraceId
+            + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
+            + " authorizationPlanDigest=" + (started.AuthorizationPlanDigest ?? "-") + " authorizationGrants=" + started.AuthorizationGrants);
+        if (started.AuthorizationPlanDigest != plan.PlanDigest || started.AuthorizationGrants <= 0
+            || started.AuthorizationGrants != plan.Entries.Count || started.Status != "running")
+            return await FailAsync("run.start with planDigest must echo the digest, report authorizationGrants>0 == entries, status=running");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null)
+            return await FailAsync("grants.list failed after plan start");
+        var planGrantsBefore = session.Grants.Grants.Where(g => g.GrantId.StartsWith("grant-workflow-plan-", StringComparison.Ordinal)).ToList();
+        System.Console.WriteLine("[probe-workflow-plan] grants after start: total=" + session.Grants.Total + " plan=" + planGrantsBefore.Count + " planIds=[" + string.Join(",", planGrantsBefore.Select(g => g.GrantId)) + "]");
+        if (planGrantsBefore.Count != started.AuthorizationGrants)
+            return await FailAsync("grants.list plan grant count != start.authorizationGrants");
+        foreach (var grant in planGrantsBefore)
+        {
+            System.Console.WriteLine("[probe-workflow-plan] plan grant " + grant.GrantId + " caps=[" + string.Join(",", grant.Capabilities)
+                + "] subject=" + (grant.Subject?.Kind ?? "-") + "/" + (grant.Subject?.Id ?? "-")
+                + " resources=" + grant.Resources.Count + " requireApproval=" + (grant.Constraints.RequireApproval ? "true" : "false")
+                + " maxCalls=" + (grant.Constraints.MaxCalls?.ToString() ?? "-") + " revokedAt=" + (grant.RevokedAtUnixMs?.ToString() ?? "null"));
+            if (!grant.Capabilities.SequenceEqual(new[] { "kitx.system.info@1" }) || grant.Delegable
+                || grant.Subject?.Kind != "local_user" || grant.Subject?.Id != "u-local"
+                || grant.Constraints.RequireApproval || grant.Constraints.MaxCalls != 2
+                || grant.RevokedAtUnixMs is not null)
+                return await FailAsync("plan grant shape invalid: " + grant.GrantId);
+        }
+
+        NodeAgentRunStatus? terminal = null;
+        for (var attempt = 0; attempt < 200; attempt++)
+        {
+            await Task.Delay(100, timeout.Token);
+            var status = await session.GetWorkflowRunStatusAsync(started.RunId, timeout.Token);
+            if (IsTerminalWorkflowStatus(status.Status)) { terminal = status; break; }
+        }
+        if (terminal is null) return await FailAsync("plan workflow did not reach terminal");
+        System.Console.WriteLine("[probe-workflow-plan] terminal: kind=" + (terminal.Kind ?? "-") + " status=" + terminal.Status
+            + " exitCode=" + (terminal.ExitCode?.ToString() ?? "-") + " pendingApprovals=" + terminal.PendingApprovals
+            + " steps=" + (terminal.Steps?.Count.ToString() ?? "-") + " usage=" + (terminal.Usage?.GetRawText() ?? "-"));
+        if (terminal.Kind != "workflow" || terminal.Status != "succeeded" || terminal.ExitCode != 0
+            || terminal.PendingApprovals != 0 || terminal.Steps is null || terminal.Steps.Count == 0)
+            return await FailAsync("plan workflow must end kind=workflow succeeded exitCode=0 with steps");
+        foreach (var step in terminal.Steps)
+            System.Console.WriteLine("[probe-workflow-plan] step " + step.NodeId + " status=" + step.Status + " capability=" + (step.Capability ?? "-"));
+        if (!terminal.Steps.Any(s => s.NodeId == "info" && s.Status == "succeeded")
+            || !terminal.Steps.Any(s => s.NodeId == "info_again" && s.Status == "succeeded"))
+            return await FailAsync("plan workflow steps must include succeeded info and info_again");
+
+        await session.RefreshAuditAsync(200, 0, timeout.Token);
+        if (session.Audit is null) return await FailAsync("audit.list failed after plan workflow");
+        var allows = session.Audit.Records.Where(r => r.Decision == "allow" && r.Capability == "kitx.system.info").ToList();
+        System.Console.WriteLine("[probe-workflow-plan] audit.total=" + session.Audit.Total + " systemInfoAllows=" + allows.Count);
+        foreach (var record in allows)
+            System.Console.WriteLine("[probe-workflow-plan] audit allow capability=" + record.Capability + "@" + record.Major
+                + " grantId=" + (record.GrantId ?? "-") + " traceId=" + (record.TraceId ?? "-") + " runId=" + (record.RunId ?? "-"));
+        if (allows.Count == 0) return await FailAsync("expected at least one governance Allow after plan workflow");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null) return await FailAsync("grants.list failed after terminal");
+        var planGrantsAfter = session.Grants.Grants.Where(g => g.GrantId.StartsWith("grant-workflow-plan-", StringComparison.Ordinal)).ToList();
+        System.Console.WriteLine("[probe-workflow-plan] grants after terminal: total=" + session.Grants.Total + " plan=" + planGrantsAfter.Count
+            + " revoked=[" + string.Join(",", planGrantsAfter.Select(g => (g.RevokedAtUnixMs?.ToString() ?? "null"))) + "] usage=[" + string.Join(",", planGrantsAfter.Select(g => g.Usage.CallsUsed)) + "]");
+        if (planGrantsAfter.Count != planGrantsBefore.Count
+            || planGrantsAfter.Any(g => g.RevokedAtUnixMs is null || g.Usage.CallsUsed != 2))
+            return await FailAsync("plan grants must all be revoked after terminal with callsUsed=2 (system.info used twice)");
+
+        NodeWorkflowTraceResult trace;
+        try { trace = await session.GetWorkflowTraceAsync(started.RunId, null, 200, timeout.Token); }
+        catch (Exception exception) { return await FailAsync("run.trace failed: " + ConsoleStartupSession.DescribeError(exception)); }
+        System.Console.WriteLine("[probe-workflow-plan] trace available=" + trace.Available + " events=" + trace.Events.Count
+            + " total=" + trace.Total + " redaction=" + (trace.Redaction is not null ? "present" : "missing"));
+        if (!trace.Available || trace.Events.Count == 0 || trace.Redaction is null
+            || !trace.Events.Any(e => e.Kind == "run.finished")
+            || !trace.Events.Any(e => e.Kind == "node.succeeded" && e.NodeId == "info_again"))
+            return await FailAsync("plan workflow trace missing events/redaction/run.finished/info_again success");
+
+        System.Console.WriteLine("[probe-workflow-plan] PASS: default u-local grants0 -> validate authorizationPlan -> explicit planDigest -> authorizationGrants=" + started.AuthorizationGrants
+            + " -> succeeded exit0 -> " + allows.Count + " system.info Allow(s) -> plan grants revoked; no dev-test identity, no wildcard");
+        await session.DisconnectAsync(timeout.Token);
+        return 0;
+    }
+
+    // ------------------------------------------------------------------ --probe-workflow-plan-approval (production u-local plan + gated authorize)
+
+    /// <summary>
+    /// --probe-workflow-plan-approval (requires KITX_CONSOLE_SMOKE=1 + --with-test-scenarios;
+    /// default u-local, grants=0, NO dev-test identity): real scenario-wallpaper production
+    /// path. validate -> server-derived authorizationPlan (entries gallery/style only, gated
+    /// set-wallpaper) -> explicit consent via run.start authorizationPlanDigest -> plan grants
+    /// (authorizationGrants=2) -> pending workflow card with eligible authorizationScope ->
+    /// run.authorize gated (grant-workflow-* local_user, requireApproval=true) -> approvals.resolve
+    /// approve -> succeeded exit0 with usage -> audit Allow set-wallpaper -> all grants revoked.
+    /// </summary>
+    public static async Task<int> RunWorkflowPlanApprovalProbeAsync(AppCli cli)
+    {
+        var nodePath = cli.ResolveNodePath();
+        if (string.IsNullOrWhiteSpace(nodePath))
+        {
+            System.Console.Error.WriteLine("[probe-workflow-plan-approval] no node path: pass --node <path> or set KITX_NODE_PATH.");
+            return 2;
+        }
+        System.Console.WriteLine("[probe-workflow-plan-approval] node=" + nodePath);
+        System.Console.WriteLine("[probe-workflow-plan-approval] identity=default u-local (no dev-test identity, grants=0; production plan consent path)"
+            + " · with-test-scenarios=" + (cli.WithTestScenarios ? "true (env-gated, no test grant)" : "false"));
+
+        await using var session = new ConsoleStartupSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        if (!await session.ConnectAsync(cli.CreateNodeOptions(nodePath), timeout.Token))
+        {
+            System.Console.Error.WriteLine("[probe-workflow-plan-approval] connect failed: " + (session.LastErrorText ?? "unknown"));
+            return 1;
+        }
+        var ready = session.ReadyInfo;
+        System.Console.WriteLine("[probe-workflow-plan-approval] ready principal=" + (ready?.Principal?.Kind ?? "?") + "/" + (ready?.Principal?.Id ?? "?")
+            + " grants=" + (ready?.GrantCount?.ToString() ?? "?") + " isolatedTestIdentity=" + (ready?.IsolatedTestIdentity ?? false));
+
+        async Task<int> FailAsync(string message)
+        {
+            System.Console.WriteLine("[probe-workflow-plan-approval][FAIL] " + message);
+            await session.DisconnectAsync(timeout.Token);
+            return 1;
+        }
+
+        async Task<NodeApprovalView?> WaitForPendingCardAsync(string runId)
+        {
+            for (var attempt = 0; attempt < 200; attempt++)
+            {
+                await Task.Delay(100, timeout.Token);
+                var status = await session.GetWorkflowRunStatusAsync(runId, timeout.Token);
+                if (status.PendingApprovals > 0)
+                {
+                    await session.RefreshApprovalsAsync(new NodeApprovalsListQuery(Status: "pending", RunId: runId, Limit: 20), timeout.Token);
+                    return session.Approvals?.Approvals.FirstOrDefault(a => a.RunId == runId && a.Status == "pending");
+                }
+                if (IsTerminalWorkflowStatus(status.Status))
+                    return null;
+            }
+            return null;
+        }
+
+        async Task<NodeAgentRunStatus?> WaitForTerminalAsync(string runId)
+        {
+            for (var attempt = 0; attempt < 200; attempt++)
+            {
+                await Task.Delay(100, timeout.Token);
+                var status = await session.GetWorkflowRunStatusAsync(runId, timeout.Token);
+                if (IsTerminalWorkflowStatus(status.Status))
+                    return status;
+            }
+            return null;
+        }
+
+        async Task<(List<NodeWorkflowTraceEvent> Events, NodeWorkflowTraceResult? Page)> LoadAllTraceAsync(string runId)
+        {
+            var events = new List<NodeWorkflowTraceEvent>();
+            NodeWorkflowTraceResult? page = null;
+            long? afterSeq = null;
+            for (var pageIndex = 0; pageIndex < 50; pageIndex++)
+            {
+                page = await session.GetWorkflowTraceAsync(runId, afterSeq, 200, timeout.Token);
+                if (!page.Available) break;
+                events.AddRange(page.Events);
+                if (page.Total <= events.Count || page.Events.Count == 0) break;
+                afterSeq = page.Events[^1].Seq;
+            }
+            System.Console.WriteLine("[probe-workflow-plan-approval] trace load events=" + events.Count
+                + " available=" + (page?.Available ?? false) + " total=" + (page?.Total ?? 0)
+                + " redaction=" + (page?.Redaction is not null ? "present" : "missing"));
+            return (events, page);
+        }
+
+        if (cli.UsesDevTestIdentity)
+            return await FailAsync("probe-workflow-plan-approval requires default u-local identity (do not pass --dev-test-identity)");
+        if (!cli.WithTestScenarios)
+            return await FailAsync("probe-workflow-plan-approval requires --with-test-scenarios (env-gated testOnly providers)");
+        if (ready?.Principal?.Id != "u-local" || ready.IsolatedTestIdentity == true || (ready.GrantCount ?? 0) != 0)
+            return await FailAsync("expected default u-local with grants=0 and isolatedTestIdentity=false");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null) return await FailAsync("grants.list failed before plan run");
+        if (session.Grants.Grants.Count != 0 || session.Grants.Total != 0)
+            return await FailAsync("production baseline must have zero Grants (no wildcard/test grant)");
+
+        using var definitionDocument = JsonDocument.Parse(WorkflowExamples.ScenarioWallpaperJson);
+        var definition = definitionDocument.RootElement.Clone();
+        NodeWorkflowValidateResult validation;
+        try { validation = await session.ValidateWorkflowAsync(definition, timeout.Token); }
+        catch (Exception exception) { return await FailAsync("workflow.validate failed: " + ConsoleStartupSession.DescribeError(exception)); }
+        System.Console.WriteLine("[probe-workflow-plan-approval] validate workflowId=" + validation.WorkflowId
+            + " workflowRevision=" + validation.WorkflowRevision + " valid=" + validation.Valid + " runnable=" + validation.Runnable
+            + " errorCount=" + validation.ErrorCount + " warningCount=" + validation.WarningCount
+            + " order=[" + string.Join(",", validation.Order) + "]");
+        foreach (var availability in validation.Availability)
+            System.Console.WriteLine("[probe-workflow-plan-approval] availability " + availability.Capability
+                + " available=" + availability.Available + " testOnly=" + availability.TestOnly + " reason=" + (availability.Reason ?? "-"));
+        if (!validation.Valid || !validation.Runnable || validation.ErrorCount != 0
+            || validation.WorkflowId != "wf-cli-scenario-wallpaper" || validation.WorkflowRevision != 1)
+            return await FailAsync("scenario-wallpaper validate must be valid/runnable wf-cli-scenario-wallpaper rev1 errorCount0");
+        if (!validation.Availability.Any(a => a.Capability == "kitx.desktop.set-wallpaper@1" && a.Available && a.TestOnly))
+            return await FailAsync("testOnly set-wallpaper provider not available (with-test-scenarios missing?)");
+
+        var plan = validation.AuthorizationPlan;
+        if (plan is null)
+            return await FailAsync("scenario-wallpaper validate returned no authorizationPlan: " + (validation.AuthorizationPlanError ?? "(no error)"));
+        System.Console.WriteLine("[probe-workflow-plan-approval] authorizationPlan schema=" + plan.Schema + " planDigest=" + plan.PlanDigest
+            + " workflowId=" + plan.WorkflowId + " workflowRevision=" + plan.WorkflowRevision + " empty=" + plan.Empty
+            + " entries=" + plan.Entries.Count + " gated=[" + string.Join(",", plan.Gated) + "]");
+        foreach (var entry in plan.Entries)
+            System.Console.WriteLine("[probe-workflow-plan-approval] plan entry " + entry.Capability + " resources=[" + string.Join(",", entry.Resources)
+                + "] maxCalls=" + entry.MaxCalls + " requireApproval=" + entry.RequireApproval);
+
+        var planCaps = plan.Entries.Select(e => e.Capability).OrderBy(c => c, StringComparer.Ordinal).ToArray();
+        var expectedPlanCaps = new[] { "kitx.gallery.latest-image@1", "kitx.image.style-transfer@1" };
+        if (plan.Schema != "kitx.workflow-authorization-plan/1" || plan.WorkflowId != validation.WorkflowId
+            || plan.WorkflowRevision != validation.WorkflowRevision || plan.Empty || plan.Entries.Count != 2
+            || !planCaps.SequenceEqual(expectedPlanCaps)
+            || !plan.Gated.SequenceEqual(new[] { "kitx.desktop.set-wallpaper@1" }))
+            return await FailAsync("scenario authorizationPlan must have gallery/style entries and gated=[set-wallpaper], empty=false");
+        foreach (var entry in plan.Entries)
+        {
+            if (!entry.Resources.SequenceEqual(new[] { "media:image/*" }) || entry.MaxCalls != 1 || entry.RequireApproval)
+                return await FailAsync("scenario plan entry shape invalid: " + entry.Capability);
+        }
+        if (string.IsNullOrEmpty(plan.PlanDigest) || !plan.PlanDigest.StartsWith("sha256:", StringComparison.Ordinal) || plan.PlanDigest.Length != 71)
+            return await FailAsync("planDigest must be sha256:<64 hex>");
+
+        System.Console.WriteLine("[probe-workflow-plan-approval] consent: explicit planDigest -> run.start authorizationPlanDigest (installs ungated plan grants only)");
+        var started = await session.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(
+            definition, AuthorizationPlanDigest: plan.PlanDigest), timeout.Token);
+        System.Console.WriteLine("[probe-workflow-plan-approval] run.start runId=" + started.RunId + " traceId=" + started.TraceId
+            + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
+            + " authorizationPlanDigest=" + (started.AuthorizationPlanDigest ?? "-") + " authorizationGrants=" + started.AuthorizationGrants);
+        if (started.AuthorizationPlanDigest != plan.PlanDigest || started.AuthorizationGrants <= 0
+            || started.AuthorizationGrants != plan.Entries.Count || started.Status != "running")
+            return await FailAsync("run.start with planDigest must echo planDigest and install authorizationGrants == entries count");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null) return await FailAsync("grants.list failed after plan start");
+        var planGrantsBefore = session.Grants.Grants.Where(g => g.GrantId.StartsWith("grant-workflow-plan-", StringComparison.Ordinal)).ToList();
+        System.Console.WriteLine("[probe-workflow-plan-approval] plan grants after start: totalGrants=" + session.Grants.Total
+            + " planGrants=" + planGrantsBefore.Count + " ids=[" + string.Join(",", planGrantsBefore.Select(g => g.GrantId)) + "]");
+        if (planGrantsBefore.Count != started.AuthorizationGrants)
+            return await FailAsync("grants.list plan grant count != start.authorizationGrants");
+        foreach (var grant in planGrantsBefore)
+        {
+            if (grant.Capabilities.Count != 1 || grant.Delegable || grant.Subject?.Kind != "local_user" || grant.Subject?.Id != "u-local"
+                || grant.Constraints.RequireApproval || grant.Constraints.MaxCalls != 1
+                || grant.RevokedAtUnixMs is not null || grant.Resources.Count != 1 || grant.Resources[0].Spec != "media:image/*")
+                return await FailAsync("plan grant shape invalid: " + grant.GrantId);
+            System.Console.WriteLine("[probe-workflow-plan-approval] plan grant " + grant.GrantId + " caps=[" + string.Join(",", grant.Capabilities) + "]");
+        }
+
+        var card = await WaitForPendingCardAsync(started.RunId);
+        if (card is null) return await FailAsync("no pending workflow approval card after plan consent");
+        System.Console.WriteLine("[probe-workflow-plan-approval] pending card: approvalId=" + card.ApprovalId
+            + " source=" + card.Source + " kind=" + card.Kind + " nodeId=" + (card.NodeId ?? "-")
+            + " capability=" + (card.Capability ?? "-") + " authorizationScope=" + (card.AuthorizationScope is null ? "null" : "non-null")
+            + " materialDigest=" + (card.Workflow?.MaterialDigest ?? "-"));
+        if (card.Source != "workflow" || card.Kind != "workflow_approval" || card.Status != "pending"
+            || card.NodeId != "approve" || card.Capability != "kitx.desktop.set-wallpaper@1" || card.Workflow is null)
+            return await FailAsync("pending workflow approval card preconditions mismatch");
+        var scope = card.AuthorizationScope;
+        if (scope is null || !scope.Eligible)
+            return await FailAsync("production workflow card must have an eligible authorizationScope hint for run.authorize");
+        System.Console.WriteLine("[probe-workflow-plan-approval] authorizationScope: eligible=" + scope.Eligible
+            + " subject=" + (scope.Subject?.Kind ?? "-") + "/" + (scope.Subject?.Id ?? "-")
+            + " capabilities=[" + string.Join(",", scope.Capabilities) + "] resources=" + scope.Resources.Count
+            + " maxCalls=" + scope.MaxCalls + " expiresAtMs=" + scope.ExpiresAtMs);
+        if (!scope.Capabilities.SequenceEqual(new[] { "kitx.desktop.set-wallpaper@1" }) || scope.MaxCalls != 1
+            || scope.ExpiresAtMs != card.ExpiresAtMs || scope.Subject?.Kind != "local_user" || scope.Subject?.Id != "u-local"
+            || scope.Resources.Count != 1 || scope.Resources[0].Spec != "media:image/*")
+            return await FailAsync("workflow authorizationScope hint shape mismatch");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null) return await FailAsync("grants.list failed at pending");
+        var planGrantsAtPending = session.Grants.Grants.Where(g => g.GrantId.StartsWith("grant-workflow-plan-", StringComparison.Ordinal)).ToList();
+        System.Console.WriteLine("[probe-workflow-plan-approval] at pending planGrants=" + planGrantsAtPending.Count
+            + " usage=[" + string.Join(",", planGrantsAtPending.Select(g => g.Usage.CallsUsed)) + "]");
+        if (planGrantsAtPending.Count != 2 || planGrantsAtPending.Any(g => g.Usage.CallsUsed != 1)
+            || session.Grants.Grants.Any(g => g.GrantId.StartsWith("grant-workflow-", StringComparison.Ordinal) && !g.GrantId.StartsWith("grant-workflow-plan-", StringComparison.Ordinal)))
+            return await FailAsync("at pending expected exactly 2 consumed plan grants and no gated card grant yet");
+
+        var authorized = await session.AuthorizeRunAsync(started.RunId, card.ApprovalId, card.CardDigest, timeout.Token);
+        System.Console.WriteLine("[probe-workflow-plan-approval] run.authorize grantId=" + authorized.GrantId + " reused=" + authorized.Reused
+            + " subject=" + (authorized.Subject?.Kind ?? "-") + "/" + (authorized.Subject?.Id ?? "-")
+            + " capabilities=[" + string.Join(",", authorized.Capabilities) + "] resources=" + authorized.Resources.Count
+            + " maxCalls=" + authorized.Constraints.MaxCalls + " requireApproval=" + authorized.Constraints.RequireApproval
+            + " expiresAtMs=" + authorized.Constraints.ExpiresAtMs);
+        if (!authorized.GrantId.StartsWith("grant-workflow-", StringComparison.Ordinal)
+            || authorized.GrantId.StartsWith("grant-workflow-plan-", StringComparison.Ordinal) || authorized.Reused
+            || !authorized.Capabilities.SequenceEqual(new[] { "kitx.desktop.set-wallpaper@1" })
+            || authorized.Subject?.Kind != "local_user" || authorized.Subject?.Id != "u-local"
+            || authorized.Resources.Count != 1 || authorized.Resources[0].Spec != "media:image/*"
+            || authorized.Constraints.RequireApproval != true || authorized.Constraints.MaxCalls != 1
+            || authorized.Constraints.ExpiresAtMs != card.ExpiresAtMs)
+            return await FailAsync("run.authorize workflow gated grant shape mismatch");
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null) return await FailAsync("grants.list failed after run.authorize");
+        var cardGrant = session.Grants.Grants.FirstOrDefault(g => g.GrantId == authorized.GrantId);
+        if (cardGrant is null || cardGrant.RevokedAtUnixMs is not null || !cardGrant.Constraints.RequireApproval)
+            return await FailAsync("authorized card grant missing/revoked/requireApproval!=true at pending");
+        System.Console.WriteLine("[probe-workflow-plan-approval] grants after authorize: total=" + session.Grants.Total
+            + " gatedGrant=" + cardGrant.GrantId + " requireApproval=" + cardGrant.Constraints.RequireApproval);
+
+        var approved = await session.ResolveApprovalAsync(
+            card.ApprovalId, "approve", "console workflow plan approval probe", card.CardDigest, timeout.Token);
+        System.Console.WriteLine("[probe-workflow-plan-approval] approve resolve: status=" + approved.Status + " decision=" + (approved.Decision ?? "-")
+            + " alreadyResolved=" + approved.AlreadyResolved);
+        if (approved.Status != "approved" || approved.Decision != "approve" || approved.AlreadyResolved)
+            return await FailAsync("approvals.resolve approve did not return approved/approve/alreadyResolved=false");
+
+        var terminal = await WaitForTerminalAsync(started.RunId);
+        if (terminal is null) return await FailAsync("production plan workflow did not reach terminal");
+        System.Console.WriteLine("[probe-workflow-plan-approval] terminal kind=" + (terminal.Kind ?? "-") + " status=" + terminal.Status
+            + " exitCode=" + (terminal.ExitCode?.ToString() ?? "-") + " pendingApprovals=" + terminal.PendingApprovals
+            + " steps=" + (terminal.Steps?.Count.ToString() ?? "-") + " usage=" + (terminal.Usage?.GetRawText() ?? "-"));
+        if (terminal.Kind != "workflow" || terminal.Status != "succeeded" || terminal.ExitCode != 0
+            || terminal.PendingApprovals != 0 || terminal.Steps is null || terminal.Steps.Count == 0)
+            return await FailAsync("production plan workflow must end succeeded exitCode=0 with steps");
+        if (terminal.Usage is not { ValueKind: JsonValueKind.Object })
+            return await FailAsync("succeeded workflow must carry usage object");
+        foreach (var step in terminal.Steps)
+            System.Console.WriteLine("[probe-workflow-plan-approval] step " + step.NodeId + " status=" + step.Status
+                + " errorCode=" + (step.ErrorCode ?? "-") + " capability=" + (step.Capability ?? "-"));
+        if (!terminal.Steps.Any(s => s.NodeId == "gallery" && s.Status == "succeeded")
+            || !terminal.Steps.Any(s => s.NodeId == "style" && s.Status == "succeeded")
+            || !terminal.Steps.Any(s => s.NodeId == "approve" && s.Status == "succeeded")
+            || !terminal.Steps.Any(s => s.NodeId == "wallpaper" && s.Status == "succeeded"))
+            return await FailAsync("production plan workflow steps must include succeeded gallery/style/approve/wallpaper");
+
+        await session.RefreshAuditAsync(200, 0, timeout.Token);
+        if (session.Audit is null) return await FailAsync("audit.list failed after production plan workflow");
+        var setWallpaperAllows = session.Audit.Records.Where(r => r.Decision == "allow" && r.Capability == "kitx.desktop.set-wallpaper").ToList();
+        System.Console.WriteLine("[probe-workflow-plan-approval] audit.total=" + session.Audit.Total + " setWallpaperAllows=" + setWallpaperAllows.Count);
+        foreach (var record in setWallpaperAllows)
+            System.Console.WriteLine("[probe-workflow-plan-approval] audit allow capability=" + record.Capability + "@" + record.Major
+                + " grantId=" + (record.GrantId ?? "-") + " traceId=" + (record.TraceId ?? "-") + " runId=" + (record.RunId ?? "-"));
+        if (setWallpaperAllows.Count != 1)
+            return await FailAsync("expected exactly 1 governance Allow for kitx.desktop.set-wallpaper after plan approval, actual=" + setWallpaperAllows.Count);
+
+        await session.RefreshGrantsAsync(timeout.Token);
+        if (session.Grants is null) return await FailAsync("grants.list failed after terminal");
+        var allGrantsAfter = session.Grants.Grants;
+        System.Console.WriteLine("[probe-workflow-plan-approval] grants after terminal: total=" + allGrantsAfter.Count
+            + " " + string.Join(", ", allGrantsAfter.Select(g => g.GrantId + ":revoked=" + (g.RevokedAtUnixMs?.ToString() ?? "null") + ",used=" + g.Usage.CallsUsed)));
+        if (allGrantsAfter.Count != started.AuthorizationGrants + 1
+            || allGrantsAfter.Any(g => g.RevokedAtUnixMs is null)
+            || !allGrantsAfter.Any(g => g.GrantId == authorized.GrantId) )
+            return await FailAsync("all plan + card grants must exist and be revoked after terminal");
+
+        var (events, tracePage) = await LoadAllTraceAsync(started.RunId);
+        if (tracePage is null || !tracePage.Available || events.Count == 0 || tracePage.Redaction is null)
+            return await FailAsync("production plan workflow trace unavailable/empty/redaction missing");
+        if (!events.Any(e => e.Kind == "approval.decided")
+            || !events.Any(e => e.Kind == "node.succeeded" && e.NodeId == "wallpaper")
+            || !events.Any(e => e.Kind == "run.finished"))
+            return await FailAsync("production plan workflow trace missing approval.decided / wallpaper node.succeeded / run.finished");
+        System.Console.WriteLine("[probe-workflow-plan-approval] trace kinds=[" + string.Join(",", events.Select(e => e.Kind).Distinct()) + "]");
+
+        System.Console.WriteLine("[probe-workflow-plan-approval] PASS: default u-local grants0 -> validate authorizationPlan -> digest consent -> authorizationGrants=" + started.AuthorizationGrants
+            + " -> pending eligible authorizationScope -> run.authorize gated " + authorized.GrantId + " -> approve -> succeeded exit0 -> usage present -> set-wallpaper Allow=1 -> all " + allGrantsAfter.Count + " grants revoked");
         await session.DisconnectAsync(timeout.Token);
         return 0;
     }

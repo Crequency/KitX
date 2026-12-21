@@ -431,7 +431,7 @@
             <Grid x:Name="WorkflowPanel" Grid.Column="1" IsVisible="False" RowDefinitions="Auto,Auto,Auto,*" Margin="22,18,22,18">
                 <StackPanel Grid.Row="0" Spacing="3">
                     <TextBlock Text="工作流（workflow.validate / run.start kind=workflow / run.trace）" FontSize="23" FontWeight="SemiBold" Foreground="{DynamicResource KitXTextStrong}"/>
-                    <TextBlock Text="inline definition JSON + inputs。Validate 是静态预检（不建 run、不执行、不授权）；Run 才启动 workflow。Trace 只显示 Node 返回的已脱敏视图（可用/截断/redaction/seq），不会回退 raw。workflow 审批卡没有 authorizationScope：只能走「仅批准（不授权）」/Deny，绝不为它调用 run.authorize。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
+                    <TextBlock Text="inline definition JSON + inputs。Validate 是静态预检（不建 run、不执行、不授权）；Run 才启动 workflow。Trace 只显示 Node 返回的已脱敏视图（可用/截断/redaction/seq），不会回退 raw。Validate 显示 server-derived authorizationPlan；勾选「我已确认本次运行授权计划」后 Run 才携带 planDigest（definition/inputs 改动会清除校验与勾选）。workflow 审批卡是否可 run.authorize 由 Node 的 authorizationScope hint 决定；eligible 时走 run.authorize → approvals.resolve approve。" FontSize="12" Foreground="{DynamicResource KitXTextMuted}" TextWrapping="Wrap"/>
                 </StackPanel>
 
                 <Border Grid.Row="1" Classes="card" Margin="0,12,0,10">
@@ -451,6 +451,7 @@
                             <Button x:Name="WorkflowTraceButton" Content="获取 run.trace" Margin="0,0,8,4"/>
                             <Button x:Name="WorkflowTraceMoreButton" Content="加载更多 trace（afterSeq）" Margin="0,0,0,4"/>
                         </WrapPanel>
+                        <CheckBox x:Name="WorkflowPlanConsentCheckBox" Content="我已确认本次运行授权计划（validate 后显示；definition/inputs 改动会清除）" IsChecked="False" IsEnabled="False" FontSize="12"/>
                         <TextBlock x:Name="WorkflowFeedbackText" FontSize="12" Foreground="#BFE3C9" TextWrapping="Wrap" IsVisible="False"/>
                     </StackPanel>
                 </Border>

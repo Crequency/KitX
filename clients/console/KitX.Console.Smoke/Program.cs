@@ -773,6 +773,13 @@ internal static class Program
                 Require(validation.Availability.Count == 1 && validation.Availability[0].Capability == "kitx.system.info@1"
                     && validation.Availability[0].Available && !validation.Availability[0].TestOnly
                     && validation.Availability[0].Reason is null, "availability parsed");
+                var plan = validation.AuthorizationPlan ?? throw new InvalidOperationException("authorizationPlan missing");
+                Require(plan.Schema == "kitx.workflow-authorization-plan/1" && plan.PlanDigest == "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    && plan.WorkflowId == "wf-cli-system-info" && plan.WorkflowRevision == 1 && !plan.Empty, "authorizationPlan identity/digest parsed");
+                Require(plan.Entries.Count == 1 && plan.Entries[0].Capability == "kitx.system.info@1"
+                    && plan.Entries[0].Resources.Count == 0 && plan.Entries[0].MaxCalls == 2
+                    && !plan.Entries[0].RequireApproval && plan.Gated.Count == 0, "authorizationPlan entry/gated parsed");
+                Require(validation.AuthorizationPlanError is null, "authorizationPlanError null");
 
                 var fromText = await client.ValidateWorkflowAsync(
                     "{\"schema\":\"kitx.workflow/1\",\"id\":\"wf-cli-system-info\",\"revision\":1,\"nodes\":[]}", Seconds(20));
@@ -791,6 +798,7 @@ internal static class Program
                 Require(started.RunId == "run-fake-workflow-0001" && started.TraceId == "tr-fake-workflow-0001"
                     && started.Status == "running", "workflow run.start result");
                 Require(started.WorkflowId == "wf-cli-system-info" && started.WorkflowRevision == 1, "workflow run.start workflowId/revision");
+                Require(started.AuthorizationPlanDigest is null && started.AuthorizationGrants == 0, "run.start without digest sends none/grants0");
 
                 var status = await client.GetRunStatusAsync(started.RunId, Seconds(20));
                 System.Console.WriteLine("[workflow.run.status] kind=" + (status.Kind ?? "-") + " status=" + status.Status
@@ -827,6 +835,28 @@ internal static class Program
 
                 var missing = await RequireThrowsAsync<NodeIpcException>(() => client.GetWorkflowTraceAsync("run-none", null, 10, Seconds(20)));
                 Require(missing.Code == "run.not_found", "run.trace unknown runId -> run.not_found");
+            }
+        );
+
+        await Case(
+            "workflow authorizationPlan (fake): start with planDigest → echo + authorizationGrants=1; wrong digest → authorization_plan_mismatch",
+            async () =>
+            {
+                var validation = await client.ValidateWorkflowAsync(workflow, Seconds(20));
+                var plan = validation.AuthorizationPlan ?? throw new InvalidOperationException("fake authorizationPlan missing");
+                var planned = await client.StartWorkflowRunAsync(new NodeWorkflowRunStartRequest(
+                    workflow, AuthorizationPlanDigest: plan.PlanDigest), Seconds(20));
+                System.Console.WriteLine("[workflow.plan.start] digest=" + (planned.AuthorizationPlanDigest ?? "-")
+                    + " grants=" + planned.AuthorizationGrants);
+                Require(planned.AuthorizationPlanDigest == plan.PlanDigest && planned.AuthorizationGrants == 1,
+                    "start with planDigest echoes digest and reports authorizationGrants=1");
+                var wrongDigest = "sha256:" + new string('0', 64);
+                var mismatch = await RequireThrowsAsync<NodeIpcException>(() => client.StartWorkflowRunAsync(
+                    new NodeWorkflowRunStartRequest(workflow, AuthorizationPlanDigest: wrongDigest), Seconds(20)));
+                Require(mismatch.Code == "invalid_argument" && mismatch.Error?.Details is { } details
+                    && details.TryGetProperty("reason", out var reason) && reason.GetString() == "authorization_plan_mismatch"
+                    && details.TryGetProperty("expectedPlanDigest", out var expected)
+                    && expected.GetString() == plan.PlanDigest, "wrong planDigest -> authorization_plan_mismatch + expectedPlanDigest");
             }
         );
 

@@ -789,6 +789,17 @@ internal static class FakeNode
                                 && wfIdProperty.ValueKind == JsonValueKind.String)
                                 wfId = wfIdProperty.GetString() ?? wfId;
                         }
+                        string? wfPlanDigest = null;
+                        if (hasParams && paramsProperty.TryGetProperty("authorizationPlanDigest", out var wfPlanDigestProperty)
+                            && wfPlanDigestProperty.ValueKind == JsonValueKind.String)
+                            wfPlanDigest = wfPlanDigestProperty.GetString();
+                        const string fakeWorkflowPlanDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+                        if (wfPlanDigest is not null && wfPlanDigest != fakeWorkflowPlanDigest)
+                        {
+                            WriteError(output, id, "invalid_argument", "protocol", "authorizationPlanDigest does not match the fake plan",
+                                new Dictionary<string, object?> { ["reason"] = "authorization_plan_mismatch", ["expectedPlanDigest"] = fakeWorkflowPlanDigest });
+                            break;
+                        }
                         Write(output, new Dictionary<string, object?>
                         {
                             ["protocol"] = 1,
@@ -800,6 +811,8 @@ internal static class FakeNode
                                 ["status"] = "running",
                                 ["workflowId"] = wfId,
                                 ["workflowRevision"] = 1,
+                                ["authorizationPlanDigest"] = wfPlanDigest,
+                                ["authorizationGrants"] = wfPlanDigest is null ? 0 : 1,
                             },
                         });
                         break;
@@ -1163,6 +1176,26 @@ internal static class FakeNode
                                 },
                             },
                             ["runnable"] = true,
+                            ["authorizationPlan"] = new Dictionary<string, object?>
+                            {
+                                ["schema"] = "kitx.workflow-authorization-plan/1",
+                                ["planDigest"] = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                ["workflowId"] = "wf-cli-system-info",
+                                ["workflowRevision"] = 1,
+                                ["entries"] = new List<object>
+                                {
+                                    new Dictionary<string, object?>
+                                    {
+                                        ["capability"] = "kitx.system.info@1",
+                                        ["resources"] = new List<string>(),
+                                        ["maxCalls"] = 2,
+                                        ["requireApproval"] = false,
+                                    },
+                                },
+                                ["gated"] = new List<string>(),
+                                ["empty"] = false,
+                            },
+                            ["authorizationPlanError"] = null,
                         },
                     });
                     break;

@@ -437,12 +437,13 @@ public sealed class ApprovalRow
 
     /// <summary>
     /// Display-only rendering of workflow approval material (sanitized summaries only; the backend
-    /// never sends raw input values). Workflow cards have no authorizationScope and cannot use run.authorize.
+    /// never sends raw input values). Whether run.authorize is eligible comes from the separate
+    /// server-derived authorizationScope hint (workflow branch signs only the gated card capability).
     /// </summary>
     public static string DescribeWorkflowMaterial(NodeWorkflowApprovalMaterial material)
     {
         var text = new StringBuilder();
-        text.Append("workflow approval 材料（已脱敏；authorizationScope 不适用于 workflow；不调用 run.authorize）:");
+        text.Append("workflow approval 材料（已脱敏；authorizationScope hint 见上，不覆盖 Node scope）:");
         text.Append("\n  prompt: ").Append(ConsoleText.Optional(material.Prompt));
         text.Append("\n  capability: ").Append(ConsoleText.Optional(material.Capability))
             .Append(" · materialDigest: ").Append(ConsoleText.Optional(material.MaterialDigest));

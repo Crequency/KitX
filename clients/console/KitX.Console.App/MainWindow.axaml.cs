@@ -144,6 +144,7 @@ public partial class MainWindow : Window
     private Button _workflowCancelButton = null!;
     private Button _workflowTraceButton = null!;
     private Button _workflowTraceMoreButton = null!;
+    private CheckBox _workflowPlanConsentCheckBox = null!;
     private TextBlock _workflowFeedbackText = null!;
     private TextBlock _workflowValidationText = null!;
     private TextBlock _workflowRunSummaryText = null!;
@@ -155,6 +156,8 @@ public partial class MainWindow : Window
     private NodeWorkflowTraceResult? _workflowTraceResult;
     private readonly List<NodeWorkflowTraceEvent> _workflowTraceEvents = new();
     private bool _workflowBusy;
+    private string? _workflowValidatedDefinitionText;
+    private string? _workflowValidatedInputsText;
     private const int WorkflowTracePageSize = 5;
 
     // Lightweight UI-thread auto-refresh: 2s approvals (always while connected on page) / agentrun (non-terminal).
@@ -313,6 +316,7 @@ public partial class MainWindow : Window
         _workflowCancelButton = FindRequired<Button>("WorkflowCancelButton");
         _workflowTraceButton = FindRequired<Button>("WorkflowTraceButton");
         _workflowTraceMoreButton = FindRequired<Button>("WorkflowTraceMoreButton");
+        _workflowPlanConsentCheckBox = FindRequired<CheckBox>("WorkflowPlanConsentCheckBox");
         _workflowFeedbackText = FindRequired<TextBlock>("WorkflowFeedbackText");
         _workflowValidationText = FindRequired<TextBlock>("WorkflowValidationText");
         _workflowRunSummaryText = FindRequired<TextBlock>("WorkflowRunSummaryText");
@@ -365,6 +369,9 @@ public partial class MainWindow : Window
         _workflowCancelButton.Click += OnWorkflowCancelClick;
         _workflowTraceButton.Click += OnWorkflowTraceClick;
         _workflowTraceMoreButton.Click += OnWorkflowTraceMoreClick;
+        _workflowPlanConsentCheckBox.IsCheckedChanged += OnWorkflowPlanConsentChanged;
+        _workflowDefinitionBox.TextChanged += OnWorkflowInputsChanged;
+        _workflowInputsBox.TextChanged += OnWorkflowInputsChanged;
 
         _connectButton.Click += OnConnectClick;
         _disconnectButton.Click += OnDisconnectClick;
@@ -2015,7 +2022,9 @@ public partial class MainWindow : Window
                 + ApprovalRow.DescribeAuthorizationScope(row.AuthorizationScope) + "\n"
                 + "点击「确认」后顺序：1) run.authorize(runId, approvalId, expectedCardDigest) → 2) approvals.resolve approve（同一 expectedCardDigest）。\n"
                 + "authorizationScope 只是 server-derived 提示：确认时只发送 runId / approvalId / expectedCardDigest，scope 由 Node 重新派生；客户端不会也不能用该 hint 覆盖 scope。\n"
-                + "run.authorize 只签发本 run、一次（maxCalls=1）、到期自动 revoke 的窄 agent_session grant；成功后还要 approvals.resolve approve；两者都成功后才可能执行工具。";
+                + (row.IsWorkflowCard
+                    ? "run.authorize 的 workflow 分支：由 Node 从 pending workflow 卡 + kernel.contract 重新派生 gated scope；签发本 run、一次（maxCalls=gates 数）、requireApproval=true 的 local_user 窄 grant；仍需 approvals.resolve approve 写入批准 ticket 才会放行 gated capability。"
+                    : "run.authorize 只签发本 run、一次（maxCalls=1）、到期自动 revoke 的窄 agent_session grant；成功后还要 approvals.resolve approve；两者都成功后才可能执行工具。");
         }
         else if (decision == "approve")
         {
@@ -2024,7 +2033,7 @@ public partial class MainWindow : Window
                 + "kind: " + row.TitleText + "\n"
                 + "expectedCardDigest: " + row.CardDigest + "\n"
                 + (row.IsWorkflowCard
-                    ? "这是 workflow 审批卡：authorizationScope 不适用，不能也不应该调用 run.authorize（workflow 不支持）。\n确认后只调用 approvals.resolve approve（带 expectedCardDigest）；该审批由 workflow broker 唤醒，仅此实际批准上下文可放行。\n"
+                    ? "这是 workflow 审批卡：仅调用 approvals.resolve approve，不调用 run.authorize（不签发 gated grant）。仅当已有其他匹配 grant（例如已 authorize）时才会放行；否则 governance 会 permission.denied。authorizationScope eligible 时推荐走「授权本次运行并批准」。\n"
                     : "仅调用 approvals.resolve approve，不调用 run.authorize（不签发本轮窄 grant）。没有匹配 grant 时 governance 仍会 permission.denied：run 可能 terminal 但 exitCode 非 0、无 Allow audit / invocation。\n这是高级/负例路径；")
                 + "scope=once，决定不可更改。";
         }
@@ -2135,7 +2144,7 @@ public partial class MainWindow : Window
                     + " · requireApproval=" + (authorization.Constraints.RequireApproval ? "true" : "false");
             else if (decision == "approve")
                 feedback += workflowApproval
-                    ? "\nworkflow 审批卡：仅调用 approvals.resolve approve（未调用 run.authorize；workflow 不支持，authorizationScope 不适用）；由 workflow broker 唤醒继续。"
+                    ? "\nworkflow 审批卡：仅调用 approvals.resolve approve（未调用 run.authorize，未签发 gated grant）；有既有匹配 grant 才能继续，否则 governance 会 permission.denied。"
                     : "\n注意：仅批准（不授权）— 未调用 run.authorize；没有匹配 grant 时 governance 会 permission.denied（无 Allow audit / invocation）。";
             else
                 feedback += "\n未调用 run.authorize（Deny）。";
@@ -2544,6 +2553,14 @@ public partial class MainWindow : Window
         _workflowInputsBox.Text = WorkflowExamples.SystemInfoInputsJson;
         Render();
         System.Console.WriteLine("[app] auto-workflow: loaded system-info fixture page=workflow");
+        var preValidateStartOk = await StartWorkflowFromUiAsync();
+        if (preValidateStartOk || _workflowRunStarted is not null
+            || !(_workflowFeedbackText.Text ?? string.Empty).Contains("请先对当前 definition", StringComparison.Ordinal))
+        {
+            Fail("Run must fail closed before workflow.validate (no current authorizationPlan digest)");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow: pre-validate Run blocked (fail-closed)");
 
         var validated = await ValidateWorkflowFromUiAsync();
         var validation = _workflowValidation;
@@ -2558,7 +2575,63 @@ public partial class MainWindow : Window
             + " workflowRevision=" + validation.WorkflowRevision + " valid=true runnable=true errorCount=0"
             + " normalizedEdges=" + validation.NormalizedEdges + " issues=" + validation.Issues.Count
             + " order=[" + string.Join(",", validation.Order) + "] availability=" + validation.Availability.Count);
-
+        var authorizationPlan = validation.AuthorizationPlan;
+        if (authorizationPlan is null || string.IsNullOrEmpty(authorizationPlan.PlanDigest)
+            || authorizationPlan.Entries.Count != 1 || authorizationPlan.Entries[0].Capability != "kitx.system.info@1")
+        {
+            Fail("validate missing expected authorizationPlan (kitx.system.info@1 entry + planDigest)");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow: authorizationPlan planDigest=" + authorizationPlan.PlanDigest
+            + " entries=" + authorizationPlan.Entries.Count + " gated=[" + string.Join(",", authorizationPlan.Gated) + "]");
+        var validationDisplay = _workflowValidationText.Text ?? string.Empty;
+        if (!validationDisplay.Contains("authorizationPlan:", StringComparison.Ordinal)
+            || !validationDisplay.Contains(authorizationPlan.PlanDigest, StringComparison.Ordinal)
+            || !validationDisplay.Contains("entries (1):", StringComparison.Ordinal)
+            || !validationDisplay.Contains("maxCalls=2", StringComparison.Ordinal)
+            || !validationDisplay.Contains("requireApproval=false", StringComparison.Ordinal)
+            || !validationDisplay.Contains("gated (0):", StringComparison.Ordinal)
+            || !validationDisplay.Contains("empty: false", StringComparison.Ordinal))
+        {
+            Fail("Workflow validation text does not display authorizationPlan entries/gated/planDigest/empty");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow: validation text displays authorizationPlan entries/gated/planDigest/empty");
+        if (_workflowPlanConsentCheckBox.IsEnabled != true || _workflowPlanConsentCheckBox.IsChecked == true)
+        {
+            Fail("plan consent checkbox must be enabled and unchecked right after validate");
+            return;
+        }
+        var uncheckedStartOk = await StartWorkflowFromUiAsync();
+        if (uncheckedStartOk || _workflowRunStarted is not null || !(_workflowFeedbackText.Text ?? string.Empty).Contains("未启动", StringComparison.Ordinal))
+        {
+            Fail("Run must fail closed when authorizationPlan consent checkbox is unchecked");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow: unchecked Run blocked (fail-closed); checking plan consent checkbox");
+        _workflowPlanConsentCheckBox.IsChecked = true;
+        var originalInputsText = _workflowInputsBox.Text ?? string.Empty;
+        _workflowInputsBox.Text = originalInputsText + " ";
+        await Task.Delay(50);
+        if (_workflowValidation is not null || _workflowPlanConsentCheckBox.IsChecked == true
+            || _workflowPlanConsentCheckBox.IsEnabled)
+        {
+            Fail("definition/inputs change must clear validation, authorizationPlan and consent checkbox");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow: inputs change cleared validation+authorizationPlan consent (fail-closed)");
+        _workflowInputsBox.Text = originalInputsText;
+        await Task.Delay(50);
+        validated = await ValidateWorkflowFromUiAsync();
+        validation = _workflowValidation;
+        if (!validated || validation is null || validation.AuthorizationPlan is not { } revalidatedPlan
+            || _workflowPlanConsentCheckBox.IsChecked == true)
+        {
+            Fail("revalidate after inputs change must succeed and keep consent unchecked");
+            return;
+        }
+        authorizationPlan = revalidatedPlan;
+        _workflowPlanConsentCheckBox.IsChecked = true;
         var startedOk = await StartWorkflowFromUiAsync();
         var started = _workflowRunStarted;
         if (!startedOk || started is null || started.WorkflowId != validation.WorkflowId
@@ -2567,9 +2640,25 @@ public partial class MainWindow : Window
             Fail("run.start(kind=workflow) failed or workflowId/revision mismatch");
             return;
         }
+        if (started.AuthorizationPlanDigest != authorizationPlan.PlanDigest || started.AuthorizationGrants <= 0
+            || started.AuthorizationGrants != authorizationPlan.Entries.Count)
+        {
+            Fail("run.start must echo confirmed planDigest and install authorizationGrants == entries count");
+            return;
+        }
+        var runSummaryDisplay = _workflowRunSummaryText.Text ?? string.Empty;
+        if (!runSummaryDisplay.Contains("authorizationPlanDigest: " + authorizationPlan.PlanDigest, StringComparison.Ordinal)
+            || !runSummaryDisplay.Contains("authorizationGrants: " + started.AuthorizationGrants, StringComparison.Ordinal))
+        {
+            Fail("Run summary text does not display start authorizationPlanDigest/authorizationGrants");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow: run summary displays authorizationPlanDigest/authorizationGrants");
         System.Console.WriteLine("[app] auto-workflow: run.start runId=" + started.RunId + " traceId=" + started.TraceId
             + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
-            + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-"));
+            + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-")
+            + " authorizationPlanDigest=" + (started.AuthorizationPlanDigest ?? "-")
+            + " authorizationGrants=" + started.AuthorizationGrants);
 
         var deadline = DateTime.UtcNow.AddSeconds(20);
         while (DateTime.UtcNow < deadline && !IsTerminalWorkflowStatus(_workflowRunStatus?.Status))
@@ -2590,6 +2679,20 @@ public partial class MainWindow : Window
         if (!status.Steps.Any(s => s.NodeId == "info" && s.Status == "succeeded"))
         {
             Fail("workflow steps missing succeeded info node");
+            return;
+        }
+        await _session.RefreshGrantsAsync();
+        if (_session.Grants is null)
+        {
+            Fail("grants.list failed after terminal");
+            return;
+        }
+        var planGrantsAfter = _session.Grants.Grants.Where(g => g.GrantId.StartsWith("grant-workflow-plan-", StringComparison.Ordinal)).ToList();
+        System.Console.WriteLine("[app] auto-workflow: plan grants after terminal=" + planGrantsAfter.Count
+            + " revoked=" + planGrantsAfter.Count(g => g.RevokedAtUnixMs is not null) + "/" + planGrantsAfter.Count);
+        if (planGrantsAfter.Count != started.AuthorizationGrants || planGrantsAfter.Any(g => g.RevokedAtUnixMs is null))
+        {
+            Fail("plan grants after terminal must all be revoked");
             return;
         }
 
@@ -2634,14 +2737,15 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// --auto-workflow-approval (gated test-only smoke; needs dev-test identity + dev scenarios):
-    /// real window scenario-wallpaper. Load fixture -> Workflow page validate/run -> wait for the
-    /// workflow approval card and its sanitized material on the Approvals page -> select the row
-    /// -> BeginApprovalConfirmation("approve") (the advanced approve-only path, NOT authorize)
-    /// -> OnConfirmApprovalClick -> approvals.resolve approve -> terminal succeeded exit0,
-    /// wallpaper step succeeded -> audit Allow set-wallpaper exactly 1 -> run.trace through the
-    /// Workflow page handlers (loading all afterSeq pages) contains approval.decided, wallpaper
-    /// node.succeeded and run.finished. Any mismatch sets Program.SmokeExitCode=1 (exit1).
-    /// This path never calls run.authorize for the workflow approval card.
+    /// round28 real window scenario-wallpaper. validate authorizationPlan -> check consent
+    /// checkbox -> run.start with planDigest -> wait for the workflow approval card and its
+    /// sanitized material on the Approvals page (eligible authorizationScope) -> select row ->
+    /// BeginApprovalConfirmation("authorize_approve") -> OnConfirmApprovalClick (run.authorize
+    /// workflow gated grant -> approvals.resolve approve) -> terminal succeeded exit0, wallpaper
+    /// step succeeded -> audit Allow set-wallpaper exactly 1 -> grants after terminal revoked
+    /// (plan2 + card1) -> run.trace via the Workflow page handlers (afterSeq pages) contains
+    /// approval.decided, wallpaper node.succeeded and run.finished. Any mismatch sets
+    /// Program.SmokeExitCode=1 (exit1).
     /// </summary>
     private async Task RunAutoWorkflowApprovalSmokeAsync()
     {
@@ -2681,6 +2785,35 @@ public partial class MainWindow : Window
             + " workflowRevision=" + validation.WorkflowRevision + " valid=true runnable=true"
             + " availability=" + validation.Availability.Count + " (set-wallpaper available/testOnly=true)"
             + " order=[" + string.Join(",", validation.Order) + "]");
+        var authorizationPlan = validation.AuthorizationPlan;
+        if (authorizationPlan is null || string.IsNullOrEmpty(authorizationPlan.PlanDigest)
+            || authorizationPlan.Entries.Count != 2 || authorizationPlan.Gated.Count != 1
+            || authorizationPlan.Gated[0] != "kitx.desktop.set-wallpaper@1")
+        {
+            Fail("validate missing expected scenario authorizationPlan (gallery/style entries, gated set-wallpaper)");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow-approval: authorizationPlan planDigest=" + authorizationPlan.PlanDigest
+            + " entries=[" + string.Join(",", authorizationPlan.Entries.Select(e => e.Capability))
+            + "] gated=[" + string.Join(",", authorizationPlan.Gated) + "]");
+        var scenarioValidationDisplay = _workflowValidationText.Text ?? string.Empty;
+        if (!scenarioValidationDisplay.Contains("authorizationPlan:", StringComparison.Ordinal)
+            || !scenarioValidationDisplay.Contains(authorizationPlan.PlanDigest, StringComparison.Ordinal)
+            || !scenarioValidationDisplay.Contains("entries (2):", StringComparison.Ordinal)
+            || !scenarioValidationDisplay.Contains("gated (1): kitx.desktop.set-wallpaper@1", StringComparison.Ordinal)
+            || !scenarioValidationDisplay.Contains("requireApproval=false", StringComparison.Ordinal)
+            || !scenarioValidationDisplay.Contains("maxCalls=1", StringComparison.Ordinal))
+        {
+            Fail("Workflow validation text does not display scenario authorizationPlan entries/gated");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow-approval: validation text displays authorizationPlan entries/gated/planDigest/empty");
+        if (_workflowPlanConsentCheckBox.IsEnabled != true || _workflowPlanConsentCheckBox.IsChecked == true)
+        {
+            Fail("plan consent checkbox must be enabled and unchecked right after validate");
+            return;
+        }
+        _workflowPlanConsentCheckBox.IsChecked = true;
 
         var startedOk = await StartWorkflowFromUiAsync();
         var started = _workflowRunStarted;
@@ -2689,8 +2822,24 @@ public partial class MainWindow : Window
             Fail("run.start kind=workflow scenario-wallpaper failed");
             return;
         }
+        if (started.AuthorizationPlanDigest != authorizationPlan.PlanDigest || started.AuthorizationGrants <= 0
+            || started.AuthorizationGrants != authorizationPlan.Entries.Count)
+        {
+            Fail("run.start must echo confirmed planDigest and install authorizationGrants == entries count");
+            return;
+        }
+        var scenarioRunSummary = _workflowRunSummaryText.Text ?? string.Empty;
+        if (!scenarioRunSummary.Contains("authorizationPlanDigest: " + authorizationPlan.PlanDigest, StringComparison.Ordinal)
+            || !scenarioRunSummary.Contains("authorizationGrants: " + started.AuthorizationGrants, StringComparison.Ordinal))
+        {
+            Fail("Run summary text does not display scenario authorizationPlanDigest/authorizationGrants");
+            return;
+        }
+        System.Console.WriteLine("[app] auto-workflow-approval: run summary displays authorizationPlanDigest/authorizationGrants");
         System.Console.WriteLine("[app] auto-workflow-approval: run.start runId=" + started.RunId
-            + " traceId=" + started.TraceId + " workflowId=" + (started.WorkflowId ?? "-"));
+            + " traceId=" + started.TraceId + " workflowId=" + (started.WorkflowId ?? "-")
+            + " authorizationPlanDigest=" + (started.AuthorizationPlanDigest ?? "-")
+            + " authorizationGrants=" + started.AuthorizationGrants);
 
         var deadline = DateTime.UtcNow.AddSeconds(20);
         while (DateTime.UtcNow < deadline && (_workflowRunStatus?.PendingApprovals ?? 0) == 0
@@ -2732,14 +2881,18 @@ public partial class MainWindow : Window
             Fail("workflow approval material missing/incomplete");
             return;
         }
-        if (card.AuthorizationScope is not null || card.NodeId != "approve"
-            || card.Capability != "kitx.desktop.set-wallpaper@1")
+        var workflowScope = card.AuthorizationScope;
+        if (workflowScope is not { Eligible: true } || card.NodeId != "approve"
+            || card.Capability != "kitx.desktop.set-wallpaper@1"
+            || !workflowScope.Capabilities.SequenceEqual(new[] { "kitx.desktop.set-wallpaper@1" })
+            || workflowScope.MaxCalls != 1 || workflowScope.Resources.Count != 1
+            || workflowScope.Resources[0].Spec != "media:image/*")
         {
-            Fail("workflow approval card has unexpected authorizationScope/nodeId/capability");
+            Fail("workflow approval card must expose eligible gated authorizationScope + nodeId/capability");
             return;
         }
         var row = _approvalRows.FirstOrDefault(r => r.ApprovalId == card.ApprovalId);
-        if (row is null || !row.IsWorkflowCard || !row.CanResolve || row.IsAuthorizationEligible
+        if (row is null || !row.IsWorkflowCard || !row.CanResolve || !row.IsAuthorizationEligible
             || !row.Details.Contains(material.Prompt, StringComparison.Ordinal)
             || !row.Details.Contains(material.MaterialDigest, StringComparison.Ordinal)
             || !row.Details.Contains("workflow approval 材料", StringComparison.Ordinal))
@@ -2749,23 +2902,23 @@ public partial class MainWindow : Window
         }
         System.Console.WriteLine("[app] auto-workflow-approval: approval card approvalId=" + card.ApprovalId
             + " source=" + card.Source + " kind=" + card.Kind + " capability=" + (card.Capability ?? "-")
-            + " authorizationScope=null workflowMaterial promptLen=" + (material.Prompt?.Length ?? 0)
+            + " authorizationScope=eligible workflowMaterial promptLen=" + (material.Prompt?.Length ?? 0)
             + " gates=[" + string.Join(",", material.Gates) + "] inputs=" + material.Inputs.Count
             + " resources=" + material.Resources.Count + " materialDigest=" + material.MaterialDigest);
 
         _approvalsListBox.SelectedItem = row;
-        BeginApprovalConfirmation("approve");
+        BeginApprovalConfirmation("authorize_approve");
         var confirmText = _approvalConfirmText.Text ?? string.Empty;
-        System.Console.WriteLine("[app] auto-workflow-approval: after approve-choice click confirmPanel="
+        System.Console.WriteLine("[app] auto-workflow-approval: after authorize-approve choice click confirmPanel="
             + _approvalConfirmPanel.IsVisible + " pendingDecision=" + (_pendingApprovalDecision ?? "-")
             + " digestMatches=" + (_pendingApprovalCardDigest == card.CardDigest ? "true" : "false")
-            + " workflowConfirmText=" + (confirmText.Contains("workflow 审批卡", StringComparison.Ordinal) ? "true" : "false"));
-        if (!_approvalConfirmPanel.IsVisible || _pendingApprovalDecision != "approve"
+            + " workflowConfirmText=" + (confirmText.Contains("workflow 分支", StringComparison.Ordinal) ? "true" : "false"));
+        if (!_approvalConfirmPanel.IsVisible || _pendingApprovalDecision != "authorize_approve"
             || _pendingApprovalRunId != card.RunId || _pendingApprovalCardDigest != card.CardDigest
-            || !confirmText.Contains("workflow 审批卡", StringComparison.Ordinal)
+            || !confirmText.Contains("workflow 分支", StringComparison.Ordinal)
             || _session.LastRunAuthorization is not null)
         {
-            Fail("workflow approval confirm state invalid or run.authorize was unexpectedly used");
+            Fail("workflow authorize-approve confirm state invalid or run.authorize was unexpectedly used before confirm");
             return;
         }
 
@@ -2773,6 +2926,22 @@ public partial class MainWindow : Window
         deadline = DateTime.UtcNow.AddSeconds(15);
         while (DateTime.UtcNow < deadline && (_approvalBusy || _session.LastApprovalResolution is null))
             await Task.Delay(50);
+        var authorization = _session.LastRunAuthorization;
+        if (authorization is null)
+        {
+            Fail("workflow authorize-approve path did not call run.authorize");
+            return;
+        }
+        if (!authorization.GrantId.StartsWith("grant-workflow-", StringComparison.Ordinal)
+            || authorization.GrantId.StartsWith("grant-workflow-plan-", StringComparison.Ordinal) || authorization.Reused
+            || !authorization.Capabilities.SequenceEqual(new[] { "kitx.desktop.set-wallpaper@1" })
+            || !authorization.Constraints.RequireApproval || authorization.Constraints.MaxCalls != 1
+            || authorization.Resources.Count != 1 || authorization.Resources[0].Spec != "media:image/*"
+            || authorization.Subject?.Kind != "local_user")
+        {
+            Fail("workflow run.authorize gated grant shape mismatch");
+            return;
+        }
         var resolution = _session.LastApprovalResolution;
         if (resolution is null || resolution.Status != "approved" || resolution.Decision != "approve"
             || resolution.AlreadyResolved)
@@ -2780,15 +2949,10 @@ public partial class MainWindow : Window
             Fail("workflow approvals.resolve approve did not return approved/approve/alreadyResolved=false");
             return;
         }
-        if (_session.LastRunAuthorization is not null)
-        {
-            Fail("workflow approve-only path called run.authorize");
-            return;
-        }
         var feedbackAfterConfirm = _approvalsFeedbackText.Text ?? string.Empty;
         System.Console.WriteLine("[app] auto-workflow-approval: after confirm resolution=" + resolution.Status
-            + "/" + (resolution.Decision ?? "-") + " lastRunAuthorization=null"
-            + " workflowFeedback=" + (feedbackAfterConfirm.Contains("workflow 审批卡", StringComparison.Ordinal) ? "true" : "false"));
+            + "/" + (resolution.Decision ?? "-") + " grantId=" + authorization.GrantId
+            + " workflowFeedback=" + (feedbackAfterConfirm.Contains("授权本次运行", StringComparison.Ordinal) ? "true" : "false"));
 
         deadline = DateTime.UtcNow.AddSeconds(20);
         while (DateTime.UtcNow < deadline && !IsTerminalWorkflowStatus(_workflowRunStatus?.Status))
@@ -2833,6 +2997,23 @@ public partial class MainWindow : Window
             Fail("expected exactly 1 governance Allow for kitx.desktop.set-wallpaper, actual=" + setWallpaperAllows.Count);
             return;
         }
+        await _session.RefreshGrantsAsync();
+        if (_session.Grants is null)
+        {
+            Fail("grants.list failed after approved terminal");
+            return;
+        }
+        var workflowGrantsAfter = _session.Grants.Grants.Where(g => g.GrantId.StartsWith("grant-workflow-", StringComparison.Ordinal)).ToList();
+        System.Console.WriteLine("[app] auto-workflow-approval: workflow grants after terminal=" + workflowGrantsAfter.Count
+            + " revoked=" + workflowGrantsAfter.Count(g => g.RevokedAtUnixMs is not null) + "/" + workflowGrantsAfter.Count
+            + " includesAuthorized=" + workflowGrantsAfter.Any(g => g.GrantId == authorization.GrantId));
+        if (workflowGrantsAfter.Count != started.AuthorizationGrants + 1
+            || workflowGrantsAfter.Any(g => g.RevokedAtUnixMs is null)
+            || !workflowGrantsAfter.Any(g => g.GrantId == authorization.GrantId))
+        {
+            Fail("all plan+card workflow grants must be revoked after terminal");
+            return;
+        }
 
         var traceOk = await LoadWorkflowTraceFromUiAsync(append: false);
         if (!traceOk || _workflowTraceResult is null || !_workflowTraceResult.Available)
@@ -2870,7 +3051,8 @@ public partial class MainWindow : Window
 
         System.Console.WriteLine("[app] auto-workflow-approval: PASS approvalId=" + card.ApprovalId
             + " workflowId=" + validation.WorkflowId + " status=succeeded exitCode=0"
-            + " setWallpaperAllowCount=1 noRunAuthorize=true");
+            + " setWallpaperAllowCount=1 authorizationGrant=" + authorization.GrantId
+            + " planAndCardGrantsRevoked=true");
         await ShowPageAsync("startup");
     }
 
@@ -2914,6 +3096,8 @@ public partial class MainWindow : Window
             && _workflowTraceResult.Total > _workflowTraceEvents.Count
             && _workflowTraceEvents.Count > 0;
 
+        _workflowPlanConsentCheckBox.IsEnabled = connected && !busy
+            && _workflowValidation?.AuthorizationPlan is not null;
         _workflowValidationText.Text = BuildWorkflowValidationText(connected);
         _workflowRunSummaryText.Text = BuildWorkflowRunSummaryText(connected);
         _workflowStepsText.Text = BuildWorkflowStepsText();
@@ -2963,6 +3147,35 @@ public partial class MainWindow : Window
         }
         if (validation.Issues.Count == 0)
             builder.Append(" —");
+        builder.Append("\nauthorizationPlan: ");
+        if (validation.AuthorizationPlan is not { } plan)
+        {
+            builder.Append("null（无 plan / 无 planDigest；不能同意并携带 digest 启动）");
+            if (!string.IsNullOrEmpty(validation.AuthorizationPlanError))
+                builder.Append(" · authorizationPlanError=").Append(validation.AuthorizationPlanError);
+            builder.Append('\n');
+        }
+        else
+        {
+            builder.Append("\n  schema: ").Append(ConsoleText.Optional(plan.Schema))
+                .Append(" · planDigest: ").Append(ConsoleText.Optional(plan.PlanDigest))
+                .Append("\n  workflowId: ").Append(ConsoleText.Optional(plan.WorkflowId))
+                .Append(" · workflowRevision: ").Append(plan.WorkflowRevision)
+                .Append(" · empty: ").Append(plan.Empty ? "true" : "false").Append('\n');
+            builder.Append("  entries (").Append(plan.Entries.Count).Append("):");
+            foreach (var entry in plan.Entries)
+            {
+                builder.Append("\n    ").Append(entry.Capability)
+                    .Append(" · resources=[").Append(string.Join(", ", entry.Resources)).Append("]")
+                    .Append(" · maxCalls=").Append(entry.MaxCalls)
+                    .Append(" · requireApproval=").Append(entry.RequireApproval ? "true" : "false");
+            }
+            if (plan.Entries.Count == 0)
+                builder.Append(" —");
+            builder.Append("\n  gated (").Append(plan.Gated.Count).Append("): ")
+                .Append(plan.Gated.Count == 0 ? "—" : string.Join(", ", plan.Gated)).Append('\n');
+            builder.Append("  consent: 看清后勾选「我已确认本次运行授权计划」；Run 只在勾选时携带 planDigest（run.start 仅安装 ungated entries 的窄 Grant；gated 仍须 run.authorize → approve）。\n");
+        }
         return builder.ToString();
     }
 
@@ -2976,7 +3189,9 @@ public partial class MainWindow : Window
             .Append(" · traceId: ").Append(started.TraceId)
             .Append(" · run.start.status: ").Append(started.Status)
             .Append(" · workflowId: ").Append(started.WorkflowId ?? "—")
-            .Append(" · workflowRevision: ").Append(started.WorkflowRevision?.ToString() ?? "—").Append('\n');
+            .Append(" · workflowRevision: ").Append(started.WorkflowRevision?.ToString() ?? "—")
+            .Append(" · authorizationPlanDigest: ").Append(started.AuthorizationPlanDigest ?? "—")
+            .Append(" · authorizationGrants: ").Append(started.AuthorizationGrants).Append('\n');
         if (_workflowRunStatus is not { } status)
         {
             builder.Append("run.status: 尚未刷新。点击「刷新 run.status」调用 run.status（只含摘要，不含 outputs/record/trace 原文）。");
@@ -3067,8 +3282,29 @@ public partial class MainWindow : Window
     {
         _workflowDefinitionBox.Text = WorkflowExamples.SystemInfoJson;
         _workflowInputsBox.Text = WorkflowExamples.SystemInfoInputsJson;
-        SetWorkflowFeedback("已加载 system-info 示例（输入 includeProcess=true）。先点「校验」，再点「启动 Workflow run」。", "#BFE3C9");
+        SetWorkflowFeedback("已加载 system-info 示例（输入 includeProcess=true）。先点「校验」，看清 authorizationPlan 后勾选确认，再点「启动 Workflow run」。", "#BFE3C9");
         await Task.CompletedTask;
+    }
+
+    private void OnWorkflowInputsChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (_workflowValidation is null && _workflowValidatedDefinitionText is null && _workflowValidatedInputsText is null)
+            return;
+        _workflowValidation = null;
+        _workflowValidatedDefinitionText = null;
+        _workflowValidatedInputsText = null;
+        if (_workflowPlanConsentCheckBox.IsChecked == true)
+            _workflowPlanConsentCheckBox.IsChecked = false;
+        System.Console.WriteLine("[app] workflow definition/inputs changed -> validation and plan consent cleared");
+        Render();
+    }
+
+    private void OnWorkflowPlanConsentChanged(object? sender, RoutedEventArgs e)
+    {
+        var consent = _workflowPlanConsentCheckBox.IsChecked == true;
+        System.Console.WriteLine("[app] workflow.plan.consent checked=" + (consent ? "true" : "false")
+            + " planDigest=" + (_workflowValidation?.AuthorizationPlan?.PlanDigest ?? "-"));
+        RenderWorkflow();
     }
 
     private bool TryReadWorkflowDefinition(bool parseInputs, out JsonElement definition, out JsonElement? inputs)
@@ -3124,20 +3360,35 @@ public partial class MainWindow : Window
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var result = await _session.ValidateWorkflowAsync(definition, timeout.Token);
             _workflowValidation = result;
+            _workflowValidatedDefinitionText = _workflowDefinitionBox.Text ?? string.Empty;
+            _workflowValidatedInputsText = _workflowInputsBox.Text ?? string.Empty;
+            _workflowPlanConsentCheckBox.IsChecked = false;
+            var validatedPlan = result.AuthorizationPlan;
             System.Console.WriteLine("[app] workflow.validate workflowId=" + result.WorkflowId
                 + " workflowRevision=" + result.WorkflowRevision + " valid=" + (result.Valid ? "true" : "false")
                 + " runnable=" + (result.Runnable ? "true" : "false")
                 + " errorCount=" + result.ErrorCount + " warningCount=" + result.WarningCount
                 + " issues=" + result.Issues.Count + " order=[" + string.Join(",", result.Order) + "]"
-                + " normalizedEdges=" + result.NormalizedEdges + " availability=" + result.Availability.Count);
+                + " normalizedEdges=" + result.NormalizedEdges + " availability=" + result.Availability.Count
+                + " authorizationPlan=" + (validatedPlan is null ? "null" : "present")
+                + " planDigest=" + (validatedPlan?.PlanDigest ?? "-")
+                + " planEntries=" + (validatedPlan?.Entries.Count.ToString() ?? "-")
+                + " planGated=" + (validatedPlan?.Gated.Count.ToString() ?? "-")
+                + " planEmpty=" + (validatedPlan?.Empty.ToString() ?? "-")
+                + " planError=" + (result.AuthorizationPlanError ?? "-"));
             SetWorkflowFeedback("workflow.validate 返回：valid=" + (result.Valid ? "true" : "false")
                 + " · runnable=" + (result.Runnable ? "true" : "false")
-                + " · errorCount=" + result.ErrorCount + " · issues=" + result.Issues.Count, result.Valid ? "#BFE3C9" : "#F1C56A");
+                + " · errorCount=" + result.ErrorCount + " · issues=" + result.Issues.Count
+                + " · authorizationPlan=" + (validatedPlan is null ? "null" : validatedPlan.PlanDigest)
+                + "。看清 plan 后勾选确认，再 Run。", result.Valid ? "#BFE3C9" : "#F1C56A");
             return true;
         }
         catch (Exception exception)
         {
             _workflowValidation = null;
+            _workflowValidatedDefinitionText = null;
+            _workflowValidatedInputsText = null;
+            _workflowPlanConsentCheckBox.IsChecked = false;
             SetWorkflowFeedback("workflow.validate 失败：" + DescribeWorkflowError(exception), "#FF9AA2");
             System.Console.WriteLine("[app] workflow.validate failed: " + ConsoleStartupSession.DescribeError(exception));
             return false;
@@ -3155,6 +3406,28 @@ public partial class MainWindow : Window
             return false;
         if (!TryReadWorkflowDefinition(parseInputs: true, out var definition, out var inputs))
             return false;
+        if (_workflowValidation is not { } validation
+            || validation.AuthorizationPlan is not { } authorizationPlan
+            || string.IsNullOrWhiteSpace(authorizationPlan.PlanDigest)
+            || !string.Equals(_workflowValidatedDefinitionText, _workflowDefinitionBox.Text ?? string.Empty, StringComparison.Ordinal)
+            || !string.Equals(_workflowValidatedInputsText, _workflowInputsBox.Text ?? string.Empty, StringComparison.Ordinal))
+        {
+            SetWorkflowFeedback("未启动：请先对当前 definition（以及相同 inputs）执行 workflow.validate，并取得当前有效的 authorizationPlan / planDigest；definition 或 inputs 变更必须重新校验。", "#FF9AA2");
+            System.Console.WriteLine("[app] workflow.run.start blocked: no current authorizationPlan digest / validation stale");
+            return false;
+        }
+        if (!validation.Valid || !validation.Runnable)
+        {
+            SetWorkflowFeedback("未启动：当前 workflow.validate 不是 valid/runnable（valid=" + (validation.Valid ? "true" : "false")
+                + " · runnable=" + (validation.Runnable ? "true" : "false") + "）。", "#FF9AA2");
+            return false;
+        }
+        if (_workflowPlanConsentCheckBox.IsChecked != true)
+        {
+            SetWorkflowFeedback("未启动：请先看清 authorizationPlan，并勾选「我已确认本次运行授权计划」；未勾选不会携带 planDigest，也不会启动。", "#FF9AA2");
+            System.Console.WriteLine("[app] workflow.run.start blocked: plan consent checkbox not checked planDigest=" + authorizationPlan.PlanDigest);
+            return false;
+        }
 
         _workflowBusy = true;
         Render();
@@ -3162,17 +3435,21 @@ public partial class MainWindow : Window
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var started = await _session.StartWorkflowRunAsync(
-                new NodeWorkflowRunStartRequest(definition, inputs), timeout.Token);
+                new NodeWorkflowRunStartRequest(definition, inputs, AuthorizationPlanDigest: authorizationPlan.PlanDigest), timeout.Token);
             _workflowRunStarted = started;
             _workflowRunStatus = null;
             _workflowTraceResult = null;
             _workflowTraceEvents.Clear();
             System.Console.WriteLine("[app] workflow.run.start runId=" + started.RunId + " traceId=" + started.TraceId
                 + " status=" + started.Status + " workflowId=" + (started.WorkflowId ?? "-")
-                + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-"));
-            SetWorkflowFeedback("run.start(kind=workflow) 已受理：runId=" + started.RunId
+                + " workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "-")
+                + " authorizationPlanDigest=" + (started.AuthorizationPlanDigest ?? "-")
+                + " authorizationGrants=" + started.AuthorizationGrants);
+            SetWorkflowFeedback("run.start(kind=workflow) 已受理（已带确认 planDigest）：runId=" + started.RunId
                 + " · traceId=" + started.TraceId + " · workflowId=" + (started.WorkflowId ?? "—")
                 + " · workflowRevision=" + (started.WorkflowRevision?.ToString() ?? "—")
+                + " · authorizationPlanDigest=" + (started.AuthorizationPlanDigest ?? "—")
+                + " · authorizationGrants=" + started.AuthorizationGrants
                 + "。worker 异步推进；点「刷新 run.status」或「获取 run.trace」。", "#BFE3C9");
 
             try

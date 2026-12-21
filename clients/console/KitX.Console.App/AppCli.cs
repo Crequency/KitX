@@ -18,6 +18,9 @@ public sealed record AppCli
     /// <summary>Gated test-only opt-in: add --with-scenario-providers + --grant-resource media:image/* to the Node args.</summary>
     public bool DevTestScenarios { get; init; }
 
+    /// <summary>Gated test-only opt-in for default u-local: add --with-scenario-providers only (no test identity/resource grant).</summary>
+    public bool WithTestScenarios { get; init; }
+
     /// <summary>Headless startup flow (no window) for automated smoke.</summary>
     public bool Probe { get; init; }
 
@@ -38,6 +41,12 @@ public sealed record AppCli
 
     /// <summary>Headless real-Node scenario-wallpaper workflow pending-cancel probe (needs dev-test identity + scenarios).</summary>
     public bool ProbeWorkflowCancel { get; init; }
+
+    /// <summary>Headless real-Node default u-local system-info plan-consent probe (KITX_CONSOLE_SMOKE=1).</summary>
+    public bool ProbeWorkflowPlan { get; init; }
+
+    /// <summary>Headless real-Node default u-local scenario-wallpaper plan-consent + gated run.authorize probe (KITX_CONSOLE_SMOKE=1 + --with-test-scenarios).</summary>
+    public bool ProbeWorkflowPlanApproval { get; init; }
 
     /// <summary>--probe-expect denied|succeeded: explicitly assert the system.info invoke outcome (optional).</summary>
     public string? ProbeExpect { get; init; }
@@ -103,12 +112,16 @@ public sealed record AppCli
             arguments.Add("--identity");
             arguments.Add(DevTestIdentityLabel!);
         }
+        if (DevTestScenarios || WithTestScenarios)
+        {
+            // Gated test-only opt-in: register the testOnly scenario providers. Never passed
+            // by default / production. --dev-test-scenarios additionally adds the narrow test
+            // resource grant its identity wildcard uses; --with-test-scenarios (u-local) does
+            // NOT add any grant — the authorizationPlan digest is the only consent/grant path.
+            arguments.Add("--with-scenario-providers");
+        }
         if (DevTestScenarios)
         {
-            // Gated test-only opt-in (requires KITX_CONSOLE_SMOKE=1 + --dev-test-identity):
-            // register the testOnly scenario providers and the narrow test resource grant their
-            // media:image/* capability contract needs. Never passed by default / production.
-            arguments.Add("--with-scenario-providers");
             arguments.Add("--grant-resource");
             arguments.Add("media:image/*");
         }
@@ -120,6 +133,7 @@ public sealed record AppCli
         string? nodePath = null;
         string? devLabel = null;
         var devTestScenarios = false;
+        var withTestScenarios = false;
         var probe = false;
         var probeApproval = false;
         var probeApprovalApprove = false;
@@ -127,6 +141,8 @@ public sealed record AppCli
         var probeWorkflow = false;
         var probeWorkflowApproval = false;
         var probeWorkflowCancel = false;
+        var probeWorkflowPlan = false;
+        var probeWorkflowPlanApproval = false;
         int? autoCloseMs = null;
         var autoInvoke = false;
         var autoPages = false;
@@ -151,6 +167,9 @@ public sealed record AppCli
                 case "--dev-test-scenarios":
                     devTestScenarios = true;
                     break;
+                case "--with-test-scenarios":
+                    withTestScenarios = true;
+                    break;
                 case "--probe":
                     probe = true;
                     break;
@@ -171,6 +190,12 @@ public sealed record AppCli
                     break;
                 case "--probe-workflow-cancel":
                     probeWorkflowCancel = true;
+                    break;
+                case "--probe-workflow-plan":
+                    probeWorkflowPlan = true;
+                    break;
+                case "--probe-workflow-plan-approval":
+                    probeWorkflowPlanApproval = true;
                     break;
                 case "--probe-expect":
                     probeExpect = NextValue(args, ref index, "--probe-expect");
@@ -229,6 +254,8 @@ public sealed record AppCli
             throw new ArgumentException("--dev-test-scenarios requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
         if (devTestScenarios && string.IsNullOrWhiteSpace(devLabel))
             throw new ArgumentException("--dev-test-scenarios requires --dev-test-identity <label> (dev-test only).");
+        if (withTestScenarios && !SmokeGateEnabled)
+            throw new ArgumentException("--with-test-scenarios requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
         if (probeWorkflow && !SmokeGateEnabled)
             throw new ArgumentException("--probe-workflow requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
         if (probeWorkflow && (probe || probeApproval || probeApprovalApprove || probeApprovalAuthorize))
@@ -245,6 +272,20 @@ public sealed record AppCli
             throw new ArgumentException("--probe-workflow-cancel cannot be combined with another probe.");
         if (probeWorkflowCancel && (string.IsNullOrWhiteSpace(devLabel) || !devTestScenarios))
             throw new ArgumentException("--probe-workflow-cancel requires --dev-test-identity <label> and --dev-test-scenarios.");
+        if (probeWorkflowPlan && !SmokeGateEnabled)
+            throw new ArgumentException("--probe-workflow-plan requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+        if (probeWorkflowPlan && (probe || probeApproval || probeApprovalApprove || probeApprovalAuthorize || probeWorkflow || probeWorkflowApproval || probeWorkflowCancel || probeWorkflowPlanApproval))
+            throw new ArgumentException("--probe-workflow-plan cannot be combined with another probe.");
+        if (probeWorkflowPlan && !string.IsNullOrWhiteSpace(devLabel))
+            throw new ArgumentException("--probe-workflow-plan requires default u-local identity (do not pass --dev-test-identity).");
+        if (probeWorkflowPlanApproval && !SmokeGateEnabled)
+            throw new ArgumentException("--probe-workflow-plan-approval requires environment variable " + SmokeGateVariable + "=1 (test / smoke only).");
+        if (probeWorkflowPlanApproval && (probe || probeApproval || probeApprovalApprove || probeApprovalAuthorize || probeWorkflow || probeWorkflowApproval || probeWorkflowCancel || probeWorkflowPlan))
+            throw new ArgumentException("--probe-workflow-plan-approval cannot be combined with another probe.");
+        if (probeWorkflowPlanApproval && !string.IsNullOrWhiteSpace(devLabel))
+            throw new ArgumentException("--probe-workflow-plan-approval requires default u-local identity (do not pass --dev-test-identity).");
+        if (probeWorkflowPlanApproval && !withTestScenarios)
+            throw new ArgumentException("--probe-workflow-plan-approval requires --with-test-scenarios (testOnly scenario providers, env-gated).");
         if (autoWorkflowApproval && (string.IsNullOrWhiteSpace(devLabel) || !devTestScenarios))
             throw new ArgumentException("--auto-workflow-approval requires --dev-test-identity <label> and --dev-test-scenarios.");
         if (probeApprovalAuthorize && !SmokeGateEnabled)
@@ -261,6 +302,7 @@ public sealed record AppCli
             NodePath = nodePath,
             DevTestIdentityLabel = devLabel,
             DevTestScenarios = devTestScenarios,
+            WithTestScenarios = withTestScenarios,
             Probe = probe,
             ProbeApproval = probeApproval,
             ProbeApprovalApprove = probeApprovalApprove,
@@ -268,6 +310,8 @@ public sealed record AppCli
             ProbeWorkflow = probeWorkflow,
             ProbeWorkflowApproval = probeWorkflowApproval,
             ProbeWorkflowCancel = probeWorkflowCancel,
+            ProbeWorkflowPlan = probeWorkflowPlan,
+            ProbeWorkflowPlanApproval = probeWorkflowPlanApproval,
             ProbeExpect = probeExpect,
             AutoCloseMs = autoCloseMs,
             AutoInvoke = autoInvoke,
@@ -312,6 +356,12 @@ public sealed record AppCli
                                     --with-scenario-providers and a test identity resource grant
                                     --grant-resource media:image/* (for scenario-wallpaper's
                                     testOnly providers). Never on by default; not production.
+          --with-test-scenarios      GATED TEST-ONLY OPT-IN (requires KITX_CONSOLE_SMOKE=1 only):
+                                    starts Node with --with-scenario-providers but WITHOUT any
+                                    --identity/--grant-resource test grant. For default u-local
+                                    production plan-consent probes: testOnly providers are
+                                    visible, but execution requires the validated planDigest
+                                    (ungated plan grants) and run.authorize for gated cards.
           --probe                   Run the same startup flow headless (no window), print the
                                     ready / capabilities / system.info result, then exit. Prints
                                     the system.info outcome (succeeded|denied). Exit 0 means the
@@ -351,14 +401,15 @@ public sealed record AppCli
                                     without identity (default u-local) expects a permission error.
           --probe-workflow-approval  GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1,
                                     --dev-test-identity console-ui, --dev-test-scenarios; not
-                                    combinable with other probes). Real scenario-wallpaper
-                                    workflow: validate -> run kind=workflow -> pending workflow
-                                    approval card (no authorizationScope) -> approve-only via
-                                    approvals.resolve (never run.authorize) -> succeeded exit0,
-                                    set-wallpaper succeeded, trace shows approval.decided /
-                                    node.succeeded / run.finished, audit Allow set-wallpaper
-                                    exactly 1. Then a second run is denied: terminal failed,
-                                    error workflow.approval_denied, no set-wallpaper execution.
+                                    combinable with other probes). Real dev-test scenario-wallpaper:
+                                    validate authorizationPlan -> run.start with planDigest ->
+                                    pending workflow card (eligible authorizationScope) ->
+                                    run.authorize gated grant -> approvals.resolve approve ->
+                                    succeeded exit0, set-wallpaper succeeded, trace approval.decided /
+                                    node.succeeded / run.finished, audit Allow set-wallpaper exactly
+                                    1, plan+card grants revoked. Second run is denied -> failed
+                                    workflow.approval_denied, no new Allow. (Production u-local path
+                                    is --probe-workflow-plan-approval.)
           --probe-workflow-cancel   GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1,
                                     --dev-test-identity console-ui, --dev-test-scenarios; not
                                     combinable with other probes). Real scenario-wallpaper
@@ -369,6 +420,23 @@ public sealed record AppCli
                                     cancelled, steps.wallpaper not succeeded, zero
                                     set-wallpaper Allow audit, trace cancel/failed semantics
                                     with redaction and no wallpaper success. Failure exit1.
+          --probe-workflow-plan      GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1;
+                                    default u-local grants=0, no --dev-test-identity, not
+                                    combinable with other probes). system-info: validate returns
+                                    server-derived authorizationPlan -> explicit planDigest ->
+                                    run.start authorizationPlanDigest -> authorizationGrants=1
+                                    -> succeeded exit0 steps -> 2 governance Allows -> plan grant
+                                    revoked after terminal -> trace. Tests explicit plan consent.
+          --probe-workflow-plan-approval
+                                    GATED TEST/SMOKE ONLY (requires KITX_CONSOLE_SMOKE=1 +
+                                    --with-test-scenarios; default u-local, no --dev-test-identity;
+                                    not combinable with other probes). Production scenario:
+                                    authorizationPlan entries gallery/style only (gated
+                                    set-wallpaper) -> digest consent -> authorizationGrants=2 ->
+                                    pending eligible authorizationScope -> run.authorize
+                                    grant-workflow-* -> approvals.resolve approve -> succeeded
+                                    exit0 usage -> audit Allow set-wallpaper=1 -> all 3 grants
+                                    revoked. The real u-local grants0 authorization path.
           --help                    Show this help.
 
         TEST / SMOKE-ONLY flags (--auto-* require KITX_CONSOLE_SMOKE=1; otherwise exit 2):

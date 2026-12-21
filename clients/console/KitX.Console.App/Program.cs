@@ -52,6 +52,12 @@ internal static class Program
         if (cli.ProbeWorkflowCancel)
             return ProbeRunner.RunWorkflowCancelProbeAsync(cli).GetAwaiter().GetResult();
 
+        if (cli.ProbeWorkflowPlan)
+            return ProbeRunner.RunWorkflowPlanProbeAsync(cli).GetAwaiter().GetResult();
+
+        if (cli.ProbeWorkflowPlanApproval)
+            return ProbeRunner.RunWorkflowPlanApprovalProbeAsync(cli).GetAwaiter().GetResult();
+
         try
         {
             var lifetimeExitCode = BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);

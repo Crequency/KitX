@@ -260,8 +260,9 @@ public sealed record NodeApprovalsListQuery(
 public sealed record NodeApprovalRetention(int Terminal, int MaxPending);
 
 /// <summary>
-/// Server-derived read-only hint from approvals.list (only pending eligible Agent tool cards).
-/// Not part of cardDigest; never trusted for issuance (run.authorize re-derives scope server-side).
+/// Server-derived read-only hint from approvals.list (pending eligible Agent cards and workflow
+/// approval cards; workflow scope is gated to the card capability). Not part of cardDigest;
+/// never trusted for issuance (run.authorize re-derives scope server-side).
 /// </summary>
 public sealed record NodeAuthorizationScope(
     bool Eligible,
@@ -322,7 +323,8 @@ public sealed record NodeWorkflowApprovalResource(
 
 /// <summary>
 /// Workflow approval card material (approvals.list workflow object): prompt, gates, inputs summaries,
-/// resources, permissions/effects, materialDigest. No raw input/output; authorizationScope is null for workflow.
+/// resources, permissions/effects, materialDigest. No raw input/output. The separate
+/// authorizationScope hint may be eligible for a workflow approval card now (run.authorize workflow branch).
 /// </summary>
 public sealed record NodeWorkflowApprovalMaterial(
     string? ApprovalId,
@@ -449,6 +451,25 @@ public sealed record NodeWorkflowAvailability(
     string? Reason
 );
 
+/// <summary>One server-derived authorizationPlan entry (ungated capability, resources, maxCalls, requireApproval=false).</summary>
+public sealed record NodeWorkflowAuthorizationPlanEntry(
+    string Capability,
+    IReadOnlyList<string> Resources,
+    long MaxCalls,
+    bool RequireApproval
+);
+
+/// <summary>Server-derived workflow authorization plan returned by workflow.validate (consent material, not a grant).</summary>
+public sealed record NodeWorkflowAuthorizationPlan(
+    string Schema,
+    string PlanDigest,
+    string WorkflowId,
+    long WorkflowRevision,
+    IReadOnlyList<NodeWorkflowAuthorizationPlanEntry> Entries,
+    IReadOnlyList<string> Gated,
+    bool Empty
+);
+
 /// <summary>workflow.validate result: static validation only (no run, no authorize).</summary>
 public sealed record NodeWorkflowValidateResult(
     string WorkflowId,
@@ -461,7 +482,9 @@ public sealed record NodeWorkflowValidateResult(
     NodeWorkflowRequirements Requirements,
     long NormalizedEdges,
     IReadOnlyList<NodeWorkflowAvailability> Availability,
-    bool Runnable
+    bool Runnable,
+    NodeWorkflowAuthorizationPlan? AuthorizationPlan = null,
+    string? AuthorizationPlanError = null
 );
 
 /// <summary>
@@ -473,7 +496,8 @@ public sealed record NodeWorkflowRunStartRequest(
     JsonElement? Inputs = null,
     string? RunId = null,
     string? TraceId = null,
-    long? DeadlineMs = null
+    long? DeadlineMs = null,
+    string? AuthorizationPlanDigest = null
 );
 
 public sealed record NodeWorkflowRunStartResult(
@@ -481,7 +505,9 @@ public sealed record NodeWorkflowRunStartResult(
     string TraceId,
     string Status,
     string? WorkflowId,
-    long? WorkflowRevision
+    long? WorkflowRevision,
+    string? AuthorizationPlanDigest = null,
+    int AuthorizationGrants = 0
 );
 
 /// <summary>One workflow step summary from run.status (no outputs/inputs).</summary>

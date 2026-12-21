@@ -821,6 +821,37 @@ public sealed class NodeIpcClient : IAsyncDisposable
             }
         }
 
+        NodeWorkflowAuthorizationPlan? authorizationPlan = null;
+        if (result.TryGetProperty("authorizationPlan", out var authorizationPlanProperty)
+            && authorizationPlanProperty.ValueKind == JsonValueKind.Object)
+        {
+            var planEntries = new List<NodeWorkflowAuthorizationPlanEntry>();
+            if (authorizationPlanProperty.TryGetProperty("entries", out var planEntriesProperty)
+                && planEntriesProperty.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var entry in planEntriesProperty.EnumerateArray())
+                {
+                    if (entry.ValueKind != JsonValueKind.Object)
+                        continue;
+                    planEntries.Add(new NodeWorkflowAuthorizationPlanEntry(
+                        ReadString(entry, "capability") ?? string.Empty,
+                        ReadStringArray(entry, "resources"),
+                        GetLong(entry, "maxCalls") ?? 0,
+                        GetBool(entry, "requireApproval")
+                    ));
+                }
+            }
+            authorizationPlan = new NodeWorkflowAuthorizationPlan(
+                ReadString(authorizationPlanProperty, "schema") ?? string.Empty,
+                ReadString(authorizationPlanProperty, "planDigest") ?? string.Empty,
+                ReadString(authorizationPlanProperty, "workflowId") ?? string.Empty,
+                GetLong(authorizationPlanProperty, "workflowRevision") ?? 0,
+                planEntries,
+                ReadStringArray(authorizationPlanProperty, "gated"),
+                GetBool(authorizationPlanProperty, "empty")
+            );
+        }
+
         return new NodeWorkflowValidateResult(
             ReadString(result, "workflowId") ?? string.Empty,
             GetLong(result, "workflowRevision") ?? 0,
@@ -832,7 +863,9 @@ public sealed class NodeIpcClient : IAsyncDisposable
             requirements,
             GetLong(result, "normalizedEdges") ?? 0,
             availability,
-            GetBool(result, "runnable")
+            GetBool(result, "runnable"),
+            authorizationPlan,
+            ReadString(result, "authorizationPlanError")
         );
     }
 
@@ -866,6 +899,8 @@ public sealed class NodeIpcClient : IAsyncDisposable
             parameters["traceId"] = request.TraceId;
         if (request.DeadlineMs is not null)
             parameters["deadline"] = request.DeadlineMs.Value;
+        if (!string.IsNullOrWhiteSpace(request.AuthorizationPlanDigest))
+            parameters["authorizationPlanDigest"] = request.AuthorizationPlanDigest;
 
         var frame = await SendRequestAsync(
                 NewRequestId("console-workflow-run-start"),
@@ -881,7 +916,9 @@ public sealed class NodeIpcClient : IAsyncDisposable
             ReadString(result, "traceId") ?? string.Empty,
             ReadString(result, "status") ?? "unknown",
             ReadString(result, "workflowId"),
-            GetLong(result, "workflowRevision")
+            GetLong(result, "workflowRevision"),
+            ReadString(result, "authorizationPlanDigest"),
+            GetInt(result, "authorizationGrants") ?? 0
         );
     }
 
