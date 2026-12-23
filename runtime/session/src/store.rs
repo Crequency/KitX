@@ -8,7 +8,8 @@
 //!
 //! 生命周期：create_session / open_session 返回 SessionHandle 并在其生命周期内持有独占锁；
 //! Drop 句柄即释放。load_snapshot 是无锁只读视图（适合跨设备只读 / UI 预览）。
-//! 本 crate 不做 host 所有权鉴权：host_node_id 只是元数据锚点，由 Agent Runtime / kitx-fs 判定。
+//! host_node_id 是会话的单宿主所有权锚点：turn lease 只允许由匹配的 host Node 获取/续租/追加；
+//! 跨设备 host 转移需要后续独立控制面操作，不通过租约接管静默完成。
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -27,9 +28,9 @@ use crate::lock::{acquire_lock, FileLockBackend, LockBackend, LockGuard, LockMod
 use crate::redact::{RedactionHook, RedactionPolicy, RedactionSurface};
 use crate::transcript::{
     parse_transcript_bytes, validate_entry_id, validate_group, validate_kind, validate_title,
-    AppendRequest, SessionMeta, SessionSnapshot, SessionSummary, TranscriptCorruption,
-    TranscriptEntry, TranscriptParse, QUARANTINE_DIR, SESSION_LOCK_FILE, SESSION_META_FILE,
-    TRANSCRIPT_FILE,
+    ActiveTurnLease, AppendRequest, NewEntry, SessionMeta, SessionSnapshot, SessionSummary,
+    TranscriptCorruption, TranscriptEntry, TranscriptParse, QUARANTINE_DIR, SESSION_LOCK_FILE,
+    SESSION_META_FILE, TRANSCRIPT_FILE,
 };
 
 /// SessionStore 的可注入依赖。
@@ -650,13 +651,25 @@ impl SessionHandle {
         context_window(&self.entries, policy)
     }
 
-    /// 追加一条时间线记录。
+    /// 普通追加一条时间线记录（受活动租约约束）。
+    ///
+    /// 当会话存在未过期 `activeTurnLease` 时 fail-closed 返回 `TurnLeaseConflict`，
+    /// 调用方必须改用 [`SessionHandle::append_with_lease`]。
+    pub fn append(&mut self, request: AppendRequest) -> Result<AppendOutcome, SessionError> {
+        self.reject_if_active_lease_blocks_plain_append()?;
+        self.append_entry_inner(request)
+    }
+
+    /// 统一内部写入口：校验、redaction、幂等与落盘。调用方负责租约/CAS 校验。
     ///
     /// 1. 校验 kind / group / entryId；
     /// 2. 调用 redaction hook 处理 payload（Err -> RedactionRejected，不落盘）；
     /// 3. 若 entryId 已存在：内容相同则幂等返回 appended=false；不同则 IdempotencyConflict；
     /// 4. 追加写入一行 JSON + sync_data，然后更新内存状态。
-    pub fn append(&mut self, request: AppendRequest) -> Result<AppendOutcome, SessionError> {
+    fn append_entry_inner(
+        &mut self,
+        request: AppendRequest,
+    ) -> Result<AppendOutcome, SessionError> {
         let AppendRequest {
             entry_id,
             kind,
@@ -733,7 +746,7 @@ impl SessionHandle {
         })
     }
 
-    /// 乐观并发版本：仅在 revision == expected_revision 时调用 append。
+    /// 乐观并发版本：要求无未过期活动租约且 revision == expected_revision。
     ///
     /// 注意：若调用方同时依赖 entryId 幂等重放，应使用 append（相同 entryId 重放会返回
     /// appended=false）；append_checked 在重试时可能因 revision 已前进而报 RevisionConflict。
@@ -742,6 +755,7 @@ impl SessionHandle {
         expected_revision: u64,
         request: AppendRequest,
     ) -> Result<AppendOutcome, SessionError> {
+        self.reject_if_active_lease_blocks_plain_append()?;
         let actual = self.revision();
         if actual != expected_revision {
             return Err(SessionError::RevisionConflict {
@@ -749,7 +763,26 @@ impl SessionHandle {
                 actual,
             });
         }
-        self.append(request)
+        self.append_entry_inner(request)
+    }
+
+    fn reject_if_active_lease_blocks_plain_append(&self) -> Result<(), SessionError> {
+        let now = clock_now_unix_ms(self.store.config.clock.as_ref());
+        if let Some(lease) = &self.meta.active_turn_lease {
+            if lease.is_valid_at(now) {
+                return Err(SessionError::TurnLeaseConflict {
+                    detail: format!(
+                        "active lease {} (owner {}, turnSeq {}) is still valid until {} (now {}); use append_with_lease",
+                        lease.lease_id,
+                        lease.owner_host_node_id,
+                        lease.turn_seq,
+                        lease.expires_at_unix_ms,
+                        now
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// 修改展示标题并原子重写 session.json（不改变 revision，不写时间线）。
@@ -759,6 +792,247 @@ impl SessionHandle {
         }
         let mut updated = self.meta.clone();
         updated.title = title;
+        let dir = self.store.session_dir(&self.id);
+        write_meta_atomic(&dir, &updated)?;
+        self.meta = updated;
+        Ok(())
+    }
+
+    /// 当前活动回合租约（可能已过期；用 `is_valid_at(now)` 判断）。
+    pub fn active_turn_lease(&self) -> Option<&ActiveTurnLease> {
+        self.meta.active_turn_lease.as_ref()
+    }
+
+    /// 获取活动回合租约（必须在已持单写者锁的 SessionHandle 上执行）。
+    ///
+    /// - `owner_host_node_id` 必须与会话元数据 `hostNodeId` 严格一致（单宿主所有权，
+    ///   不允许借过期租约静默跨 host 接管）；
+    /// - `ttl_ms == 0` 或时间戳溢出 `i64::MAX` 时 fail-closed 拒绝；
+    /// - `expected_revision` 与当前 revision 不一致时返回 session.revision_conflict；
+    /// - 存在未过期租约时 fail-closed 返回 session.turn_lease_conflict；
+    /// - 前一个租约已过期时允许同一 host 接管，并以 checked_add 递增 turn_seq；
+    /// - 租约通过原子替换写入 session.json 的 activeTurnLease 字段。
+    pub fn acquire_turn_lease(
+        &mut self,
+        owner_host_node_id: &str,
+        run_id: Option<&str>,
+        ttl_ms: u64,
+        expected_revision: Option<u64>,
+    ) -> Result<ActiveTurnLease, SessionError> {
+        validate_lease_owner_host(owner_host_node_id)?;
+        if let Some(run_id) = run_id {
+            validate_lease_run_id(run_id)?;
+        }
+        if ttl_ms == 0 {
+            return Err(SessionError::InvalidArgument(
+                "ttl_ms must be greater than 0".to_string(),
+            ));
+        }
+        match self.meta.host_node_id.as_deref() {
+            Some(host) if host == owner_host_node_id => {}
+            Some(host) => {
+                return Err(SessionError::TurnLeaseConflict {
+                    detail: format!(
+                        "owner host node {owner_host_node_id:?} does not match session host node {host:?}; cross-host takeover is forbidden"
+                    ),
+                })
+            }
+            None => {
+                return Err(SessionError::TurnLeaseConflict {
+                    detail: format!(
+                        "session has no hostNodeId; cannot acquire turn lease for owner {owner_host_node_id:?}"
+                    ),
+                })
+            }
+        }
+        if let Some(expected) = expected_revision {
+            let actual = self.revision();
+            if actual != expected {
+                return Err(SessionError::RevisionConflict { expected, actual });
+            }
+        }
+        let now = clock_now_unix_ms(self.store.config.clock.as_ref());
+        let expires_at_unix_ms = checked_lease_expiry(now, ttl_ms)?;
+        let next_turn_seq = match &self.meta.active_turn_lease {
+            Some(existing) if existing.is_valid_at(now) => {
+                return Err(SessionError::TurnLeaseConflict {
+                    detail: format!(
+                        "active lease {} (owner {}, turnSeq {}) is still valid until {} (now {})",
+                        existing.lease_id,
+                        existing.owner_host_node_id,
+                        existing.turn_seq,
+                        existing.expires_at_unix_ms,
+                        now
+                    ),
+                });
+            }
+            Some(existing) => existing.turn_seq.max(self.meta.last_turn_seq),
+            None => self.meta.last_turn_seq,
+        };
+        let next_turn_seq =
+            next_turn_seq
+                .checked_add(1)
+                .ok_or_else(|| SessionError::TurnLeaseConflict {
+                    detail: "turnSeq overflow: cannot allocate a new turn sequence".to_string(),
+                })?;
+        let lease = ActiveTurnLease {
+            lease_id: format!("lease_{}", fresh_hex(24)),
+            turn_seq: next_turn_seq,
+            owner_host_node_id: owner_host_node_id.to_string(),
+            acquired_at_unix_ms: now,
+            expires_at_unix_ms,
+            run_id: run_id.map(str::to_string),
+        };
+        self.set_turn_state(Some(lease.clone()), Some(next_turn_seq))?;
+        Ok(lease)
+    }
+
+    /// 续租：仅当 lease_id 匹配且租约尚未过期时刷新 expires_at；否则 fail-closed。
+    ///
+    /// 额外拒绝零 TTL、时间戳溢出与时钟回拨（`now < acquiredAt` 或新过期时间早于
+    /// `acquiredAt`），避免写出无法反序列化的非法租约。
+    pub fn renew_turn_lease(
+        &mut self,
+        lease_id: &str,
+        ttl_ms: u64,
+    ) -> Result<ActiveTurnLease, SessionError> {
+        if ttl_ms == 0 {
+            return Err(SessionError::InvalidArgument(
+                "ttl_ms must be greater than 0".to_string(),
+            ));
+        }
+        let now = clock_now_unix_ms(self.store.config.clock.as_ref());
+        let current = match &self.meta.active_turn_lease {
+            Some(lease) => lease.clone(),
+            None => {
+                return Err(SessionError::TurnLeaseConflict {
+                    detail: "no active turn lease to renew".to_string(),
+                })
+            }
+        };
+        if current.lease_id != lease_id {
+            return Err(SessionError::TurnLeaseConflict {
+                detail: format!("leaseId mismatch: active lease is {}", current.lease_id),
+            });
+        }
+        if now < current.acquired_at_unix_ms {
+            return Err(SessionError::TurnLeaseConflict {
+                detail: format!(
+                    "clock moved backwards: now {now} is before lease {lease_id} acquiredAt {}",
+                    current.acquired_at_unix_ms
+                ),
+            });
+        }
+        if !current.is_valid_at(now) {
+            return Err(SessionError::TurnLeaseConflict {
+                detail: format!(
+                    "lease {lease_id} expired at {} (now {now})",
+                    current.expires_at_unix_ms
+                ),
+            });
+        }
+        let new_expires_at_unix_ms = checked_lease_expiry(now, ttl_ms)?;
+        if new_expires_at_unix_ms < current.acquired_at_unix_ms {
+            return Err(SessionError::TurnLeaseConflict {
+                detail: format!(
+                    "clock moved backwards: renewed expiresAt {new_expires_at_unix_ms} is before lease {lease_id} acquiredAt {}",
+                    current.acquired_at_unix_ms
+                ),
+            });
+        }
+        let mut renewed = current;
+        renewed.expires_at_unix_ms = new_expires_at_unix_ms;
+        self.set_active_turn_lease(Some(renewed.clone()))?;
+        Ok(renewed)
+    }
+
+    /// 释放租约：仅当 lease_id 匹配时清除；不匹配 / 无租约均拒绝（防误删他人租约）。
+    pub fn release_turn_lease(&mut self, lease_id: &str) -> Result<(), SessionError> {
+        let current = match &self.meta.active_turn_lease {
+            Some(lease) => lease.clone(),
+            None => {
+                return Err(SessionError::TurnLeaseConflict {
+                    detail: "no active turn lease to release".to_string(),
+                })
+            }
+        };
+        if current.lease_id != lease_id {
+            return Err(SessionError::TurnLeaseConflict {
+                detail: format!("leaseId mismatch: active lease is {}", current.lease_id),
+            });
+        }
+        self.set_active_turn_lease(None)
+    }
+
+    /// 重启恢复：清理已过期租约并返回被清理的租约；无租约或未过期返回 None。
+    pub fn recover_expired_lease(&mut self) -> Result<Option<ActiveTurnLease>, SessionError> {
+        let now = clock_now_unix_ms(self.store.config.clock.as_ref());
+        let expired = match &self.meta.active_turn_lease {
+            Some(lease) if !lease.is_valid_at(now) => lease.clone(),
+            _ => return Ok(None),
+        };
+        self.set_active_turn_lease(None)?;
+        Ok(Some(expired))
+    }
+
+    /// 带租约校验的追加：必须同时满足 lease_id 匹配且未过期、expected_revision == revision。
+    /// 任一不满足 fail-closed 拒绝，且不写入 transcript.jsonl。
+    pub fn append_with_lease(
+        &mut self,
+        lease_id: &str,
+        expected_revision: u64,
+        entry: NewEntry,
+    ) -> Result<TranscriptEntry, SessionError> {
+        let now = clock_now_unix_ms(self.store.config.clock.as_ref());
+        let current = match &self.meta.active_turn_lease {
+            Some(lease) => lease.clone(),
+            None => {
+                return Err(SessionError::TurnLeaseConflict {
+                    detail: "no active turn lease; acquire before appending".to_string(),
+                })
+            }
+        };
+        if current.lease_id != lease_id {
+            return Err(SessionError::TurnLeaseConflict {
+                detail: format!("leaseId mismatch: active lease is {}", current.lease_id),
+            });
+        }
+        if !current.is_valid_at(now) {
+            return Err(SessionError::TurnLeaseConflict {
+                detail: format!(
+                    "lease {lease_id} expired at {} (now {now})",
+                    current.expires_at_unix_ms
+                ),
+            });
+        }
+        let actual = self.revision();
+        if actual != expected_revision {
+            return Err(SessionError::RevisionConflict {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        let outcome = self.append_entry_inner(entry)?;
+        Ok(outcome.entry)
+    }
+
+    fn set_active_turn_lease(
+        &mut self,
+        lease: Option<ActiveTurnLease>,
+    ) -> Result<(), SessionError> {
+        self.set_turn_state(lease, None)
+    }
+
+    fn set_turn_state(
+        &mut self,
+        lease: Option<ActiveTurnLease>,
+        last_turn_seq: Option<u64>,
+    ) -> Result<(), SessionError> {
+        let mut updated = self.meta.clone();
+        updated.active_turn_lease = lease;
+        if let Some(seq) = last_turn_seq {
+            updated.last_turn_seq = seq;
+        }
         let dir = self.store.session_dir(&self.id);
         write_meta_atomic(&dir, &updated)?;
         self.meta = updated;
@@ -805,6 +1079,63 @@ impl SessionHandle {
 }
 
 // ------------------------------------------------------------------ helpers
+
+fn clock_now_unix_ms(clock: &dyn Clock) -> u64 {
+    let now = clock.now_unix_ms();
+    if now < 0 {
+        0
+    } else {
+        now as u64
+    }
+}
+
+/// 计算租约过期时间：拒绝零 TTL、u64 溢出与超过 `i64::MAX` 的时钟上限。
+fn checked_lease_expiry(now_unix_ms: u64, ttl_ms: u64) -> Result<u64, SessionError> {
+    if ttl_ms == 0 {
+        return Err(SessionError::InvalidArgument(
+            "ttl_ms must be greater than 0".to_string(),
+        ));
+    }
+    let expires_at = now_unix_ms.checked_add(ttl_ms).ok_or_else(|| {
+        SessionError::InvalidArgument(format!(
+            "ttl_ms {ttl_ms} overflows timestamp at now {now_unix_ms}"
+        ))
+    })?;
+    if expires_at > i64::MAX as u64 {
+        return Err(SessionError::InvalidArgument(format!(
+            "lease expiry {expires_at} exceeds i64::MAX"
+        )));
+    }
+    Ok(expires_at)
+}
+
+fn validate_lease_owner_host(owner: &str) -> Result<(), SessionError> {
+    if owner.trim().is_empty() || owner.chars().count() > 128 {
+        return Err(SessionError::InvalidArgument(
+            "owner_host_node_id must be a non-blank string of at most 128 chars".to_string(),
+        ));
+    }
+    if owner.chars().any(char::is_control) {
+        return Err(SessionError::InvalidArgument(
+            "owner_host_node_id must not contain control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_lease_run_id(run_id: &str) -> Result<(), SessionError> {
+    if run_id.trim().is_empty() || run_id.chars().count() > 256 {
+        return Err(SessionError::InvalidArgument(
+            "run_id must be a non-blank string of at most 256 chars".to_string(),
+        ));
+    }
+    if run_id.chars().any(char::is_control) {
+        return Err(SessionError::InvalidArgument(
+            "run_id must not contain control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 fn corrupt_detail(path: &Path, detail: String) -> SessionError {
     SessionError::Corrupt {

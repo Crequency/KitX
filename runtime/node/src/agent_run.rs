@@ -21,7 +21,10 @@ use kitx_governance::{
     RevokeOutcome,
 };
 use kitx_kernel::{Kernel, Principal};
-use kitx_standard::json::{JsonValue, Number};
+use kitx_model_gateway::observability::{DEFAULT_REDACTION_POLICY_ID, TRACE_SCHEMA_ID};
+use kitx_standard::json::{to_json_string, JsonValue, Number};
+
+use crate::session_bridge::redact_free_text;
 
 use crate::agent::{run_agent, run_agent_with_gateway_model, AgentApprovalChoice, AgentRunOptions};
 use crate::approval::RuntimeApprovalRecorder;
@@ -38,6 +41,13 @@ pub const MAX_AGENT_SCRIPT_STEPS: usize = 128;
 pub const MAX_AGENT_GOAL_CHARS: usize = 4096;
 /// 保留的终态 run 数量（内存，不持久化）。
 pub const MAX_RETAINED_RUNS: usize = 64;
+/// 单 Agent run 保留的脱敏 trace 信封上限（超出截断并标 storage_truncated）。
+pub const MAX_AGENT_TRACE_EVENTS: usize = 2_000;
+/// 单 Agent run 留存脱敏 trace 的总字节上限（超出截断并标 storage_truncated）。
+pub const MAX_AGENT_TRACE_BYTES: usize = 1024 * 1024;
+/// run.trace 对 Agent run 的默认/最大每页条数（与 workflow run 分页口径一致）。
+pub const DEFAULT_AGENT_TRACE_LIMIT: usize = 200;
+pub const MAX_AGENT_TRACE_LIMIT: usize = 500;
 
 /// 每 run 的 approval recorder 路由；由 assembly 的 GovernanceApproval dispatcher 实现。
 pub trait RecorderRoute: Send + Sync {
@@ -392,6 +402,14 @@ fn now_ms() -> u64 {
     crate::ulid::now_unix_ms()
 }
 
+#[derive(Clone, Debug)]
+struct RetainedAgentTrace {
+    events: Vec<JsonValue>,
+    total_events: usize,
+    storage_truncated: bool,
+    redaction: JsonValue,
+}
+
 struct RunEntry {
     trace_id: String,
     status: String,
@@ -400,6 +418,9 @@ struct RunEntry {
     exit_code: Option<i32>,
     error: Option<String>,
     cancel_requested: bool,
+    /// 已脱敏的 Agent Trace 事件留存（由 agent_trace_envelopes_document 产物构造；绝不存 raw）。
+    trace: Option<RetainedAgentTrace>,
+    trace_error: Option<String>,
 }
 
 #[derive(Default)]
@@ -426,6 +447,8 @@ struct HostInner {
     gateway_model: Mutex<Option<crate::agent::GatewayDecisionModelConfig>>,
     /// 串行化「检查 run running + 发 grant/记 binding」与「mark terminal + revoke」；不得等待 worker。
     lifecycle: Mutex<()>,
+    /// 单 run trace 留存上限：(最大事件数, 最大总字节数)。
+    trace_retention: Mutex<(usize, usize)>,
 }
 
 /// Agent run 管理器；clone 共享同一张 run 表与 registry。
@@ -658,7 +681,15 @@ impl AgentRunHost {
                 invocation_observer: Mutex::new(None),
                 gateway_model: Mutex::new(None),
                 lifecycle: Mutex::new(()),
+                trace_retention: Mutex::new((MAX_AGENT_TRACE_EVENTS, MAX_AGENT_TRACE_BYTES)),
             }),
+        }
+    }
+
+    /// 配置单 run 的 trace 留存上限（事件数, 总字节数）；仅影响此后完成的 run。
+    pub fn set_trace_retention_limits(&self, max_events: usize, max_bytes: usize) {
+        if let Ok(mut limits) = self.inner.trace_retention.lock() {
+            *limits = (max_events.max(1), max_bytes.max(1));
         }
     }
 
@@ -769,6 +800,8 @@ impl AgentRunHost {
                     exit_code: None,
                     error: None,
                     cancel_requested: false,
+                    trace: None,
+                    trace_error: None,
                 },
             );
             while table.runs.len() > MAX_RETAINED_RUNS {
@@ -825,6 +858,61 @@ impl AgentRunHost {
             pending_approvals,
             cancel_requested: entry.cancel_requested,
         })
+    }
+
+    /// run.trace：返回该 Agent run 已脱敏的 `kitx.trace/v1` 事件页（支持与 workflow 一致的
+    /// `afterSeq` / `limit` 分页）。run 不存在返回 None（由 Node 决定 run.not_found）。
+    /// 返回载荷区分分页 `hasMore` 与存储截断 `truncated`（事件/字节上限）。
+    pub fn trace(
+        &self,
+        run_id: &str,
+        after_seq: Option<u64>,
+        limit: Option<usize>,
+    ) -> Option<JsonValue> {
+        let table = self.inner.runs.lock().ok()?;
+        let entry = table.runs.get(run_id)?;
+        let Some(trace) = entry.trace.as_ref() else {
+            let reason = if entry.status == "running" {
+                "run_running".to_string()
+            } else {
+                entry
+                    .trace_error
+                    .clone()
+                    .unwrap_or_else(|| "trace_unavailable".to_string())
+            };
+            return Some(JsonValue::Object(vec![
+                ("runId".to_string(), text(run_id)),
+                ("traceId".to_string(), text(&entry.trace_id)),
+                ("available".to_string(), JsonValue::Bool(false)),
+                ("reason".to_string(), text(&reason)),
+                ("events".to_string(), JsonValue::Array(Vec::new())),
+                ("total".to_string(), number(0)),
+                ("returned".to_string(), number(0)),
+                ("hasMore".to_string(), JsonValue::Bool(false)),
+                ("truncated".to_string(), JsonValue::Bool(false)),
+            ]));
+        };
+        let page = page_agent_trace(trace, after_seq, limit);
+        let mut pairs: Vec<(&str, JsonValue)> = vec![
+            ("runId", text(run_id)),
+            ("traceId", text(&entry.trace_id)),
+            ("available", JsonValue::Bool(true)),
+            ("events", JsonValue::Array(page.events)),
+            ("total", number(page.total as u64)),
+            ("returned", number(page.returned as u64)),
+            ("hasMore", JsonValue::Bool(page.has_more)),
+            ("truncated", JsonValue::Bool(page.truncated)),
+        ];
+        if let Some(after) = after_seq {
+            pairs.push(("afterSeq", number(after)));
+        }
+        pairs.push(("redaction", page.redaction));
+        Some(JsonValue::Object(
+            pairs
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect(),
+        ))
     }
 
     /// 显式 opt-in 真实 gateway 模型；必须在 start 前调用。传 None 恢复默认 scripted。
@@ -1284,6 +1372,25 @@ fn run_worker(
             );
         }
     }
+    let (trace_max_events, trace_max_bytes) = {
+        let guard = inner
+            .trace_retention
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard
+    };
+    let (trace_view, trace_error) = match &result {
+        Ok(report) => match build_agent_trace_view(
+            &trace_id,
+            &report.payload,
+            trace_max_events,
+            trace_max_bytes,
+        ) {
+            Ok(view) => (Some(view), None),
+            Err(reason) => (None, Some(reason)),
+        },
+        Err(_) => (None, Some("trace_unavailable".to_string())),
+    };
     let _finish = inner
         .lifecycle
         .lock()
@@ -1292,6 +1399,8 @@ fn run_worker(
     if let Ok(mut table) = inner.runs.lock() {
         if let Some(entry) = table.runs.get_mut(&run_id) {
             entry.finished_at_ms = Some(now);
+            entry.trace = trace_view;
+            entry.trace_error = trace_error;
             match result {
                 Ok(report) => {
                     entry.exit_code = Some(report.exit_code);
@@ -1316,6 +1425,173 @@ fn run_worker(
                 table.finished_order.pop_front();
             }
         }
+    }
+}
+
+struct AgentTracePage {
+    events: Vec<JsonValue>,
+    total: usize,
+    returned: usize,
+    truncated: bool,
+    has_more: bool,
+    redaction: JsonValue,
+}
+
+/// 只从 `agent_trace_envelopes_document` 生成的脱敏 trace 文档构造只读事件视图：
+/// 每个事件保留 `kitx.trace/v1` envelope 字段并追加用于分页的 `seq`（1-based）。
+/// 构造时对事件载荷内所有自由文本字符串执行与 session_bridge 一致的值级密钥遮蔽；
+/// 超过事件数或总字节上限时截断留存并记录 `storage_truncated`。
+/// 文档缺失 / schema 不符 / envelope 非法一律返回 Err（不落 raw）。
+fn build_agent_trace_view(
+    trace_id: &str,
+    payload: &JsonValue,
+    max_events: usize,
+    max_bytes: usize,
+) -> Result<RetainedAgentTrace, String> {
+    let trace_doc = payload
+        .lookup("trace")
+        .ok_or_else(|| "trace_unavailable".to_string())?;
+    let schema = trace_doc
+        .lookup("schema")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "trace_unavailable".to_string())?;
+    if schema != TRACE_SCHEMA_ID {
+        return Err("trace_unavailable".to_string());
+    }
+    let kind = trace_doc
+        .lookup("kind")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "trace_unavailable".to_string())?;
+    if kind != "agent.trace" {
+        return Err("trace_unavailable".to_string());
+    }
+    let envelopes = trace_doc
+        .lookup("envelopes")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "trace_unavailable".to_string())?;
+    let _doc_trace_id = trace_doc
+        .lookup("traceId")
+        .and_then(JsonValue::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(trace_id);
+    let total = envelopes.len();
+    let event_limit = max_events.max(1);
+    let byte_limit = max_bytes.max(1);
+    let mut events: Vec<JsonValue> = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut redaction_fields: Vec<JsonValue> = Vec::new();
+    for (index, envelope) in envelopes.iter().enumerate() {
+        if events.len() >= event_limit {
+            break;
+        }
+        let schema = envelope
+            .lookup("schema")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "trace_unavailable".to_string())?;
+        if schema != TRACE_SCHEMA_ID {
+            return Err("trace_unavailable".to_string());
+        }
+        let redaction = envelope
+            .lookup("redaction")
+            .ok_or_else(|| "trace_unavailable".to_string())?;
+        if let Some(fields) = redaction.lookup("fields").and_then(JsonValue::as_array) {
+            for field in fields {
+                if let Some(field) = field.as_str() {
+                    redaction_fields.push(JsonValue::String(format!("/events/{index}{field}")));
+                }
+            }
+        }
+        let pairs = match envelope {
+            JsonValue::Object(pairs) => pairs.clone(),
+            _ => return Err("trace_unavailable".to_string()),
+        };
+        let mut event = JsonValue::Object(pairs);
+        redact_trace_json_strings(&mut event);
+        let JsonValue::Object(mut pairs) = event else {
+            return Err("trace_unavailable".to_string());
+        };
+        pairs.push(("seq".to_string(), number((index + 1) as u64)));
+        let event = JsonValue::Object(pairs);
+        let event_bytes = to_json_string(&event).len();
+        if used_bytes.saturating_add(event_bytes) > byte_limit {
+            break;
+        }
+        used_bytes += event_bytes;
+        events.push(event);
+    }
+    let stored_truncated = events.len() < total;
+    let redaction = JsonValue::Object(vec![
+        (
+            "policy".to_string(),
+            JsonValue::String(DEFAULT_REDACTION_POLICY_ID.to_string()),
+        ),
+        ("fields".to_string(), JsonValue::Array(redaction_fields)),
+    ]);
+    Ok(RetainedAgentTrace {
+        events,
+        total_events: total,
+        storage_truncated: stored_truncated,
+        redaction,
+    })
+}
+
+/// 对事件 JSON 中所有字符串值执行自由文本密钥模式遮蔽（Bearer/sk-/password/token/secret/api_key）。
+fn redact_trace_json_strings(value: &mut JsonValue) {
+    match value {
+        JsonValue::String(text) => {
+            let redacted = redact_free_text(text);
+            if redacted != *text {
+                *text = redacted;
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items.iter_mut() {
+                redact_trace_json_strings(item);
+            }
+        }
+        JsonValue::Object(pairs) => {
+            for (_, child) in pairs.iter_mut() {
+                redact_trace_json_strings(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn page_agent_trace(
+    trace: &RetainedAgentTrace,
+    after_seq: Option<u64>,
+    limit: Option<usize>,
+) -> AgentTracePage {
+    let after = after_seq.unwrap_or(0);
+    let limit = limit
+        .unwrap_or(DEFAULT_AGENT_TRACE_LIMIT)
+        .clamp(1, MAX_AGENT_TRACE_LIMIT);
+    let mut page: Vec<JsonValue> = Vec::new();
+    let mut has_more = false;
+    for event in &trace.events {
+        let included = event
+            .lookup("seq")
+            .and_then(JsonValue::as_integer)
+            .map(|seq| seq > after as i128)
+            .unwrap_or(true);
+        if !included {
+            continue;
+        }
+        if page.len() >= limit {
+            has_more = true;
+            break;
+        }
+        page.push(event.clone());
+    }
+    let returned = page.len();
+    AgentTracePage {
+        events: page,
+        total: trace.total_events.max(trace.events.len()),
+        returned,
+        truncated: trace.storage_truncated,
+        has_more,
+        redaction: trace.redaction.clone(),
     }
 }
 
@@ -1597,6 +1873,58 @@ mod tests {
             Some(1)
         );
     }
+
+    #[test]
+    fn trace_view_event_cap_sets_storage_truncated_without_breaking_pagination() {
+        let envelopes: Vec<JsonValue> = (0..5)
+            .map(|index| {
+                object(vec![
+                    ("schema", text("kitx.trace/v1")),
+                    ("schemaVersion", number(1)),
+                    ("traceId", text("tr-unit")),
+                    ("kind", text("model_turn")),
+                    ("atMs", number(1_000 + index)),
+                    (
+                        "payload",
+                        object(vec![
+                            ("atMs", number(1_000 + index)),
+                            ("kind", text("model_turn")),
+                        ]),
+                    ),
+                    (
+                        "redaction",
+                        object(vec![
+                            ("policy", text("kitx.trace.redact.default-v1")),
+                            ("fields", JsonValue::Array(Vec::new())),
+                        ]),
+                    ),
+                ])
+            })
+            .collect();
+        let payload = object(vec![(
+            "trace",
+            object(vec![
+                ("schema", text("kitx.trace/v1")),
+                ("schemaVersion", number(1)),
+                ("traceId", text("tr-unit")),
+                ("kind", text("agent.trace")),
+                ("envelopes", JsonValue::Array(envelopes)),
+            ]),
+        )]);
+        let view = build_agent_trace_view("tr-unit", &payload, 3, 1024 * 1024).expect("trace view");
+        assert_eq!(view.events.len(), 3);
+        assert_eq!(view.total_events, 5);
+        assert!(view.storage_truncated);
+
+        let page = page_agent_trace(&view, None, Some(2));
+        assert_eq!(page.returned, 2);
+        assert!(page.has_more);
+        assert!(page.truncated);
+        let next = page_agent_trace(&view, Some(2), Some(2));
+        assert_eq!(next.returned, 1);
+        assert!(!next.has_more);
+        assert!(next.truncated);
+    }
 }
 
 #[cfg(test)]
@@ -1639,6 +1967,8 @@ mod authorize_tests {
                     exit_code: None,
                     error: None,
                     cancel_requested: false,
+                    trace: None,
+                    trace_error: None,
                 },
             );
         }

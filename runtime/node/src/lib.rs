@@ -26,7 +26,9 @@ pub mod operator_grant;
 pub mod package;
 pub mod protocol;
 pub mod server;
+pub mod session_bridge;
 pub mod time;
+pub mod toolcall_bridge;
 pub mod ulid;
 pub mod wire;
 pub mod workflow;
@@ -40,6 +42,17 @@ pub use node::{
     ShutdownReport,
 };
 pub use package::{NoPackageHost, PackageHost};
+pub use session_bridge::{
+    agent_event_kind_to_session_kind, load_session_context_window, record_agent_run_to_session,
+    trace_event_to_new_entry, AgentRunSessionReport, AgentSessionRecorder, SESSION_EVENT_SCHEMA,
+};
+pub use toolcall_bridge::{
+    build_gateway_messages, decode_tool_name, encode_tool_name, enforce_gateway_context_budget,
+    evaluate_tool_failure, format_tool_observation, gateway_context_chars,
+    isolated_tool_to_gateway_schema, isolated_tools_to_gateway_definitions,
+    isolated_tools_to_gateway_schemas, BridgedToolCall, NativeToolCallGatewayModel,
+    RetryDisposition, SanitizedObservation, SanitizedToolFailure, ToolCallBatch, ToolRetryPolicy,
+};
 
 /// 本地 IPC 协议版本（与 `standard/spec/10-versioning.md` 的 protocol 一致）。
 pub const PROTOCOL_VERSION: u64 = wire::PROTOCOL_VERSION;

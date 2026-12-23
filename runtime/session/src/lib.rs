@@ -69,8 +69,8 @@ pub use store::{
     SessionLoadReport, SessionStore, SessionStoreConfig,
 };
 pub use transcript::{
-    kinds, validate_entry_id, validate_group, validate_kind, validate_title, AppendRequest,
-    SessionMeta, SessionSnapshot, SessionSummary, TranscriptEntry, MAX_GROUP_CHARS, MAX_KIND_CHARS,
-    MAX_TITLE_CHARS, QUARANTINE_DIR, SESSION_LOCK_FILE, SESSION_META_FILE, SESSION_SCHEMA_VERSION,
-    TRANSCRIPT_FILE,
+    kinds, validate_entry_id, validate_group, validate_kind, validate_title, ActiveTurnLease,
+    AppendRequest, NewEntry, SessionMeta, SessionSnapshot, SessionSummary, TranscriptEntry,
+    MAX_GROUP_CHARS, MAX_KIND_CHARS, MAX_TITLE_CHARS, QUARANTINE_DIR, SESSION_LOCK_FILE,
+    SESSION_META_FILE, SESSION_SCHEMA_VERSION, TRANSCRIPT_FILE,
 };

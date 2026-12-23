@@ -16,7 +16,7 @@
 //!   节点 id，正好接上下游的 `Source::Ref`），提取器再把它还原成 `NodeRole::Select` +
 //!   `when = gate.else`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use kitx_workflow::kitx_standard::json::parse_json;
 use kitx_workflow::{
@@ -36,8 +36,16 @@ use crate::value::{ResourceRef, Value};
 
 /// JSONL 里承载整次运行的 envelope kind（`kitx_workflow::observability`）。
 pub const WORKFLOW_RUN_ENVELOPE_KIND: &str = "workflow.run";
+/// Agent Trace 聚合文档 / 聚合信封的 kind（`kitx_agent_runtime::observability`）。
+pub const AGENT_TRACE_ENVELOPE_KIND: &str = "agent.trace";
 /// 统一 Trace 信封的 schema id。
 pub const TRACE_SCHEMA_ID: &str = "kitx.trace/v1";
+/// 统一 Trace 信封的 schema version。
+pub const TRACE_SCHEMA_VERSION: u32 = 1;
+/// 单次 Trace 导入输入文本的默认字节上限（fail-closed）。
+pub const DEFAULT_MAX_TRACE_BYTES: usize = 8 * 1024 * 1024;
+/// 单次 Trace 导入的默认事件上限（fail-closed）。
+pub const DEFAULT_MAX_TRACE_EVENTS: usize = 2_000;
 
 // ---------------------------------------------------------------------------
 // 选项 / 结果 / 错误
@@ -59,6 +67,10 @@ pub struct ImportOptions {
     pub redact_values: bool,
     /// 安全上限：节点数超过即拒绝导入。
     pub max_nodes: usize,
+    /// 安全上限：输入总字节数超过即拒绝导入（fail-closed）。
+    pub max_trace_bytes: usize,
+    /// 安全上限：Agent Trace 事件数超过即拒绝导入（fail-closed）。
+    pub max_trace_events: usize,
 }
 
 impl Default for ImportOptions {
@@ -71,6 +83,8 @@ impl Default for ImportOptions {
             default_major: 1,
             redact_values: true,
             max_nodes: 256,
+            max_trace_bytes: DEFAULT_MAX_TRACE_BYTES,
+            max_trace_events: DEFAULT_MAX_TRACE_EVENTS,
         }
     }
 }
@@ -111,13 +125,51 @@ impl ImportedRun {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportError {
-    InvalidJson { detail: String },
-    UnsupportedSchema { schema: String },
+    InvalidJson {
+        detail: String,
+    },
+    UnsupportedSchema {
+        schema: String,
+    },
     MissingRunEnvelope,
     MissingRunId,
     EmptyRun,
-    TooManyNodes { found: usize, limit: usize },
-    UnknownStatus { status: String, node_id: String },
+    TooManyNodes {
+        found: usize,
+        limit: usize,
+    },
+    UnknownStatus {
+        status: String,
+        node_id: String,
+    },
+    /// Agent Trace 缺少必需字段（fail-closed）。
+    MissingField {
+        field: String,
+    },
+    /// Agent Trace 里出现无法识别的事件 kind（fail-closed）。
+    UnsupportedEventKind {
+        kind: String,
+    },
+    /// 同一个 JSONL 流里混用了 workflow.run 与 agent.trace 信封。
+    MixedTraceKinds,
+    /// 输入总字节数超过导入上限。
+    InputTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    /// Agent Trace 事件数超过导入上限。
+    TooManyEvents {
+        found: usize,
+        limit: usize,
+    },
+    /// 没有匹配 ToolCallStarted 的孤立成功 ToolCallFinished。
+    OrphanToolCallFinished {
+        invocation_id: String,
+    },
+    /// 审批状态冲突（同一审批同时拒批/批准或被重复解析）。
+    ApprovalConflict {
+        detail: String,
+    },
 }
 
 impl ImportError {
@@ -138,6 +190,27 @@ impl ImportError {
             }
             ImportError::UnknownStatus { status, node_id } => {
                 format!("节点 {node_id} 的状态无法识别：{status}")
+            }
+            ImportError::MissingField { field } => {
+                format!("Agent Trace 缺少必需字段：{field}")
+            }
+            ImportError::UnsupportedEventKind { kind } => {
+                format!("不支持的 Agent Trace 事件 kind：{kind}")
+            }
+            ImportError::MixedTraceKinds => {
+                "JSONL 流不能同时混合 workflow.run 与 agent.trace 信封".to_string()
+            }
+            ImportError::InputTooLarge { bytes, limit } => {
+                format!("Trace 输入有 {bytes} 字节，超过导入上限 {limit}")
+            }
+            ImportError::TooManyEvents { found, limit } => {
+                format!("Agent Trace 有 {found} 个事件，超过导入上限 {limit}")
+            }
+            ImportError::OrphanToolCallFinished { invocation_id } => {
+                format!("ToolCallFinished({invocation_id}) 没有匹配的 ToolCallStarted")
+            }
+            ImportError::ApprovalConflict { detail } => {
+                format!("Agent Trace 审批状态冲突：{detail}")
             }
         }
     }
@@ -163,6 +236,7 @@ pub fn import_run_json(
     workflow: Option<&EngineWorkflow>,
     options: &ImportOptions,
 ) -> Result<ImportedRun, ImportError> {
+    check_input_size(text, options)?;
     let value = parse_json(text).map_err(|error| ImportError::InvalidJson {
         detail: format!("{error:?}"),
     })?;
@@ -170,13 +244,20 @@ pub fn import_run_json(
     build(&view, workflow, options)
 }
 
-/// 从 `--trace-out` 的 JSONL 导入：取 `kind = workflow.run` 的 envelope payload。
+/// 从 `--trace-out` 的 JSONL 导入：优先取 `kind = workflow.run` 的 envelope payload（既有路径不变）；
+/// 若没有 workflow.run 信封，则识别 `kind = agent.trace`（聚合文档 / 聚合信封）或逐事件
+/// `kitx.trace/v1` 信封，按 Agent Trace 导入。
 pub fn import_trace_jsonl(
     text: &str,
     workflow: Option<&EngineWorkflow>,
     options: &ImportOptions,
 ) -> Result<ImportedRun, ImportError> {
+    check_input_size(text, options)?;
     let mut run_payload: Option<JsonValue> = None;
+    let mut agent_doc: Option<JsonValue> = None;
+    let mut agent_envelopes: Vec<AgentEventEnvelope> = Vec::new();
+    let mut agent_trace_id: Option<String> = None;
+    let mut saw_agent_content = false;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -194,14 +275,1100 @@ pub fn import_trace_jsonl(
                 schema: schema.to_string(),
             });
         }
-        if envelope.lookup("kind").and_then(JsonValue::as_str) == Some(WORKFLOW_RUN_ENVELOPE_KIND) {
-            run_payload = envelope.lookup("payload").cloned();
-            break;
+        let kind = envelope
+            .lookup("kind")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        match kind.as_deref() {
+            Some(WORKFLOW_RUN_ENVELOPE_KIND) => {
+                if saw_agent_content || run_payload.is_some() {
+                    return Err(ImportError::MixedTraceKinds);
+                }
+                run_payload = envelope.lookup("payload").cloned();
+            }
+            Some(AGENT_TRACE_ENVELOPE_KIND) => {
+                if run_payload.is_some() {
+                    return Err(ImportError::MixedTraceKinds);
+                }
+                if agent_doc.is_some() || !agent_envelopes.is_empty() {
+                    return Err(ImportError::MixedTraceKinds);
+                }
+                saw_agent_content = true;
+                agent_doc = Some(envelope);
+            }
+            Some(event_kind) if is_known_agent_event_kind(event_kind) => {
+                if run_payload.is_some() || agent_doc.is_some() {
+                    return Err(ImportError::MixedTraceKinds);
+                }
+                saw_agent_content = true;
+                let parsed = agent_envelope_from_trace_envelope(&envelope)?;
+                record_stream_trace_id(&mut agent_trace_id, parsed.trace_id.as_deref())?;
+                push_agent_envelope(&mut agent_envelopes, parsed, options)?;
+            }
+            _ => {}
         }
     }
-    let payload = run_payload.ok_or(ImportError::MissingRunEnvelope)?;
-    let view = view_from_json(&payload)?;
-    build(&view, workflow, options)
+    if run_payload.is_some() && saw_agent_content {
+        return Err(ImportError::MixedTraceKinds);
+    }
+    if let Some(payload) = run_payload {
+        let view = view_from_json(&payload)?;
+        return build(&view, workflow, options);
+    }
+    if let Some(doc) = agent_doc {
+        return import_agent_trace_value(&doc, options);
+    }
+    if !agent_envelopes.is_empty() {
+        let trace_id = agent_trace_id
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ImportError::MissingField {
+                field: "traceId".to_string(),
+            })?;
+        return build_agent_trace(&agent_envelopes, trace_id, options);
+    }
+    Err(ImportError::MissingRunEnvelope)
+}
+
+/// 从 Agent run 的脱敏 `kitx.trace/v1` 文档（`kind = agent.trace`）导入为 harness [`Trace`]。
+///
+/// 支持两种既有形状：
+/// - `agent_trace_envelopes_document`：`{schema, schemaVersion, traceId, kind:"agent.trace", envelopes:[...]}`；
+/// - `trace_log_envelope` 聚合信封：`{schema, kind:"agent.trace", payload:{traceId, events:[...]}}`。
+///
+/// 脱敏占位（`[REDACTED…]` / `Value::Redacted` 标记）一律映射为 [`Value::Redacted`]，
+/// 绝不作为真实字符串字面量进入草稿；后续 `WorkflowDraft::confirm` 门禁会阻塞含 Redacted 参数的草稿。
+pub fn import_agent_trace_json(
+    text: &str,
+    options: &ImportOptions,
+) -> Result<ImportedRun, ImportError> {
+    check_input_size(text, options)?;
+    let value = parse_json(text).map_err(|error| ImportError::InvalidJson {
+        detail: format!("{error:?}"),
+    })?;
+    import_agent_trace_value(&value, options)
+}
+
+/// 从 Agent `kitx.trace/v1` 信封 JSONL 导入：支持单行 `agent.trace` 聚合文档/信封，
+/// 也支持 `write_trace_log_jsonl` 写出的逐事件信封（每条 `TraceEvent` 一个 envelope）。
+///
+/// 全流扫描：不忽略尾部损坏/截断行；拒绝混合 workflow.run；拒绝同一流内不一致 traceId；
+/// 输入超过字节上限或事件数超过上限时 fail-closed。
+pub fn import_agent_trace_jsonl(
+    text: &str,
+    options: &ImportOptions,
+) -> Result<ImportedRun, ImportError> {
+    check_input_size(text, options)?;
+    let mut agent_envelopes: Vec<AgentEventEnvelope> = Vec::new();
+    let mut trace_id: Option<String> = None;
+    let mut agent_doc: Option<JsonValue> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let envelope = parse_json(line).map_err(|error| ImportError::InvalidJson {
+            detail: format!("JSONL: {error:?}"),
+        })?;
+        let schema = envelope
+            .lookup("schema")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(TRACE_SCHEMA_ID);
+        if schema != TRACE_SCHEMA_ID {
+            return Err(ImportError::UnsupportedSchema {
+                schema: schema.to_string(),
+            });
+        }
+        let kind = string_field(&envelope, "kind")
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ImportError::MissingField {
+                field: "kind".to_string(),
+            })?;
+        if kind == WORKFLOW_RUN_ENVELOPE_KIND {
+            return Err(ImportError::MixedTraceKinds);
+        }
+        if kind == AGENT_TRACE_ENVELOPE_KIND {
+            if agent_doc.is_some() || !agent_envelopes.is_empty() {
+                return Err(ImportError::MixedTraceKinds);
+            }
+            agent_doc = Some(envelope);
+            continue;
+        }
+        if agent_doc.is_some() {
+            return Err(ImportError::MixedTraceKinds);
+        }
+        let parsed = agent_envelope_from_trace_envelope(&envelope)?;
+        record_stream_trace_id(&mut trace_id, parsed.trace_id.as_deref())?;
+        push_agent_envelope(&mut agent_envelopes, parsed, options)?;
+    }
+    if let Some(doc) = agent_doc {
+        return import_agent_trace_value(&doc, options);
+    }
+    if agent_envelopes.is_empty() {
+        return Err(ImportError::EmptyRun);
+    }
+    let trace_id = trace_id
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ImportError::MissingField {
+            field: "traceId".to_string(),
+        })?;
+    build_agent_trace(&agent_envelopes, trace_id, options)
+}
+
+fn check_input_size(text: &str, options: &ImportOptions) -> Result<(), ImportError> {
+    if text.len() > options.max_trace_bytes {
+        return Err(ImportError::InputTooLarge {
+            bytes: text.len(),
+            limit: options.max_trace_bytes,
+        });
+    }
+    Ok(())
+}
+
+fn record_stream_trace_id(
+    existing: &mut Option<String>,
+    incoming: Option<&str>,
+) -> Result<(), ImportError> {
+    let Some(incoming) = incoming.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    if let Some(existing) = existing {
+        if existing != incoming {
+            return Err(ImportError::InvalidJson {
+                detail: format!(
+                    "JSONL 中 Agent Trace 事件 traceId 不一致：{existing} vs {incoming}"
+                ),
+            });
+        }
+    } else {
+        *existing = Some(incoming.to_string());
+    }
+    Ok(())
+}
+
+fn push_agent_envelope(
+    envelopes: &mut Vec<AgentEventEnvelope>,
+    envelope: AgentEventEnvelope,
+    options: &ImportOptions,
+) -> Result<(), ImportError> {
+    let found = envelopes.len().saturating_add(1);
+    if found > options.max_trace_events {
+        return Err(ImportError::TooManyEvents {
+            found,
+            limit: options.max_trace_events,
+        });
+    }
+    envelopes.push(envelope);
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+struct AgentEventEnvelope {
+    kind: String,
+    at_ms: u64,
+    trace_id: Option<String>,
+    payload: JsonValue,
+}
+
+fn is_known_agent_event_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "goal_accepted"
+            | "capability_search"
+            | "model_turn"
+            | "policy_evaluated"
+            | "approval_requested"
+            | "approval_resolved"
+            | "question_asked"
+            | "question_answered"
+            | "capability_gap"
+            | "host_action_requested"
+            | "host_action_result"
+            | "tool_call_started"
+            | "tool_call_finished"
+            | "observation"
+            | "limit_reached"
+            | "cancellation_requested"
+            | "run_finished"
+    )
+}
+
+fn required_timestamp(value: &JsonValue, key: &str, field: &str) -> Result<u64, ImportError> {
+    match value.lookup(key).and_then(JsonValue::as_integer) {
+        Some(number) => u64::try_from(number).map_err(|_| ImportError::MissingField {
+            field: field.to_string(),
+        }),
+        None => Err(ImportError::MissingField {
+            field: field.to_string(),
+        }),
+    }
+}
+
+fn check_schema_and_version(
+    value: &JsonValue,
+    require_schema: bool,
+    field_prefix: &str,
+) -> Result<(), ImportError> {
+    match string_field(value, "schema") {
+        Some(schema) if schema == TRACE_SCHEMA_ID => {}
+        Some(schema) => return Err(ImportError::UnsupportedSchema { schema }),
+        None if require_schema => {
+            return Err(ImportError::MissingField {
+                field: format!("{field_prefix}schema"),
+            })
+        }
+        None => {}
+    }
+    if let Some(version) = value.lookup("schemaVersion") {
+        match version.as_integer() {
+            Some(version) if version == i128::from(TRACE_SCHEMA_VERSION) => {}
+            _ => {
+                return Err(ImportError::InvalidJson {
+                    detail: format!(
+                        "{field_prefix}schemaVersion 无效（期望 {TRACE_SCHEMA_VERSION}）"
+                    ),
+                })
+            }
+        }
+    }
+    Ok(())
+}
+
+fn agent_envelope_from_document_item(value: &JsonValue) -> Result<AgentEventEnvelope, ImportError> {
+    check_schema_and_version(value, true, "envelopes[].")?;
+    let kind = string_field(value, "kind")
+        .filter(|kind| !kind.trim().is_empty())
+        .ok_or_else(|| ImportError::MissingField {
+            field: "envelopes[].kind".to_string(),
+        })?;
+    if !is_known_agent_event_kind(&kind) {
+        return Err(ImportError::UnsupportedEventKind { kind });
+    }
+    let at_ms = required_timestamp(value, "atMs", "envelopes[].atMs")?;
+    let payload = match value.lookup("payload") {
+        Some(JsonValue::Object(_)) => value.lookup("payload").cloned().unwrap_or(JsonValue::Null),
+        _ => {
+            return Err(ImportError::MissingField {
+                field: "envelopes[].payload".to_string(),
+            })
+        }
+    };
+    Ok(AgentEventEnvelope {
+        kind,
+        at_ms,
+        trace_id: string_field(value, "traceId"),
+        payload,
+    })
+}
+
+fn agent_envelope_from_trace_envelope(
+    value: &JsonValue,
+) -> Result<AgentEventEnvelope, ImportError> {
+    check_schema_and_version(value, false, "")?;
+    let kind = string_field(value, "kind")
+        .filter(|kind| !kind.trim().is_empty())
+        .ok_or_else(|| ImportError::MissingField {
+            field: "kind".to_string(),
+        })?;
+    if !is_known_agent_event_kind(&kind) {
+        return Err(ImportError::UnsupportedEventKind { kind });
+    }
+    let at_ms = required_timestamp(value, "atMs", "atMs")?;
+    let payload = match value.lookup("payload") {
+        Some(JsonValue::Object(_)) => value.lookup("payload").cloned().unwrap_or(JsonValue::Null),
+        _ => {
+            return Err(ImportError::MissingField {
+                field: "payload".to_string(),
+            })
+        }
+    };
+    Ok(AgentEventEnvelope {
+        kind,
+        at_ms,
+        trace_id: string_field(value, "traceId"),
+        payload,
+    })
+}
+
+fn import_agent_trace_value(
+    value: &JsonValue,
+    options: &ImportOptions,
+) -> Result<ImportedRun, ImportError> {
+    if value.as_object().is_none() {
+        return Err(ImportError::InvalidJson {
+            detail: "agent.trace 顶层必须是 JSON 对象".to_string(),
+        });
+    }
+    check_schema_and_version(value, true, "")?;
+    let kind = string_field(value, "kind")
+        .filter(|kind| !kind.trim().is_empty())
+        .ok_or_else(|| ImportError::MissingField {
+            field: "kind".to_string(),
+        })?;
+    if kind != AGENT_TRACE_ENVELOPE_KIND {
+        return Err(ImportError::UnsupportedEventKind { kind });
+    }
+    if let Some(envelopes_value) = value.lookup("envelopes") {
+        let items = envelopes_value
+            .as_array()
+            .ok_or_else(|| ImportError::MissingField {
+                field: "envelopes".to_string(),
+            })?;
+        let trace_id = string_field(value, "traceId")
+            .filter(|trace_id| !trace_id.trim().is_empty())
+            .ok_or_else(|| ImportError::MissingField {
+                field: "traceId".to_string(),
+            })?;
+        let mut envelopes = Vec::with_capacity(items.len());
+        for item in items {
+            envelopes.push(agent_envelope_from_document_item(item)?);
+        }
+        if envelopes.is_empty() {
+            return Err(ImportError::EmptyRun);
+        }
+        return build_agent_trace(&envelopes, trace_id, options);
+    }
+    if let Some(payload_value) = value.lookup("payload") {
+        if payload_value.as_object().is_none() {
+            return Err(ImportError::MissingField {
+                field: "payload".to_string(),
+            });
+        }
+        let trace_id = string_field(payload_value, "traceId")
+            .or_else(|| string_field(value, "traceId"))
+            .filter(|trace_id| !trace_id.trim().is_empty())
+            .ok_or_else(|| ImportError::MissingField {
+                field: "traceId".to_string(),
+            })?;
+        let events = payload_value
+            .lookup("events")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| ImportError::MissingField {
+                field: "payload.events".to_string(),
+            })?;
+        let mut envelopes = Vec::with_capacity(events.len());
+        for event in events {
+            let kind = string_field(event, "kind")
+                .filter(|kind| !kind.trim().is_empty())
+                .ok_or_else(|| ImportError::MissingField {
+                    field: "payload.events[].kind".to_string(),
+                })?;
+            if !is_known_agent_event_kind(&kind) {
+                return Err(ImportError::UnsupportedEventKind { kind });
+            }
+            let at_ms = required_timestamp(event, "atMs", "payload.events[].atMs")?;
+            envelopes.push(AgentEventEnvelope {
+                kind,
+                at_ms,
+                trace_id: Some(trace_id.clone()),
+                payload: event.clone(),
+            });
+        }
+        if envelopes.is_empty() {
+            return Err(ImportError::EmptyRun);
+        }
+        return build_agent_trace(&envelopes, trace_id, options);
+    }
+    Err(ImportError::MissingField {
+        field: "envelopes".to_string(),
+    })
+}
+
+struct PendingToolStart {
+    input: JsonValue,
+    at_ms: u64,
+}
+
+#[derive(Clone)]
+struct PendingApproval {
+    capability_key: Option<String>,
+    action_class: Option<String>,
+    requested_at_ms: u64,
+}
+
+fn approval_kind_from_class(class: Option<&str>) -> ApprovalKind {
+    match class {
+        Some(value) if value.contains("install") => ApprovalKind::Install,
+        Some(value) if value.contains("permission") || value.contains("grant") => {
+            ApprovalKind::Permission
+        }
+        Some(value) if value.contains("model") => ApprovalKind::ModelInvocation,
+        _ => ApprovalKind::SideEffect,
+    }
+}
+
+fn build_agent_trace(
+    envelopes: &[AgentEventEnvelope],
+    trace_id: String,
+    options: &ImportOptions,
+) -> Result<ImportedRun, ImportError> {
+    if trace_id.trim().is_empty() {
+        return Err(ImportError::MissingField {
+            field: "traceId".to_string(),
+        });
+    }
+    if envelopes.len() > options.max_trace_events {
+        return Err(ImportError::TooManyEvents {
+            found: envelopes.len(),
+            limit: options.max_trace_events,
+        });
+    }
+    for envelope in envelopes {
+        if let Some(incoming) = envelope
+            .trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if incoming != trace_id {
+                return Err(ImportError::InvalidJson {
+                    detail: format!("Agent Trace 事件 traceId 不一致：{trace_id} vs {incoming}"),
+                });
+            }
+        }
+    }
+    let finished_calls = envelopes
+        .iter()
+        .filter(|envelope| envelope.kind == "tool_call_finished")
+        .count();
+    if finished_calls > options.max_nodes {
+        return Err(ImportError::TooManyNodes {
+            found: finished_calls,
+            limit: options.max_nodes,
+        });
+    }
+    let started_ms = envelopes
+        .iter()
+        .map(|envelope| envelope.at_ms)
+        .min()
+        .unwrap_or(0);
+    let ended_ms = envelopes
+        .iter()
+        .map(|envelope| envelope.at_ms)
+        .max()
+        .unwrap_or(started_ms);
+    let mut run_summary: Option<String> = None;
+    for envelope in envelopes {
+        if envelope.kind == "run_finished" {
+            if let Some(summary) = string_field(&envelope.payload, "summary") {
+                if !summary.trim().is_empty() {
+                    run_summary = Some(summary);
+                }
+            }
+        }
+    }
+    let intent = options
+        .intent
+        .clone()
+        .or(run_summary)
+        .unwrap_or_else(|| format!("agent trace {trace_id}"));
+    let session_id = options
+        .session_id
+        .clone()
+        .unwrap_or_else(|| format!("agent:{trace_id}"));
+    let mut trace = Trace::new(trace_id.clone(), session_id, intent, started_ms);
+    trace.ended_ms = ended_ms.max(started_ms);
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut pending_starts: HashMap<String, VecDeque<PendingToolStart>> = HashMap::new();
+    let mut pending_approvals: HashMap<String, PendingApproval> = HashMap::new();
+    let mut resolved_approvals: HashMap<String, VecDeque<ApprovalRef>> = HashMap::new();
+    let mut resolved_approval_outcomes: HashMap<String, ApprovalOutcome> = HashMap::new();
+    let mut approval_consumed_capabilities: HashSet<String> = HashSet::new();
+    let mut capability_spans = 0usize;
+    let mut approvals = 0usize;
+    let mut redacted_values = 0usize;
+    let mut event_seq = 0usize;
+
+    for envelope in envelopes {
+        event_seq += 1;
+        match envelope.kind.as_str() {
+            "tool_call_started" => {
+                let capability = string_field(&envelope.payload, "capability")
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| ImportError::MissingField {
+                        field: "tool_call_started.capability".to_string(),
+                    })?;
+                let input = envelope
+                    .payload
+                    .lookup("input")
+                    .cloned()
+                    .unwrap_or(JsonValue::Null);
+                pending_starts
+                    .entry(capability)
+                    .or_default()
+                    .push_back(PendingToolStart {
+                        input,
+                        at_ms: envelope.at_ms,
+                    });
+            }
+            "tool_call_finished" => {
+                let (span, redacted) = agent_tool_span(
+                    envelope,
+                    &mut pending_starts,
+                    &mut resolved_approvals,
+                    &mut approval_consumed_capabilities,
+                    options,
+                    &mut warnings,
+                )?;
+                redacted_values += redacted;
+                capability_spans += 1;
+                trace.record(span);
+            }
+            "approval_requested" => {
+                let request = envelope
+                    .payload
+                    .lookup("request")
+                    .filter(|request| request.as_object().is_some())
+                    .ok_or_else(|| ImportError::MissingField {
+                        field: "approval_requested.request".to_string(),
+                    })?;
+                let approval_id = string_field(request, "approvalId")
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| ImportError::MissingField {
+                        field: "approval_requested.request.approvalId".to_string(),
+                    })?;
+                let action = request
+                    .lookup("action")
+                    .filter(|action| action.as_object().is_some())
+                    .ok_or_else(|| ImportError::MissingField {
+                        field: "approval_requested.request.action".to_string(),
+                    })?;
+                let capability_key = action.lookup("capability").and_then(|capability| {
+                    let id = capability.lookup("id").and_then(JsonValue::as_str)?;
+                    let major = capability.lookup("major").and_then(JsonValue::as_integer)?;
+                    Some(format!("{id}@{major}"))
+                });
+                let action_class = string_field(action, "class");
+                let requested_at_ms = u64_field(request, "requestedAtMs").unwrap_or(envelope.at_ms);
+                if pending_approvals.contains_key(&approval_id)
+                    || resolved_approval_outcomes.contains_key(&approval_id)
+                {
+                    return Err(ImportError::ApprovalConflict {
+                        detail: format!("审批 {approval_id} 被重复请求"),
+                    });
+                }
+                pending_approvals.insert(
+                    approval_id,
+                    PendingApproval {
+                        capability_key,
+                        action_class,
+                        requested_at_ms,
+                    },
+                );
+            }
+            "approval_resolved" => {
+                let approval_id = string_field(&envelope.payload, "approvalId")
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| ImportError::MissingField {
+                        field: "approval_resolved.approvalId".to_string(),
+                    })?;
+                let approved = envelope
+                    .payload
+                    .lookup("approved")
+                    .and_then(JsonValue::as_bool)
+                    .ok_or_else(|| ImportError::MissingField {
+                        field: "approval_resolved.approved".to_string(),
+                    })?;
+                let scope = match string_field(&envelope.payload, "scope").as_deref() {
+                    Some("session") => ApprovalScope::Session,
+                    Some("always") => ApprovalScope::Always,
+                    _ => ApprovalScope::Once,
+                };
+                let outcome = if approved {
+                    ApprovalOutcome::Approved
+                } else {
+                    ApprovalOutcome::Denied
+                };
+                if let Some(previous) = resolved_approval_outcomes.get(&approval_id) {
+                    let detail = if previous != &outcome {
+                        format!("同一审批 {approval_id} 同时出现拒批与批准")
+                    } else {
+                        format!("同一审批 {approval_id} 被重复解析")
+                    };
+                    return Err(ImportError::ApprovalConflict { detail });
+                }
+                resolved_approval_outcomes.insert(approval_id.clone(), outcome);
+                let pending = pending_approvals.remove(&approval_id);
+                let kind = approval_kind_from_class(
+                    pending
+                        .as_ref()
+                        .and_then(|entry| entry.action_class.as_deref()),
+                );
+                let approval = ApprovalRef {
+                    approval_id: approval_id.clone(),
+                    kind,
+                    outcome,
+                    scope,
+                    auto: false,
+                };
+                let requested_at = pending
+                    .as_ref()
+                    .map(|entry| entry.requested_at_ms)
+                    .unwrap_or(envelope.at_ms);
+                let started = requested_at.min(envelope.at_ms);
+                let mut span = Span::new(
+                    format!("approval:{approval_id}"),
+                    SpanKind::Approval,
+                    Origin::AgentPlanned,
+                    started,
+                );
+                span.ended_ms = envelope.at_ms.max(started);
+                span.status = if approved {
+                    SpanStatus::Succeeded
+                } else {
+                    SpanStatus::Denied
+                };
+                span.approval = Some(approval.clone());
+                if outcome == ApprovalOutcome::Approved {
+                    if let Some(capability_key) = pending.and_then(|entry| entry.capability_key) {
+                        resolved_approvals
+                            .entry(capability_key)
+                            .or_default()
+                            .push_back(approval);
+                    }
+                }
+                approvals += 1;
+                trace.record(span);
+            }
+            "policy_evaluated" => {
+                let verdict = string_field(&envelope.payload, "verdict").ok_or_else(|| {
+                    ImportError::MissingField {
+                        field: "policy_evaluated.verdict".to_string(),
+                    }
+                })?;
+                let action = string_field(&envelope.payload, "action").unwrap_or_default();
+                let level = string_field(&envelope.payload, "level").unwrap_or_default();
+                let source = string_field(&envelope.payload, "source").unwrap_or_default();
+                let mut span = Span::new(
+                    format!("policy:{event_seq}"),
+                    SpanKind::Note,
+                    Origin::AgentPlanned,
+                    envelope.at_ms,
+                );
+                span.ended_ms = envelope.at_ms;
+                span.status = if verdict.contains("deny") || verdict.contains("block") {
+                    SpanStatus::Denied
+                } else {
+                    SpanStatus::Succeeded
+                };
+                span.notes.push(format!(
+                    "策略判定：action={action} level={level} verdict={verdict} source={source}"
+                ));
+                trace.record(span);
+            }
+            "model_turn" => {
+                let mut span = Span::new(
+                    format!("model-turn:{event_seq}"),
+                    SpanKind::ModelCall,
+                    Origin::AgentPlanned,
+                    envelope.at_ms,
+                );
+                span.ended_ms = envelope.at_ms;
+                match string_field(&envelope.payload, "purpose") {
+                    Some(purpose) => span.notes.push(format!(
+                        "模型轮次（仅元信息，不进入草稿）：purpose={purpose}"
+                    )),
+                    None => span
+                        .notes
+                        .push("模型轮次（仅元信息，不进入草稿）".to_string()),
+                }
+                trace.record(span);
+            }
+            "run_finished" => {
+                let status = string_field(&envelope.payload, "status").ok_or_else(|| {
+                    ImportError::MissingField {
+                        field: "run_finished.status".to_string(),
+                    }
+                })?;
+                let span_status = match status.as_str() {
+                    "completed" | "succeeded" => SpanStatus::Succeeded,
+                    "cancelled" => SpanStatus::Cancelled,
+                    "blocked" | "blocked_by_policy" => SpanStatus::Denied,
+                    _ => SpanStatus::Failed,
+                };
+                let mut span = Span::new(
+                    format!("run:finished:{event_seq}"),
+                    SpanKind::Note,
+                    Origin::AgentPlanned,
+                    envelope.at_ms,
+                );
+                span.ended_ms = envelope.at_ms;
+                span.status = span_status;
+                let steps = u64_field(&envelope.payload, "steps").unwrap_or(0);
+                let tool_calls = u64_field(&envelope.payload, "toolCalls").unwrap_or(0);
+                let model_calls = u64_field(&envelope.payload, "modelCalls").unwrap_or(0);
+                let cost_units = u64_field(&envelope.payload, "costUnits").unwrap_or(0);
+                span.notes.push(format!(
+                    "运行结束：{status}（steps={steps} toolCalls={tool_calls} modelCalls={model_calls} costUnits={cost_units}）"
+                ));
+                trace.record(span);
+            }
+            "goal_accepted"
+            | "capability_search"
+            | "question_asked"
+            | "question_answered"
+            | "capability_gap"
+            | "host_action_requested"
+            | "host_action_result"
+            | "observation"
+            | "limit_reached"
+            | "cancellation_requested" => {}
+            other => {
+                return Err(ImportError::UnsupportedEventKind {
+                    kind: other.to_string(),
+                })
+            }
+        }
+    }
+
+    for (approval_id, pending) in pending_approvals {
+        let approval = ApprovalRef {
+            approval_id: approval_id.clone(),
+            kind: approval_kind_from_class(pending.action_class.as_deref()),
+            outcome: ApprovalOutcome::Blocked,
+            scope: ApprovalScope::Once,
+            auto: false,
+        };
+        let mut span = Span::new(
+            format!("approval:{approval_id}"),
+            SpanKind::Approval,
+            Origin::AgentPlanned,
+            pending.requested_at_ms,
+        );
+        span.ended_ms = pending.requested_at_ms;
+        span.status = SpanStatus::Skipped;
+        span.approval = Some(approval);
+        span.notes
+            .push("审批请求未落定（没有 approval_resolved）".to_string());
+        approvals += 1;
+        trace.record(span);
+    }
+
+    if trace.spans.is_empty() {
+        return Err(ImportError::EmptyRun);
+    }
+    if redacted_values > 0 {
+        warnings.push(format!(
+            "{redacted_values} 个输入/输出值在 Agent Trace 里已是脱敏占位，草稿中记为已脱敏"
+        ));
+    }
+    trace.spans.sort_by_key(|span| span.started_ms);
+    let spans = trace.spans.len();
+    let report = ImportReport {
+        run_id: trace_id.clone(),
+        trace_id: trace.trace_id.clone(),
+        workflow_id: "agent".to_string(),
+        nodes: capability_spans,
+        spans,
+        capability_spans,
+        control_spans: 0,
+        skipped_nodes: 0,
+        approvals,
+        redacted_values,
+        warnings,
+    };
+    Ok(ImportedRun { trace, report })
+}
+
+fn agent_tool_span(
+    envelope: &AgentEventEnvelope,
+    pending_starts: &mut HashMap<String, VecDeque<PendingToolStart>>,
+    resolved_approvals: &mut HashMap<String, VecDeque<ApprovalRef>>,
+    approval_consumed_capabilities: &mut HashSet<String>,
+    options: &ImportOptions,
+    warnings: &mut Vec<String>,
+) -> Result<(Span, usize), ImportError> {
+    let payload = &envelope.payload;
+    let invocation_id = string_field(payload, "invocationId")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ImportError::MissingField {
+            field: "tool_call_finished.invocationId".to_string(),
+        })?;
+    let capability_target = string_field(payload, "capability")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ImportError::MissingField {
+            field: "tool_call_finished.capability".to_string(),
+        })?;
+    let status_text = string_field(payload, "status")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ImportError::MissingField {
+            field: "tool_call_finished.status".to_string(),
+        })?;
+    let status = match status_text.as_str() {
+        "succeeded" => SpanStatus::Succeeded,
+        "failed" | "timed_out" | "unknown" => SpanStatus::Failed,
+        "cancelled" => SpanStatus::Cancelled,
+        other => {
+            return Err(ImportError::UnknownStatus {
+                status: other.to_string(),
+                node_id: invocation_id,
+            })
+        }
+    };
+    let duration_ms = u64_field(payload, "durationMs").unwrap_or(0);
+    let ended_ms = envelope.at_ms;
+    let pending = pending_starts
+        .get_mut(&capability_target)
+        .and_then(|queue| queue.pop_front());
+    if pending.is_none() && status == SpanStatus::Succeeded {
+        return Err(ImportError::OrphanToolCallFinished { invocation_id });
+    }
+    let approval = resolved_approvals
+        .get_mut(&capability_target)
+        .and_then(|queue| queue.pop_front());
+    if approval.is_none() && approval_consumed_capabilities.contains(&capability_target) {
+        return Err(ImportError::ApprovalConflict {
+            detail: format!("调用 {invocation_id} 试图重复消费已用尽的单次审批"),
+        });
+    }
+    if approval.is_some() {
+        approval_consumed_capabilities.insert(capability_target.clone());
+    }
+    if matches!(approval.as_ref(), Some(reference) if reference.outcome == ApprovalOutcome::Denied)
+        && status == SpanStatus::Succeeded
+    {
+        return Err(ImportError::ApprovalConflict {
+            detail: format!("调用 {invocation_id} 在拒批状态下成功执行"),
+        });
+    }
+    let started_ms = if duration_ms > 0 {
+        ended_ms.saturating_sub(duration_ms)
+    } else {
+        pending
+            .as_ref()
+            .map(|start| start.at_ms.min(ended_ms))
+            .unwrap_or(ended_ms)
+    };
+    if !capability_target.contains('@') {
+        warnings.push(format!(
+            "Agent 工具调用 {} 的 capability 没有 @major，按默认主版本 {} 导入",
+            invocation_id, options.default_major
+        ));
+    }
+    let (capability, major) = split_capability(&capability_target, options.default_major);
+    let revision = payload
+        .lookup("binding")
+        .and_then(|binding| string_field(binding, "contractDigest"))
+        .unwrap_or_default();
+    let binding = agent_binding_info(
+        &capability,
+        major,
+        &revision,
+        payload.lookup("binding"),
+        options,
+    );
+    let mut span = Span::capability(
+        invocation_id,
+        Origin::AgentPlanned,
+        CapabilityRef {
+            capability: capability.clone(),
+            major,
+            revision,
+        },
+        started_ms,
+    );
+    span.status = status;
+    span.ended_ms = ended_ms.max(started_ms);
+    span.binding = Some(binding);
+    span.approval = approval;
+
+    let mut redacted = 0usize;
+    if let Some(start) = pending {
+        if !start.input.is_null() {
+            match &start.input {
+                JsonValue::Object(pairs) => {
+                    for (name, item) in pairs {
+                        let (value, was_redacted) = agent_value_from_json(item);
+                        if was_redacted {
+                            redacted += 1;
+                        }
+                        span.inputs.push(TraceInput::literal(
+                            name.clone(),
+                            value,
+                            InputSource::Constant,
+                        ));
+                    }
+                }
+                other => {
+                    let (value, was_redacted) = agent_value_from_json(other);
+                    if was_redacted {
+                        redacted += 1;
+                    }
+                    span.inputs
+                        .push(TraceInput::literal("input", value, InputSource::Constant));
+                }
+            }
+        }
+    }
+    if let Some(output) = payload.lookup("output") {
+        if !output.is_null() {
+            match output {
+                JsonValue::Object(pairs) => {
+                    for (name, item) in pairs {
+                        let (value, was_redacted) = agent_value_from_json(item);
+                        if was_redacted {
+                            redacted += 1;
+                        }
+                        span.outputs.push(TraceOutput::new(name.clone(), value));
+                    }
+                }
+                other => {
+                    let (value, was_redacted) = agent_value_from_json(other);
+                    if was_redacted {
+                        redacted += 1;
+                    }
+                    span.outputs.push(TraceOutput::new("output", value));
+                }
+            }
+        }
+    }
+    if let Some(code) = payload
+        .lookup("failure")
+        .and_then(|failure| string_field(failure, "code"))
+    {
+        span.notes.push(format!("工具失败：{code}"));
+    }
+    Ok((span, redacted))
+}
+
+fn agent_binding_info(
+    capability: &str,
+    major: u32,
+    revision: &str,
+    binding: Option<&JsonValue>,
+    options: &ImportOptions,
+) -> BindingInfo {
+    let provider_id = binding
+        .and_then(|value| string_field(value, "providerId"))
+        .unwrap_or_else(|| "agent.invoker".to_string());
+    let provider_version = binding
+        .and_then(|value| string_field(value, "providerVersion"))
+        .unwrap_or_else(|| "0".to_string());
+    let device_id = binding
+        .and_then(|value| string_field(value, "node"))
+        .unwrap_or_else(|| "agent".to_string());
+    let device_label = options
+        .device_label
+        .clone()
+        .unwrap_or_else(|| device_id.clone());
+    BindingInfo {
+        capability: capability.to_string(),
+        major,
+        revision: revision.to_string(),
+        provider_id,
+        provider_version,
+        device_id,
+        device_label,
+        device_role: options.device_role,
+        model: None,
+    }
+}
+
+fn is_redacted_placeholder(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("[REDACTED") || trimmed == "Redacted"
+}
+
+/// 递归判断任意 JSON 值（含对象/数组子字段）是否含脱敏占位。
+/// ResourceRef 对象在映射到 `Value::Resource` 前必须先过这一检查，避免脱敏占位被
+/// 当作普通摘要/URI 绕过 `WorkflowDraft::confirm` 的 Redacted 门禁。
+fn json_contains_redacted_placeholder(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::String(text) => is_redacted_placeholder(text),
+        JsonValue::Array(items) => items.iter().any(json_contains_redacted_placeholder),
+        JsonValue::Object(pairs) => {
+            redacted_marker_from_pairs(pairs).is_some()
+                || pairs
+                    .iter()
+                    .any(|(_, item)| json_contains_redacted_placeholder(item))
+        }
+        _ => false,
+    }
+}
+
+fn redacted_marker_from_pairs(pairs: &[(String, JsonValue)]) -> Option<Value> {
+    let marker = pairs
+        .iter()
+        .find(|(key, _)| key == "type")
+        .and_then(|(_, value)| value.as_str())?;
+    if marker != "Redacted" {
+        return None;
+    }
+    let kind = pairs
+        .iter()
+        .find(|(key, _)| key == "kind")
+        .and_then(|(_, value)| value.as_str())
+        .unwrap_or("agent-trace-redaction")
+        .to_string();
+    let hint = pairs
+        .iter()
+        .find(|(key, _)| key == "hint")
+        .and_then(|(_, value)| value.as_str())
+        .unwrap_or("Agent Trace 已脱敏占位")
+        .to_string();
+    Some(Value::Redacted { kind, hint })
+}
+
+fn agent_value_from_json(value: &JsonValue) -> (Value, bool) {
+    match value {
+        JsonValue::Null => (Value::Unit, false),
+        JsonValue::Bool(flag) => (Value::Bool(*flag), false),
+        JsonValue::Number(number) => match number.as_i64() {
+            Some(integer) => (Value::Int(integer), false),
+            None => (Value::Float(number.as_f64().unwrap_or(0.0)), false),
+        },
+        JsonValue::String(text) => {
+            if is_redacted_placeholder(text) {
+                (
+                    Value::Redacted {
+                        kind: "agent-trace-redaction".to_string(),
+                        hint: "Agent Trace 落盘前已脱敏".to_string(),
+                    },
+                    true,
+                )
+            } else {
+                (Value::Text(text.clone()), false)
+            }
+        }
+        JsonValue::Array(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            let mut redacted = false;
+            for item in items {
+                let (value, was_redacted) = agent_value_from_json(item);
+                redacted |= was_redacted;
+                values.push(value);
+            }
+            (Value::List(values), redacted)
+        }
+        JsonValue::Object(pairs) => {
+            if let Some(marker) = redacted_marker_from_pairs(pairs) {
+                return (marker, true);
+            }
+            if let Some(resource) = resource_from_pairs(pairs) {
+                if pairs
+                    .iter()
+                    .any(|(_, item)| json_contains_redacted_placeholder(item))
+                {
+                    return (
+                        Value::Redacted {
+                            kind: "agent-trace-redaction".to_string(),
+                            hint: "资源引用字段含 Agent Trace 脱敏占位".to_string(),
+                        },
+                        true,
+                    );
+                }
+                return (Value::Resource(resource), false);
+            }
+            let mut fields = Vec::with_capacity(pairs.len());
+            let mut redacted = false;
+            for (name, item) in pairs {
+                let (value, was_redacted) = agent_value_from_json(item);
+                redacted |= was_redacted;
+                fields.push((name.clone(), value));
+            }
+            (Value::Record(fields), redacted)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1002,6 +2169,19 @@ fn value_from_json(value: &JsonValue, redact: bool) -> (Value, bool) {
         }
         JsonValue::Object(pairs) => {
             if let Some(resource) = resource_from_pairs(pairs) {
+                if redact
+                    && pairs
+                        .iter()
+                        .any(|(_, item)| json_contains_redacted_placeholder(item))
+                {
+                    return (
+                        Value::Redacted {
+                            kind: "trace-redaction".to_string(),
+                            hint: "运行记录里的资源引用含脱敏占位".to_string(),
+                        },
+                        true,
+                    );
+                }
                 return (Value::Resource(resource), false);
             }
             let mut fields = Vec::with_capacity(pairs.len());
