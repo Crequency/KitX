@@ -1,0 +1,29 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/invocation/input-and-params-both",
+  "kind": "invalid",
+  "subject": "invocation",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 1,
+      "id": "r-bad3",
+      "method": "invoke",
+      "params": {
+        "capability": "kitx.example.greet",
+        "major": 1,
+        "input": {
+          "name": "A"
+        },
+        "params": {
+          "name": "B"
+        }
+      }
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "protocol.error"
+  },
+  "note": "M0 别名同时出现必须拒绝"
+}

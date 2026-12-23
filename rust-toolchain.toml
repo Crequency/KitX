@@ -1,0 +1,6 @@
+# M0 固定工具链。选择已在本机安装的 1.99.0（含 rustfmt/clippy），
+# 首次在干净机器/CI 上使用时由 rustup 按本文件安装，无需手工指定。
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

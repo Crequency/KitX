@@ -1,0 +1,88 @@
+{
+  "schema": "kitx.capability-contract/1",
+  "capability": "kitx.example.greet",
+  "major": 1,
+  "minor": 0,
+  "status": "stable",
+  "summary": "把姓名替换进问候语",
+  "description": "M0 的示例能力，在 M1 正式化为契约样例。问候语只能由实现生成；客户端不得自行拼接。",
+  "request": {
+    "kind": "record",
+    "closed": true,
+    "description": "问候请求",
+    "fields": [
+      {
+        "name": "name",
+        "required": true,
+        "type": {
+          "kind": "primitive",
+          "name": "String",
+          "constraints": {
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[^\\u0000-\\u001F\\u007F]+$"
+          }
+        },
+        "description": "被问候的姓名；去首尾空白后 1–64 个字符，不含控制字符"
+      }
+    ]
+  },
+  "response": {
+    "kind": "record",
+    "closed": true,
+    "description": "问候结果",
+    "fields": [
+      {
+        "name": "message",
+        "required": true,
+        "type": {
+          "kind": "primitive",
+          "name": "String",
+          "constraints": {
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "description": "完整问候语"
+      }
+    ]
+  },
+  "errors": [
+    "invalid_argument",
+    "execution_failed"
+  ],
+  "semantics": {
+    "effects": "pure",
+    "idempotency": "natural",
+    "cancellation": "cooperative",
+    "concurrency": "any",
+    "approval": "never",
+    "cost": "free",
+    "deterministic": true,
+    "defaultDeadlineMs": 5000,
+    "maxDeadlineMs": 30000
+  },
+  "permissions": [],
+  "resources": [],
+  "examples": [
+    {
+      "name": "greet-alice",
+      "request": {
+        "name": "Alice"
+      },
+      "response": {
+        "message": "Hello, Alice!"
+      }
+    },
+    {
+      "name": "missing-name",
+      "request": {},
+      "error": {
+        "code": "invalid_argument",
+        "layer": "contract",
+        "message": "missing required parameter: name"
+      }
+    }
+  ],
+  "digest": "sha256:9ce5af44123010a52228c7ec0d94ec74e918ebaea501be4a930d8eec2cce8f81"
+}

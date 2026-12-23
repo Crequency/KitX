@@ -1,0 +1,29 @@
+{
+  "grantId": "grant-0002-workflow",
+  "issuer": {
+    "kind": "device",
+    "id": "dev-0001"
+  },
+  "subject": {
+    "kind": "workflow_instance",
+    "id": "wf-000000000000000000000001AC"
+  },
+  "capabilities": [
+    "kitx.screen.capture@1"
+  ],
+  "resources": [
+    {
+      "kind": "display",
+      "pattern": "*"
+    }
+  ],
+  "constraints": {
+    "expiresAt": "2026-12-18T01:00:00Z",
+    "maxCalls": 2,
+    "maxConcurrency": 1
+  },
+  "delegable": false,
+  "delegationChain": [
+    "grant-0001-screen"
+  ]
+}

@@ -1,0 +1,13 @@
+[package]
+name = "hello-kitx-provider"
+version = "0.1.0-m0"
+edition = "2021"
+publish = false
+description = "KitX Relaunch M0 · hello-kitx 样例 Provider（kitx.example.greet@1）"
+
+[lib]
+name = "hello_kitx_provider"
+path = "src/lib.rs"
+
+[dependencies]
+hello-kitx-contract = { path = "../contract" }

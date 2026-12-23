@@ -1,0 +1,49 @@
+{
+  "schema": "kitx.experimental.capability/0",
+  "status": "experimental",
+  "capability": "kitx.example.greet",
+  "majorVersion": 1,
+  "summary": "把姓名替换进问候语",
+  "request": {
+    "type": "object",
+    "fields": [
+      {
+        "name": "name",
+        "type": "string",
+        "required": true,
+        "constraints": ["非空", "去首尾空白后不超过 64 个字符", "不得含控制字符"],
+        "description": "被问候的姓名"
+      }
+    ]
+  },
+  "response": {
+    "type": "object",
+    "fields": [
+      {
+        "name": "message",
+        "type": "string",
+        "required": true,
+        "description": "问候语；只能由 Provider 生成，CLI 与 UI 不得自行拼接"
+      }
+    ]
+  },
+  "errors": [
+    "invalid_argument",
+    "capability_unavailable",
+    "version_not_supported",
+    "execution_failed",
+    "cancelled",
+    "internal"
+  ],
+  "examples": [
+    { "request": { "name": "Dynesshely" }, "response": { "message": "Hello, Dynesshely!" } },
+    { "request": { "name": "Nanami" }, "response": { "message": "Hello, Nanami!" } },
+    { "request": {}, "error": { "code": "invalid_argument", "message": "missing required parameter: name" } },
+    { "request": { "name": "Dynesshely" }, "withMajorVersion": 2, "error": { "code": "version_not_supported" } }
+  ],
+  "notes": [
+    "M1 用正式类型系统、IDL 与绑定生成替换本文件；M0 只验证单机调用路径。",
+    "@1 表示契约主版本，与构建版本无关。",
+    "传输表示见同一目录的 invocation-envelope.json。"
+  ]
+}

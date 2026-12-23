@@ -1,0 +1,31 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/encoding/int64-string",
+  "kind": "valid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "big",
+        "type": {
+          "kind": "primitive",
+          "name": "Int64"
+        },
+        "required": true
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "big": "9007199254740993"
+    }
+  },
+  "expect": {
+    "accepted": true,
+    "canonical": "{\"big\":\"9007199254740993\"}"
+  },
+  "note": "Int64 在线上是字符串；超出 2^53 也不能失真"
+}

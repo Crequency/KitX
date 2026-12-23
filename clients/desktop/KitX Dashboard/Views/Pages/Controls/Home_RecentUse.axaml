@@ -1,0 +1,25 @@
+﻿<UserControl x:Class="KitX.Dashboard.Views.Pages.Controls.Home_RecentUse"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             mc:Ignorable="d">
+    <DockPanel>
+        <Border Height="{Binding NoRecent_TipHeight}" DockPanel.Dock="Top">
+            <TextBlock HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       Text="{DynamicResource Text_MainWindow_Recent_No}"/>
+        </Border>
+        <ScrollViewer>
+            <ItemsControl ItemsSource="{Binding RecentPlugins}">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <WrapPanel Orientation="Horizontal"/>
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+            </ItemsControl>
+        </ScrollViewer>
+    </DockPanel>
+</UserControl>

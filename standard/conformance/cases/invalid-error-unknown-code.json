@@ -1,0 +1,19 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/error/unknown-code",
+  "kind": "invalid",
+  "subject": "error",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "code": "Whatever",
+      "layer": "contract",
+      "retryable": false,
+      "message": "x"
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument"
+  }
+}

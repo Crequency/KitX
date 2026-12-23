@@ -1,0 +1,14 @@
+{
+  "protocol": 1,
+  "id": "r-3",
+  "method": "invoke",
+  "params": {
+    "capability": "kitx.example.greet",
+    "major": 1,
+    "input": {
+      "name": "Alice"
+    },
+    "idempotencyKey": "greet-20261218-alice",
+    "timeoutMs": 5000
+  }
+}

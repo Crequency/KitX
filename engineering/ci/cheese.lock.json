@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "status": "ready",
+  "repo": "https://github.com/Crequency/Cheese.git",
+  "commit": "e8c56b78042b8cb628b5d23b1568120f82e189a6",
+  "version": "0.1.0",
+  "project": "Cheese/Cheese.csproj",
+  "dotnetSdk": "8.0.414",
+  "installScript": "scripts/install-cheese.ps1"
+}

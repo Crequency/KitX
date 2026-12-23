@@ -1,0 +1,26 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/invocation/unknown-capability",
+  "kind": "invalid",
+  "subject": "invocation",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 1,
+      "id": "r-bad6",
+      "method": "invoke",
+      "params": {
+        "capability": "kitx.example.absent",
+        "major": 1,
+        "input": {
+          "name": "A"
+        }
+      }
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "capability_unavailable"
+  },
+  "note": "能力不存在 → capability_unavailable（退出码 3），不是参数错误"
+}

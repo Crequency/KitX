@@ -1,0 +1,281 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitx.dev/standard/draft/capability-contract.schema.json",
+  "title": "KitX Capability Contract",
+  "description": "spec/04。契约文档是 open 对象：读取方忽略未知字段。",
+  "type": "object",
+  "required": [
+    "schema",
+    "capability",
+    "major",
+    "minor",
+    "status",
+    "summary",
+    "request",
+    "response",
+    "errors",
+    "semantics",
+    "examples",
+    "digest"
+  ],
+  "properties": {
+    "schema": {
+      "const": "kitx.capability-contract/1"
+    },
+    "capability": {
+      "type": "string",
+      "pattern": "^kitx(\\.[a-z]([a-z0-9-]*[a-z0-9])?)+$"
+    },
+    "major": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "minor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "status": {
+      "enum": [
+        "draft",
+        "stable",
+        "deprecated",
+        "removed"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 8192
+    },
+    "request": {
+      "$ref": "kitx-type.schema.json"
+    },
+    "response": {
+      "$ref": "kitx-type.schema.json"
+    },
+    "types": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^kitx(\\.[A-Za-z][A-Za-z0-9]*)+$"
+          },
+          "type": {
+            "$ref": "kitx-type.schema.json"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "errors": {
+      "type": "array",
+      "description": "只允许声明能力自身会产生的失败：invalid_argument / execution_failed（spec/04 §4）。宿主层码不得声明。",
+      "items": {
+        "enum": [
+          "invalid_argument",
+          "execution_failed"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "semantics": {
+      "type": "object",
+      "properties": {
+        "effects": {
+          "enum": [
+            "pure",
+            "reads",
+            "writes",
+            "external",
+            "destructive"
+          ]
+        },
+        "idempotency": {
+          "enum": [
+            "natural",
+            "caller_key",
+            "none"
+          ]
+        },
+        "cancellation": {
+          "enum": [
+            "immediate",
+            "cooperative",
+            "none"
+          ]
+        },
+        "concurrency": {
+          "enum": [
+            "any",
+            "single_per_subject",
+            "single_per_resource"
+          ]
+        },
+        "approval": {
+          "enum": [
+            "never",
+            "optional",
+            "required"
+          ]
+        },
+        "cost": {
+          "enum": [
+            "free",
+            "metered"
+          ]
+        },
+        "defaultDeadlineMs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxDeadlineMs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "restore": {
+          "enum": [
+            "none",
+            "snapshot",
+            "trash",
+            "compensate"
+          ]
+        },
+        "deterministic": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": true
+    },
+    "permissions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "scope"
+        ],
+        "properties": {
+          "scope": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9]*)+$"
+          },
+          "resource": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 200
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "resources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "role",
+          "kind",
+          "mediaType"
+        ],
+        "properties": {
+          "role": {
+            "enum": [
+              "consumes",
+              "produces"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "mediaType": {
+            "type": "string",
+            "maxLength": 255
+          },
+          "immutable": {
+            "type": "boolean"
+          },
+          "ttlMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "examples": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "request"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+          },
+          "request": {
+            "type": "object"
+          },
+          "response": {
+            "type": "object"
+          },
+          "error": {
+            "type": "object",
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "layer": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500
+          }
+        },
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "response"
+            ]
+          },
+          {
+            "required": [
+              "error"
+            ]
+          }
+        ]
+      }
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    }
+  },
+  "additionalProperties": true
+}

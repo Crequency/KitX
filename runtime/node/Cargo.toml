@@ -1,0 +1,37 @@
+[package]
+name = "kitx-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "KitX Node（M2/M3）：无头生命周期、本地 stdio NDJSON、TCP 监听入口（KSH-1 + RemoteService）与 Account Resolver"
+
+[lib]
+name = "kitx_node"
+path = "src/lib.rs"
+
+[dependencies]
+kitx-kernel = { path = "../kernel" }
+kitx-standard = { path = "../../sdk/rust" }
+kitx-network = { path = "../network" }
+kitx-remote = { path = "../remote" }
+kitx-account = { path = "../account" }
+# M4：workflow 真实链路（Engine 的 Catalog/Invoker 适配 capability-index 与 Kernel）。
+kitx-workflow = { path = "../workflow", features = ["kernel-adapter"] }
+kitx-capability-index = { path = "../capability-index" }
+# M4：AgentRuntime -> Node 最小真实接线（Agent trait -> Kernel/index/model gateway 适配）
+kitx-agent-runtime = { path = "../agent" }
+kitx-model-gateway = { path = "../gateway" }
+# M4：Node 侧 ConfirmationAuthority 适配（harness trait → session 一次性凭证）
+kitx-agent-session = { path = "../session" }
+kitx-harness = { path = "../harness" }
+# M4 Wave11：HostBridge 安装显式候选 .kxp 时用 PackageStore.verify_bytes / install_bytes。
+kitx-packages = { path = "../packages/kitx-packages" }
+# M4 Wave12：HostBridge request_grant 通过共享 GrantStore 签发（含 kernel-adapter Principal 转换）。
+kitx-governance = { path = "../governance", features = ["kernel-adapter"] }
+
+[dev-dependencies]
+kitx-identity = { path = "../identity" }
+
+[lints]
+workspace = true

@@ -1,0 +1,36 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/result/failed-resource-expired",
+  "kind": "valid",
+  "subject": "result",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 1,
+      "id": "r-r2",
+      "invocationId": "inv-000000000000000000000000B1",
+      "status": "failed",
+      "error": {
+        "code": "resource.expired",
+        "layer": "resource",
+        "retryable": false,
+        "message": "resource expired",
+        "details": {
+          "reason": "expired"
+        }
+      },
+      "binding": {
+        "capability": "kitx.image.resize",
+        "major": 1,
+        "contractDigest": "sha256:0cb4ee54a5c2d3ef3131fcce270183b2da4eeaee74536c315ffe4f00c6f2bc19",
+        "providerId": "kitx.contrib.image",
+        "providerVersion": "2.1.0"
+      },
+      "replayed": false
+    }
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "errata E6：failed 允许 resource 层"
+}

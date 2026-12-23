@@ -1,4 +1,4 @@
-﻿## Platform Ignore
+## Platform Ignore
 *.DS_Store
 
 ## Ignore for special folders
@@ -42,6 +42,18 @@ x86/
 bld/
 [Bb]in/
 [Oo]bj/
+
+# Rust bin targets live in src/bin/ (source, not build output).
+# The [Bb]in/ rule above is for build output; keep these source paths tracked.
+!clients/cli/src/bin/
+!clients/cli/src/bin/**
+!examples/hello-kitx/client/src/bin/
+!examples/hello-kitx/client/src/bin/**
+!sdk/rust/src/bin/
+!sdk/rust/src/bin/**
+!runtime/harness/src/bin/
+!runtime/harness/src/bin/**
+
 [Ll]og/
 [Ll]ogs/
 
@@ -202,6 +214,9 @@ PublishScripts/
 *.snupkg
 # The packages folder can be ignored because of Package Restore
 **/[Pp]ackages/*
+# KitX M2: runtime/packages/ is first-party source, not NuGet restore output.
+!runtime/packages/
+!runtime/packages/**
 # except build/, which is used as an MSBuild target.
 !**/[Pp]ackages/build/
 # Uncomment if necessary however generally it will be regenerated when needed
@@ -362,3 +377,43 @@ MigrationBackup/
 
 # Ionide (cross platform F# VS Code tools) working folder
 .ionide/
+
+# Claude Code
+.claude/
+Claude.md
+
+# Package folder
+Package/*
+
+# ── GSD baseline (auto-generated) ──
+.gsd
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.code-workspace
+.env
+.env.*
+!.env.example
+.next/
+dist/
+build/
+.venv/
+venv/
+target/
+vendor/
+coverage/
+.cache/
+tmp/
+
+# Runtime state written by the dashboard, not build output. ConstantTable.DataPath is
+# "./Data/", relative to the process working directory, so a program started from the
+# repository root writes here while one started from bin/ writes to
+# bin/Debug/net10.0/Data/ — two independent sets. Neither belongs in the repository: the
+# activity log records what this machine ran, and UseCount.json is a counter.
+# Data/CompiledScripts/ holds real cache from earlier runs (oldest 2026-06-19); deleting it
+# only costs a recompile, which is exactly why it should not look like a tracked directory.
+# ActivityManagerTests deletes the Data/ under its own working directory, so run tests from
+# a project directory, never from the repository root.
+/Data/
+/Data/

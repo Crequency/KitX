@@ -1,0 +1,40 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/encoding/plain-object",
+  "kind": "valid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "a",
+        "type": {
+          "kind": "primitive",
+          "name": "Int32"
+        },
+        "required": true
+      },
+      {
+        "name": "b",
+        "type": {
+          "kind": "primitive",
+          "name": "String"
+        },
+        "required": true
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "b": "x",
+      "a": 1
+    }
+  },
+  "expect": {
+    "accepted": true,
+    "canonical": "{\"a\":1,\"b\":\"x\"}"
+  },
+  "note": "键必须按 UTF-16 码元升序规范化"
+}

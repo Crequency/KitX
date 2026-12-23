@@ -1,0 +1,26 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "incompatible/version/wrong-major",
+  "kind": "incompatible",
+  "subject": "invocation",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 1,
+      "id": "r-v1",
+      "method": "invoke",
+      "params": {
+        "capability": "kitx.example.greet",
+        "major": 2,
+        "input": {
+          "name": "A"
+        }
+      }
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "version_not_supported"
+  },
+  "note": "只有 @1 的契约时请求 @2"
+}

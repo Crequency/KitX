@@ -1,0 +1,36 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/result/unbound-unsupported-major",
+  "kind": "valid",
+  "subject": "result",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 1,
+      "id": "r-r4",
+      "invocationId": "inv-000000000000000000000000B1",
+      "status": "failed",
+      "error": {
+        "code": "version_not_supported",
+        "layer": "contract",
+        "retryable": false,
+        "message": "major 2 not supported: kitx.example.greet",
+        "details": {
+          "reason": "major_not_supported"
+        }
+      },
+      "binding": {
+        "capability": "kitx.example.greet",
+        "major": 2,
+        "contractDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "providerId": "kitx.host.unbound",
+        "providerVersion": "0.2.0-m2"
+      },
+      "replayed": false
+    }
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "errata E7：三态=同能力其它 major 存在；pre-binding 失败信封合法"
+}

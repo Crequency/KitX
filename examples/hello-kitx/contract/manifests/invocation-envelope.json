@@ -1,0 +1,28 @@
+{
+  "schema": "kitx.experimental.invocation/0",
+  "status": "experimental",
+  "summary": "M0 的调用结构与结果信封；只支持扁平对象，M1 由正式 IDL 替换",
+  "invocation": {
+    "id": "调用 ID，用于关联请求、结果与调用记录；M0 在进程内递增为 call-0001 形式",
+    "capability": "能力标识，例如 kitx.example.greet",
+    "major": "契约主版本，例如 1",
+    "params": "扁平对象，例如 {\"name\":\"Dynesshely\"}"
+  },
+  "successEnvelope": {
+    "id": "call-0001",
+    "status": "ok",
+    "message": "Hello, Dynesshely!"
+  },
+  "errorEnvelope": {
+    "id": "call-0002",
+    "status": "error",
+    "code": "capability_unavailable",
+    "message": "capability unavailable: kitx.example.greet@1"
+  },
+  "closureOfCancellation": "取消信号由宿主显式下发；样例 Provider 阻塞在控制句柄上，不依赖固定延时",
+  "limitations": [
+    "只支持扁平对象；不支持嵌套、数组与浮点数",
+    "结果信封的 status/code 字段在 M1 会被正式错误模型替换",
+    "调用 ID 不是全局唯一（M2 由 Kernel 提供全局唯一 ID）"
+  ]
+}

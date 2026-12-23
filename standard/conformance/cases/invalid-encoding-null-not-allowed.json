@@ -1,0 +1,35 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/encoding/null-not-allowed",
+  "kind": "invalid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "a",
+        "type": {
+          "kind": "optional",
+          "inner": {
+            "kind": "primitive",
+            "name": "String"
+          }
+        },
+        "required": true
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "a": null
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument",
+    "reason": "null_not_allowed"
+  },
+  "note": "缺席 ≠ null"
+}

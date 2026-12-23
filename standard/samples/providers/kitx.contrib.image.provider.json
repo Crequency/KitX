@@ -1,0 +1,72 @@
+{
+  "schema": "kitx.provider-manifest/1",
+  "provider": {
+    "id": "kitx.contrib.image",
+    "version": "2.1.0",
+    "publisher": {
+      "kind": "organization",
+      "id": "org-example"
+    },
+    "distribution": {
+      "kind": "kxp",
+      "packageDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    }
+  },
+  "provides": [
+    {
+      "capability": "kitx.image.resize",
+      "major": 1,
+      "minor": 0,
+      "contractDigest": "sha256:0cb4ee54a5c2d3ef3131fcce270183b2da4eeaee74536c315ffe4f00c6f2bc19"
+    }
+  ],
+  "requires": {
+    "capabilities": [
+      "kitx.tmpfs.publish@1"
+    ],
+    "permissions": [
+      {
+        "scope": "resource.read",
+        "resource": "media:image/*"
+      },
+      {
+        "scope": "resource.write",
+        "resource": "media:image/*"
+      }
+    ]
+  },
+  "runtime": {
+    "kind": "dotnet",
+    "entry": "Kitx.Contrib.Image.dll",
+    "adapterVersion": "1"
+  },
+  "platform": {
+    "os": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "arch": [
+      "x86_64",
+      "aarch64"
+    ]
+  },
+  "trust": {
+    "level": "isolated",
+    "justification": "使用原生图像库，需要独立进程与资源上限"
+  },
+  "limits": {
+    "maxConcurrency": 2,
+    "memoryMiB": 512,
+    "cpuMs": 30000
+  },
+  "lifecycle": {
+    "startMode": "child_process",
+    "readyTimeoutMs": 10000
+  },
+  "flags": {
+    "testOnly": false,
+    "deprecated": false,
+    "experimental": true
+  }
+}

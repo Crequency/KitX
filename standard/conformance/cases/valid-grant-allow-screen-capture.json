@@ -1,0 +1,49 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/grant/allow-screen-capture",
+  "kind": "valid",
+  "subject": "grant",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "grant": {
+        "grantId": "grant-t1",
+        "issuer": {
+          "kind": "local_user",
+          "id": "u-1"
+        },
+        "subject": {
+          "kind": "device",
+          "id": "dev-1"
+        },
+        "capabilities": [
+          "kitx.screen.capture@1"
+        ],
+        "resources": [
+          {
+            "kind": "display",
+            "pattern": "*"
+          }
+        ],
+        "constraints": {
+          "maxCalls": 10
+        },
+        "delegable": false
+      },
+      "request": {
+        "capability": "kitx.screen.capture",
+        "major": 1,
+        "resources": [
+          {
+            "kind": "display",
+            "pattern": "*"
+          }
+        ]
+      }
+    }
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "能力与资源都匹配 → allow"
+}

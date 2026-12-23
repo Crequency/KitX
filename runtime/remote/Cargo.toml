@@ -1,0 +1,22 @@
+[package]
+name = "kitx-remote"
+version = "0.1.0-m3"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M3 远程调用：签名调用信封、真实 network/identity 接线、Grant 衰减累计预算、ResourceRef 分块传输与真实 loopback 冒烟"
+
+[lib]
+name = "kitx_remote"
+path = "src/lib.rs"
+
+[dependencies]
+kitx-kernel = { path = "../kernel" }
+kitx-governance = { path = "../governance", features = ["kernel-adapter"] }
+kitx-standard = { path = "../../sdk/rust" }
+kitx-identity = { path = "../identity" }
+# default features 含 software-crypto（真实 X25519/Ed25519/ChaCha20Poly1305/getrandom）
+kitx-network = { path = "../network" }
+
+[lints]
+workspace = true

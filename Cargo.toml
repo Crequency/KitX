@@ -1,0 +1,71 @@
+# KitX Relaunch M4 · Rust workspace
+#
+# 依赖方向：clients/cli → runtime/node → runtime/kernel → kitx-standard（sdk/rust）；
+# provider 经 runtime/provider/kernel-adapter 适配为 kitx_kernel::Provider；governance 独立 crate
+# （可选 feature kernel-adapter）。examples/hello-kitx/* 是 M0 样例，由 clients/cli 作为组合根接入。
+# 成员/依赖由 m2-kernel-core（集成 owner）维护。
+
+[workspace]
+resolver = "2"
+members = [
+    "runtime/kernel",
+    "runtime/governance",
+    "runtime/identity",
+    "runtime/network",
+    "runtime/remote",
+    "runtime/account",
+    "runtime/ffi",
+    "runtime/workflow",
+    "runtime/capability-index",
+    "runtime/gateway",
+    "runtime/agent",
+    "runtime/session",
+    "runtime/harness",
+    "runtime/scenario-providers",
+    "runtime/packages/kitx-packages",
+    "runtime/provider",
+    "runtime/provider/kernel-adapter",
+    "runtime/providers",
+    "runtime/node",
+    "clients/cli",
+    "examples/hello-kitx/*",
+]
+exclude = [
+    "sdk/rust",
+    "clients/desktop",
+    "clients/mobile",
+    "clients/website",
+]
+
+[workspace.package]
+version = "0.1.0-m0"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+kitx-standard = { path = "sdk/rust" }
+kitx-kernel = { path = "runtime/kernel" }
+kitx-governance = { path = "runtime/governance" }
+kitx-identity = { path = "runtime/identity" }
+kitx-network = { path = "runtime/network" }
+kitx-remote = { path = "runtime/remote" }
+kitx-account = { path = "runtime/account" }
+kitx-node-ffi = { path = "runtime/ffi" }
+kitx-workflow = { path = "runtime/workflow" }
+kitx-capability-index = { path = "runtime/capability-index" }
+kitx-model-gateway = { path = "runtime/gateway" }
+kitx-agent-runtime = { path = "runtime/agent" }
+kitx-agent-session = { path = "runtime/session" }
+kitx-harness = { path = "runtime/harness" }
+kitx-scenario-providers = { path = "runtime/scenario-providers" }
+kitx-packages = { path = "runtime/packages/kitx-packages" }
+kitx-provider-runtime = { path = "runtime/provider" }
+kitx-builtin-providers = { path = "runtime/providers" }
+kitx-provider-kernel-adapter = { path = "runtime/provider/kernel-adapter" }
+kitx-node = { path = "runtime/node" }
+hello-kitx-contract = { path = "examples/hello-kitx/contract" }
+hello-kitx-provider = { path = "examples/hello-kitx/provider" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

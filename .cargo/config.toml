@@ -1,0 +1,7 @@
+# 保持编译并发不超过 4，避免在开发机上抢占用户资源（全局规则的落地）。
+# CI 可用 CARGO_BUILD_JOBS 覆盖；target/ 使用默认位置，不做重定向。
+[build]
+jobs = 4
+
+[env]
+RUST_TEST_THREADS = "4"

@@ -1,0 +1,31 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/encoding/string-escapes",
+  "kind": "valid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "s",
+        "type": {
+          "kind": "primitive",
+          "name": "String"
+        },
+        "required": true
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "s": "tab\there, quote\" and \\ backslash"
+    }
+  },
+  "expect": {
+    "accepted": true,
+    "canonical": "{\"s\":\"tab\\there, quote\\\" and \\\\ backslash\"}"
+  },
+  "note": "短转义 \\t \\\" \\\\ 必须按 RFC 8785 输出"
+}

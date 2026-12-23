@@ -1,0 +1,16 @@
+{
+  "schema": "kitx.experimental.error-codes/0",
+  "status": "experimental",
+  "codes": [
+    { "code": "invalid_argument", "exitCode": 2, "producer": "provider-or-host", "description": "参数缺失、类型不符或取值非法" },
+    { "code": "capability_unavailable", "exitCode": 3, "producer": "host", "description": "宿主没有该能力（含样例 Provider 已被移除）" },
+    { "code": "version_not_supported", "exitCode": 4, "producer": "host", "description": "能力存在但不支持请求的契约主版本" },
+    { "code": "execution_failed", "exitCode": 5, "producer": "provider", "description": "能力执行阶段失败" },
+    { "code": "cancelled", "exitCode": 6, "producer": "provider-or-caller", "description": "调用被取消" },
+    { "code": "timed_out", "exitCode": 7, "producer": "reserved", "description": "调用超过调用方给定的截止时间。M0 保留码：示例里没有产生方；M2 由 Kernel 的调用截止时间产生，客户端自身等待超时也可复用该字符串但必须标注来源" },
+    { "code": "internal", "exitCode": 70, "producer": "host", "description": "宿主内部错误（载荷异常、线程 panic 等）" }
+  ],
+  "successExitCode": 0,
+  "record": "[kitx-record] id=<调用ID> capability=<标识>@<主版本> status=ok|error（固定输出到 stderr）",
+  "rule": "错误码字符串是跨端约定：客户端只读宿主返回的 code，不得自行改写大小写或换成 TIMEOUT 一类变体"
+}

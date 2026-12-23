@@ -1,0 +1,136 @@
+name: M1 · Standard conformance
+
+# M1 Standard CI: one clean Windows runner builds the Rust, C# and Dart adapters,
+# runs the same conformance suite (kitx-conformance) once per language, and compares
+# {id,result,observed.code} sets plus summary. Docs/risks: engineering/ci/README.md;
+# external relaunch record (not distributed). The M0 workflow (m0-ci.yml) is untouched.
+
+on:
+  push:
+    branches:
+      - "dev=main"
+  pull_request:
+    branches:
+      - "dev=main"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m1-standard-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  standard-conformance:
+    name: Windows · Rust + C# + Dart conformance
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      M1_OUT_DIR: artifacts/m1-standard
+      # The runner also sets these for the adapter child; set them for direct runs too.
+      KITX_STANDARD: ${{ github.workspace }}/standard
+      KITX_STANDARD_DIR: ${{ github.workspace }}/standard
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          clean: true
+          persist-credentials: false
+
+      - name: Assert clean checkout
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Dirty checkout::checkout 后工作树不是干净的'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host "HEAD: $(git rev-parse HEAD)"
+
+      - name: Setup Rust 1.99.0 (pinned by rust-toolchain.toml)
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          cargo --version
+
+      - name: Setup .NET SDK 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Dart SDK 3.13.5
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: '3.13.5'
+
+      # Run from engineering/ci/m1-dotnet so dotnet finds its global.json (10.0.100,
+      # latestFeature -> highest installed 10.0.x). The KitX root has no global.json, so
+      # dotnet --version there would select the runner's newest SDK (11.x).
+      - name: Record toolchain versions and assert pinned versions
+        working-directory: engineering/ci/m1-dotnet
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE/artifacts/m1-standard" | Out-Null
+          $dotnetVersion = (& dotnet --version | Out-String).Trim()
+          $rustVersion = (& rustc --version | Out-String).Trim()
+          $cargoVersion = (& cargo --version | Out-String).Trim()
+          $dartVersion = (& dart --version | Out-String).Trim()
+          $lines = @(
+            "commit=$env:GITHUB_SHA",
+            "dotnet=$dotnetVersion",
+            "rustc=$rustVersion",
+            "cargo=$cargoVersion",
+            "dart=$dartVersion"
+          )
+          $lines | Set-Content -LiteralPath "$env:GITHUB_WORKSPACE/artifacts/m1-standard/toolchain-versions.txt" -Encoding utf8
+          $lines | ForEach-Object { Write-Host $_ }
+          if ($dotnetVersion -notmatch '^10\.') { Write-Host "::error title=Unexpected .NET SDK::got $dotnetVersion, expected 10.x"; exit 1 }
+          if ($rustVersion -notmatch '^rustc 1\.99\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustVersion"; exit 1 }
+          if ($dartVersion -notmatch '3\.13\.5') { Write-Host "::error title=Unexpected Dart SDK::got $dartVersion"; exit 1 }
+
+      - name: Build Rust SDK adapter (release, -j 4)
+        run: cargo build --manifest-path sdk/rust/Cargo.toml --lib --bins -j 4 --release
+
+      - name: Build kitx-conformance runner (release, -j 4)
+        run: cargo build --manifest-path tools/kitx-conformance/Cargo.toml -j 4 --release
+
+      - name: Rust cargo test (sdk/rust, -j 4)
+        run: cargo test --manifest-path sdk/rust/Cargo.toml -j 4 -- --test-threads=4
+
+      - name: Build C# conformance adapter (net10.0, Release, -m:4)
+        working-directory: engineering/ci/m1-dotnet
+        run: dotnet build "$env:GITHUB_WORKSPACE/sdk/dotnet/KitX.Conformance.Adapter/KitX.Conformance.Adapter.csproj" -c Release -m:4
+
+      - name: Dart pub get
+        working-directory: sdk/dart
+        run: dart pub get
+
+      - name: Dart compile conformance adapter (AOT exe)
+        working-directory: sdk/dart
+        run: |
+          # dart compile exe does not create the output directory (local test: 254).
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          dart compile exe tool/kitx_conformance_adapter.dart -o build/kitx_conformance_adapter.exe
+
+      - name: Run conformance for Rust, C# and Dart
+        run: pwsh -NoProfile -File engineering/ci/Invoke-M1Conformance.ps1 -OutputDirectory $env:M1_OUT_DIR
+
+      - name: Compare three conformance reports
+        run: pwsh -NoProfile -File engineering/ci/Compare-ConformanceReports.ps1 -ReportDirectory "$env:M1_OUT_DIR/reports" -OutputDirectory $env:M1_OUT_DIR
+
+      - name: Upload M1 conformance evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m1-standard-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/m1-standard
+          if-no-files-found: warn
+          retention-days: 14

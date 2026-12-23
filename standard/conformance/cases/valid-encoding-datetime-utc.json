@@ -1,0 +1,30 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/encoding/datetime-utc",
+  "kind": "valid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "t",
+        "type": {
+          "kind": "primitive",
+          "name": "DateTime"
+        },
+        "required": true
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "t": "2026-12-18T00:00:00Z"
+    }
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "只接受 UTC 的 Z 形式"
+}

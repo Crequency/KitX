@@ -1,0 +1,13 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/resourceRef/photo",
+  "kind": "valid",
+  "subject": "resourceRef",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "ref": "samples/resources/resource-ref.photo.json"
+  },
+  "expect": {
+    "accepted": true
+  }
+}

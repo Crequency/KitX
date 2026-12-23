@@ -1,0 +1,20 @@
+[package]
+name = "kitx-standard"
+version = "1.0.0-draft.1"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX Standard M1 (1.0.0-draft.1) zero-dependency Rust reference types, codecs and validators."
+
+[lib]
+name = "kitx_standard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kitx-adapter"
+path = "src/bin/kitx-adapter.rs"
+
+# 独立 workspace：根 Cargo.toml 的 members 未包含 sdk/rust（本轮不改根清单）。
+[workspace]
+
+[dependencies]

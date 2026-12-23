@@ -1,0 +1,15 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/encoding/root-not-object",
+  "kind": "invalid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "text": "[1,2,3]"
+  },
+  "expect": {
+    "accepted": false,
+    "code": "protocol.error"
+  },
+  "note": "M1 只定义对象根"
+}

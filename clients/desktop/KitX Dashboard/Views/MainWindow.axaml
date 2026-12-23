@@ -1,0 +1,162 @@
+﻿<Window x:Class="KitX.Dashboard.Views.MainWindow"
+        xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:icon="using:Material.Icons.Avalonia"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:ui="using:FluentAvalonia.UI.Controls"
+        xmlns:uip="using:FluentAvalonia.UI.Controls.Primitives"
+        xmlns:vm="using:KitX.Dashboard.ViewModels"
+        x:Name="MainWindowInstance"
+        Title="{DynamicResource Text_MainWindow_Title}"
+        MinWidth="800"
+        MinHeight="600"
+        d:DesignHeight="450"
+        d:DesignWidth="800"
+        x:DataType="vm:MainWindowViewModel"
+        Background="Transparent"
+        Icon="avares://KitX.Dashboard.Assets/KitX-Icon-32x32.png"
+        TransparencyLevelHint="Mica"
+        mc:Ignorable="d">
+
+    <Window.Styles>
+        <Style Selector="TextBlock.Normal">
+            <Setter Property="Margin" Value="15,0,0,0"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style Selector="StackPanel.Item">
+            <Setter Property="Margin" Value="-3,0,0,0"/>
+            <Setter Property="HorizontalAlignment" Value="Left"/>
+            <Setter Property="Orientation" Value="Horizontal"/>
+        </Style>
+    </Window.Styles>
+
+    <Window.Resources>
+        <ResourceDictionary>
+            <x:String x:Key="GreetingText">Hello, World!</x:String>
+        </ResourceDictionary>
+    </Window.Resources>
+
+    <Design.DataContext>
+        <vm:MainWindowViewModel/>
+    </Design.DataContext>
+
+    <Grid>
+
+        <ui:NavigationView x:Name="MainNavigationView"
+                           IsSettingsVisible="False"
+                           PaneDisplayMode="LeftCompact"
+                           SelectionChanged="MainNavigationView_SelectionChanged">
+            <ui:NavigationView.MenuItems>
+                <ui:NavigationViewItem x:Name="Page_Home"
+                                       Margin="0,5,0,0"
+                                       Tag="Page_Home"
+                                       ToolTip.Tip="{DynamicResource Text_MainWindow_NavigationView_Home}">
+                    <ui:NavigationViewItem.Content>
+                        <StackPanel Classes="Item">
+                            <icon:MaterialIcon VerticalAlignment="Center" Kind="Home"/>
+                            <TextBlock Classes="Normal" Text="{DynamicResource Text_MainWindow_NavigationView_Home}"/>
+                        </StackPanel>
+                    </ui:NavigationViewItem.Content>
+                </ui:NavigationViewItem>
+                <ui:NavigationViewItem x:Name="Page_Lib"
+                                       Tag="Page_Lib"
+                                       ToolTip.Tip="{DynamicResource Text_MainWindow_NavigationView_Lib}">
+                    <ui:NavigationViewItem.Content>
+                        <StackPanel Classes="Item">
+                            <icon:MaterialIcon VerticalAlignment="Center" Kind="Layers"/>
+                            <TextBlock Classes="Normal" Text="{DynamicResource Text_MainWindow_NavigationView_Lib}"/>
+                        </StackPanel>
+                    </ui:NavigationViewItem.Content>
+                </ui:NavigationViewItem>
+                <ui:NavigationViewItem x:Name="Page_Repo"
+                                       Tag="Page_Repo"
+                                       ToolTip.Tip="{DynamicResource Text_MainWindow_NavigationView_Repo}">
+                    <ui:NavigationViewItem.Content>
+                        <StackPanel Classes="Item">
+                            <icon:MaterialIcon VerticalAlignment="Center" Kind="Folder"/>
+                            <TextBlock Classes="Normal" Text="{DynamicResource Text_MainWindow_NavigationView_Repo}"/>
+                        </StackPanel>
+                    </ui:NavigationViewItem.Content>
+                </ui:NavigationViewItem>
+                <ui:NavigationViewItem x:Name="Page_Device"
+                                       Tag="Page_Device"
+                                       ToolTip.Tip="{DynamicResource Text_MainWindow_NavigationView_Devices}">
+                    <ui:NavigationViewItem.Content>
+                        <StackPanel Classes="Item">
+                            <icon:MaterialIcon VerticalAlignment="Center" Kind="Devices"/>
+                            <TextBlock Classes="Normal" Text="{DynamicResource Text_MainWindow_NavigationView_Devices}"/>
+                        </StackPanel>
+                    </ui:NavigationViewItem.Content>
+                </ui:NavigationViewItem>
+                <ui:NavigationViewItem x:Name="Page_ToolKit"
+                                       Tag="Page_ToolKit"
+                                       ToolTip.Tip="{DynamicResource Text_ToolKit_Title}">
+                    <ui:NavigationViewItem.Content>
+                        <StackPanel Classes="Item">
+                            <icon:MaterialIcon VerticalAlignment="Center" Kind="Toolbox"/>
+                            <TextBlock Classes="Normal" Text="ToolKit"/>
+                        </StackPanel>
+                    </ui:NavigationViewItem.Content>
+                </ui:NavigationViewItem>
+            </ui:NavigationView.MenuItems>
+
+            <ui:NavigationView.FooterMenuItems>
+                <ui:NavigationViewItem x:Name="Page_Market"
+                                       Tag="Page_Market"
+                                       ToolTip.Tip="{DynamicResource Text_MainWindow_NavigationView_Market}">
+                    <ui:NavigationViewItem.Content>
+                        <StackPanel Classes="Item">
+                            <icon:MaterialIcon VerticalAlignment="Center" Kind="Tag"/>
+                            <TextBlock Classes="Normal" Text="{DynamicResource Text_MainWindow_NavigationView_Market}"/>
+                        </StackPanel>
+                    </ui:NavigationViewItem.Content>
+                </ui:NavigationViewItem>
+                <ui:NavigationViewItem x:Name="Page_Account"
+                                       Tag="Page_Account"
+                                       ToolTip.Tip="{DynamicResource Text_MainWindow_NavigationView_Account}">
+                    <ui:NavigationViewItem.Content>
+                        <StackPanel Classes="Item">
+                            <icon:MaterialIcon VerticalAlignment="Center" Kind="At"/>
+                            <TextBlock Classes="Normal" Text="{DynamicResource Text_MainWindow_NavigationView_Account}"/>
+                        </StackPanel>
+                    </ui:NavigationViewItem.Content>
+                </ui:NavigationViewItem>
+                <ui:NavigationViewItem x:Name="Page_Settings"
+                                       Tag="Page_Settings"
+                                       ToolTip.Tip="{DynamicResource Text_MainWindow_NavigationView_Settings}">
+                    <ui:NavigationViewItem.Content>
+                        <StackPanel Classes="Item">
+                            <icon:MaterialIcon VerticalAlignment="Center" Kind="Settings"/>
+                            <TextBlock Classes="Normal" Text="{DynamicResource Text_MainWindow_NavigationView_Settings}"/>
+                        </StackPanel>
+                    </ui:NavigationViewItem.Content>
+                </ui:NavigationViewItem>
+            </ui:NavigationView.FooterMenuItems>
+
+            <ui:NavigationView.PaneFooter>
+                <TextBlock Margin="20"
+                           Classes="Normal"
+                           IsVisible="{Binding ElementName=MainNavigationView, Path=IsPaneOpen}"
+                           Text="{DynamicResource GreetingText}"
+                           TextWrapping="Wrap">
+                    <TextBlock.ContextFlyout>
+                        <ui:FAMenuFlyout>
+                            <ui:MenuFlyoutItem Command="{Binding RefreshGreetingCommand}"
+                                               CommandParameter="{Binding #MainWindowInstance}"
+                                               Text="{DynamicResource Text_Public_Refresh}"/>
+                        </ui:FAMenuFlyout>
+                    </TextBlock.ContextFlyout>
+                </TextBlock>
+            </ui:NavigationView.PaneFooter>
+
+            <ui:Frame x:Name="MainFrame" IsNavigationStackEnabled="False"/>
+        </ui:NavigationView>
+
+        <Grid Margin="25"
+              HorizontalAlignment="Right"
+              VerticalAlignment="Bottom"/>
+
+    </Grid>
+
+</Window>

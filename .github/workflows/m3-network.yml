@@ -1,0 +1,366 @@
+name: M3 · Network
+
+# M3 network-stack CI: workspace gate with --all-targets, FFI test-support (incl. lib, abi_v1, cap_revocation_e2e + network_listener),
+# fmt, loopback e2e suites, single-host live demos, CLI discover-invoke dialing with signed CAP revocations,
+# operator peer grant suite, FFI CAP revocation e2e (mock CAP over loopback HTTP), FFI ResourceBytes camera capture/download,
+# opt-in testOnly SimulatedCamera CLI coverage, kitx-remote suite, kitx-account LAP persistence/auth, kitx-cli LAP CLI, console Node API, console approvals wire, agent-run approval e2e, stdio approval e2e, governance revocation audit, agent-runtime library,
+# gateway openai-compatible loopback backend suite and gateway library,
+# env-gated WP5 account offline e2e, WP4 legacy real CAP e2e and authenticated LAP e2e (default CI skip/pass; not proof of CAP e2e),
+# and an FFI release build. Tests are single-host loopback only; they do not establish roadmap M3 acceptance.
+# WP4 auth coordinator: signed votes, quorum term cert, signed lease, local high-water; closed only as authenticated coordinator scope,
+# NOT consensus/BFT or security fault tolerance. Member book is local input; fencing is local high-water; 3 state dirs on one host.
+# C harness, real LAN phone/Android/iOS and real devices are not validated here; ResourceBytes has no total cap.
+# Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
+# Not included here: live_cap_ed25519 (needs the private KitX-Cloud CAP service).
+
+on:
+  push:
+    branches:
+      - "dev=main"
+  pull_request:
+    branches:
+      - "dev=main"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m3-network-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  network-gate:
+    name: Windows · M3 network gate + loopback e2e
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      M3_OUT_DIR: artifacts/m3-network
+      KITX_STANDARD: ${{ github.workspace }}/standard
+      KITX_STANDARD_DIR: ${{ github.workspace }}/standard
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          clean: true
+          persist-credentials: false
+
+      - name: Assert clean checkout
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Dirty checkout::checkout 后工作树不是干净的'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host "HEAD: $(git rev-parse HEAD)"
+
+      - name: Setup Rust 1.99.0 (pinned by rust-toolchain.toml)
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rustcVersion = (& rustc --version | Out-String).Trim()
+          $cargoVersion = (& cargo --version | Out-String).Trim()
+          Write-Host $rustcVersion
+          Write-Host $cargoVersion
+          if ($rustcVersion -notmatch '^rustc 1\.99\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustcVersion"; exit 1 }
+
+      - name: Record M3 CI context
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts/m3-network | Out-Null
+          $rustcVersion = (& rustc --version | Out-String).Trim()
+          $cargoVersion = (& cargo --version | Out-String).Trim()
+          $lines = @(
+            "commit=$env:GITHUB_SHA",
+            "event=$env:GITHUB_EVENT_NAME",
+            "ref=$env:GITHUB_REF",
+            "runner_os=$env:RUNNER_OS",
+            "rustc=$rustcVersion",
+            "cargo=$cargoVersion"
+          )
+          $lines | Set-Content -LiteralPath artifacts/m3-network/context.txt -Encoding utf8
+          $lines | ForEach-Object { Write-Host $_ }
+
+      - name: cargo check --workspace --all-targets --locked -j 4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path artifacts/m3-network/logs | Out-Null
+          cargo check --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/01-check.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo check exit=$code"
+          exit $code
+
+      - name: cargo test --workspace --locked -j 4 -- --test-threads=4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test --workspace --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/02-test.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo test exit=$code"
+          exit $code
+
+      - name: cargo build --workspace --all-targets --locked -j 4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo build --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/03-build-all.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo build --all-targets exit=$code"
+          exit $code
+
+      - name: cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/04-ffi-test.log
+          $code = $LASTEXITCODE
+          Write-Host "FFI test-support exit=$code"
+          exit $code
+
+      - name: cargo fmt --all -- --check
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path artifacts/m3-network/logs | Out-Null
+          $log = 'artifacts/m3-network/logs/05-fmt.log'
+          New-Item -ItemType File -Force -Path $log | Out-Null
+          cargo fmt --all -- --check 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "cargo fmt --check exit=$code"
+          exit $code
+
+      # Existing Rust integration tests that bind real loopback TCP on 127.0.0.1:0:
+      #   runtime/node/tests/node_m3_listener.rs  (4 tests: granted camera call + resource download + digest)
+      #   clients/cli/tests/node_listen_cli.rs   (1 test: CLI node --listen handshake + signed cancel)
+      # No KitX-Cloud / private service is required.
+      - name: M3 loopback e2e (kitx-node listener + kitx-cli node --listen)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-node -p kitx-cli --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/06-node-cli.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-node + kitx-cli loopback suite exit=$code"
+          exit $code
+
+      - name: M3 network crate suite (kitx-network)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-network --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/07-network.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-network suite exit=$code"
+          exit $code
+
+      # Single-host loopback live demos (real UDP/TCP sockets). They do not establish
+      # roadmap M3 acceptance. CLI discovery dialing is covered by discover_invoke_cli below.
+      # Run serially with --nocapture so the gate can assert the snapshot dialing evidence.
+      # UDP loopback tests can be sensitive to CI scheduling; on failure read the
+      # uploaded log first and distinguish flake from regression before rerunning.
+      - name: M3 single-host discovery live (real UDP)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test m3_discovery_live -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/08-discovery-live.log
+          $code = $LASTEXITCODE
+          Write-Host "m3_discovery_live exit=$code"
+          exit $code
+
+      - name: M3 multi-node live (independent remote-call demo)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test m3_multi_node_live -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/09-multi-node-live.log
+          $code = $LASTEXITCODE
+          Write-Host "m3_multi_node_live exit=$code"
+          exit $code
+
+      - name: M3 discovery + remote integrated library demo (single-host)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test m3_discovery_remote_live -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/10-discovery-remote-live.log
+          $code = $LASTEXITCODE
+          Write-Host "m3_discovery_remote_live exit=$code"
+          exit $code
+
+      - name: M3 CLI discovery dialing with operator grant (kitx-cli)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test discover_invoke_cli -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/11-discover-invoke-cli.log
+          $code = $LASTEXITCODE
+          Write-Host "discover_invoke_cli exit=$code"
+          exit $code
+
+      - name: M3 operator peer grant suite (kitx-node)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-node --test operator_peer_grant -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/12-operator-peer-grant.log
+          $code = $LASTEXITCODE
+          Write-Host "operator_peer_grant exit=$code"
+          exit $code
+
+      - name: M3 FFI release build (no test-support)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo build -p kitx-node-ffi --release --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/13-ffi-release.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-node-ffi release build exit=$code"
+          exit $code
+
+      - name: M3 FFI CAP revocation e2e (mock CAP loopback HTTP)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-node-ffi --test cap_revocation_e2e -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/14-cap-revocation-e2e.log
+          $code = $LASTEXITCODE
+          Write-Host "cap_revocation_e2e exit=$code"
+          exit $code
+
+      - name: M3 kitx-remote library suite (kitx-remote)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-remote --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/15-kitx-remote.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-remote suite exit=$code"
+          exit $code
+
+      - name: M3 LAP persistence suite (kitx-account)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-account --test lap_persistence -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/16-lap-persistence.log
+          $code = $LASTEXITCODE
+          Write-Host "lap_persistence exit=$code"
+          exit $code
+
+      - name: M3 LAP CLI suite (kitx-cli)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test lap_cli -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/17-lap-cli.log
+          $code = $LASTEXITCODE
+          Write-Host "lap_cli exit=$code"
+          exit $code
+
+      - name: M3 account offline WP5 e2e (env-gated; default may skip)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test account_offline_wp5_e2e -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/18-account-offline-wp5.log
+          $code = $LASTEXITCODE
+          Write-Host "account_offline_wp5_e2e exit=$code (env-gated)"
+          exit $code
+
+      - name: M3 LAP WP4 real CAP takeover e2e (env-gated; default may skip)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test lap_wp4_real_cap_e2e -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/19-lap-wp4-real-cap-e2e.log
+          $code = $LASTEXITCODE
+          Write-Host "lap_wp4_real_cap_e2e exit=$code (env-gated)"
+          exit $code
+
+      - name: M3 LAP auth suite (kitx-account)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-account --test lap_auth -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/20-lap-auth.log
+          $code = $LASTEXITCODE
+          Write-Host "lap_auth exit=$code"
+          exit $code
+
+      - name: M3 LAP authenticated WP4 real CAP e2e (env-gated; default may skip)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test lap_wp4_auth_e2e -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/21-lap-wp4-auth-e2e.log
+          $code = $LASTEXITCODE
+          Write-Host "lap_wp4_auth_e2e exit=$code (env-gated)"
+          exit $code
+
+      - name: M3 Console Node API suite (kitx-node)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-node --test console_api -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/22-console-api.log
+          $code = $LASTEXITCODE
+          Write-Host "console_api exit=$code"
+          exit $code
+
+      - name: M3 governance revocation audit suite (kitx-governance)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-governance --test revocation_audit -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/23-governance-revocation-audit.log
+          $code = $LASTEXITCODE
+          Write-Host "revocation_audit exit=$code"
+          exit $code
+
+      - name: M3 governance kernel-adapter suite (kitx-governance)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-governance --features kernel-adapter --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/24-governance-kernel-adapter.log
+          $code = $LASTEXITCODE
+          Write-Host "governance kernel-adapter exit=$code"
+          exit $code
+
+      - name: M3 Console approvals wire suite (kitx-node)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-node --test console_approvals_wire -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/25-console-approvals-wire.log
+          $code = $LASTEXITCODE
+          Write-Host "console_approvals_wire exit=$code"
+          exit $code
+
+      - name: M3 Console agent approval e2e suite (kitx-cli)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test console_agent_approval_e2e -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/26-console-agent-approval-e2e.log
+          $code = $LASTEXITCODE
+          Write-Host "console_agent_approval_e2e exit=$code"
+          exit $code
+
+      - name: M3 Console approvals stdio e2e suite (kitx-cli)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -j 4 --locked -p kitx-cli --test console_approvals_stdio_e2e -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/27-console-approvals-stdio-e2e.log
+          $code = $LASTEXITCODE
+          Write-Host "console_approvals_stdio_e2e exit=$code"
+          exit $code
+
+      - name: M3 agent runtime library suite (kitx-agent-runtime)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-agent-runtime --lib --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/28-agent-runtime-lib.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-agent-runtime lib exit=$code"
+          exit $code
+
+      - name: M3 gateway OpenAI-compatible backend suite (kitx-model-gateway)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-model-gateway --test openai_compat --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/29-gateway-openai-compat.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-model-gateway openai_compat exit=$code"
+          exit $code
+
+      - name: M3 gateway library suite (kitx-model-gateway)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-model-gateway --lib --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/30-gateway-lib.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-model-gateway lib exit=$code"
+          exit $code
+
+      - name: Summarize and assert M3 gate logs
+        run: pwsh -NoProfile -File engineering/ci/Test-M3GateResults.ps1 -LogDirectory $env:M3_OUT_DIR/logs -OutputDirectory $env:M3_OUT_DIR
+
+      - name: Assert worktree stays clean after M3 run
+        if: success()
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Worktree polluted::M3 build/test left files in the worktree'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host 'Worktree clean: build output stayed ignored; logs are under ignored artifacts/m3-network.'
+
+      - name: Upload M3 network evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m3-network-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/m3-network
+          if-no-files-found: warn
+          retention-days: 14

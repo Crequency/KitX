@@ -1,0 +1,137 @@
+{
+  "schema": "kitx.capability-contract/1",
+  "capability": "kitx.desktop.set-wallpaper",
+  "major": 1,
+  "minor": 0,
+  "status": "draft",
+  "summary": "把一张图片设置为当前用户桌面的壁纸",
+  "description": "M4 智能验收场景的正式样例契约（draft）。把输入的 image 设为当前用户桌面的壁纸。effects=writes、approval=required：调用进入等待审批，只有用户批准后才能修改桌面；宿主应在 Approval 卡片中展示待设置的图片引用。restore=none：不承诺回滚或恢复原壁纸。历史 harness 假卡片名 desktop.setWallpaper@1 与 workflow fixture 旧名 kitx.desktop.setWallpaper@1 均映射到本契约。随附的 kitx-scenario-providers 是 testOnly 的确定性模拟实现，只返回 applied=true，不修改真实桌面。",
+  "request": {
+    "kind": "record",
+    "closed": true,
+    "description": "设置壁纸的输入；未声明的字段将被拒绝。",
+    "fields": [
+      {
+        "name": "image",
+        "required": true,
+        "type": {
+          "kind": "resourceRef",
+          "constraints": {
+            "mediaType": "image/*",
+            "immutable": true
+          }
+        },
+        "description": "要设为壁纸的图像；宿主应在审批卡上展示其引用摘要"
+      }
+    ]
+  },
+  "response": {
+    "kind": "record",
+    "closed": true,
+    "description": "设置壁纸的结果。",
+    "fields": [
+      {
+        "name": "applied",
+        "required": true,
+        "type": {
+          "kind": "primitive",
+          "name": "Bool"
+        },
+        "description": "true 表示宿主已确认应用了新壁纸；失败时走 execution_failed，不返回 applied=false"
+      }
+    ]
+  },
+  "errors": [
+    "invalid_argument",
+    "execution_failed"
+  ],
+  "semantics": {
+    "effects": "writes",
+    "idempotency": "natural",
+    "cancellation": "cooperative",
+    "concurrency": "single_per_subject",
+    "approval": "required",
+    "cost": "free",
+    "restore": "none",
+    "deterministic": true,
+    "defaultDeadlineMs": 10000,
+    "maxDeadlineMs": 60000
+  },
+  "permissions": [
+    {
+      "scope": "resource.read",
+      "resource": "media:image/*",
+      "reason": "读取待设为壁纸的图像字节"
+    },
+    {
+      "scope": "desktop.wallpaper.write",
+      "reason": "修改当前用户桌面壁纸"
+    }
+  ],
+  "resources": [
+    {
+      "role": "consumes",
+      "kind": "image",
+      "mediaType": "image/*",
+      "immutable": true
+    }
+  ],
+  "examples": [
+    {
+      "name": "set-watercolor-wallpaper",
+      "request": {
+        "image": {
+          "owner": {
+            "account": "acct-demo",
+            "device": "dev-demo"
+          },
+          "fileId": "6f0c6f8e-2b6e-4b61-9e0a-2f4a4f5c0002",
+          "revision": "1",
+          "digest": "sha256:17d494241bfc964d5d1961cb16978959475714f53f078dd1c152b78fd2443d8c",
+          "size": "49152",
+          "mediaType": "image/png",
+          "immutable": true,
+          "uploadedAt": "2026-12-18T00:00:05Z",
+          "expiresAt": "2026-12-18T00:10:05Z"
+        }
+      },
+      "response": {
+        "applied": true
+      }
+    },
+    {
+      "name": "missing-image",
+      "request": {},
+      "error": {
+        "code": "invalid_argument",
+        "layer": "contract",
+        "message": "missing required parameter: image"
+      }
+    },
+    {
+      "name": "desktop-unavailable",
+      "request": {
+        "image": {
+          "owner": {
+            "account": "acct-demo",
+            "device": "dev-demo"
+          },
+          "fileId": "6f0c6f8e-2b6e-4b61-9e0a-2f4a4f5c0002",
+          "revision": "1",
+          "digest": "sha256:17d494241bfc964d5d1961cb16978959475714f53f078dd1c152b78fd2443d8c",
+          "size": "49152",
+          "mediaType": "image/png",
+          "immutable": true,
+          "uploadedAt": "2026-12-18T00:00:05Z",
+          "expiresAt": "2026-12-18T00:10:05Z"
+        }
+      },
+      "error": {
+        "code": "execution_failed",
+        "layer": "contract",
+        "message": "当前桌面会话不可用，无法设置壁纸"
+      }
+    }
+  ],
+  "digest": "sha256:e4bc903c4554dd489b9a4c54d5a25330f777ca2b391c34bf5aedb8f7f0944913"
+}

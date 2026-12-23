@@ -1,0 +1,14 @@
+<Project>
+    <!-- KitX Standard C# 基线：只依赖 BCL（System.Text.Json 所在的共享框架），本轮不引入任何 NuGet 包。 -->
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <LangVersion>latest</LangVersion>
+        <Deterministic>true</Deterministic>
+        <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+        <GenerateDocumentationFile>false</GenerateDocumentationFile>
+        <EnableNETAnalyzers>false</EnableNETAnalyzers>
+        <InvariantGlobalization>false</InvariantGlobalization>
+    </PropertyGroup>
+</Project>

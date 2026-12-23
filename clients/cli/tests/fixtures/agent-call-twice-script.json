@@ -1,0 +1,32 @@
+[
+  {
+    "kind": "search_capabilities",
+    "query": "system info 系统信息",
+    "reason": "先检索系统信息能力"
+  },
+  {
+    "kind": "call_tool",
+    "capability": "kitx.system.info",
+    "major": 1,
+    "input": {
+      "includeProcess": true
+    },
+    "reason": "第一次调用（未批准应被拒绝）"
+  },
+  {
+    "kind": "call_tool",
+    "capability": "kitx.system.info",
+    "major": 1,
+    "input": {
+      "includeProcess": true
+    },
+    "reason": "拒绝后再次申请同一动作（应被拒绝记忆阻断）"
+  },
+  {
+    "kind": "finish",
+    "summary": "不应该到达这里",
+    "result": {
+      "simulated": true
+    }
+  }
+]

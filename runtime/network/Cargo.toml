@@ -1,0 +1,38 @@
+[package]
+name = "kitx-network"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "KitX Network 的 M3 最小实现：签名发现公告、KSH-1 握手、加密会话（X25519/HKDF/AEAD）、会话上的帧传输"
+
+[lib]
+name = "kitx_network"
+path = "src/lib.rs"
+
+[features]
+# 真实密码学后端（x25519-dalek / ed25519-dalek / chacha20poly1305 / getrandom）。
+# 关闭它时只有 test-support 的测试后端可用，不能建立真实会话。
+default = ["software-crypto"]
+software-crypto = [
+    "dep:x25519-dalek",
+    "dep:ed25519-dalek",
+    "dep:chacha20poly1305",
+    "dep:getrandom",
+]
+# 仅供测试/示例使用的不安全后端（见 src/crypto/test_support.rs）。绝不可进生产构建。
+test-support = []
+
+[dependencies]
+kitx-standard = { workspace = true }
+# 真实身份路径：IdentityProvider 适配器（src/identity_adapter.rs）使用 kitx-identity 的
+# DeviceCertificate / DeviceSecretKeys / verify_device_certificate / check_revocation。
+kitx-identity = { workspace = true }
+# 版本由 M3 集成 owner 在纳入 workspace 时冻结；本轮（轻量写码阶段）未编译、未解析依赖。
+x25519-dalek = { version = "2.0", optional = true, default-features = false, features = ["static_secrets"] }
+ed25519-dalek = { version = "2.1", optional = true, features = ["std"] }
+chacha20poly1305 = { version = "0.10", optional = true, features = ["alloc"] }
+getrandom = { version = "0.2", optional = true }
+
+[lints]
+workspace = true

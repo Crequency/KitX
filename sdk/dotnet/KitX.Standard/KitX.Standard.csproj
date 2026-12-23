@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <RootNamespace>KitX.Standard</RootNamespace>
+        <AssemblyName>KitX.Standard</AssemblyName>
+        <Description>KitX Standard 1.0.0-draft.1 的最小 C# 类型与校验器实现（KTM / KCJ / 契约 / manifest / 调用 / 资源 / 授权）。</Description>
+    </PropertyGroup>
+</Project>

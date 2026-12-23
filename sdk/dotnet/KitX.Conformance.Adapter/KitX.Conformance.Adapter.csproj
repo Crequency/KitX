@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+        <OutputType>Exe</OutputType>
+        <RootNamespace>KitX.Conformance.Adapter</RootNamespace>
+        <AssemblyName>KitX.Conformance.Adapter</AssemblyName>
+        <Description>conformance/runner-contract.md 的 C# 适配器：stdin NDJSON → stdout NDJSON。</Description>
+    </PropertyGroup>
+    <ItemGroup>
+        <ProjectReference Include="..\KitX.Standard\KitX.Standard.csproj" />
+    </ItemGroup>
+</Project>

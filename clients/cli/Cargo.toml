@@ -1,0 +1,43 @@
+[package]
+name = "kitx-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "KitX M2/M3 命令行：kitx（能力/调用/状态/包/账户/无头 Node + TCP 监听）与 kitx-node"
+
+[lib]
+name = "kitx_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kitx"
+path = "src/bin/kitx.rs"
+
+[[bin]]
+name = "kitx-node"
+path = "src/bin/kitx-node.rs"
+
+[dependencies]
+kitx-kernel = { path = "../../runtime/kernel" }
+kitx-node = { path = "../../runtime/node" }
+kitx-standard = { path = "../../sdk/rust" }
+kitx-governance = { path = "../../runtime/governance", features = ["kernel-adapter"] }
+kitx-provider-runtime = { path = "../../runtime/provider" }
+kitx-provider-kernel-adapter = { path = "../../runtime/provider/kernel-adapter" }
+kitx-packages = { path = "../../runtime/packages/kitx-packages" }
+kitx-identity = { path = "../../runtime/identity" }
+kitx-network = { path = "../../runtime/network" }
+kitx-remote = { path = "../../runtime/remote" }
+kitx-account = { path = "../../runtime/account" }
+# M4：CLI 组合根直接构造 Workflow / RunOptions，调用 kitx-node 的 workflow 适配。
+kitx-workflow = { path = "../../runtime/workflow", features = ["kernel-adapter"] }
+# M4：--with-scenario-providers 显式注册 testOnly 模拟 Provider（不默认加载）。
+kitx-scenario-providers = { path = "../../runtime/scenario-providers" }
+# M4 第四波：kitx draft ... 的 session MemoryStore / ConfirmationCredential 入口。
+kitx-agent-session = { path = "../../runtime/session" }
+# M4 第五波：kitx draft extract 用 harness 做 Trace → WorkflowDraft 提取（只写 session 草稿）。
+kitx-harness = { path = "../../runtime/harness" }
+
+[lints]
+workspace = true

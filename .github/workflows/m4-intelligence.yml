@@ -1,0 +1,244 @@
+name: M4 · Intelligence
+
+# M4 intelligence-runtime CI: workspace gate (--all-targets), FFI test-support,
+# kitx-workflow test-support, CLI workflow suites and fmt. Existing m0/m1/m2/m3 workflows remain separate.
+# Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
+
+on:
+  push:
+    branches:
+      - "dev=main"
+  pull_request:
+    branches:
+      - "dev=main"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m4-intelligence-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  intelligence-gate:
+    name: Windows · M4 intelligence gate
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      M4_OUT_DIR: artifacts/m4-intelligence
+      KITX_STANDARD: ${{ github.workspace }}/standard
+      KITX_STANDARD_DIR: ${{ github.workspace }}/standard
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          clean: true
+          persist-credentials: false
+
+      - name: Assert clean checkout
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Dirty checkout::checkout 后工作树不是干净的'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host "HEAD: $(git rev-parse HEAD)"
+
+      - name: Setup Rust 1.99.0 (pinned by rust-toolchain.toml)
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rustcVersion = (& rustc --version | Out-String).Trim()
+          $cargoVersion = (& cargo --version | Out-String).Trim()
+          Write-Host $rustcVersion
+          Write-Host $cargoVersion
+          if ($rustcVersion -notmatch '^rustc 1\.99\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustcVersion"; exit 1 }
+
+      - name: Record M4 CI context
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts/m4-intelligence | Out-Null
+          $rustcVersion = (& rustc --version | Out-String).Trim()
+          $cargoVersion = (& cargo --version | Out-String).Trim()
+          $lines = @(
+            "commit=$env:GITHUB_SHA",
+            "event=$env:GITHUB_EVENT_NAME",
+            "ref=$env:GITHUB_REF",
+            "runner_os=$env:RUNNER_OS",
+            "rustc=$rustcVersion",
+            "cargo=$cargoVersion"
+          )
+          $lines | Set-Content -LiteralPath artifacts/m4-intelligence/context.txt -Encoding utf8
+          $lines | ForEach-Object { Write-Host $_ }
+
+      - name: cargo check --workspace --all-targets --locked -j 4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path artifacts/m4-intelligence/logs | Out-Null
+          cargo check --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/01-check.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo check exit=$code"
+          exit $code
+
+      - name: cargo test --workspace --locked -j 4 -- --test-threads=4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test --workspace --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/02-test.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo test exit=$code"
+          exit $code
+
+      - name: cargo build --workspace --all-targets --locked -j 4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo build --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/03-build-all.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo build --all-targets exit=$code"
+          exit $code
+
+      - name: cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/04-ffi-test.log
+          $code = $LASTEXITCODE
+          Write-Host "FFI test-support exit=$code"
+          exit $code
+
+      - name: cargo fmt --all -- --check
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path artifacts/m4-intelligence/logs | Out-Null
+          $log = 'artifacts/m4-intelligence/logs/05-fmt.log'
+          New-Item -ItemType File -Force -Path $log | Out-Null
+          cargo fmt --all -- --check 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "cargo fmt --check exit=$code"
+          exit $code
+
+      - name: M4 workflow test-support suite (kitx-workflow)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-workflow --features test-support --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/06-workflow-test-support.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-workflow test-support exit=$code"
+          exit $code
+
+      - name: M4 CLI target suites (kitx-cli)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-cli --locked -j 4 --test agent_cli --test draft_cli --test trace_privacy_cli --test workflow_cli --test workflow_scenario_cli -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/07-cli.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-cli target suites exit=$code"
+          exit $code
+
+      - name: M4 workflow observability suite (kitx-workflow)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-workflow --test observability --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/09-workflow-observability.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-workflow observability exit=$code"
+          exit $code
+
+      - name: M4 harness observability suite (kitx-harness)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-harness --test observability --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/10-harness-observability.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-harness observability exit=$code"
+          exit $code
+
+      - name: M4 workflow kernel-adapter suite (kitx-workflow)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-workflow --features kernel-adapter --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/11-workflow-kernel-adapter.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-workflow kernel-adapter exit=$code"
+          exit $code
+
+      - name: M4 governance kernel-adapter suite (kitx-governance)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-governance --features kernel-adapter --locked -j 4 --test governance --test kernel_adapter -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/12-governance-kernel-adapter.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-governance kernel-adapter exit=$code"
+          exit $code
+
+      - name: M4 harness import suite (kitx-harness)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-harness --test import --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/13-harness-import.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-harness import suite exit=$code"
+          exit $code
+
+      - name: M4 agent runtime library suite (kitx-agent-runtime)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-agent-runtime --lib --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/14-agent-runtime-lib.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-agent-runtime lib suite exit=$code"
+          exit $code
+
+      - name: M4 node library suite (kitx-node)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-node --lib --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/15-node-lib.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-node lib suite exit=$code"
+          exit $code
+
+      - name: M4 kitx-packages signature suite (kitx-packages)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-packages --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/16-packages.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-packages suite exit=$code"
+          exit $code
+
+      - name: M4 trusted keys CLI suite (kitx-cli)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-cli --test trusted_keys_cli --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/17-trusted-keys-cli.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-cli trusted keys suite exit=$code"
+          exit $code
+
+      - name: M4 kitx-cli library suite (kitx-cli)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-cli --lib --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/18-cli-lib.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-cli lib suite exit=$code"
+          exit $code
+
+      - name: Summarize and assert M4 gate logs
+        run: pwsh -NoProfile -File engineering/ci/Test-M4GateResults.ps1 -LogDirectory $env:M4_OUT_DIR/logs -OutputDirectory $env:M4_OUT_DIR
+
+      - name: Assert worktree stays clean after M4 run
+        if: success()
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Worktree polluted::M4 build/test left files in the worktree'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host 'Worktree clean: build output stayed ignored; logs are under ignored artifacts/m4-intelligence.'
+
+      - name: Upload M4 intelligence evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m4-intelligence-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/m4-intelligence
+          if-no-files-found: warn
+          retention-days: 14

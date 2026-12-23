@@ -1,0 +1,65 @@
+{
+  "schema": "kitx.provider-manifest/1",
+  "provider": {
+    "id": "kitx.builtin.system",
+    "version": "0.1.0-m2",
+    "publisher": {
+      "kind": "builtin",
+      "id": "crequency/kitx"
+    },
+    "distribution": {
+      "kind": "builtin",
+      "path": "runtime/providers/src/system_info.rs"
+    }
+  },
+  "provides": [
+    {
+      "capability": "kitx.system.info",
+      "major": 1,
+      "minor": 0,
+      "contractDigest": "sha256:1702028c709dace452aeaa853c20a514f384916717c016d064721ae7a5a3eff1"
+    }
+  ],
+  "requires": {
+    "capabilities": [],
+    "permissions": []
+  },
+  "runtime": {
+    "kind": "rust-native",
+    "entry": "kitx_builtin_providers::system_info_provider",
+    "adapterVersion": "1"
+  },
+  "platform": {
+    "os": [
+      "windows",
+      "linux",
+      "macos",
+      "android",
+      "ios"
+    ],
+    "arch": [
+      "x86_64",
+      "aarch64",
+      "x86",
+      "armv7"
+    ]
+  },
+  "trust": {
+    "level": "trusted",
+    "justification": "内建只读系统信息 Provider，编译进 Node 进程；仅调用 std 读取 OS/架构/并行度/指针宽度/字节序，不写文件、不访问网络、不读用户数据"
+  },
+  "limits": {
+    "maxConcurrency": 4,
+    "memoryMiB": 32
+  },
+  "lifecycle": {
+    "startMode": "in_process",
+    "readyTimeoutMs": 5000,
+    "stopTimeoutMs": 2000
+  },
+  "flags": {
+    "testOnly": false,
+    "deprecated": false,
+    "experimental": false
+  }
+}

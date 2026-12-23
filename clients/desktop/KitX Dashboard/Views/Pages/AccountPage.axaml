@@ -1,0 +1,45 @@
+<UserControl x:Class="KitX.Dashboard.Views.Pages.AccountPage"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             mc:Ignorable="d">
+    <!--
+        M0 desktop spike: first Node connectivity page (replaces the old Developing placeholder).
+        It binds only to the INodeClient boundary in KitX.Dashboard.Node; literals are not
+        localized yet on purpose — this is a throwaway verification surface, not final UI.
+    -->
+    <ScrollViewer>
+        <StackPanel Margin="32"
+                    MaxWidth="720"
+                    HorizontalAlignment="Left"
+                    Spacing="12">
+            <TextBlock FontSize="24"
+                       FontWeight="SemiBold"
+                       Text="Node 连接验证（M0 实验）"/>
+            <TextBlock Opacity="0.8"
+                       TextWrapping="Wrap"
+                       Text="桌面端只通过 INodeClient 调用 Rust Node 的 kitx.example.greet@1。真实传输尚未接入时，这里应显示明确的不可用错误，而不是假的成功。"/>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock VerticalAlignment="Center" Text="姓名"/>
+                <TextBox Width="260"
+                         Text="{Binding Name}"
+                         IsEnabled="{Binding !IsBusy}"/>
+                <Button Command="{Binding TestConnectionCommand}"
+                        Content="验证连接"
+                        IsEnabled="{Binding !IsBusy}"/>
+            </StackPanel>
+            <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsBusy}"/>
+            <TextBlock Text="{Binding ConnectionStateText}"/>
+            <TextBlock Text="{Binding ResultMessage}"
+                       IsVisible="{Binding HasResult}"
+                       TextWrapping="Wrap"/>
+            <TextBlock Text="{Binding ErrorMessage}"
+                       IsVisible="{Binding HasError}"
+                       Foreground="#C42B1C"
+                       TextWrapping="Wrap"/>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

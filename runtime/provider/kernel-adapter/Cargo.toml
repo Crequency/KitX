@@ -1,0 +1,20 @@
+[package]
+name = "kitx-provider-kernel-adapter"
+version = "0.1.0-m2"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M2：把 kitx-provider-runtime 的 ProviderRuntime 适配为 kitx-kernel::Provider 的薄组合层"
+
+[lib]
+name = "kitx_provider_kernel_adapter"
+path = "src/lib.rs"
+
+[dependencies]
+kitx-kernel = { path = "../../kernel" }
+kitx-provider-runtime = { path = ".." }
+kitx-builtin-providers = { path = "../../providers" }
+kitx-standard = { path = "../../../sdk/rust" }
+
+[lints.rust]
+unsafe_code = "forbid"

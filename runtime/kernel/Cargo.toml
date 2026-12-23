@@ -1,0 +1,17 @@
+[package]
+name = "kitx-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "KitX Node 的 M2 Kernel：Invocation 状态机、统一错误模型、能力目录与路由"
+
+[lib]
+name = "kitx_kernel"
+path = "src/lib.rs"
+
+[dependencies]
+kitx-standard = { workspace = true }
+
+[lints]
+workspace = true

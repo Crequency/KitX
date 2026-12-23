@@ -1,0 +1,31 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/encoding/int32-out-of-range",
+  "kind": "invalid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "n",
+        "type": {
+          "kind": "primitive",
+          "name": "Int32"
+        },
+        "required": true
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "n": 2147483648
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument",
+    "reason": "out_of_range"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/invocation/input-unknown-field",
+  "kind": "invalid",
+  "subject": "invocation",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 1,
+      "id": "r-bad2",
+      "method": "invoke",
+      "params": {
+        "capability": "kitx.example.greet",
+        "major": 1,
+        "input": {
+          "name": "A",
+          "extra": 1
+        }
+      }
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument",
+    "reason": "unknown_field"
+  }
+}

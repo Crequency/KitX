@@ -1,0 +1,25 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/invocation/input-missing-name",
+  "kind": "invalid",
+  "subject": "invocation",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "protocol": 1,
+      "id": "r-bad1",
+      "method": "invoke",
+      "params": {
+        "capability": "kitx.example.greet",
+        "major": 1,
+        "input": {}
+      }
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument",
+    "reason": "missing"
+  },
+  "note": "载荷按契约校验：name 必填"
+}

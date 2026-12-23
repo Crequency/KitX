@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Console startup slice (2026-12-21): the dependency-free adapter for the relaunch Node's
+    local stdio NDJSON protocol (protocol 1). BCL only; no Avalonia and no legacy Dashboard refs.
+    The Avalonia app project (KitX.Console.App) is a later step.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>KitX.Console.Node</RootNamespace>
+    <AssemblyName>KitX.Console.Node</AssemblyName>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+</Project>

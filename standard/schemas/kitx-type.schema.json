@@ -1,0 +1,447 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitx.dev/standard/draft/kitx-type.schema.json",
+  "title": "KitX Type Model (KTM) 类型表达式",
+  "description": "spec/02 的机器可读形态。封闭集合：未知 kind 必须被拒绝。",
+  "type": "object",
+  "$defs": {
+    "description": {
+      "type": "string",
+      "maxLength": 2048
+    },
+    "primitiveName": {
+      "enum": [
+        "Bool",
+        "Int32",
+        "Int64",
+        "UInt32",
+        "UInt64",
+        "Float32",
+        "Float64",
+        "Decimal",
+        "String",
+        "Bytes",
+        "DateTime",
+        "Duration",
+        "Uuid",
+        "Url",
+        "FsPath",
+        "Json"
+      ]
+    },
+    "constraints": {
+      "type": "object",
+      "description": "约束词汇表；未列出的键属于未知约束，实现应忽略而非报错（便于演进）。",
+      "properties": {
+        "minLength": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxLength": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "minSize": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxSize": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mediaType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "minimum": {},
+        "maximum": {},
+        "multipleOf": {},
+        "scale": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18
+        },
+        "precision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 38
+        },
+        "granularity": {
+          "enum": [
+            "ms",
+            "us",
+            "ns"
+          ]
+        },
+        "schemes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "scope": {
+          "enum": [
+            "kitx-fs",
+            "host"
+          ]
+        },
+        "minItems": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxItems": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4096
+        },
+        "maxEntries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1024
+        },
+        "digestRequired": {
+          "type": "boolean"
+        },
+        "immutable": {
+          "type": "boolean"
+        }
+      }
+    },
+    "primitive": {
+      "type": "object",
+      "required": [
+        "kind",
+        "name"
+      ],
+      "properties": {
+        "kind": {
+          "const": "primitive"
+        },
+        "name": {
+          "$ref": "#/$defs/primitiveName"
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        },
+        "constraints": {
+          "$ref": "#/$defs/constraints"
+        }
+      },
+      "additionalProperties": false
+    },
+    "list": {
+      "type": "object",
+      "required": [
+        "kind",
+        "items"
+      ],
+      "properties": {
+        "kind": {
+          "const": "list"
+        },
+        "items": {
+          "$ref": "#"
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        },
+        "constraints": {
+          "type": "object",
+          "properties": {
+            "minItems": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "maxItems": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4096
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "map": {
+      "type": "object",
+      "required": [
+        "kind",
+        "values"
+      ],
+      "properties": {
+        "kind": {
+          "const": "map"
+        },
+        "values": {
+          "$ref": "#"
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        },
+        "constraints": {
+          "type": "object",
+          "properties": {
+            "maxEntries": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1024
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "optional": {
+      "type": "object",
+      "required": [
+        "kind",
+        "inner"
+      ],
+      "properties": {
+        "kind": {
+          "const": "optional"
+        },
+        "inner": {
+          "$ref": "#",
+          "description": "inner 不得再是 optional。"
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        }
+      },
+      "additionalProperties": false
+    },
+    "recordField": {
+      "type": "object",
+      "required": [
+        "name",
+        "type",
+        "required"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-zA-Z0-9]{0,63}$"
+        },
+        "type": {
+          "$ref": "#",
+          "description": "required=false 时必须是 optional 包装。"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        },
+        "default": {}
+      },
+      "additionalProperties": false
+    },
+    "record": {
+      "type": "object",
+      "required": [
+        "kind",
+        "fields"
+      ],
+      "properties": {
+        "kind": {
+          "const": "record"
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/recordField"
+          },
+          "minItems": 1,
+          "maxItems": 256
+        },
+        "closed": {
+          "type": "boolean",
+          "default": true
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        }
+      },
+      "additionalProperties": false
+    },
+    "enum": {
+      "type": "object",
+      "required": [
+        "kind",
+        "values"
+      ],
+      "properties": {
+        "kind": {
+          "const": "enum"
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        }
+      },
+      "additionalProperties": false
+    },
+    "unionVariant": {
+      "type": "object",
+      "required": [
+        "tag",
+        "type"
+      ],
+      "properties": {
+        "tag": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        },
+        "type": {
+          "$ref": "#",
+          "description": "必须是 record（或 optional 包裹的 record）。"
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        }
+      },
+      "additionalProperties": false
+    },
+    "union": {
+      "type": "object",
+      "required": [
+        "kind",
+        "variants"
+      ],
+      "properties": {
+        "kind": {
+          "const": "union"
+        },
+        "tag": {
+          "type": "string",
+          "pattern": "^[a-z][a-zA-Z0-9]{0,63}$",
+          "default": "kind"
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/unionVariant"
+          },
+          "minItems": 2
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ref": {
+      "type": "object",
+      "required": [
+        "kind",
+        "name"
+      ],
+      "properties": {
+        "kind": {
+          "const": "ref"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^kitx(\\.[A-Za-z][A-Za-z0-9]*)+$"
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        }
+      },
+      "additionalProperties": false
+    },
+    "resourceRef": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "const": "resourceRef"
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        },
+        "constraints": {
+          "type": "object",
+          "properties": {
+            "mediaType": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            },
+            "immutable": {
+              "type": "boolean"
+            },
+            "digestRequired": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "json": {
+      "type": "object",
+      "required": [
+        "kind"
+      ],
+      "properties": {
+        "kind": {
+          "const": "json"
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/primitive"
+    },
+    {
+      "$ref": "#/$defs/list"
+    },
+    {
+      "$ref": "#/$defs/map"
+    },
+    {
+      "$ref": "#/$defs/optional"
+    },
+    {
+      "$ref": "#/$defs/record"
+    },
+    {
+      "$ref": "#/$defs/enum"
+    },
+    {
+      "$ref": "#/$defs/union"
+    },
+    {
+      "$ref": "#/$defs/ref"
+    },
+    {
+      "$ref": "#/$defs/resourceRef"
+    },
+    {
+      "$ref": "#/$defs/json"
+    }
+  ]
+}

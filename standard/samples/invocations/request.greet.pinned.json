@@ -1,0 +1,25 @@
+{
+  "protocol": 1,
+  "id": "r-2",
+  "method": "invoke",
+  "params": {
+    "capability": "kitx.example.greet",
+    "major": 1,
+    "input": {
+      "name": "Nanami"
+    },
+    "principal": {
+      "kind": "device",
+      "id": "dev-0001",
+      "accountId": "acct-demo"
+    },
+    "expectedContractDigest": "sha256:9ce5af44123010a52228c7ec0d94ec74e918ebaea501be4a930d8eec2cce8f81",
+    "binding": {
+      "policy": "pinned",
+      "providerId": "kitx.example.hello-kitx",
+      "providerVersion": "0.1.0-m1",
+      "contractDigest": "sha256:9ce5af44123010a52228c7ec0d94ec74e918ebaea501be4a930d8eec2cce8f81"
+    },
+    "traceId": "tr-0000000000000000000000000A"
+  }
+}

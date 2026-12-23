@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "tools": [
+    {
+      "name": "rustup",
+      "probe": ["rustup", "--version"],
+      "expect": "^rustup ",
+      "hint": "未找到 rustup。请先安装 rustup（例如 https://rustup.rs），再重试 cheese bootstrap。"
+    },
+    {
+      "name": "rustc 1.99.0",
+      "probe": ["rustc", "--version"],
+      "expect": "^rustc 1\\.99\\.0 ",
+      "install": ["rustup", "toolchain", "install", "1.99.0", "--profile", "minimal", "--component", "rustfmt", "--component", "clippy"],
+      "hint": "需要 rust-toolchain.toml 固定的 1.99.0；可运行 rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy 后重试。"
+    },
+    {
+      "name": "cargo 1.99.0",
+      "probe": ["cargo", "--version"],
+      "expect": "^cargo 1\\.99\\.0 ",
+      "hint": "cargo 应使用仓库根 rust-toolchain.toml 的 1.99.0；检查 rustup 与 rust-toolchain.toml。"
+    }
+  ],
+  "restore": [
+    { "name": "cargo fetch --locked", "run": ["cargo", "fetch", "--locked"] }
+  ],
+  "check": [
+    { "name": "cargo fmt --all -- --check", "run": ["cargo", "fmt", "--all", "--", "--check"] },
+    { "name": "cargo check (workspace, all targets, locked, -j 4)", "run": ["cargo", "check", "--workspace", "--all-targets", "--locked", "-j", "4"] }
+  ],
+  "build": [
+    { "name": "cargo build (workspace, locked, -j 4)", "run": ["cargo", "build", "--workspace", "--locked", "-j", "4"] }
+  ],
+  "test": [
+    { "name": "cargo test (workspace, locked, -j 4, 4 test threads)", "run": ["cargo", "test", "--workspace", "--locked", "-j", "4", "--", "--test-threads=4"] }
+  ],
+  "lockfiles": ["Cargo.lock", "rust-toolchain.toml"],
+  "artifacts": ["target/debug/kitx*"],
+  "clean": ["target"]
+}

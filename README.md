@@ -14,16 +14,18 @@
 <br>
 
 <p align="center">
-  Docs website: <a href="https://kitx.docs.crequency.com/en/">English</a> | <a href="https://kitx.docs.catrol.cn/">简体中文</a>
+  Docs website: <a href="https://kitx.docs.crequency.com/en/">English</a> | <a href="https://kitx.docs.crequency.com/">简体中文</a>
   🌐
 </p>
 
 <br>
 
 <p align="center">
-  <a href="https://github.com/Crequency/KitX/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/build.yml?branch=main&label=Build%20Universal" alt="Build Universal"></a>
-  <a href="https://github.com/Crequency/KitX/actions/workflows/build-loaders.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/build-loaders.yml?branch=main&label=Build%20Loaders" alt="Build Loaders"></a>
-  <a href="https://github.com/Crequency/KitX/actions/workflows/build-plugins.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/build-plugins.yml?branch=main&label=Build%20Plugins" alt="Build Plugins"></a>
+  <a href="https://github.com/Crequency/KitX/actions/workflows/m0-ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/m0-ci.yml?branch=dev=main&label=M0%20CI" alt="M0 CI"></a>
+  <a href="https://github.com/Crequency/KitX/actions/workflows/m1-standard.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/m1-standard.yml?branch=dev=main&label=M1%20Standard" alt="M1 Standard"></a>
+  <a href="https://github.com/Crequency/KitX/actions/workflows/m2-kernel.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/m2-kernel.yml?branch=dev=main&label=M2%20Kernel" alt="M2 Kernel"></a>
+  <a href="https://github.com/Crequency/KitX/actions/workflows/m3-network.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/m3-network.yml?branch=dev=main&label=M3%20Network" alt="M3 Network"></a>
+  <a href="https://github.com/Crequency/KitX/actions/workflows/m4-intelligence.yml"><img src="https://img.shields.io/github/actions/workflow/status/Crequency/KitX/m4-intelligence.yml?branch=dev=main&label=M4%20Intelligence" alt="M4 Intelligence"></a>
 </p>
 
 <p align="center">
@@ -36,8 +38,8 @@
 
 <p align="center">
   <a href="https://github.com/Crequency/KitX/network/members"><img src="https://img.shields.io/github/forks/Crequency/KitX?style=social" alt="Forks"></a>
-  <a href="https://github.com/Crequency/KitX/stargazers"><img src="https://img.shields.io/github/stars/Crequency/KitX?style=social" alt="Stars"></a>
-  <a href="https://github.com/Crequency/KitX/watchers"><img src="https://img.shields.io/github/watchers/Crequency/KitX?style=social" alt="Watches"></a>
+  <a href="https://github.com/Crequency/KitX?tab=stargazers"><img src="https://img.shields.io/github/stars/Crequency/KitX?style=social" alt="Stars"></a>
+  <a href="https://github.com/Crequency/KitX?tab=watchers"><img src="https://img.shields.io/github/watchers/Crequency/KitX?style=social" alt="Watches"></a>
   <a href="https://github.com/Crequency/KitX/discussions"><img src="https://img.shields.io/github/discussions/Crequency/KitX?style=social" alt="Discussions"></a>
 </p>
 
@@ -162,10 +164,27 @@ Release notes are in [ChangeLog](./ChangeLog.md).
 # Thanks to
 
 <p align="center">
-  <a href="https://www.jetbrains.com/" target="_blank" rel="noopener noreferrer">
-    <img width="128" src="https://resources.jetbrains.com/storage/products/company/brand/logos/jb_beam.svg" alt="JetBrains Logo (Main) logo">
+  <a href="https://www.crequency.com" target="_blank" rel="noopener noreferer">
+    <img width="115" src="https://img.migrating.dynesshely.top/icons/org/crequency/mhch.png" alt="Crequency Developer Community Logo"/>
   </a>
 </p>
+
+<h2 align="center"><b>Crequency</b><br>Developer Community</h2>
+
+<p align="center">
+    Thanks to the great ideas from <a href="https://www.crequency.com" target="_blank">Crequency Developer Community</a>, we can make the world better.
+</p>
+
+<br>
+<br>
+
+<p align="center">
+  <a href="https://www.jetbrains.com/" target="_blank" rel="noopener noreferrer">
+    <img width="128" src="https://resources.jetbrains.com/storage/products/company/brand/logos/jb_beam.svg" alt="JetBrains Logo">
+  </a>
+</p>
+
+<h2 align="center"><b>JetBrains</b><br>Great Softwares for Developers</h2>
 
 <p align="center">
     Thanks to the great tools from <a href="https://www.jetbrains.com/" target="_blank">JetBrains</a>, we can turn our ideas into reality.

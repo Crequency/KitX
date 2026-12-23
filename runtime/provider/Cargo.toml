@@ -1,0 +1,17 @@
+[package]
+name = "kitx-provider-runtime"
+version = "0.1.0-m2"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M2 Provider Runtime：manifest 校验注册、原生 handler 执行、取消与错误映射（纯执行后端，不依赖 Kernel）"
+
+[lib]
+name = "kitx_provider_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+kitx-standard = { path = "../../sdk/rust" }
+
+[lints.rust]
+unsafe_code = "forbid"

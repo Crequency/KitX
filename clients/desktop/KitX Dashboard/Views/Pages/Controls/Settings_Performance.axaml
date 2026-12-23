@@ -1,0 +1,507 @@
+<UserControl x:Class="KitX.Dashboard.Views.Pages.Controls.Settings_Performance"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:converters="using:KitX.Dashboard.Converters"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:icon="using:Material.Icons.Avalonia"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:ui="using:FluentAvalonia.UI.Controls"
+             d:DesignHeight="450"
+             d:DesignWidth="800"
+             mc:Ignorable="d">
+
+    <UserControl.Styles>
+        <Style Selector="ui|NumberBox.FontBase">
+            <Setter Property="FontFamily" Value="{StaticResource SourceHanSans}"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+        </Style>
+        <Style Selector="ui|NumberBox.Disabled">
+            <Setter Property="FontFamily" Value="{StaticResource SourceHanSans}"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="DockPanel.Dock" Value="Right"/>
+            <Setter Property="IsEnabled" Value="False"/>
+        </Style>
+        <Style Selector="ui|NumberBox.Enabled">
+            <Setter Property="FontFamily" Value="{StaticResource SourceHanSans}"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="DockPanel.Dock" Value="Right"/>
+            <Setter Property="IsEnabled" Value="True"/>
+        </Style>
+        <Style Selector="StackPanel.TitleBar">
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Orientation" Value="Horizontal"/>
+            <Setter Property="DockPanel.Dock" Value="Left"/>
+        </Style>
+    </UserControl.Styles>
+
+    <UserControl.Resources>
+        <converters:Selection2VisibleConverter x:Key="Converter_S2V"/>
+    </UserControl.Resources>
+
+    <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="0,10" Orientation="Vertical">
+
+            <ui:InfoBar Margin="20,5"
+                        IsClosable="False"
+                        IsIconVisible="False"
+                        IsOpen="True">
+                <DockPanel Margin="0,10,10,10">
+                    <StackPanel Classes="TitleBar">
+                        <icon:MaterialIcon Margin="5,0" Kind="Clock"/>
+                        <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Greeting_Interval}"/>
+                    </StackPanel>
+
+                    <TextBlock Margin="10,0,0,0"
+                               VerticalAlignment="Center"
+                               Classes="Normal"
+                               DockPanel.Dock="Right"
+                               Text="{DynamicResource Text_Public_Minute}"/>
+                    <ui:NumberBox Classes="Enabled"
+                                  Maximum="60"
+                                  Minimum="1"
+                                  SpinButtonPlacementMode="Compact"
+                                  Value="{Binding GreetingTextUpdateInterval}"/>
+
+                    <Border/>
+                </DockPanel>
+            </ui:InfoBar>
+
+            <Expander Margin="20,5" IsExpanded="{Binding WebRelatedAreaExpanded}">
+                <Expander.Header>
+                    <StackPanel VerticalAlignment="Center" Orientation="Horizontal">
+                        <icon:MaterialIcon Margin="5,0" Kind="Web"/>
+                        <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Web}"/>
+                    </StackPanel>
+                </Expander.Header>
+
+                <StackPanel>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="Timer"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Web_StartDelay}"/>
+                            </StackPanel>
+
+                            <TextBlock Margin="10,0,0,0"
+                                       VerticalAlignment="Center"
+                                       Classes="Normal"
+                                       DockPanel.Dock="Right"
+                                       Text="{DynamicResource Text_Public_Second}"/>
+                            <ui:NumberBox Classes="Enabled"
+                                          Minimum="1"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding DelayedWebStartSeconds}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="Lan"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Web_PluginsServerPort}"/>
+                            </StackPanel>
+
+                            <ui:NumberBox Classes="FontBase"
+                                          DockPanel.Dock="Right"
+                                          IsEnabled="{Binding PluginsServerPortEditable}"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding PluginsServerPort}"/>
+
+                            <ComboBox Margin="0,0,15,0"
+                                      VerticalAlignment="Center"
+                                      DockPanel.Dock="Right"
+                                      SelectedIndex="{Binding PluginsServerPortType}">
+                                <ComboBoxItem VerticalAlignment="Center" Content="{DynamicResource Text_Public_Random}"/>
+                                <ComboBoxItem VerticalAlignment="Center" Content="{DynamicResource Text_Public_Fixed}"/>
+                            </ComboBox>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="LanConnect"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Web_DevicesServerPort}"/>
+                            </StackPanel>
+
+                            <ui:NumberBox Classes="Disabled"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding DevicesServerPort}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="IpNetwork"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Web_MyIP_Filter}"/>
+                            </StackPanel>
+
+                            <!--<MaskedTextBox AsciiOnly="True"
+                                           DockPanel.Dock="Right"
+                                           Mask="999\.999\.999\.999"
+                                           PromptChar="_"
+                                           ResetOnPrompt="True"
+                                           ResetOnSpace="True"
+                                           Text="{Binding LocalIPFilter}"/>-->
+                            <TextBox DockPanel.Dock="Right" Text="{Binding LocalIPFilter}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="Network"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Web_SpecifiedNetworkAdapters}"/>
+                            </StackPanel>
+
+                            <TextBox MaxWidth="400"
+                                     Margin="20,0,0,0"
+                                     Classes="Normal"
+                                     DockPanel.Dock="Right"
+                                     IsEnabled="False"
+                                     IsReadOnly="True"
+                                     Text="{Binding AcceptedNetworkInterfacesNames}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <Expander Margin="0,5" IsExpanded="{Binding WebRelatedAreaOfNetworkInterfacesExpanded}">
+                        <Expander.Header>
+                            <StackPanel VerticalAlignment="Center" Orientation="Horizontal">
+                                <icon:MaterialIcon Margin="5,0" Kind="TableNetwork"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Web_AvailableNetworkInterfaces}"/>
+                            </StackPanel>
+                        </Expander.Header>
+
+                        <ListBox Margin="5"
+                                 ItemsSource="{Binding AvailableNetworkInterfaces}"
+                                 SelectedItems="{Binding SelectedNetworkInterfaces}"
+                                 SelectionMode="Multiple,Toggle">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <Border>
+                                        <TextBlock Classes="Normal" Text="{Binding}"/>
+                                    </Border>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+
+                    </Expander>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="TimerRefresh"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Web_DevicesRefreshDelay}"/>
+                            </StackPanel>
+
+                            <TextBlock Margin="10,0,0,0"
+                                       VerticalAlignment="Center"
+                                       Classes="Normal"
+                                       DockPanel.Dock="Right"
+                                       Text="{DynamicResource Text_Public_Millisecond}"/>
+                            <ui:NumberBox Classes="Enabled"
+                                          Minimum="100"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding DevicesListRefreshDelay}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+                </StackPanel>
+
+            </Expander>
+
+            <Expander Margin="20,5" IsExpanded="{Binding LogRelatedAreaExpanded}">
+                <Expander.Header>
+                    <StackPanel VerticalAlignment="Center" Orientation="Horizontal">
+                        <icon:MaterialIcon Margin="5,0" Kind="FileChart"/>
+                        <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Log}"/>
+                    </StackPanel>
+                </Expander.Header>
+
+                <StackPanel>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <ui:InfoBar.ContextFlyout>
+                            <ui:FAMenuFlyout>
+                                <ui:MenuFlyoutItem Command="{Binding RefreshLogsUsageCommand}" Text="{DynamicResource Text_Public_Refresh}"/>
+                            </ui:FAMenuFlyout>
+                        </ui:InfoBar.ContextFlyout>
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="DataUsage"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_LogFileSizeUsage}"/>
+                            </StackPanel>
+                            <Button Command="{Binding EmptyLogsCommand}"
+                                    Content="{DynamicResource Text_Public_Empty}"
+                                    DockPanel.Dock="Right"/>
+                            <TextBlock Margin="10,0"
+                                       VerticalAlignment="Center"
+                                       Classes="Normal"
+                                       DockPanel.Dock="Right"
+                                       Text="MB"/>
+                            <ui:NumberBox Classes="Disabled"
+                                          Minimum="1"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding LogFileSizeUsage}"/>
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="Sd"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_LogFileSize}"/>
+                            </StackPanel>
+
+                            <TextBlock Margin="10,0,0,0"
+                                       VerticalAlignment="Center"
+                                       Classes="Normal"
+                                       DockPanel.Dock="Right"
+                                       Text="MB"/>
+                            <ui:NumberBox Classes="Enabled"
+                                          Minimum="1"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding LogFileSizeLimit}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="FileMultiple"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_LogFileMaxCount}"/>
+                            </StackPanel>
+
+                            <ui:NumberBox Classes="Enabled"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding LogFileMaxCount}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="FileClock"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_LogFileFlushInterval}"/>
+                            </StackPanel>
+
+                            <TextBlock Margin="10,0,0,0"
+                                       VerticalAlignment="Center"
+                                       Classes="Normal"
+                                       DockPanel.Dock="Right"
+                                       Text="{DynamicResource Text_Public_Second}"/>
+                            <ui:NumberBox Classes="Enabled"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding LogFileFlushInterval}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="FileDocument"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_LogFileLevel}"/>
+                            </StackPanel>
+
+                            <ComboBox VerticalContentAlignment="Center"
+                                      DockPanel.Dock="Right"
+                                      IsTextSearchEnabled="True"
+                                      ItemsSource="{Binding SupportedLogLevels}"
+                                      SelectedItem="{Binding CurrentLogLevel}">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Classes="Normal" Text="{Binding LogLevelDisplayName}"/>
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                </StackPanel>
+
+            </Expander>
+
+            <Expander Margin="20,5" IsExpanded="{Binding UpdateRelatedAreaExpanded}">
+                <Expander.Header>
+                    <StackPanel VerticalAlignment="Center" Orientation="Horizontal">
+                        <icon:MaterialIcon Margin="5,0" Kind="FileChart"/>
+                        <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Update}"/>
+                    </StackPanel>
+                </Expander.Header>
+
+                <StackPanel>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="DirectionsFork"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_CheckerPerThreadFilesCountLimit}"/>
+                            </StackPanel>
+
+                            <ui:NumberBox Classes="Enabled"
+                                          Maximum="100"
+                                          Minimum="1"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding CheckerPerThreadFilesCountLimit}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                </StackPanel>
+
+            </Expander>
+
+            <Expander Margin="20,5" IsExpanded="False">
+                <Expander.Header>
+                    <StackPanel VerticalAlignment="Center" Orientation="Horizontal">
+                        <icon:MaterialIcon Margin="5,0" Kind="Code"/>
+                        <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Workflow}"/>
+                    </StackPanel>
+                </Expander.Header>
+
+                <StackPanel>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="Memory"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Workflow_ScriptCompilerCacheCapacity}"/>
+                            </StackPanel>
+
+                            <ui:NumberBox Classes="Enabled"
+                                          Minimum="16"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding ScriptCompilerCacheCapacity}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="Storage"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Workflow_CompletedInstanceCap}"/>
+                            </StackPanel>
+
+                            <ui:NumberBox Classes="Enabled"
+                                          Minimum="10"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding CompletedInstanceCap}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="DirectionsFork"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Workflow_MaxConcurrentFlows}"/>
+                            </StackPanel>
+
+                            <ui:NumberBox Classes="Enabled"
+                                          Minimum="1"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding MaxConcurrentFlows}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                    <ui:InfoBar Margin="0,5"
+                                IsClosable="False"
+                                IsIconVisible="False"
+                                IsOpen="True">
+                        <DockPanel Margin="0,10,10,10">
+                            <StackPanel Classes="TitleBar">
+                                <icon:MaterialIcon Margin="5,0" Kind="FileDocument"/>
+                                <TextBlock Classes="Normal" Text="{DynamicResource Text_Settings_Performance_Workflow_PanelLogLimit}"/>
+                            </StackPanel>
+
+                            <ui:NumberBox Classes="Enabled"
+                                          Minimum="100"
+                                          SpinButtonPlacementMode="Compact"
+                                          Value="{Binding PanelLogLimit}"/>
+
+                            <Border/>
+                        </DockPanel>
+                    </ui:InfoBar>
+
+                </StackPanel>
+
+            </Expander>
+
+            <Border Height="100"/>
+
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

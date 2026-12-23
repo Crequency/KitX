@@ -1,0 +1,118 @@
+<Application x:Class="KitX.Dashboard.App"
+             xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:fluent="using:FluentAvalonia.UI.Media"
+             xmlns:local="using:KitX.Dashboard"
+             xmlns:vm="using:KitX.Dashboard.ViewModels"
+             xmlns:conv="using:KitX.Dashboard.Converters"
+             xmlns:materialIcons="using:Material.Icons.Avalonia"
+             xmlns:sty="using:FluentAvalonia.Styling"
+             xmlns:sys="using:System">
+
+    <Application.DataTemplates>
+        <local:ViewLocator/>
+    </Application.DataTemplates>
+
+    <Application.Resources>
+        <ResourceDictionary>
+            <SolidColorBrush x:Key="ThemePrimaryAccent" Color="#FF3873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparentAA" Color="#AA3873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparentBB" Color="#BB3873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparentCC" Color="#CC3873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparentDD" Color="#DD3873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparentEE" Color="#EE3873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparent99" Color="#993873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparent88" Color="#883873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparent77" Color="#773873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparent66" Color="#663873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparent55" Color="#553873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparent44" Color="#443873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparent33" Color="#333873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparent22" Color="#223873D9"/>
+            <SolidColorBrush x:Key="ThemePrimaryAccentTransparent11" Color="#113873D9"/>
+
+            <!-- ── KitX design tokens (ToolKit/Bench UX 重设计 §4.1) ── -->
+            <!-- Radius -->
+            <CornerRadius x:Key="KitXRadiusCard">8</CornerRadius>
+            <!-- Type scale -->
+            <sys:Double x:Key="KitXTypeBody">13</sys:Double>
+
+            <FontFamily x:Key="SarasaMonoCL">avares://KitX.Dashboard.Fonts/sarasa-mono-cl-regular.ttf#Sarasa Mono CL</FontFamily>
+            <FontFamily x:Key="SourceHanSans">avares://KitX.Dashboard.Fonts/SourceHanSans-VF.ttf#Source Han Sans VF</FontFamily>
+
+            <ResourceDictionary.MergedDictionaries>
+
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+
+    <Application.Styles>
+        <sty:FluentAvaloniaTheme/>
+        <materialIcons:MaterialIconStyles/>
+
+        <!--
+          Application-wide, because a class that is used by more than one window cannot be defined by
+          one of them. `Button.palette` was defined in BenchWindow's own Window.Styles while the Surface
+          editor also wrote Classes="palette" — and a Window.Styles entry reaches only that window, so
+          the editor's palette buttons were styled by nothing at all. Two setter, no theme: the shape of
+          this style is small enough that a window-scoped copy is pure duplication.
+        -->
+        <Style Selector="Button.palette">
+            <Setter Property="HorizontalAlignment" Value="Stretch"/>
+            <Setter Property="Margin" Value="0,2"/>
+        </Style>
+        <!--
+          The one action that loses something. Moved here from SurfaceEditorWindow's own styles when the
+          ToolKit delete dialog started asking for it too: a class used by more than one window cannot be
+          defined by one of them, which is the same defect that once left the editor's palette buttons
+          styled by nothing. The renderer has Button.kitx-danger in its own resource dictionary (§10.6 of
+          the Surface design: 不可逆或代价高的动作 — 结束/删除/清空), and that dictionary is not reachable
+          from the Dashboard. The colours are copied from the design's table (亮色 #E0A6A8 / #FDF3F3 /
+          #C0322F, 暗色 #7C3D41 / #3B2325 / #F0737A) rather than invented, so both places read the same.
+        -->
+        <Style Selector="Button.danger">
+            <Setter Property="BorderBrush" Value="#E0A6A8" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Background" Value="#FDF3F3" />
+            <Setter Property="Foreground" Value="#C0322F" />
+            <Setter Property="CornerRadius" Value="4" />
+            <Setter Property="Padding" Value="12,6" />
+        </Style>
+        <Style Selector="Button.danger:pointerover /template/ ContentPresenter">
+            <Setter Property="Background" Value="#FBE3E3" />
+        </Style>
+
+        <StyleInclude Source="avares://AvaloniaEdit/Themes/Fluent/AvaloniaEdit.xaml"/>
+        <StyleInclude Source="avares://AvaloniaProgressRing/Styles/ProgressRing.xaml"/>
+        <StyleInclude Source="avares://NodifyM.Avalonia/Styles/ControlStyles.axaml"/>
+        <StyleInclude Source="/Styles/BlueprintNodeStyles.axaml"/>
+        <StyleInclude Source="/Styles/FontsStyles.axaml"/>
+    </Application.Styles>
+
+    <TrayIcon.Icons>
+        <TrayIcons>
+            <TrayIcon Command="{Binding TrayIconClickedCommand}"
+                      Icon="resm:KitX.Dashboard.Assets.KitX-Icon-256x256.ico"
+                      IsVisible="True"
+                      ToolTipText="{Binding TrayIconText}">
+                <TrayIcon.Menu>
+                    <NativeMenu>
+                        <NativeMenuItem Command="{Binding TrayIconClickedCommand}" Header="{DynamicResource Text_Public_ShowMainWindow}"/>
+                        <NativeMenuItem Command="{Binding PluginLauncherCommand}" Header="{DynamicResource Text_Public_ShowLauncherWindow}"/>
+                        <NativeMenuItemSeparator/>
+                        <NativeMenuItem Command="{Binding ViewLatestAnnouncementsCommand}" Header="{DynamicResource Text_Public_ShowAnnouncements}"/>
+                        <NativeMenuItem Header="{DynamicResource Text_Public_More}">
+                            <NativeMenu>
+                                <NativeMenuItem Command="{Binding OpenDebugToolCommand}" Header="{DynamicResource Text_Settings_General_OpenDebugTool}"/>
+                                <NativeMenuItemSeparator/>
+                                <NativeMenuItem Command="{Binding RestartCommand}" Header="{DynamicResource Text_Public_Restart}"/>
+                            </NativeMenu>
+                        </NativeMenuItem>
+                        <NativeMenuItemSeparator/>
+                        <NativeMenuItem Command="{Binding ExitCommand}" Header="{DynamicResource Text_Public_Exit}"/>
+                    </NativeMenu>
+                </TrayIcon.Menu>
+            </TrayIcon>
+        </TrayIcons>
+    </TrayIcon.Icons>
+</Application>

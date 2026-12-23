@@ -1,0 +1,13 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/manifest/hello-kitx",
+  "kind": "valid",
+  "subject": "manifest",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "ref": "samples/providers/kitx.example.hello-kitx.provider.json"
+  },
+  "expect": {
+    "accepted": true
+  }
+}

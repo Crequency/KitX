@@ -1,0 +1,28 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/resourceRef/revision-zero",
+  "kind": "invalid",
+  "subject": "resourceRef",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "owner": {
+        "account": "acct-demo",
+        "device": "dev-0001"
+      },
+      "fileId": "9f1c2d3e-4b5a-4c6d-8e7f-001122334455",
+      "revision": "0",
+      "digest": "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+      "size": "0",
+      "mediaType": "image/png",
+      "immutable": true,
+      "uploadedAt": "2026-12-18T00:00:00Z"
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument",
+    "reason": "out_of_range"
+  },
+  "note": "errata-2：revision 从 1 起，\"0\" 不是合法版本；size=0 合法（空文件）"
+}

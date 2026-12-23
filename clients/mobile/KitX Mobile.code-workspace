@@ -1,0 +1,16 @@
+{
+  "folders": [
+    {
+      "path": "."
+    },
+    {
+      "path": "kitx_mobile"
+    }
+  ],
+  "settings": {
+    "git.autorefresh": true,
+    "[dart]": {
+      "editor.rulers": [140, 200]
+    }
+  }
+}

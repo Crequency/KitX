@@ -1,0 +1,10 @@
+{
+  "protocol": 1,
+  "invocationId": "inv-000000000000000000000000AB",
+  "event": "progress",
+  "seq": 3,
+  "at": "2026-12-18T00:00:00.500Z",
+  "payload": {
+    "percent": 40
+  }
+}

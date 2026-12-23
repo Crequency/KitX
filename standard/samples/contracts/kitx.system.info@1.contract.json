@@ -1,0 +1,176 @@
+{
+  "schema": "kitx.capability-contract/1",
+  "capability": "kitx.system.info",
+  "major": 1,
+  "minor": 0,
+  "status": "stable",
+  "summary": "查询本机系统的基础信息",
+  "description": "KitX M2 内建能力：返回当前 Node 所在主机的基础运行环境信息（操作系统族、CPU 架构、可并行度、指针宽度与字节序），可选返回当前进程的 PID。只读、无副作用；不读取文件、不访问网络、不返回主机名或用户名。示例中的具体数值仅作示意。",
+  "request": {
+    "kind": "record",
+    "closed": true,
+    "description": "系统信息查询参数。请求必须是对象；未声明的字段会被拒绝。",
+    "fields": [
+      {
+        "name": "includeProcess",
+        "required": false,
+        "type": {
+          "kind": "optional",
+          "inner": {
+            "kind": "primitive",
+            "name": "Bool"
+          }
+        },
+        "description": "为 true 时在响应中附带当前进程的 processId；缺省或 false 时不返回该字段"
+      }
+    ]
+  },
+  "response": {
+    "kind": "record",
+    "closed": true,
+    "description": "当前主机的系统信息。除 processId 外所有字段必填。",
+    "fields": [
+      {
+        "name": "os",
+        "required": true,
+        "type": {
+          "kind": "enum",
+          "values": [
+            "windows",
+            "linux",
+            "macos",
+            "android",
+            "ios"
+          ]
+        },
+        "description": "操作系统族：windows / linux / macos / android / ios；不支持的平台返回 execution_failed"
+      },
+      {
+        "name": "arch",
+        "required": true,
+        "type": {
+          "kind": "enum",
+          "values": [
+            "x86_64",
+            "aarch64",
+            "x86",
+            "armv7"
+          ]
+        },
+        "description": "CPU 架构类别，与 Provider manifest 的 platform.arch 取值一致；不支持的架构返回 execution_failed"
+      },
+      {
+        "name": "cpuCount",
+        "required": true,
+        "type": {
+          "kind": "primitive",
+          "name": "UInt32",
+          "constraints": {
+            "minimum": 1,
+            "maximum": 4294967295
+          }
+        },
+        "description": "可用并行度（Rust std::thread::available_parallelism 的结果；无法探测时为 1），至少为 1"
+      },
+      {
+        "name": "pointerWidthBits",
+        "required": true,
+        "type": {
+          "kind": "primitive",
+          "name": "UInt32",
+          "constraints": {
+            "minimum": 16,
+            "maximum": 128
+          }
+        },
+        "description": "指针宽度（位），例如 64 或 32"
+      },
+      {
+        "name": "byteOrder",
+        "required": true,
+        "type": {
+          "kind": "enum",
+          "values": [
+            "little",
+            "big"
+          ]
+        },
+        "description": "本机字节序：little（小端）或 big（大端）"
+      },
+      {
+        "name": "processId",
+        "required": false,
+        "type": {
+          "kind": "optional",
+          "inner": {
+            "kind": "primitive",
+            "name": "UInt32"
+          }
+        },
+        "description": "当前进程 PID；仅在请求 includeProcess=true 时出现"
+      }
+    ]
+  },
+  "errors": [
+    "invalid_argument",
+    "execution_failed"
+  ],
+  "semantics": {
+    "effects": "pure",
+    "idempotency": "none",
+    "cancellation": "cooperative",
+    "concurrency": "any",
+    "approval": "never",
+    "cost": "free",
+    "deterministic": false,
+    "defaultDeadlineMs": 5000,
+    "maxDeadlineMs": 30000
+  },
+  "permissions": [],
+  "resources": [],
+  "examples": [
+    {
+      "name": "info-default",
+      "description": "缺省查询：示例数值仅作示意，实际以调用时所在主机为准",
+      "request": {},
+      "response": {
+        "os": "linux",
+        "arch": "x86_64",
+        "cpuCount": 8,
+        "pointerWidthBits": 64,
+        "byteOrder": "little"
+      }
+    },
+    {
+      "name": "info-with-process",
+      "request": {
+        "includeProcess": true
+      },
+      "response": {
+        "os": "windows",
+        "arch": "x86_64",
+        "cpuCount": 4,
+        "pointerWidthBits": 64,
+        "byteOrder": "little",
+        "processId": 4242
+      }
+    },
+    {
+      "name": "invalid-include-process",
+      "request": {
+        "includeProcess": "yes"
+      },
+      "error": {
+        "code": "invalid_argument",
+        "layer": "contract",
+        "retryable": false,
+        "message": "field includeProcess must be a boolean",
+        "details": {
+          "reason": "type_mismatch",
+          "parameter": "includeProcess"
+        }
+      }
+    }
+  ],
+  "digest": "sha256:1702028c709dace452aeaa853c20a514f384916717c016d064721ae7a5a3eff1"
+}

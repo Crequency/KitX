@@ -1,0 +1,226 @@
+{
+  "schema": "kitx.capability-contract/1",
+  "capability": "kitx.image.resize",
+  "major": 1,
+  "minor": 0,
+  "status": "draft",
+  "summary": "把图像缩放到指定尺寸",
+  "description": "演示 ResourceRef、命名类型与图像资源承诺。实际实现留到 M2 的内建 Provider。",
+  "types": [
+    {
+      "name": "kitx.image.resize.Size",
+      "type": {
+        "kind": "record",
+        "closed": true,
+        "fields": [
+          {
+            "name": "width",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "UInt32",
+              "constraints": {
+                "minimum": 1,
+                "maximum": 16384
+              }
+            },
+            "description": "目标宽度（像素）"
+          },
+          {
+            "name": "height",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "UInt32",
+              "constraints": {
+                "minimum": 1,
+                "maximum": 16384
+              }
+            },
+            "description": "目标高度（像素）"
+          }
+        ]
+      }
+    }
+  ],
+  "request": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "image",
+        "required": true,
+        "type": {
+          "kind": "resourceRef",
+          "constraints": {
+            "mediaType": "image/*",
+            "immutable": true
+          }
+        },
+        "description": "源图像；必须先取得读取授权"
+      },
+      {
+        "name": "size",
+        "required": true,
+        "type": {
+          "kind": "ref",
+          "name": "kitx.image.resize.Size"
+        },
+        "description": "目标尺寸"
+      },
+      {
+        "name": "format",
+        "required": false,
+        "type": {
+          "kind": "optional",
+          "inner": {
+            "kind": "enum",
+            "values": [
+              "png",
+              "jpeg",
+              "webp"
+            ]
+          }
+        },
+        "description": "输出格式；缺省与原图一致"
+      }
+    ]
+  },
+  "response": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "image",
+        "required": true,
+        "type": {
+          "kind": "resourceRef",
+          "constraints": {
+            "mediaType": "image/*",
+            "immutable": true
+          }
+        },
+        "description": "缩放后的图像"
+      },
+      {
+        "name": "size",
+        "required": true,
+        "type": {
+          "kind": "ref",
+          "name": "kitx.image.resize.Size"
+        },
+        "description": "实际输出尺寸"
+      }
+    ]
+  },
+  "errors": [
+    "invalid_argument",
+    "execution_failed"
+  ],
+  "semantics": {
+    "effects": "reads",
+    "idempotency": "natural",
+    "cancellation": "cooperative",
+    "concurrency": "any",
+    "approval": "never",
+    "cost": "free",
+    "deterministic": false,
+    "defaultDeadlineMs": 20000,
+    "maxDeadlineMs": 120000
+  },
+  "permissions": [
+    {
+      "scope": "resource.read",
+      "resource": "media:image/*",
+      "reason": "读取源图像字节"
+    }
+  ],
+  "resources": [
+    {
+      "role": "consumes",
+      "kind": "image",
+      "mediaType": "image/*",
+      "immutable": true
+    },
+    {
+      "role": "produces",
+      "kind": "image",
+      "mediaType": "image/*",
+      "immutable": true,
+      "ttlMs": 600000
+    }
+  ],
+  "examples": [
+    {
+      "name": "resize-photo",
+      "request": {
+        "image": {
+          "owner": {
+            "account": "acct-demo",
+            "device": "dev-demo"
+          },
+          "fileId": "9f1c2d3e-4b5a-4c6d-8e7f-001122334455",
+          "revision": "3",
+          "digest": "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+          "size": "20480",
+          "mediaType": "image/png",
+          "immutable": true,
+          "uploadedAt": "2026-12-18T00:00:00Z",
+          "expiresAt": "2026-12-18T00:10:00Z"
+        },
+        "size": {
+          "width": 1024,
+          "height": 768
+        }
+      },
+      "response": {
+        "image": {
+          "owner": {
+            "account": "acct-demo",
+            "device": "dev-demo"
+          },
+          "fileId": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+          "revision": "1",
+          "digest": "sha256:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+          "size": "49152",
+          "mediaType": "image/png",
+          "immutable": true,
+          "uploadedAt": "2026-12-18T00:00:05Z",
+          "expiresAt": "2026-12-18T00:10:05Z"
+        },
+        "size": {
+          "width": 1024,
+          "height": 768
+        }
+      }
+    },
+    {
+      "name": "too-large",
+      "request": {
+        "image": {
+          "owner": {
+            "account": "acct-demo",
+            "device": "dev-demo"
+          },
+          "fileId": "9f1c2d3e-4b5a-4c6d-8e7f-001122334455",
+          "revision": "3",
+          "digest": "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+          "size": "20480",
+          "mediaType": "image/png",
+          "immutable": true,
+          "uploadedAt": "2026-12-18T00:00:00Z"
+        },
+        "size": {
+          "width": 20000,
+          "height": 768
+        }
+      },
+      "error": {
+        "code": "invalid_argument",
+        "layer": "contract",
+        "message": "size.width exceeds maximum 16384"
+      }
+    }
+  ],
+  "digest": "sha256:0cb4ee54a5c2d3ef3131fcce270183b2da4eeaee74536c315ffe4f00c6f2bc19"
+}

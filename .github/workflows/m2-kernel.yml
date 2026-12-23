@@ -1,0 +1,129 @@
+name: M2 · Kernel integration
+
+# M2 Kernel CI: clean windows-latest build/test + M2 acceptance smoke.
+# Existing m0-ci.yml and m1-standard.yml are separate workflows and stay untouched.
+# Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
+
+on:
+  push:
+    branches:
+      - "dev=main"
+  pull_request:
+    branches:
+      - "dev=main"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: m2-kernel-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  kernel-acceptance:
+    name: Windows · M2 kernel build + acceptance smoke
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      M2_OUT_DIR: artifacts/m2-kernel
+      KITX_STANDARD: ${{ github.workspace }}/standard
+      KITX_STANDARD_DIR: ${{ github.workspace }}/standard
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          clean: true
+          persist-credentials: false
+
+      - name: Assert clean checkout
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Dirty checkout::checkout 后工作树不是干净的'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host "HEAD: $(git rev-parse HEAD)"
+
+      - name: Setup Rust 1.99.0 (pinned by rust-toolchain.toml)
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rustcVersion = (& rustc --version | Out-String).Trim()
+          $cargoVersion = (& cargo --version | Out-String).Trim()
+          Write-Host $rustcVersion
+          Write-Host $cargoVersion
+          if ($rustcVersion -notmatch '^rustc 1\.99\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustcVersion"; exit 1 }
+
+      - name: Record M2 CI context
+        run: |
+          New-Item -ItemType Directory -Force -Path artifacts/m2-kernel | Out-Null
+          $rustcVersion = (& rustc --version | Out-String).Trim()
+          $cargoVersion = (& cargo --version | Out-String).Trim()
+          $lines = @(
+            "commit=$env:GITHUB_SHA",
+            "event=$env:GITHUB_EVENT_NAME",
+            "ref=$env:GITHUB_REF",
+            "runner_os=$env:RUNNER_OS",
+            "rustc=$rustcVersion",
+            "cargo=$cargoVersion"
+          )
+          $lines | Set-Content -LiteralPath artifacts/m2-kernel/context.txt -Encoding utf8
+          $lines | ForEach-Object { Write-Host $_ }
+
+      - name: cargo check --workspace --all-targets --locked -j 4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path artifacts/m2-kernel/logs | Out-Null
+          cargo check --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m2-kernel/logs/01-check.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo check exit=$code"
+          exit $code
+
+      - name: cargo test --workspace --locked -j 4 -- --test-threads=4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test --workspace --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m2-kernel/logs/02-test.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo test exit=$code"
+          exit $code
+
+      - name: cargo build --workspace --locked -j 4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo build --workspace --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m2-kernel/logs/03-build.log
+          $code = $LASTEXITCODE
+          Write-Host "cargo build exit=$code"
+          exit $code
+
+      - name: M2 acceptance smoke (capabilities → system.info → KXP install → greet → denied 8 → invalid 2)
+        run: pwsh -NoProfile -File engineering/ci/Invoke-M2Acceptance.ps1 -OutputDirectory $env:M2_OUT_DIR -WorkRoot $env:RUNNER_TEMP
+
+      - name: Assert worktree stays clean after M2 run
+        if: success()
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Worktree polluted::M2 build/smoke left files in the worktree'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host 'Worktree clean: build output stayed ignored; acceptance store stayed in runner temp.'
+
+      - name: Upload M2 kernel evidence (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m2-kernel-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/m2-kernel
+          if-no-files-found: warn
+          retention-days: 14

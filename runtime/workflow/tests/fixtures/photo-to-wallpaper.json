@@ -1,0 +1,73 @@
+{
+  "schema": "kitx.workflow/1",
+  "id": "wf-photo-watercolor-wallpaper",
+  "title": "手机最新照片 → 水彩风格 → 设为电脑壁纸",
+  "description": "M4 验收场景的最小图；示例值仅作示意，实际照片与绑定由运行期决定",
+  "revision": 1,
+  "inputs": [
+    {
+      "name": "target",
+      "type": { "kind": "primitive", "name": "String" },
+      "required": true,
+      "description": "目标设备类别：desktop / phone"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "gallery",
+      "kind": "capability",
+      "capability": "kitx.gallery.latest-image@1",
+      "label": "取手机最新照片",
+      "bindings": [{ "port": "device", "source": { "kind": "literal", "value": "phone" } }]
+    },
+    {
+      "id": "style",
+      "kind": "capability",
+      "capability": "kitx.image.style-transfer@1",
+      "label": "用电脑本地模型处理成水彩画",
+      "bindings": [
+        { "port": "image", "source": { "kind": "ref", "node": "gallery", "port": "image" } },
+        { "port": "style", "source": { "kind": "literal", "value": "watercolor" } },
+        { "port": "strength", "source": { "kind": "literal", "value": 0.6 } }
+      ]
+    },
+    {
+      "id": "target_check",
+      "kind": "compare",
+      "op": "equals",
+      "left": { "kind": "input", "name": "target" },
+      "right": { "kind": "literal", "value": "desktop" }
+    },
+    {
+      "id": "gate",
+      "kind": "branch",
+      "condition": { "kind": "ref", "node": "target_check", "port": "result" }
+    },
+    {
+      "id": "approve",
+      "kind": "approval",
+      "prompt": "允许把生成的水彩画设为桌面壁纸？",
+      "approvalCapability": "kitx.desktop.set-wallpaper@1",
+      "when": { "kind": "ref", "node": "gate", "port": "then" }
+    },
+    {
+      "id": "wallpaper",
+      "kind": "capability",
+      "capability": "kitx.desktop.set-wallpaper@1",
+      "label": "设为电脑壁纸",
+      "bindings": [
+        { "port": "image", "source": { "kind": "ref", "node": "style", "port": "image" } }
+      ],
+      "when": { "kind": "ref", "node": "approve", "port": "approved" }
+    }
+  ],
+  "outputs": [
+    {
+      "name": "image",
+      "type": { "kind": "resourceRef", "constraints": { "mediaType": "image/*" } },
+      "fromNode": "style",
+      "fromPort": "image"
+    }
+  ],
+  "policy": { "maxConcurrency": 1, "onNodeError": "fail", "budget": { "maxDepth": 1 } }
+}

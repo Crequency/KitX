@@ -1,0 +1,21 @@
+[package]
+name = "kitx-account"
+version = "0.1.0-m3"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "KitX M3 account replica, LAP coordination-only legacy + authenticated signed coordinator, and bidirectional sync (no consensus/BFT guarantees)."
+
+[lib]
+name = "kitx_account"
+path = "src/lib.rs"
+
+# 根 Cargo.toml 由 M3 集成 owner 统一纳管。
+# 依赖：kitx-standard（JsonValue / KCJ / SHA-256）；TLS 客户端用 rustls 0.23（ring provider，无 aws-lc）
+# + webpki-roots（Mozilla CA bundle）。LAP 认证模式复用 kitx-identity：设备证书验签、
+# Ed25519 域分离签名（kitx.lap.vote.v1 / kitx.lap.lease.v1）与设备密钥。
+[dependencies]
+kitx-standard = { path = "../../sdk/rust" }
+kitx-identity = { path = "../identity" }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.12"

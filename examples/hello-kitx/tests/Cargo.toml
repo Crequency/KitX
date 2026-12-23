@@ -1,0 +1,15 @@
+[package]
+name = "hello-kitx-tests"
+version = "0.1.0-m0"
+edition = "2021"
+publish = false
+description = "KitX Relaunch M0 · hello-kitx 验收用例（正常 / 缺参 / 未知能力 / 版本 / 失败 / 取消 / 重启）"
+
+[lib]
+name = "hello_kitx_tests"
+path = "src/lib.rs"
+
+[dev-dependencies]
+hello-kitx-contract = { path = "../contract" }
+hello-kitx-provider = { path = "../provider" }
+hello-kitx-client = { path = "../client" }

@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kitx.dev/standard/draft/resource-ref.schema.json",
+  "title": "KitX ResourceRef",
+  "description": "spec/08。二进制不进 JSON；URI 是派生表示，不是字段。",
+  "type": "object",
+  "required": [
+    "owner",
+    "fileId",
+    "revision",
+    "digest",
+    "size",
+    "mediaType",
+    "immutable",
+    "uploadedAt"
+  ],
+  "properties": {
+    "owner": {
+      "type": "object",
+      "required": [
+        "account",
+        "device"
+      ],
+      "properties": {
+        "account": {
+          "type": "string",
+          "pattern": "^acct-[A-Za-z0-9._-]{1,64}$"
+        },
+        "device": {
+          "type": "string",
+          "pattern": "^dev-[A-Za-z0-9._-]{1,64}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "fileId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "revision": {
+      "type": "string",
+      "description": "只校验十进制串形态。数值范围（>= 1）由 KTM core 的 kitx.core.ResourceRef.revision 的 minimum 负责：值 0 判 invalid_argument / out_of_range（spec/03 §7.2 6.1）。",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "size": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,19})$"
+    },
+    "mediaType": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}(;[a-zA-Z0-9=._-]+)*$"
+    },
+    "immutable": {
+      "type": "boolean"
+    },
+    "uploadedAt": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "expiresAt": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "storage": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "node",
+            "object",
+            "disk"
+          ]
+        },
+        "id": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

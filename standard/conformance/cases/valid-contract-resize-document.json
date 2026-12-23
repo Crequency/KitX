@@ -1,0 +1,14 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/contract/resize-document",
+  "kind": "valid",
+  "subject": "contract",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "ref": "samples/contracts/kitx.image.resize@1.contract.json"
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "含 ResourceRef 与命名类型 ref"
+}

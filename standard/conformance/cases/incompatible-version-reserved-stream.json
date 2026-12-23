@@ -1,0 +1,76 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "incompatible/version/reserved-stream",
+  "kind": "incompatible",
+  "subject": "contract",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "value": {
+      "schema": "kitx.capability-contract/1",
+      "capability": "kitx.example.streamy",
+      "major": 1,
+      "minor": 0,
+      "status": "draft",
+      "summary": "唯一违规：response 使用保留类型 Stream<T>",
+      "request": {
+        "kind": "record",
+        "closed": true,
+        "fields": [
+          {
+            "name": "q",
+            "required": true,
+            "type": {
+              "kind": "primitive",
+              "name": "String",
+              "constraints": {
+                "maxLength": 64
+              }
+            }
+          }
+        ]
+      },
+      "response": {
+        "kind": "stream",
+        "items": {
+          "kind": "primitive",
+          "name": "String"
+        }
+      },
+      "errors": [
+        "invalid_argument"
+      ],
+      "semantics": {
+        "effects": "pure",
+        "idempotency": "none",
+        "cancellation": "cooperative"
+      },
+      "examples": [
+        {
+          "name": "one",
+          "request": {
+            "q": "a"
+          },
+          "response": {}
+        },
+        {
+          "name": "two",
+          "request": {
+            "q": "b"
+          },
+          "error": {
+            "code": "invalid_argument",
+            "layer": "contract",
+            "message": "q rejected"
+          }
+        }
+      ],
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "version_not_supported",
+    "reason": "stream_not_supported"
+  },
+  "note": "收缩到单一违规：除 response 的保留类型 Stream<T> 外，errors/examples/semantics 均合法；按 spec/02 §7 与 spec/03 §7.3，保留类型识别先于 schema 与摘要校验，所以 digest 不参与判定（值为任意合法格式）"
+}

@@ -1,0 +1,31 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "invalid/encoding/datetime-offset",
+  "kind": "invalid",
+  "subject": "encoding",
+  "standard": "1.0.0-draft.1",
+  "type": {
+    "kind": "record",
+    "closed": true,
+    "fields": [
+      {
+        "name": "t",
+        "type": {
+          "kind": "primitive",
+          "name": "DateTime"
+        },
+        "required": true
+      }
+    ]
+  },
+  "input": {
+    "value": {
+      "t": "2026-12-18T08:00:00+08:00"
+    }
+  },
+  "expect": {
+    "accepted": false,
+    "code": "invalid_argument",
+    "reason": "not_utc"
+  }
+}

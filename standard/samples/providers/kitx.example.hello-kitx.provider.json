@@ -1,0 +1,61 @@
+{
+  "schema": "kitx.provider-manifest/1",
+  "provider": {
+    "id": "kitx.example.hello-kitx",
+    "version": "0.1.0-m1",
+    "publisher": {
+      "kind": "repository",
+      "id": "crequency/kitx"
+    },
+    "distribution": {
+      "kind": "in_repo",
+      "path": "examples/hello-kitx/provider"
+    }
+  },
+  "provides": [
+    {
+      "capability": "kitx.example.greet",
+      "major": 1,
+      "minor": 0,
+      "contractDigest": "sha256:9ce5af44123010a52228c7ec0d94ec74e918ebaea501be4a930d8eec2cce8f81"
+    }
+  ],
+  "requires": {
+    "capabilities": [],
+    "permissions": []
+  },
+  "runtime": {
+    "kind": "rust-native",
+    "entry": "hello_kitx_provider",
+    "adapterVersion": "1"
+  },
+  "platform": {
+    "os": [
+      "windows",
+      "linux",
+      "macos"
+    ],
+    "arch": [
+      "x86_64",
+      "aarch64"
+    ]
+  },
+  "trust": {
+    "level": "isolated",
+    "justification": "纯计算，不接触宿主文件与网络；进程隔离用于错误隔离与取消"
+  },
+  "limits": {
+    "maxConcurrency": 4,
+    "memoryMiB": 128
+  },
+  "lifecycle": {
+    "startMode": "in_process",
+    "readyTimeoutMs": 5000,
+    "stopTimeoutMs": 2000
+  },
+  "flags": {
+    "testOnly": false,
+    "deprecated": false,
+    "experimental": false
+  }
+}

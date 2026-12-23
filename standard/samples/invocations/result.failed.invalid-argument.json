@@ -1,0 +1,24 @@
+{
+  "protocol": 1,
+  "id": "r-4",
+  "invocationId": "inv-000000000000000000000000AC",
+  "status": "failed",
+  "error": {
+    "code": "invalid_argument",
+    "layer": "contract",
+    "retryable": false,
+    "message": "missing required parameter: name",
+    "details": {
+      "parameter": "name",
+      "reason": "missing"
+    }
+  },
+  "binding": {
+    "capability": "kitx.example.greet",
+    "major": 1,
+    "contractDigest": "sha256:9ce5af44123010a52228c7ec0d94ec74e918ebaea501be4a930d8eec2cce8f81",
+    "providerId": "kitx.example.hello-kitx",
+    "providerVersion": "0.1.0-m1"
+  },
+  "replayed": false
+}

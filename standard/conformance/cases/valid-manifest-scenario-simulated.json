@@ -1,0 +1,14 @@
+{
+  "schema": "kitx.conformance-case/1",
+  "id": "valid/manifest/scenario-simulated",
+  "kind": "valid",
+  "subject": "manifest",
+  "standard": "1.0.0-draft.1",
+  "input": {
+    "ref": "samples/providers/kitx.scenario.simulated.provider.json"
+  },
+  "expect": {
+    "accepted": true
+  },
+  "note": "M4 验收场景 testOnly 模拟 Provider：三条 provides 的 contractDigest 与新增样例契约一致"
+}
