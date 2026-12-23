@@ -165,7 +165,7 @@ Release notes are in [ChangeLog](./ChangeLog.md).
 
 <p align="center">
   <a href="https://www.crequency.com" target="_blank" rel="noopener noreferer">
-    <img width="115" src="https://img.migrating.dynesshely.top/icons/org/crequency/mhch.png" alt="Crequency Developer Community Logo"/>
+    <img width="115" src="./assets/readme/crequency-developer-community-logo.png" alt="Crequency Developer Community Logo"/>
   </a>
 </p>
 
