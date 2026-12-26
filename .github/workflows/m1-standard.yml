@@ -19,7 +19,7 @@ permissions:
 
 concurrency:
   group: m1-standard-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   standard-conformance:
@@ -38,7 +38,7 @@ jobs:
       KITX_STANDARD_DIR: ${{ github.workspace }}/standard
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           clean: true
@@ -57,20 +57,33 @@ jobs:
 
       - name: Setup Rust 1.99.0 (pinned by rust-toolchain.toml)
         run: |
-          rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+          rustup toolchain install 1.99.0 --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --version
           cargo --version
 
       - name: Setup .NET SDK 10
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
 
       - name: Setup Dart SDK 3.13.5
-        uses: dart-lang/setup-dart@v1
+        uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
         with:
           sdk: '3.13.5'
+
+      # 仅可丢弃的下载缓存：不缓存 target/ 或任何构建产物。
+      - name: Restore dependency download caches (non-authoritative)
+        id: cache-deps
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.nuget/packages
+          key: m1-ci-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'sdk/rust/Cargo.lock', 'tools/kitx-conformance/Cargo.lock', '.github/workflows/m1-standard.yml') }}
+          restore-keys: |
+            m1-ci-deps-${{ runner.os }}-${{ runner.arch }}-
 
       # Run from engineering/ci/m1-dotnet so dotnet finds its global.json (10.0.100,
       # latestFeature -> highest installed 10.0.x). The KitX root has no global.json, so
@@ -128,7 +141,7 @@ jobs:
 
       - name: Upload M1 conformance evidence (always)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: m1-standard-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/m1-standard

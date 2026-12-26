@@ -18,9 +18,9 @@
     27-console-approvals-stdio-e2e.log, 28-agent-runtime-lib.log,
     29-gateway-openai-compat.log, 30-gateway-lib.log
   Asserts:
-    - workspace tests: >= 947 passed, 0 failed, 3 ignored, no non-ok blocks (observed baseline 947/0/3, 118 blocks)
+    - workspace tests: >= 995 passed, 0 failed, 3 ignored, no non-ok blocks (observed baseline 995/0/3, 121 blocks)
     - FFI --features test-support: >= 40 passed, 0 failed (observed 40/0/0; lib 18, abi_v1 14, cap_revocation_e2e 6, network_listener 2)
-    - kitx-node + kitx-cli suite: >= 237 passed, 0 failed (node lib >= 116; agent_cli >= 13) and both loopback e2e names passed
+    - kitx-node + kitx-cli suite: >= 254 passed, 0 failed (node lib >= 127; agent_cli >= 13) and both loopback e2e names passed
     - kitx-remote suite: >= 24 passed, 0 failed
     - kitx-account lap_persistence suite: >= 3 passed, 0 failed and all three test names present
     - kitx-cli lap_cli suite: >= 2 passed, 0 failed and both test names present
@@ -208,16 +208,16 @@ $ffiTargets = Measure-TestTargets $ffi.text
 $nodeLib = Measure-LibTestBlock -Text $nodeCli.text -CratePrefix 'kitx_node'
 $ffiLib = Measure-LibTestBlock -Text $ffi.text -CratePrefix 'kitx_node_ffi'
 
-$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 947 -and $workspace.ignored -eq 3
-Add-Check 'workspace tests (>=947 passed, 0 failed, 3 ignored)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
+$workspaceOk = $workspace.exists -and $workspace.failed -eq 0 -and $workspace.badBlocks -eq 0 -and $workspace.passed -ge 995 -and $workspace.ignored -eq 3
+Add-Check 'workspace tests (>=995 passed, 0 failed, 3 ignored)' $workspaceOk "exists=$($workspace.exists) blocks=$($workspace.blocks) passed=$($workspace.passed) failed=$($workspace.failed) ignored=$($workspace.ignored) badBlocks=$($workspace.badBlocks)"
 $ffiOk = $ffi.exists -and $ffi.failed -eq 0 -and $ffi.badBlocks -eq 0 -and $ffi.passed -ge 40
 Add-Check 'FFI test-support tests (>=40 passed, 0 failed)' $ffiOk "exists=$($ffi.exists) blocks=$($ffi.blocks) passed=$($ffi.passed) failed=$($ffi.failed) ignored=$($ffi.ignored) badBlocks=$($ffi.badBlocks)"
 $ffiLibOk = $ffiLib.exists -and $ffiLib.status -eq 'ok' -and $ffiLib.failed -eq 0 -and $ffiLib.passed -ge 18
 Add-Check 'FFI lib suite (>=18 passed, 0 failed)' $ffiLibOk "exists=$($ffiLib.exists) status=$($ffiLib.status) passed=$($ffiLib.passed) failed=$($ffiLib.failed) ignored=$($ffiLib.ignored)"
-$nodeCliOk = $nodeCli.exists -and $nodeCli.failed -eq 0 -and $nodeCli.badBlocks -eq 0 -and $nodeCli.passed -ge 237
-Add-Check 'kitx-node + kitx-cli suite (>=237 passed, 0 failed)' $nodeCliOk "exists=$($nodeCli.exists) blocks=$($nodeCli.blocks) passed=$($nodeCli.passed) failed=$($nodeCli.failed) ignored=$($nodeCli.ignored) badBlocks=$($nodeCli.badBlocks)"
-$nodeLibOk = $nodeLib.exists -and $nodeLib.status -eq 'ok' -and $nodeLib.failed -eq 0 -and $nodeLib.passed -ge 116
-Add-Check 'kitx-node lib suite (>=116 passed, 0 failed)' $nodeLibOk "exists=$($nodeLib.exists) status=$($nodeLib.status) passed=$($nodeLib.passed) failed=$($nodeLib.failed) ignored=$($nodeLib.ignored)"
+$nodeCliOk = $nodeCli.exists -and $nodeCli.failed -eq 0 -and $nodeCli.badBlocks -eq 0 -and $nodeCli.passed -ge 254
+Add-Check 'kitx-node + kitx-cli suite (>=254 passed, 0 failed)' $nodeCliOk "exists=$($nodeCli.exists) blocks=$($nodeCli.blocks) passed=$($nodeCli.passed) failed=$($nodeCli.failed) ignored=$($nodeCli.ignored) badBlocks=$($nodeCli.badBlocks)"
+$nodeLibOk = $nodeLib.exists -and $nodeLib.status -eq 'ok' -and $nodeLib.failed -eq 0 -and $nodeLib.passed -ge 127
+Add-Check 'kitx-node lib suite (>=127 passed, 0 failed)' $nodeLibOk "exists=$($nodeLib.exists) status=$($nodeLib.status) passed=$($nodeLib.passed) failed=$($nodeLib.failed) ignored=$($nodeLib.ignored)"
 $agentCli = Measure-IntegrationTestBlock -Text $nodeCli.text -TargetName 'agent_cli'
 $agentCliOk = $agentCli.exists -and $agentCli.status -eq 'ok' -and $agentCli.failed -eq 0 -and $agentCli.passed -ge 13
 Add-Check 'kitx-cli agent_cli suite (>=13 passed, 0 failed)' $agentCliOk "exists=$($agentCli.exists) status=$($agentCli.status) passed=$($agentCli.passed) failed=$($agentCli.failed) ignored=$($agentCli.ignored)"
@@ -356,13 +356,13 @@ Add-Check 'FFI release build has cargo Finished line (no test-support)' $ffiRele
 
 $status = if ($script:failures.Count -eq 0) { 'pass' } else { 'fail' }
 $suites = @(
-    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 947; ok = $workspaceOk }
+    [ordered]@{ name = 'workspace'; log = 'logs/02-test.log'; blocks = $workspace.blocks; passed = $workspace.passed; failed = $workspace.failed; ignored = $workspace.ignored; minimumPassed = 995; ok = $workspaceOk }
     [ordered]@{ name = 'ffi-test-support'; log = 'logs/04-ffi-test.log'; blocks = $ffi.blocks; passed = $ffi.passed; failed = $ffi.failed; ignored = $ffi.ignored; minimumPassed = 40; ok = $ffiOk }
     [ordered]@{ name = 'ffi-lib'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiLib.passed; failed = $ffiLib.failed; ignored = $ffiLib.ignored; minimumPassed = 18; ok = $ffiLibOk }
     [ordered]@{ name = 'ffi-abi-v1'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiAbi.passed; failed = $ffiAbi.failed; ignored = $ffiAbi.ignored; minimumPassed = 14; ok = $ffiAbiOk }
     [ordered]@{ name = 'ffi-network-listener'; log = 'logs/04-ffi-test.log'; blocks = 1; passed = $ffiNetworkListener.passed; failed = $ffiNetworkListener.failed; ignored = $ffiNetworkListener.ignored; minimumPassed = 2; ok = $ffiNetworkListenerOk }
-    [ordered]@{ name = 'node-cli-loopback'; log = 'logs/06-node-cli.log'; blocks = $nodeCli.blocks; passed = $nodeCli.passed; failed = $nodeCli.failed; ignored = $nodeCli.ignored; minimumPassed = 237; ok = $nodeCliOk }
-    [ordered]@{ name = 'node-lib'; log = 'logs/06-node-cli.log'; blocks = 1; passed = $nodeLib.passed; failed = $nodeLib.failed; ignored = $nodeLib.ignored; minimumPassed = 116; ok = $nodeLibOk }
+    [ordered]@{ name = 'node-cli-loopback'; log = 'logs/06-node-cli.log'; blocks = $nodeCli.blocks; passed = $nodeCli.passed; failed = $nodeCli.failed; ignored = $nodeCli.ignored; minimumPassed = 254; ok = $nodeCliOk }
+    [ordered]@{ name = 'node-lib'; log = 'logs/06-node-cli.log'; blocks = 1; passed = $nodeLib.passed; failed = $nodeLib.failed; ignored = $nodeLib.ignored; minimumPassed = 127; ok = $nodeLibOk }
     [ordered]@{ name = 'agent-cli'; log = 'logs/06-node-cli.log'; blocks = 1; passed = $agentCli.passed; failed = $agentCli.failed; ignored = $agentCli.ignored; minimumPassed = 13; ok = $agentCliOk }
     [ordered]@{ name = 'kitx-remote'; log = 'logs/15-kitx-remote.log'; blocks = $kitxRemote.blocks; passed = $kitxRemote.passed; failed = $kitxRemote.failed; ignored = $kitxRemote.ignored; minimumPassed = 24; ok = $kitxRemoteOk }
     [ordered]@{ name = 'lap-persistence'; log = 'logs/16-lap-persistence.log'; blocks = $lapPersistence.blocks; passed = $lapPersistence.passed; failed = $lapPersistence.failed; ignored = $lapPersistence.ignored; minimumPassed = 3; ok = $lapPersistenceOk }
