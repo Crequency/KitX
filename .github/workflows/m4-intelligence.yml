@@ -1,7 +1,9 @@
 name: M4 · Intelligence
 
-# M4 intelligence-runtime CI: workspace gate (--all-targets), FFI test-support,
+# M4 intelligence-runtime CI (stage-specific, 2026-12-27 dedupe): FFI test-support,
 # kitx-workflow test-support, CLI workflow suites and fmt. Existing m0/m1/m2/m3 workflows remain separate.
+# Full workspace check/test/build gate is owned ONLY by required M2 · Kernel integration (not duplicated here);
+# M4 is stage-specific and relies on all five required PR checks together, not an independent full workspace gate.
 # Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
 
 on:
@@ -18,7 +20,7 @@ permissions:
 
 concurrency:
   group: m4-intelligence-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   intelligence-gate:
@@ -36,7 +38,7 @@ jobs:
       RUST_BACKTRACE: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           clean: true
@@ -55,13 +57,25 @@ jobs:
 
       - name: Setup Rust 1.99.0 (pinned by rust-toolchain.toml)
         run: |
-          rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $rustcVersion = (& rustc --version | Out-String).Trim()
           $cargoVersion = (& cargo --version | Out-String).Trim()
           Write-Host $rustcVersion
           Write-Host $cargoVersion
           if ($rustcVersion -notmatch '^rustc 1\.99\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustcVersion"; exit 1 }
+
+      # 仅可丢弃的下载缓存：不缓存 target/ 或任何构建产物。
+      - name: Restore dependency download caches (non-authoritative)
+        id: cache-deps
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: m4-ci-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.github/workflows/m4-intelligence.yml') }}
+          restore-keys: |
+            m4-ci-deps-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Record M4 CI context
         run: |
@@ -79,39 +93,6 @@ jobs:
           $lines | Set-Content -LiteralPath artifacts/m4-intelligence/context.txt -Encoding utf8
           $lines | ForEach-Object { Write-Host $_ }
 
-      - name: cargo check --workspace --all-targets --locked -j 4
-        run: |
-          $ErrorActionPreference = 'Continue'
-          New-Item -ItemType Directory -Force -Path artifacts/m4-intelligence/logs | Out-Null
-          cargo check --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/01-check.log
-          $code = $LASTEXITCODE
-          Write-Host "cargo check exit=$code"
-          exit $code
-
-      - name: cargo test --workspace --locked -j 4 -- --test-threads=4
-        run: |
-          $ErrorActionPreference = 'Continue'
-          cargo test --workspace --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/02-test.log
-          $code = $LASTEXITCODE
-          Write-Host "cargo test exit=$code"
-          exit $code
-
-      - name: cargo build --workspace --all-targets --locked -j 4
-        run: |
-          $ErrorActionPreference = 'Continue'
-          cargo build --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/03-build-all.log
-          $code = $LASTEXITCODE
-          Write-Host "cargo build --all-targets exit=$code"
-          exit $code
-
-      - name: cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4
-        run: |
-          $ErrorActionPreference = 'Continue'
-          cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/04-ffi-test.log
-          $code = $LASTEXITCODE
-          Write-Host "FFI test-support exit=$code"
-          exit $code
-
       - name: cargo fmt --all -- --check
         run: |
           $ErrorActionPreference = 'Continue'
@@ -123,6 +104,16 @@ jobs:
           Write-Host "cargo fmt --check exit=$code"
           exit $code
 
+      - name: cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/04-ffi-test.log
+          $code = $LASTEXITCODE
+          Write-Host "FFI test-support exit=$code"
+          exit $code
+
+      # Full workspace gate (check --all-targets / test --workspace / build --all-targets) is owned ONLY by
+      # required M2 · Kernel integration. M4 is stage-specific and relies on all five required PR checks together.
       - name: M4 workflow test-support suite (kitx-workflow)
         run: |
           $ErrorActionPreference = 'Continue'
@@ -236,7 +227,7 @@ jobs:
 
       - name: Upload M4 intelligence evidence (always)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: m4-intelligence-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/m4-intelligence

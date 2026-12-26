@@ -1,7 +1,9 @@
 name: M2 · Kernel integration
 
 # M2 Kernel CI: clean windows-latest build/test + M2 acceptance smoke.
-# Existing m0-ci.yml and m1-standard.yml are separate workflows and stay untouched.
+# M2 is the single required owner of the full workspace gate: cargo check --workspace --all-targets,
+# cargo test --workspace, cargo build --workspace --all-targets. M3/M4 are stage-specific and do not repeat it.
+# Existing m0-ci.yml and m1-standard.yml are separate workflows; all five PR checks are required together.
 # Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
 
 on:
@@ -18,7 +20,7 @@ permissions:
 
 concurrency:
   group: m2-kernel-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   kernel-acceptance:
@@ -36,7 +38,7 @@ jobs:
       RUST_BACKTRACE: "1"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           clean: true
@@ -55,13 +57,25 @@ jobs:
 
       - name: Setup Rust 1.99.0 (pinned by rust-toolchain.toml)
         run: |
-          rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
+          rustup toolchain install 1.99.0 --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $rustcVersion = (& rustc --version | Out-String).Trim()
           $cargoVersion = (& cargo --version | Out-String).Trim()
           Write-Host $rustcVersion
           Write-Host $cargoVersion
           if ($rustcVersion -notmatch '^rustc 1\.99\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustcVersion"; exit 1 }
+
+      # 仅可丢弃的下载缓存：不缓存 target/ 或任何构建产物。
+      - name: Restore dependency download caches (non-authoritative)
+        id: cache-deps
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: m2-ci-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', '.github/workflows/m2-kernel.yml') }}
+          restore-keys: |
+            m2-ci-deps-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Record M2 CI context
         run: |
@@ -96,12 +110,12 @@ jobs:
           Write-Host "cargo test exit=$code"
           exit $code
 
-      - name: cargo build --workspace --locked -j 4
+      - name: cargo build --workspace --all-targets --locked -j 4
         run: |
           $ErrorActionPreference = 'Continue'
-          cargo build --workspace --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m2-kernel/logs/03-build.log
+          cargo build --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m2-kernel/logs/03-build.log
           $code = $LASTEXITCODE
-          Write-Host "cargo build exit=$code"
+          Write-Host "cargo build --all-targets exit=$code"
           exit $code
 
       - name: M2 acceptance smoke (capabilities → system.info → KXP install → greet → denied 8 → invalid 2)
@@ -121,7 +135,7 @@ jobs:
 
       - name: Upload M2 kernel evidence (always)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: m2-kernel-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/m2-kernel

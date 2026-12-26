@@ -26,7 +26,7 @@ permissions:
 
 concurrency:
   group: m0-ci-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   windows-clean-room:
@@ -40,7 +40,7 @@ jobs:
       CI_LOG_DIR: artifacts/ci
     steps:
       - name: Checkout (event ref; push 仅触发 dev=main)
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           clean: true
@@ -64,7 +64,7 @@ jobs:
         run: pwsh -NoProfile -File engineering/ci/Write-CiContext.ps1 -Phase before -OutputDirectory $env:CI_LOG_DIR
 
       - name: Setup .NET SDK 8.0.414 (Cheese pack; keep in sync with cheese.lock.json)
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '8.0.414'
 
@@ -72,7 +72,7 @@ jobs:
       # Cheese 被同名版本（0.1.0）误命中后跳过 pack。
       - name: Restore Cheese tool cache (exact lock key only)
         id: cache-cheese
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/kitx-cheese-tool
           key: m0-ci-cheese-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('engineering/ci/cheese.lock.json', 'engineering/ci/Install-PinnedCheese.ps1', '.github/workflows/m0-ci.yml') }}
@@ -80,7 +80,7 @@ jobs:
       # 仅可丢弃、可重建的下载缓存（cargo registry/git、NuGet 全局包）。不缓存 target/ 或任何构建产物。
       - name: Restore dependency download caches (non-authoritative)
         id: cache-deps
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -118,7 +118,7 @@ jobs:
 
       - name: Upload CI evidence (always)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: m0-ci-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/ci
