@@ -1,6 +1,8 @@
 name: M3 · Network
 
-# M3 network-stack CI: workspace gate with --all-targets, FFI test-support (incl. lib, abi_v1, cap_revocation_e2e + network_listener),
+# Full workspace check/test/build gate is owned ONLY by required M2 · Kernel integration (not duplicated here);
+# M3 is stage-specific and relies on all five required PR checks together, not an independent full workspace gate.
+# M3 network-stack CI (stage-specific, 2026-12-27 dedupe): FFI test-support (incl. lib, abi_v1, cap_revocation_e2e + network_listener),
 # fmt, loopback e2e suites, single-host live demos, CLI discover-invoke dialing with signed CAP revocations,
 # operator peer grant suite, FFI CAP revocation e2e (mock CAP over loopback HTTP), FFI ResourceBytes camera capture/download,
 # opt-in testOnly SimulatedCamera CLI coverage, kitx-remote suite, kitx-account LAP persistence/auth, kitx-cli LAP CLI, console Node API, console approvals wire, agent-run approval e2e, stdio approval e2e, governance revocation audit, agent-runtime library,
@@ -111,31 +113,8 @@ jobs:
           Write-Host "cargo fmt --check exit=$code"
           exit $code
 
-      - name: cargo check --workspace --all-targets --locked -j 4
-        run: |
-          $ErrorActionPreference = 'Continue'
-          New-Item -ItemType Directory -Force -Path artifacts/m3-network/logs | Out-Null
-          cargo check --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/01-check.log
-          $code = $LASTEXITCODE
-          Write-Host "cargo check exit=$code"
-          exit $code
-
-      - name: cargo test --workspace --locked -j 4 -- --test-threads=4
-        run: |
-          $ErrorActionPreference = 'Continue'
-          cargo test --workspace --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/02-test.log
-          $code = $LASTEXITCODE
-          Write-Host "cargo test exit=$code"
-          exit $code
-
-      - name: cargo build --workspace --all-targets --locked -j 4
-        run: |
-          $ErrorActionPreference = 'Continue'
-          cargo build --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m3-network/logs/03-build-all.log
-          $code = $LASTEXITCODE
-          Write-Host "cargo build --all-targets exit=$code"
-          exit $code
-
+      # Full workspace gate (check --all-targets / test --workspace / build --all-targets) is owned ONLY by
+      # required M2 · Kernel integration. M3 is stage-specific and relies on all five required PR checks together.
       - name: cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4
         run: |
           $ErrorActionPreference = 'Continue'

@@ -1,7 +1,9 @@
 name: M2 · Kernel integration
 
 # M2 Kernel CI: clean windows-latest build/test + M2 acceptance smoke.
-# Existing m0-ci.yml and m1-standard.yml are separate workflows and stay untouched.
+# M2 is the single required owner of the full workspace gate: cargo check --workspace --all-targets,
+# cargo test --workspace, cargo build --workspace --all-targets. M3/M4 are stage-specific and do not repeat it.
+# Existing m0-ci.yml and m1-standard.yml are separate workflows; all five PR checks are required together.
 # Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
 
 on:
@@ -108,12 +110,12 @@ jobs:
           Write-Host "cargo test exit=$code"
           exit $code
 
-      - name: cargo build --workspace --locked -j 4
+      - name: cargo build --workspace --all-targets --locked -j 4
         run: |
           $ErrorActionPreference = 'Continue'
-          cargo build --workspace --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m2-kernel/logs/03-build.log
+          cargo build --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m2-kernel/logs/03-build.log
           $code = $LASTEXITCODE
-          Write-Host "cargo build exit=$code"
+          Write-Host "cargo build --all-targets exit=$code"
           exit $code
 
       - name: M2 acceptance smoke (capabilities → system.info → KXP install → greet → denied 8 → invalid 2)

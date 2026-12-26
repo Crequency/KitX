@@ -1,7 +1,9 @@
 name: M4 · Intelligence
 
-# M4 intelligence-runtime CI: workspace gate (--all-targets), FFI test-support,
+# M4 intelligence-runtime CI (stage-specific, 2026-12-27 dedupe): FFI test-support,
 # kitx-workflow test-support, CLI workflow suites and fmt. Existing m0/m1/m2/m3 workflows remain separate.
+# Full workspace check/test/build gate is owned ONLY by required M2 · Kernel integration (not duplicated here);
+# M4 is stage-specific and relies on all five required PR checks together, not an independent full workspace gate.
 # Docs: engineering/ci/README.md; record: external relaunch record (not distributed).
 
 on:
@@ -102,31 +104,6 @@ jobs:
           Write-Host "cargo fmt --check exit=$code"
           exit $code
 
-      - name: cargo check --workspace --all-targets --locked -j 4
-        run: |
-          $ErrorActionPreference = 'Continue'
-          New-Item -ItemType Directory -Force -Path artifacts/m4-intelligence/logs | Out-Null
-          cargo check --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/01-check.log
-          $code = $LASTEXITCODE
-          Write-Host "cargo check exit=$code"
-          exit $code
-
-      - name: cargo test --workspace --locked -j 4 -- --test-threads=4
-        run: |
-          $ErrorActionPreference = 'Continue'
-          cargo test --workspace --locked -j 4 -- --test-threads=4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/02-test.log
-          $code = $LASTEXITCODE
-          Write-Host "cargo test exit=$code"
-          exit $code
-
-      - name: cargo build --workspace --all-targets --locked -j 4
-        run: |
-          $ErrorActionPreference = 'Continue'
-          cargo build --workspace --all-targets --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/m4-intelligence/logs/03-build-all.log
-          $code = $LASTEXITCODE
-          Write-Host "cargo build --all-targets exit=$code"
-          exit $code
-
       - name: cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4
         run: |
           $ErrorActionPreference = 'Continue'
@@ -135,6 +112,8 @@ jobs:
           Write-Host "FFI test-support exit=$code"
           exit $code
 
+      # Full workspace gate (check --all-targets / test --workspace / build --all-targets) is owned ONLY by
+      # required M2 · Kernel integration. M4 is stage-specific and relies on all five required PR checks together.
       - name: M4 workflow test-support suite (kitx-workflow)
         run: |
           $ErrorActionPreference = 'Continue'
