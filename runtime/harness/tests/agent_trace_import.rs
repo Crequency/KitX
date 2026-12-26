@@ -592,6 +592,71 @@ fn edge_agent_trace(events: &[String]) -> String {
     )
 }
 
+fn real_input_digest(input: &str) -> String {
+    let value = parse_json(input).expect("real input JSON");
+    kitx_workflow::kitx_standard::kcj::document_digest(&value).expect("KCJ digest")
+}
+
+fn real_tool_started(at_ms: u64, input: &str, digest: &str) -> String {
+    real_tool_started_with_approval(at_ms, input, digest, None)
+}
+
+fn real_tool_started_with_approval(
+    at_ms: u64,
+    input: &str,
+    digest: &str,
+    approval_id: Option<&str>,
+) -> String {
+    let approval = approval_id
+        .map(|id| format!(r#","approvalId":"{id}""#))
+        .unwrap_or_default();
+    let payload = r#"{"atMs":__AT__,"kind":"tool_call_started","capability":"kitx.image.styleTransfer@1","input":__INPUT__,"inputDigest":"__DIGEST__"__APPROVAL__}"#
+        .replace("__AT__", &at_ms.to_string())
+        .replace("__INPUT__", input)
+        .replace("__DIGEST__", digest)
+        .replace("__APPROVAL__", &approval);
+    trace_envelope("tool_call_started", at_ms, &payload)
+}
+
+fn real_tool_finished(at_ms: u64, invocation_id: &str, status: &str) -> String {
+    real_tool_finished_with_approval(at_ms, invocation_id, status, None)
+}
+
+fn real_tool_finished_with_approval(
+    at_ms: u64,
+    invocation_id: &str,
+    status: &str,
+    approval_id: Option<&str>,
+) -> String {
+    let approval = approval_id
+        .map(|id| format!(r#","approvalId":"{id}""#))
+        .unwrap_or_default();
+    let payload = r#"{"atMs":__AT__,"kind":"tool_call_finished","invocationId":"__INV__","capability":"kitx.image.styleTransfer@1","status":"__STATUS__","durationMs":100__APPROVAL__}"#
+        .replace("__AT__", &at_ms.to_string())
+        .replace("__INV__", invocation_id)
+        .replace("__STATUS__", status)
+        .replace("__APPROVAL__", &approval);
+    trace_envelope("tool_call_finished", at_ms, &payload)
+}
+
+fn real_approval_requested(at_ms: u64, approval_id: &str, input: &str, digest: &str) -> String {
+    let payload = r#"{"atMs":__AT__,"kind":"approval_requested","request":{"approvalId":"__ID__","action":{"class":"side_effect_tool","capability":{"id":"kitx.image.styleTransfer","major":1},"effects":"writes","input":__INPUT__,"inputDigest":"__DIGEST__","requiresApproval":true,"costUnits":0},"requestedAtMs":__AT__}}"#
+        .replace("__AT__", &at_ms.to_string())
+        .replace("__ID__", approval_id)
+        .replace("__INPUT__", input)
+        .replace("__DIGEST__", digest);
+    trace_envelope("approval_requested", at_ms, &payload)
+}
+
+fn real_approval_resolved(at_ms: u64, approval_id: &str, approved: bool, scope: &str) -> String {
+    let payload = r#"{"atMs":__AT__,"kind":"approval_resolved","approvalId":"__ID__","approved":__APPROVED__,"scope":"__SCOPE__"}"#
+        .replace("__AT__", &at_ms.to_string())
+        .replace("__ID__", approval_id)
+        .replace("__APPROVED__", if approved { "true" } else { "false" })
+        .replace("__SCOPE__", scope);
+    trace_envelope("approval_resolved", at_ms, &payload)
+}
+
 #[test]
 fn resource_ref_with_redacted_digest_maps_to_redacted_and_blocks_confirm() {
     let trace_json = NORMAL_AGENT_TRACE.replace("sha256:src", REDACTED);
@@ -1252,6 +1317,189 @@ fn orphan_approval_resolved_cannot_bind_explicitly_or_clear_existing_denial() {
         matches!(error, ImportError::ApprovalConflict { .. }),
         "unexpected orphan-after-deny error: {error:?}"
     );
+}
+
+#[test]
+fn real_trace_approval_is_keyed_by_input_digest_not_capability() {
+    let options = ImportOptions::default();
+    let input_a = r#"{"style":"watercolor"}"#;
+    let input_b = r#"{"style":"oil"}"#;
+    let digest_a = real_input_digest(input_a);
+    let digest_b = real_input_digest(input_b);
+    let trace = edge_agent_trace(&[
+        real_tool_started(1000, input_a, &digest_a),
+        real_approval_requested(1010, "apr-a", input_a, &digest_a),
+        real_approval_resolved(1020, "apr-a", true, "always"),
+        real_tool_finished(1100, "inv-a1", "succeeded"),
+        real_approval_requested(1210, "apr-b", input_b, &digest_b),
+        real_approval_resolved(1220, "apr-b", false, "once"),
+        real_tool_started(1300, input_a, &digest_a),
+        real_tool_finished(1400, "inv-a2", "succeeded"),
+    ]);
+    let imported = import_agent_trace_json(&trace, &options)
+        .expect("denying input B must not clear the remembered approval for input A");
+    let capabilities: Vec<_> = imported
+        .trace
+        .spans
+        .iter()
+        .filter(|span| span.kind == SpanKind::Capability)
+        .collect();
+    assert_eq!(capabilities.len(), 2);
+    assert_eq!(
+        capabilities[0]
+            .approval
+            .as_ref()
+            .map(|approval| approval.approval_id.as_str()),
+        Some("apr-a")
+    );
+    assert_eq!(
+        capabilities[1]
+            .approval
+            .as_ref()
+            .map(|approval| approval.approval_id.as_str()),
+        Some("apr-a")
+    );
+    assert_eq!(
+        capabilities[1]
+            .approval
+            .as_ref()
+            .map(|approval| approval.auto),
+        Some(true)
+    );
+}
+
+#[test]
+fn real_trace_once_approval_is_consumed_once_and_explicit_reuse_conflicts() {
+    let options = ImportOptions::default();
+    let input = r#"{"style":"watercolor"}"#;
+    let digest = real_input_digest(input);
+    let implicit = edge_agent_trace(&[
+        real_tool_started(1000, input, &digest),
+        real_approval_requested(1010, "apr-once", input, &digest),
+        real_approval_resolved(1020, "apr-once", true, "once"),
+        real_tool_finished(1100, "inv-once-1", "succeeded"),
+        real_tool_started(1110, input, &digest),
+        real_tool_finished(1200, "inv-once-2", "succeeded"),
+    ]);
+    let imported = import_agent_trace_json(&implicit, &options)
+        .expect("Once is not remembered; a later call without approval is not auto-approved");
+    let capabilities: Vec<_> = imported
+        .trace
+        .spans
+        .iter()
+        .filter(|span| span.kind == SpanKind::Capability)
+        .collect();
+    assert_eq!(capabilities.len(), 2);
+    assert!(capabilities[0].approval.is_some());
+    assert!(
+        capabilities[1].approval.is_none(),
+        "Once must not be reused as remembered approval"
+    );
+
+    let explicit = edge_agent_trace(&[
+        real_tool_started_with_approval(2000, input, &digest, Some("apr-once")),
+        real_approval_requested(2010, "apr-once", input, &digest),
+        real_approval_resolved(2020, "apr-once", true, "once"),
+        real_tool_finished_with_approval(2100, "inv-once-1", "succeeded", Some("apr-once")),
+        real_tool_started_with_approval(2110, input, &digest, Some("apr-once")),
+        real_tool_finished_with_approval(2200, "inv-once-2", "succeeded", Some("apr-once")),
+    ]);
+    assert!(matches!(
+        import_agent_trace_json(&explicit, &options),
+        Err(ImportError::ApprovalConflict { .. })
+    ));
+}
+
+#[test]
+fn real_trace_explicit_approval_id_is_bound_to_action_input_digest() {
+    let options = ImportOptions::default();
+    let input_a = r#"{"style":"watercolor"}"#;
+    let input_b = r#"{"style":"oil"}"#;
+    let digest_a = real_input_digest(input_a);
+    let digest_b = real_input_digest(input_b);
+    let trace = edge_agent_trace(&[
+        real_tool_started_with_approval(1000, input_b, &digest_b, Some("apr-a")),
+        real_approval_requested(1010, "apr-a", input_a, &digest_a),
+        real_approval_resolved(1020, "apr-a", true, "once"),
+        real_tool_finished_with_approval(1100, "inv-wrong-input", "succeeded", Some("apr-a")),
+    ]);
+    assert!(matches!(
+        import_agent_trace_json(&trace, &options),
+        Err(ImportError::ApprovalConflict { .. })
+    ));
+}
+
+#[test]
+fn real_trace_new_denial_overrides_same_action_but_not_other_action() {
+    let options = ImportOptions::default();
+    let input_a = r#"{"style":"watercolor"}"#;
+    let input_b = r#"{"style":"oil"}"#;
+    let digest_a = real_input_digest(input_a);
+    let digest_b = real_input_digest(input_b);
+    let mut events = vec![
+        real_tool_started(1000, input_a, &digest_a),
+        real_approval_requested(1010, "apr-a", input_a, &digest_a),
+        real_approval_resolved(1020, "apr-a", true, "always"),
+        real_tool_finished(1100, "inv-a1", "succeeded"),
+        real_tool_started(1110, input_b, &digest_b),
+        real_approval_requested(1120, "apr-b", input_b, &digest_b),
+        real_approval_resolved(1130, "apr-b", true, "always"),
+        real_tool_finished(1200, "inv-b1", "succeeded"),
+        real_approval_requested(1310, "apr-a-deny", input_a, &digest_a),
+        real_approval_resolved(1320, "apr-a-deny", false, "once"),
+        real_tool_started(1400, input_b, &digest_b),
+        real_tool_finished(1500, "inv-b2", "succeeded"),
+    ];
+    let allowed = import_agent_trace_json(&edge_agent_trace(&events), &options)
+        .expect("denying A must not clear the remembered approval for B");
+    let capabilities: Vec<_> = allowed
+        .trace
+        .spans
+        .iter()
+        .filter(|span| span.kind == SpanKind::Capability)
+        .collect();
+    assert_eq!(capabilities.len(), 3);
+    assert_eq!(
+        capabilities[2]
+            .approval
+            .as_ref()
+            .map(|approval| approval.auto),
+        Some(true)
+    );
+
+    events.push(real_tool_started(1510, input_a, &digest_a));
+    events.push(real_tool_finished(1600, "inv-a2", "succeeded"));
+    let error = import_agent_trace_json(&edge_agent_trace(&events), &options)
+        .expect_err("new denial for A must override the old Always approval for A");
+    match error {
+        ImportError::ApprovalConflict { detail } => assert!(detail.contains("inv-a2")),
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn real_tool_events_without_approval_id_match_redacted_input_by_digest() {
+    let options = ImportOptions::default();
+    let input = r#"{"style":"watercolor"}"#;
+    let digest = real_input_digest(input);
+    let redacted_input = r#"{"style":"[REDACTED:secret]"}"#;
+    let trace = edge_agent_trace(&[
+        real_tool_started(1000, redacted_input, &digest),
+        real_approval_requested(1010, "apr-redacted", input, &digest),
+        real_approval_resolved(1020, "apr-redacted", true, "once"),
+        real_tool_finished(1100, "inv-redacted", "succeeded"),
+    ]);
+    let imported = import_agent_trace_json(&trace, &options)
+        .expect("redacted tool input still matches approval via inputDigest");
+    let capabilities: Vec<_> = imported
+        .trace
+        .spans
+        .iter()
+        .filter(|span| span.kind == SpanKind::Capability)
+        .collect();
+    assert_eq!(capabilities.len(), 1);
+    assert!(capabilities[0].approval.is_some());
+    assert!(imported.report.redacted_values >= 1);
 }
 
 #[test]

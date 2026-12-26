@@ -691,31 +691,110 @@ struct PendingToolStart {
     input: JsonValue,
     at_ms: u64,
     approval_id: Option<String>,
+    input_digest: Option<String>,
+}
+
+/// 审批关联键：真实 Agent 按 `ActionKey(capability + input/effects digest)` 记忆；
+/// 真实 `tool_call_started/finished` 只带 capability+input（脱敏后仍带 inputDigest），
+/// 所以隐式关联用 capability + inputDigest。旧/合成 trace 的 approval action 没有 input
+/// 字段时退化为 capability 级（`input_digest: None`），保持既有导入兼容。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ApprovalActionKey {
+    capability_key: String,
+    input_digest: Option<String>,
+}
+
+impl ApprovalActionKey {
+    fn legacy(capability_key: &str) -> Self {
+        Self {
+            capability_key: capability_key.to_string(),
+            input_digest: None,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct ResolvedApprovalRecord {
     approval: ApprovalRef,
     capability_key: Option<String>,
+    action_key: Option<ApprovalActionKey>,
     consumed: bool,
 }
 
 #[derive(Default)]
 struct ApprovalState {
     pending_approvals: HashMap<String, PendingApproval>,
-    resolved_approvals: HashMap<String, VecDeque<ApprovalRef>>,
+    resolved_approvals: HashMap<ApprovalActionKey, VecDeque<ApprovalRef>>,
     resolved_approvals_by_id: HashMap<String, ResolvedApprovalRecord>,
     resolved_approval_outcomes: HashMap<String, ApprovalOutcome>,
-    remembered_approvals: HashMap<String, ApprovalRef>,
-    pending_denied_approvals: HashMap<String, ApprovalRef>,
+    remembered_approvals: HashMap<ApprovalActionKey, ApprovalRef>,
+    pending_denied_approvals: HashMap<ApprovalActionKey, ApprovalRef>,
     consumed_invocations: HashSet<String>,
 }
 
 #[derive(Clone)]
 struct PendingApproval {
     capability_key: Option<String>,
+    action_key: Option<ApprovalActionKey>,
     action_class: Option<String>,
     requested_at_ms: u64,
+}
+
+fn agent_json_digest(value: &JsonValue) -> String {
+    match kitx_workflow::kitx_standard::kcj::document_digest(value) {
+        Ok(digest) => digest,
+        Err(_) => format!(
+            "sha256:{}",
+            kitx_workflow::kitx_standard::sha256::sha256_hex(
+                kitx_workflow::kitx_standard::json::to_json_string(value).as_bytes()
+            )
+        ),
+    }
+}
+
+fn approval_action_key(capability_key: &str, action: &JsonValue) -> ApprovalActionKey {
+    let input_digest = string_field(action, "inputDigest")
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| action.lookup("input").map(agent_json_digest));
+    ApprovalActionKey {
+        capability_key: capability_key.to_string(),
+        input_digest,
+    }
+}
+
+fn tool_call_input_digest(payload: &JsonValue) -> Option<String> {
+    string_field(payload, "inputDigest")
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| payload.lookup("input").map(agent_json_digest))
+}
+
+fn approval_lookup_keys(action_key: &ApprovalActionKey) -> Vec<ApprovalActionKey> {
+    let mut keys = vec![action_key.clone()];
+    if action_key.input_digest.is_some() {
+        keys.push(ApprovalActionKey::legacy(&action_key.capability_key));
+    }
+    keys
+}
+
+fn pending_denied_for_call(
+    state: &ApprovalState,
+    action_key: &ApprovalActionKey,
+) -> Option<ApprovalRef> {
+    for key in approval_lookup_keys(action_key) {
+        if let Some(denied) = state.pending_denied_approvals.get(&key) {
+            return Some(denied.clone());
+        }
+    }
+    // 调用没有 input/inputDigest（targetless）时不能借 action 级拒绝绕过：同 capability
+    // 任一 Denied 都保守阻断；有 inputDigest 时只匹配同 action（及旧 capability 级记录）。
+    if action_key.input_digest.is_none() {
+        return state
+            .pending_denied_approvals
+            .iter()
+            .find(|(key, _)| key.capability_key == action_key.capability_key)
+            .map(|(_, denied)| denied.clone());
+    }
+    None
 }
 
 fn approval_kind_from_class(class: Option<&str>) -> ApprovalKind {
@@ -825,6 +904,7 @@ fn build_agent_trace(
                     .unwrap_or(JsonValue::Null);
                 let approval_id = string_field(&envelope.payload, "approvalId")
                     .filter(|value| !value.trim().is_empty());
+                let input_digest = tool_call_input_digest(&envelope.payload);
                 pending_starts
                     .entry(capability)
                     .or_default()
@@ -832,6 +912,7 @@ fn build_agent_trace(
                         input,
                         at_ms: envelope.at_ms,
                         approval_id,
+                        input_digest,
                     });
             }
             "tool_call_finished" => {
@@ -872,6 +953,9 @@ fn build_agent_trace(
                     Some(normalize_capability_key(&raw, options.default_major))
                 });
                 let action_class = string_field(action, "class");
+                let action_key = capability_key
+                    .as_deref()
+                    .map(|capability_key| approval_action_key(capability_key, action));
                 let requested_at_ms = u64_field(request, "requestedAtMs").unwrap_or(envelope.at_ms);
                 if approval_state.pending_approvals.contains_key(&approval_id)
                     || approval_state
@@ -886,6 +970,7 @@ fn build_agent_trace(
                     approval_id,
                     PendingApproval {
                         capability_key,
+                        action_key,
                         action_class,
                         requested_at_ms,
                     },
@@ -930,6 +1015,7 @@ fn build_agent_trace(
                 let capability_key = pending
                     .as_ref()
                     .and_then(|entry| entry.capability_key.clone());
+                let action_key = pending.as_ref().and_then(|entry| entry.action_key.clone());
                 let kind = approval_kind_from_class(
                     pending
                         .as_ref()
@@ -965,43 +1051,54 @@ fn build_agent_trace(
                     ResolvedApprovalRecord {
                         approval: approval.clone(),
                         capability_key: capability_key.clone(),
+                        action_key: action_key.clone(),
                         consumed: false,
                     },
                 );
                 match outcome {
                     ApprovalOutcome::Approved => {
-                        if let Some(capability_key) = capability_key {
-                            approval_state
-                                .pending_denied_approvals
-                                .remove(&capability_key);
+                        if let Some(action_key) = action_key {
+                            approval_state.pending_denied_approvals.remove(&action_key);
                             if matches!(scope, ApprovalScope::Session | ApprovalScope::Always) {
                                 approval_state
                                     .remembered_approvals
-                                    .insert(capability_key.clone(), approval.clone());
+                                    .insert(action_key.clone(), approval.clone());
                             }
                             approval_state
                                 .resolved_approvals
-                                .entry(capability_key)
+                                .entry(action_key)
                                 .or_default()
                                 .push_back(approval);
                         }
                     }
                     ApprovalOutcome::Denied => {
-                        if let Some(capability_key) = capability_key {
-                            // 新的拒批必须清除旧 Always/Session 记忆与旧待消费 Approved 队列，
-                            // 并让该 capability 的旧已批准显式记录失效，防止旧批准跳过新拒批。
-                            approval_state.remembered_approvals.remove(&capability_key);
-                            approval_state.resolved_approvals.remove(&capability_key);
+                        if let Some(action_key) = action_key {
+                            // 新的拒批只清除**同一 action** 的旧 Always/Session 记忆与旧待消费
+                            // Approved 队列，并让同一 action 的旧已批准显式记录失效；同 capability
+                            // 不同 input 的批准不受影响（Agent 按 ActionKey 记忆）。
+                            // 同时清掉无 input 的旧 capability 级记录（保守兼容旧 trace）。
+                            let mut clear_keys = vec![action_key.clone()];
+                            if action_key.input_digest.is_some() {
+                                clear_keys
+                                    .push(ApprovalActionKey::legacy(&action_key.capability_key));
+                            }
+                            for key in &clear_keys {
+                                approval_state.remembered_approvals.remove(key);
+                                approval_state.resolved_approvals.remove(key);
+                            }
                             approval_state
                                 .resolved_approvals_by_id
                                 .retain(|_id, record| {
-                                    !(record.capability_key.as_deref()
-                                        == Some(capability_key.as_str())
+                                    !(record
+                                        .action_key
+                                        .as_ref()
+                                        .map(|key| clear_keys.contains(key))
+                                        .unwrap_or(false)
                                         && record.approval.outcome == ApprovalOutcome::Approved)
                                 });
                             approval_state
                                 .pending_denied_approvals
-                                .insert(capability_key, approval);
+                                .insert(action_key, approval);
                         }
                     }
                     ApprovalOutcome::Blocked => {}
@@ -1208,16 +1305,22 @@ fn agent_tool_span(
     }
     let explicit_approval_id = finished_approval_id.or(start_approval_id);
     let normalized_target = normalize_capability_key(&capability_target, options.default_major);
+    let call_action_key = ApprovalActionKey {
+        capability_key: normalized_target.clone(),
+        input_digest: pending
+            .as_ref()
+            .and_then(|start| start.input_digest.clone()),
+    };
     let approval = match explicit_approval_id {
         Some(approval_id) => resolve_explicit_approval(
             approval_state,
             &approval_id,
-            &normalized_target,
+            &call_action_key,
             &invocation_id,
             status,
         )?,
         None => {
-            resolve_implicit_approval(approval_state, &normalized_target, &invocation_id, status)?
+            resolve_implicit_approval(approval_state, &call_action_key, &invocation_id, status)?
         }
     };
     let started_ms = if duration_ms > 0 {
@@ -1321,7 +1424,7 @@ fn agent_tool_span(
 }
 
 fn remove_approval_from_queues(
-    resolved_approvals: &mut HashMap<String, VecDeque<ApprovalRef>>,
+    resolved_approvals: &mut HashMap<ApprovalActionKey, VecDeque<ApprovalRef>>,
     approval_id: &str,
 ) {
     for queue in resolved_approvals.values_mut() {
@@ -1332,7 +1435,7 @@ fn remove_approval_from_queues(
 fn resolve_explicit_approval(
     state: &mut ApprovalState,
     approval_id: &str,
-    capability_key: &str,
+    action_key: &ApprovalActionKey,
     invocation_id: &str,
     status: SpanStatus,
 ) -> Result<Option<ApprovalRef>, ImportError> {
@@ -1342,11 +1445,12 @@ fn resolve_explicit_approval(
         });
     };
     match record.capability_key.as_deref() {
-        Some(bound) if bound == capability_key => {}
+        Some(bound) if bound == action_key.capability_key => {}
         Some(bound) => {
             return Err(ImportError::ApprovalConflict {
                 detail: format!(
-                    "审批 {approval_id} 绑定的 capability {bound} 与调用 {invocation_id} 的 capability {capability_key} 不一致"
+                    "审批 {approval_id} 绑定的 capability {bound} 与调用 {invocation_id} 的 capability {} 不一致",
+                    action_key.capability_key
                 ),
             });
         }
@@ -1358,6 +1462,21 @@ fn resolve_explicit_approval(
             });
         }
     }
+    if let Some(bound_action) = &record.action_key {
+        if bound_action.input_digest.is_some()
+            && bound_action.input_digest != action_key.input_digest
+        {
+            return Err(ImportError::ApprovalConflict {
+                detail: format!(
+                    "审批 {approval_id} 绑定的 action input digest 与调用 {invocation_id} 不一致"
+                ),
+            });
+        }
+    }
+    let bound_action_key = record
+        .action_key
+        .clone()
+        .unwrap_or_else(|| action_key.clone());
     let reference = record.approval.clone();
     let already_consumed = record.consumed;
     if reference.outcome == ApprovalOutcome::Denied && status == SpanStatus::Succeeded {
@@ -1381,7 +1500,7 @@ fn resolve_explicit_approval(
     remove_approval_from_queues(&mut state.resolved_approvals, approval_id);
     let mut reference = reference;
     if reference.outcome == ApprovalOutcome::Approved {
-        state.pending_denied_approvals.remove(capability_key);
+        state.pending_denied_approvals.remove(&bound_action_key);
         if matches!(
             reference.scope,
             ApprovalScope::Session | ApprovalScope::Always
@@ -1391,7 +1510,7 @@ fn resolve_explicit_approval(
             }
             state
                 .remembered_approvals
-                .insert(capability_key.to_string(), reference.clone());
+                .insert(bound_action_key, reference.clone());
         }
     }
     Ok(Some(reference))
@@ -1399,11 +1518,12 @@ fn resolve_explicit_approval(
 
 fn resolve_implicit_approval(
     state: &mut ApprovalState,
-    capability_key: &str,
+    action_key: &ApprovalActionKey,
     invocation_id: &str,
     status: SpanStatus,
 ) -> Result<Option<ApprovalRef>, ImportError> {
-    if let Some(denied) = state.pending_denied_approvals.get(capability_key).cloned() {
+    let lookup_keys = approval_lookup_keys(action_key);
+    if let Some(denied) = pending_denied_for_call(state, action_key) {
         if status == SpanStatus::Succeeded {
             return Err(ImportError::ApprovalConflict {
                 detail: format!("调用 {invocation_id} 在拒批状态下成功执行"),
@@ -1411,11 +1531,14 @@ fn resolve_implicit_approval(
         }
         return Ok(Some(denied));
     }
-    if let Some(reference) = state
-        .resolved_approvals
-        .get_mut(capability_key)
-        .and_then(|queue| queue.pop_front())
-    {
+    for key in &lookup_keys {
+        let Some(reference) = state
+            .resolved_approvals
+            .get_mut(key)
+            .and_then(|queue| queue.pop_front())
+        else {
+            continue;
+        };
         if reference.outcome == ApprovalOutcome::Denied {
             if status == SpanStatus::Succeeded {
                 return Err(ImportError::ApprovalConflict {
@@ -1444,18 +1567,20 @@ fn resolve_implicit_approval(
         ) {
             state
                 .remembered_approvals
-                .insert(capability_key.to_string(), reference.clone());
+                .insert(key.clone(), reference.clone());
         }
         return Ok(Some(reference));
     }
-    if let Some(mut remembered) = state.remembered_approvals.get(capability_key).cloned() {
-        if !state.consumed_invocations.insert(invocation_id.to_string()) {
-            return Err(ImportError::ApprovalConflict {
-                detail: format!("调用 {invocation_id} 重复消费审批记忆"),
-            });
+    for key in &lookup_keys {
+        if let Some(mut remembered) = state.remembered_approvals.get(key).cloned() {
+            if !state.consumed_invocations.insert(invocation_id.to_string()) {
+                return Err(ImportError::ApprovalConflict {
+                    detail: format!("调用 {invocation_id} 重复消费审批记忆"),
+                });
+            }
+            remembered.auto = true;
+            return Ok(Some(remembered));
         }
-        remembered.auto = true;
-        return Ok(Some(remembered));
     }
     Ok(None)
 }
