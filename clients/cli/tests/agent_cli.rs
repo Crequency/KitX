@@ -855,7 +855,10 @@ fn spawn_gateway_mock(contents: Vec<String>) -> GatewayMockServer {
         while !stop_flag.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    // listener 为非阻塞；Windows 上 accept 的 stream 可能继承非阻塞。
+                    // 先切回阻塞再设置宽松读超时，避免 CI 负载下读到空请求。
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                     let raw = read_gateway_http_request(&mut stream);
                     request_counter.fetch_add(1, Ordering::SeqCst);
                     observed_requests
@@ -910,7 +913,7 @@ fn agent_cli_gateway_model_system_info_loopback_success() {
         "--gateway-api-key-env".to_string(),
         GATEWAY_TOKEN_ENV.to_string(),
         "--gateway-timeout-ms".to_string(),
-        "5000".to_string(),
+        "30000".to_string(),
         "--json".to_string(),
     ];
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1102,7 +1105,7 @@ fn agent_cli_gateway_model_invalid_json_fails_closed() {
         "--gateway-api-key-env".to_string(),
         GATEWAY_TOKEN_ENV.to_string(),
         "--gateway-timeout-ms".to_string(),
-        "5000".to_string(),
+        "30000".to_string(),
         "--json".to_string(),
     ];
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
