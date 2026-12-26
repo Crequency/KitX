@@ -4,7 +4,6 @@
 //! 自己在外面负责线程、计时器、映射表与 stdio 传输（见 `server.rs`）。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -144,7 +143,6 @@ impl NodeBuilder {
 }
 
 struct InflightCall {
-    request_id: String,
     control: CallControl,
 }
 
@@ -245,8 +243,6 @@ struct NodeCore {
     console_runs: Mutex<Option<ConsoleRunRuntime>>,
     /// workflow run 控制面（与 AgentRunHost 并存；共用 approval registry）。未注入时 workflow.* 回 unsupported。
     workflow_runs: Mutex<Option<Arc<crate::workflow_run::WorkflowRunHost>>>,
-    started_at: Instant,
-    next_spawn_sequence: AtomicU64,
 }
 
 /// 可克隆的 Node 句柄；克隆共享同一实例。
@@ -282,8 +278,6 @@ impl Node {
                 recent_invocations: Mutex::new(VecDeque::new()),
                 console_runs: Mutex::new(None),
                 workflow_runs: Mutex::new(None),
-                started_at: Instant::now(),
-                next_spawn_sequence: AtomicU64::new(1),
             }),
         }
     }
@@ -332,7 +326,7 @@ impl Node {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match *state {
-            NodeState::Ready => return Ok(()),
+            NodeState::Ready => Ok(()),
             NodeState::Created => {
                 *state = NodeState::Starting;
                 eprintln!(
@@ -498,7 +492,6 @@ impl Node {
             table.by_invocation.insert(
                 invocation_id.clone(),
                 InflightCall {
-                    request_id: request_id.to_string(),
                     control: control.clone(),
                 },
             );
@@ -1233,10 +1226,37 @@ impl Node {
         host.validate_definition(&query.workflow)
     }
 
-    /// run.trace：workflow run 的脱敏 trace 视图（fat trace 不塞 run.status）。未知 runId → run.not_found。
+    /// run.trace：与 run.status / run.cancel 保持同一路由顺序（Agent 表优先，再 workflow 表）；
+    /// Agent run 返回已脱敏 `kitx.trace/v1` 事件页（支持 afterSeq / limit），workflow run 返回
+    /// 既有脱敏 trace 视图。未知 runId → run.not_found；两个宿主都未注入 → lifecycle.unsupported_operation。
     pub fn run_trace(&self, query: &crate::protocol::RunTraceWire) -> Result<JsonValue, WireError> {
-        let host = self.workflow_run_host()?;
-        host.trace(&query.run_id, query.after_seq, query.limit)
+        let agent_runtime = self.console_run_runtime_opt();
+        let workflow_host = self.workflow_run_host_opt();
+        if agent_runtime.is_none() && workflow_host.is_none() {
+            return match self.console_run_runtime() {
+                Err(error) => Err(error),
+                Ok(_) => Err(WireError::lifecycle(
+                    "lifecycle.unsupported_operation",
+                    "run.trace is unavailable: no run host attached to this node",
+                )),
+            };
+        }
+        if let Some(runtime) = agent_runtime {
+            if let Some(value) = runtime
+                .runs
+                .trace(&query.run_id, query.after_seq, query.limit)
+            {
+                return Ok(value);
+            }
+        }
+        if let Some(host) = &workflow_host {
+            match host.trace(&query.run_id, query.after_seq, query.limit) {
+                Ok(value) => return Ok(value),
+                Err(error) if error.code == "run.not_found" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(run_not_found_error(&query.run_id))
     }
 
     /// run.authorize：按 pending card.source 分发到 AgentRunHost（Agent 普通工具卡）或
@@ -1305,17 +1325,17 @@ impl Node {
                 query
                     .status
                     .as_deref()
-                    .map_or(true, |status| entry.status.as_str() == status)
+                    .is_none_or(|status| entry.status.as_str() == status)
                     && query
                         .capability
                         .as_deref()
-                        .map_or(true, |capability| entry.capability.as_str() == capability)
-                    && query.major.map_or(true, |major| entry.major == major)
+                        .is_none_or(|capability| entry.capability.as_str() == capability)
+                    && query.major.is_none_or(|major| entry.major == major)
                     && query
                         .trace_id
                         .as_deref()
-                        .map_or(true, |trace_id| entry.trace_id.as_str() == trace_id)
-                    && query.agent_run_id.as_deref().map_or(true, |agent_run_id| {
+                        .is_none_or(|trace_id| entry.trace_id.as_str() == trace_id)
+                    && query.agent_run_id.as_deref().is_none_or(|agent_run_id| {
                         entry.agent_run_id.as_deref() == Some(agent_run_id)
                     })
             })
@@ -1325,7 +1345,7 @@ impl Node {
             .iter()
             .skip(query.offset)
             .take(query.limit)
-            .map(|entry| recent_invocation_to_json(*entry))
+            .map(|entry| recent_invocation_to_json(entry))
             .collect();
         let returned = page.len();
         let has_more = query.offset.saturating_add(returned) < total;
@@ -1516,7 +1536,6 @@ mod cancel_race_tests {
             table.by_invocation.insert(
                 invocation_id.clone(),
                 InflightCall {
-                    request_id: "r-held".to_string(),
                     control: control.clone(),
                 },
             );
