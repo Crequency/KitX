@@ -3781,7 +3781,6 @@ mod tests {
     fn spawn_chat_server(contents: Vec<String>) -> MockChatServer {
         use std::io::Write;
         use std::net::TcpListener;
-        use std::time::Instant;
 
         fn read_request(stream: &mut std::net::TcpStream) -> String {
             use std::io::Read as _;
@@ -3861,15 +3860,14 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
             let mut index = 0usize;
-            while index < contents.len()
-                && !stop_flag.load(Ordering::SeqCst)
-                && Instant::now() < deadline
-            {
+            while index < contents.len() && !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        // listener 为非阻塞；Windows 上 accept 的 stream 可能继承非阻塞。
+                        // 先切回阻塞再设置宽松读超时，避免 CI 负载下读到空请求。
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                         let raw = read_request(&mut stream);
                         if let Ok(mut captured) = bodies_sink.lock() {
                             captured.push(raw);
@@ -3926,7 +3924,7 @@ mod tests {
         GatewayDecisionModelConfig::new(base_url, "test-gateway-model")
             .with_provider_id("kitx.test.openai-compat")
             .with_api_key_env("")
-            .with_timeout_ms(5_000)
+            .with_timeout_ms(30_000)
     }
 
     #[test]

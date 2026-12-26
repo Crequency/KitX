@@ -9,7 +9,8 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kitx_identity::{
     issue_device_certificate, verify_device_certificate, AccountId, CertId, DeviceCertificate,
@@ -523,6 +524,33 @@ fn network_status(node: &FfiNode) -> JsonValue {
     unsafe { read_json(&status) }
 }
 
+fn wait_for_handshake_failure(node: &FfiNode, timeout: Duration) -> JsonValue {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    loop {
+        let status = network_status(node);
+        let failures = status
+            .lookup("handshakeFailures")
+            .and_then(JsonValue::as_integer)
+            .unwrap_or(0);
+        let active = status
+            .lookup("activeHandshakes")
+            .and_then(JsonValue::as_integer)
+            .unwrap_or(i128::MAX);
+        if failures >= 1 && active == 0 {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "timed out after {:?} waiting for handshakeFailures>=1 and activeHandshakes==0; elapsed={:?}; last status: {status:?}",
+                timeout,
+                started.elapsed()
+            );
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn connect_and_call(
     client: &DeviceFixture,
     issuer: &IssuerSigningKey,
@@ -605,7 +633,7 @@ fn cap_revocation_rejects_revoked_device_peer() {
         error.contains("handshake"),
         "revoked peer must fail during handshake, got: {error}"
     );
-    let status = network_status(&started.node);
+    let status = wait_for_handshake_failure(&started.node, Duration::from_secs(10));
     assert!(
         status
             .lookup("handshakeFailures")
@@ -613,6 +641,13 @@ fn cap_revocation_rejects_revoked_device_peer() {
             .unwrap_or(0)
             >= 1,
         "server must record a handshake failure for the revoked peer: {status:?}"
+    );
+    assert_eq!(
+        status
+            .lookup("activeHandshakes")
+            .and_then(JsonValue::as_integer),
+        Some(0),
+        "server handshake thread must finish after recording the failure: {status:?}"
     );
 }
 #[test]
