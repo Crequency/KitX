@@ -3,9 +3,10 @@ name: Dashboard · New slice
 # CI gate for the NEW Dashboard slice (clients/dashboard/**), distinct from the legacy
 # clients/desktop Dashboard and from Console. Headless only; no desktop UI automation.
 # Builds the real kitx-node binary (kitx-cli's "kitx-node" bin, Rust 1.101.0), builds
-# Dashboard App/Smoke on .NET 10 (warnings as errors), runs both Smoke modes with a
-# node path argument, runs the node-free KitX.Console.Node.SerializationSmoke (30 exact
-# raw JSON-shape checks), then verifies the NativeAOT win-x64 publish and its --version CLI.
+# Dashboard App/Smoke/Core.Tests on .NET 10 (warnings as errors), runs the node-free
+# Core.Tests (100 checks), Smoke modes u-local 18/0 + dev-test 16/0, --controller-smoke
+# u-local 17/0 + dev-test 16/0, SerializationSmoke (30 exact raw checks), then verifies
+# the NativeAOT win-x64 publish and its --version CLI.
 # Required-check context (this job's name): Windows · Dashboard new slice gate
 # Docs: engineering/ci/README.md.
 
@@ -84,7 +85,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.nuget/packages
-          key: dashboard-windows-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'nuget.config', 'engineering/ci/m1-dotnet/global.json', 'clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj', 'clients/dashboard/KitX.Dashboard.Core/KitX.Dashboard.Core.csproj', 'clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj', 'clients/console/KitX.Console.Node/KitX.Console.Node.csproj', 'clients/console/KitX.Console.Node.SerializationSmoke/KitX.Console.Node.SerializationSmoke.csproj', '.github/workflows/dashboard-windows.yml') }}
+          key: dashboard-windows-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'nuget.config', 'engineering/ci/m1-dotnet/global.json', 'clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj', 'clients/dashboard/KitX.Dashboard.Core/KitX.Dashboard.Core.csproj', 'clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj', 'clients/dashboard/KitX.Dashboard.Core.Tests/KitX.Dashboard.Core.Tests.csproj', 'clients/console/KitX.Console.Node/KitX.Console.Node.csproj', 'clients/console/KitX.Console.Node.SerializationSmoke/KitX.Console.Node.SerializationSmoke.csproj', '.github/workflows/dashboard-windows.yml') }}
           restore-keys: |
             dashboard-windows-deps-${{ runner.os }}-${{ runner.arch }}-
 
@@ -262,6 +263,73 @@ jobs:
           if ($code -ne 0) { exit $code }
           $expected = '[serialization-smoke] PASS checks=30 failures=0'
           if ($out -ne $expected) { Write-Host "::error title=Node Serialization Smoke mismatch::expected $expected"; exit 1 }
+
+      - name: Restore Dashboard Core.Tests (temporary nuget.org source)
+        working-directory: engineering/ci/m1-dotnet
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\12-restore-core-tests.log'
+          $project = Join-Path $root 'clients\dashboard\KitX.Dashboard.Core.Tests\KitX.Dashboard.Core.Tests.csproj'
+          dotnet restore $project --source https://api.nuget.org/v3/index.json -m:4 -nodeReuse:false 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "Dashboard Core.Tests restore exit=$code"
+          exit $code
+
+      - name: Build Dashboard Core.Tests (Release; warnings as errors)
+        working-directory: engineering/ci/m1-dotnet
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\13-build-core-tests.log'
+          $project = Join-Path $root 'clients\dashboard\KitX.Dashboard.Core.Tests\KitX.Dashboard.Core.Tests.csproj'
+          dotnet build $project -c Release --no-restore -m:4 -nodeReuse:false -p:TreatWarningsAsErrors=true 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "Dashboard Core.Tests build exit=$code"
+          exit $code
+
+      - name: Dashboard Core.Tests — node-free state machine (expect checks=100 failures=0)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $exe = Join-Path $root 'clients\dashboard\KitX.Dashboard.Core.Tests\bin\Release\net10.0\KitX.Dashboard.Core.Tests.exe'
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\14-core-tests.log'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Write-Host "::error title=Dashboard Core.Tests output missing::expected $exe"; exit 1 }
+          $out = (& $exe 2>&1 | Tee-Object -FilePath $log | Out-String).Trim()
+          $code = $LASTEXITCODE
+          Write-Host $out
+          Write-Host "Dashboard Core.Tests exit=$code"
+          if ($code -ne 0) { exit $code }
+          $expected = '[dashboard-core-tests] PASS checks=100 failures=0'
+          if ($out -ne $expected) { Write-Host "::error title=Dashboard Core.Tests mismatch::expected $expected"; exit 1 }
+
+      - name: Dashboard Controller Smoke — u-local (expect checks=17 failures=0)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $smokeExe = Join-Path $root 'clients\dashboard\KitX.Dashboard.Smoke\bin\Release\net10.0\KitX.Dashboard.Smoke.exe'
+          $node = Join-Path $root 'target\debug\kitx-node.exe'
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\15-controller-smoke-u-local.log'
+          $out = (& $smokeExe --node $node --controller-smoke 2>&1 | Tee-Object -FilePath $log | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host $out
+          Write-Host "Dashboard Controller Smoke u-local exit=$code"
+          if ($code -ne 0) { exit $code }
+          if (-not $out.Contains('[dashboard-controller-smoke] PASS checks=17 failures=0 mode=u-local')) { Write-Host '::error title=Dashboard Controller Smoke u-local mismatch::expected [dashboard-controller-smoke] PASS checks=17 failures=0 mode=u-local'; exit 1 }
+
+      - name: Dashboard Controller Smoke — explicit --dev-test-identity dashboard-smoke (expect checks=16 failures=0)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $smokeExe = Join-Path $root 'clients\dashboard\KitX.Dashboard.Smoke\bin\Release\net10.0\KitX.Dashboard.Smoke.exe'
+          $node = Join-Path $root 'target\debug\kitx-node.exe'
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\16-controller-smoke-dev-test.log'
+          $out = (& $smokeExe --node $node --dev-test-identity dashboard-smoke --controller-smoke 2>&1 | Tee-Object -FilePath $log | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host $out
+          Write-Host "Dashboard Controller Smoke dev-test exit=$code"
+          if ($code -ne 0) { exit $code }
+          if (-not $out.Contains('[dashboard-controller-smoke] PASS checks=16 failures=0 mode=dev-test')) { Write-Host '::error title=Dashboard Controller Smoke dev-test mismatch::expected [dashboard-controller-smoke] PASS checks=16 failures=0 mode=dev-test'; exit 1 }
 
       - name: Assert worktree stays clean after Dashboard run
         if: success()
