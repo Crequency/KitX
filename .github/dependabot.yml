@@ -8,9 +8,55 @@ updates:
       time: "04:17"
       timezone: "Etc/UTC"
     open-pull-requests-limit: 5
+    # Minor/patch only; major action bumps stay individual PRs for maintainer review.
     groups:
       github-actions:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    commit-message:
+      prefix: "ci"
+
+  # Root Rust workspace (Cargo.toml/Cargo.lock).
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:17"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 10
+    # Minor/patch only. Major updates (notably Rust crypto crates) stay individual PRs for maintainer review.
+    groups:
+      cargo-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    commit-message:
+      prefix: "ci"
+
+  # clients/console has one csproj per project directory and no solution at its root;
+  # `directories` uses documented glob support to cover all three console project manifests.
+  - package-ecosystem: "nuget"
+    directories:
+      - "/clients/console/*"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:17"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    # Minor/patch only. Major Avalonia (for example 12.x) remains ungrouped for manual review.
+    groups:
+      nuget-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
     commit-message:
       prefix: "ci"
