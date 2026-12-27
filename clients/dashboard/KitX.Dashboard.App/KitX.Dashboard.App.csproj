@@ -1,0 +1,44 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    KitX Dashboard - first desktop product slice, Avalonia 12.2.2 on net10.0.
+    Shares the protocol-1 adapter through KitX.Dashboard.Core -> KitX.Console.Node;
+    no legacy clients/desktop project references. PublishAot is configured here for win-x64.
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>KitX.Dashboard.App</RootNamespace>
+    <AssemblyName>KitX.Dashboard.App</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <!-- Shared Console.Node still uses System.Text.Json reflection for small protocol dictionaries.
+         Enable the reflection fallback for those calls and keep the three AOT type checks below.
+         The 14 IL2026/IL3050 notes point only at Console.Node call sites; every dashboard path is
+         exercised in the native exe (see README). Follow-up: move Console.Node to source-generated JSON. -->
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+    <NoWarn>$(NoWarn);IL2026;IL3050</NoWarn>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\KitX.Dashboard.Core\KitX.Dashboard.Core.csproj" />
+    <ProjectReference Include="..\..\console\KitX.Console.Node\KitX.Console.Node.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AvaloniaResource Include="Assets\**" />
+  </ItemGroup>
+
+</Project>

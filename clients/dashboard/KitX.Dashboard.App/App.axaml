@@ -1,0 +1,25 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="KitX.Dashboard.App.App"
+             RequestedThemeVariant="Light">
+    <Application.Resources>
+        <SolidColorBrush x:Key="KitXAccent" Color="#3873D9"/>
+        <SolidColorBrush x:Key="KitXAccentDeep" Color="#2454A6"/>
+        <SolidColorBrush x:Key="KitXAccentSoft" Color="#EAF1FF"/>
+        <SolidColorBrush x:Key="KitXCanvas" Color="#F2F5FA"/>
+        <SolidColorBrush x:Key="KitXSurface" Color="#FFFFFF"/>
+        <SolidColorBrush x:Key="KitXStroke" Color="#E1E9F4"/>
+        <SolidColorBrush x:Key="KitXText" Color="#142033"/>
+        <SolidColorBrush x:Key="KitXMuted" Color="#66768C"/>
+        <SolidColorBrush x:Key="KitXFaint" Color="#93A1B5"/>
+        <SolidColorBrush x:Key="KitXSuccess" Color="#15805E"/>
+        <SolidColorBrush x:Key="KitXSuccessSoft" Color="#E8F7F1"/>
+        <SolidColorBrush x:Key="KitXWarning" Color="#A35B17"/>
+        <SolidColorBrush x:Key="KitXWarningSoft" Color="#FFF1DD"/>
+        <SolidColorBrush x:Key="KitXDanger" Color="#B4473D"/>
+        <SolidColorBrush x:Key="KitXDangerSoft" Color="#FDECEA"/>
+    </Application.Resources>
+    <Application.Styles>
+        <FluentTheme />
+    </Application.Styles>
+</Application>
