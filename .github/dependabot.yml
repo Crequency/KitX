@@ -39,11 +39,12 @@ updates:
     commit-message:
       prefix: "ci"
 
-  # clients/console has one csproj per project directory and no solution at its root;
-  # `directories` uses documented glob support to cover all three console project manifests.
+  # clients/console and clients/dashboard each have one csproj per project directory and no solution at their root;
+  # `directories` uses documented glob support to cover both console and new Dashboard project manifests.
   - package-ecosystem: "nuget"
     directories:
       - "/clients/console/*"
+      - "/clients/dashboard/*"
     schedule:
       interval: "weekly"
       day: "monday"

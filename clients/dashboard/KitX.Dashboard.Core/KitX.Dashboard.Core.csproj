@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    KitX Dashboard - BCL-only dashboard session/overview layer (no Avalonia, no legacy references).
+    Reuses the existing Console protocol-1 NodeIpcClient (ProjectReference; no protocol copy).
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>KitX.Dashboard.Core</RootNamespace>
+    <AssemblyName>KitX.Dashboard.Core</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\console\KitX.Console.Node\KitX.Console.Node.csproj" />
+  </ItemGroup>
+
+</Project>

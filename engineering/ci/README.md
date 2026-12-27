@@ -45,7 +45,8 @@
 | `engineering/ci/Test-M3GateResults.ps1` | 读 27 个 M3 stage-specific gate 日志并断言 FFI 40+（lib 18+、abi_v1 14+、cap 6+、network_listener 2+）、node+cli 254+（node lib 127+）、console_api 4+（4/4 names）、console_approvals_wire 3+（3/3 names）、console_agent_approval_e2e 7+（7/7 names）、console_approvals_stdio_e2e 13+（13/13 names）、agent-runtime lib 96+、gateway openai_compat 19+（1 ignored）、gateway lib 5+、revocation_audit 3+（3/3 names）、governance kernel-adapter 40+、kitx-remote 24+、lap_persistence 3+、lap_auth 5+、lap_cli 2+、account_offline_wp5_e2e 1+（env-gated）、lap_wp4_real_cap_e2e 1+（env-gated）、lap_wp4_auth_e2e 1+（env-gated）、kitx-network 104+、discover 4+、operator 4+、cap 6+、三条 live 各 1+、loopback/snapshot 证据、05 fmt exists、FFI release Finished；写 gate-summary（53 checks / 30 suites） |
 | `.github/workflows/m4-intelligence.yml` | M4 Intelligence CI（stage-specific；full workspace gate 归 required M2）：FFI test-support + kitx-workflow test-support + kernel-adapter + governance kernel-adapter + CLI targets + harness import + agent-runtime lib + node lib + kitx-packages + trusted_keys_cli + observability + fmt（windows-latest，22 steps） |
 | `engineering/ci/Test-M4GateResults.ps1` | 读 14 个 M4 stage-specific gate 日志并断言 FFI 24+、workflow test-support/kernel-adapter 各 116+、governance kernel-adapter 29+、kitx-cli targets 35+（agent_cli 13+ / draft_cli 7+ / trace_privacy_cli 1+ / workflow_cli 7+ / workflow_scenario_cli 10+）、harness import 8+、agent-runtime lib 96+、node lib 127+、kitx-packages 29+（kxp_install 24+）、trusted_keys_cli 13+、kitx-cli lib 16+、workflow/harness observability 各 5+、AllowAllBroker gate test 名、fmt log exists；写 gate-summary（17 checks / 13 suites） |
-| `.github/dependabot.yml` | Dependabot：GitHub Actions + Cargo + NuGet，weekly；minor/patch groups，majors 单条 PR；commit-message prefix ci |
+| `.github/workflows/dashboard-windows.yml` | **New Dashboard**（`clients/dashboard/**`）CI gate：Rust 1.101.0 构建真实 kitx-node（kitx-cli 的 `kitx-node` bin）→ .NET 10 restore/build App/Smoke（临时 nuget.org source，warnings as errors）→ headless Smoke u-local 18/0 + dev-test 16/0 → NativeAOT win-x64 publish + --version 校验；job/required-check context `Windows · Dashboard new slice gate`；旧 `clients/desktop` legacy Dashboard 不在本 gate |
+| `.github/dependabot.yml` | Dependabot：GitHub Actions + Cargo + NuGet，weekly；nuget directories 覆盖 `clients/console/*` 与 `clients/dashboard/*`；minor/patch groups，majors 单条 PR；commit-message prefix ci |
 
 日志默认写 `artifacts/ci/`；仓库 `.gitignore` 已忽略 `artifacts/`，不会污染工作树。
 
@@ -55,9 +56,22 @@
 
 - `github-actions`（`directory: "/"`）：`github-actions` group 仅 minor/patch；major action 更新不归组，保持单条 PR 审阅；SHA pin 更新按仓库惯例处理。
 - `cargo`（`directory: "/"`，root workspace 的 `Cargo.toml` / `Cargo.lock`）：`cargo-minor-patch` group 仅 minor/patch。**major（尤其 crypto crates）不进入大组**，保持单条 PR，由维护者审。
-- `nuget`（`directories: ["/clients/console/*"]`，覆盖 Console.App / Node / Smoke 三个 csproj 目录）：`nuget-minor-patch` group 仅 minor/patch。**Avalonia 12 等 major 不进入大组**，保持单条 PR，需人工评估。
+- `nuget`（`directories: ["/clients/console/*", "/clients/dashboard/*"]`）：覆盖 Console.App / Node / Smoke 与 new Dashboard App / Core / Smoke 的 csproj 目录；`nuget-minor-patch` group 仅 minor/patch。**Avalonia 12 等 major 不进入大组**，保持单条 PR，需人工评估。
 - `open-pull-requests-limit`：github-actions 5、cargo 10、nuget 5。Dependabot 不会自动 merge。
-- **仍需人工**：major 依赖（尤其 crypto、Avalonia 12）以及 M0 Cheese 的 .NET 8.0.414（由 `engineering/ci/cheese.lock.json` 固定，不在 NuGet 的 clients/console 覆盖范围）等工具链版本不自动升级；需维护者确认兼容后处理。
+- **仍需人工**：major 依赖（尤其 crypto、Avalonia 12）以及 M0 Cheese 的 .NET 8.0.414（由 `engineering/ci/cheese.lock.json` 固定，不在 NuGet 的 console/dashboard 覆盖范围）等工具链版本不自动升级；需维护者确认兼容后处理。
+
+## New Dashboard CI（`.github/workflows/dashboard-windows.yml`，2026-12-28）
+
+- **范围区分**：本 gate 只覆盖 **新 Dashboard** `clients/dashboard/**`（PR #311 起：App / Core / Smoke）。**旧 Dashboard legacy**（`clients/desktop/**`，含 `KitX Dashboard.sln`）不在本 workflow 范围、未修改、未重新启用；Console 仍是 `clients/console/**`，不要混淆。
+- **触发 / check**：push `dev=main`、PR base `dev=main`、`workflow_dispatch`；`concurrency: dashboard-windows-<ref>`，PR-only cancel。**GitHub Check context（job name）= `Windows · Dashboard new slice gate`**；lead 需把此 exact context 加入 `dev=main` ruleset，之后与 M0–M4 原五项一起作为 PR 的 required checks（文首旧 “五个 required checks” 指原 M0–M4 集合；本 gate 加入后为六项）。
+- **真实 Node**：Setup Rust `1.101.0`（`rustup toolchain install 1.101.0 --profile minimal`，root `rust-toolchain.toml` 固定）。`cargo build -p kitx-cli --bin kitx-node --locked -j 4` 生成 `target/debug/kitx-node.exe`（`kitx-node` 是 `kitx-cli` 的 bin，不是 `kitx-node` 库包）；并 assert 二进制存在。
+- **.NET**：`actions/setup-dotnet` v6.1.0 pin，`dotnet-version: '10.0.x'`；所有 dotnet 命令的 `working-directory` 设为 `engineering/ci/m1-dotnet`，复用既有 `global.json` 的 SDK 10 选择（root 无 global.json）。`nuget.config` 只有 dotnet-experimental；**只在 restore 命令行临时传** `--source https://api.nuget.org/v3/index.json`（不改 repo/global config），nuget.org 上 Avalonia / Desktop / Themes.Fluent / Fonts.Inter 12.2.2 已确认存在。App restore 带 `-r win-x64`。
+- **build / warnings**：`dotnet build` App（Release win-x64）与 Smoke（Release）均带 `-p:TreatWarningsAsErrors=true`（0 warnings 硬门）；随后 `dotnet publish ... -c Release -r win-x64 --no-restore` 做 **NativeAOT**。publish 后 assert `publish/KitX.Dashboard.App.exe` 存在且 `--version` 精确等于 `KitX Dashboard 0.1.0-preview (Avalonia 12.2.2, net10.0)`；不启动桌面 UI。
+- **Smoke（无窗口）**：两跑都显式传 `--node <abs target/debug/kitx-node.exe>`：
+  - 默认 u-local：assert `[dashboard-smoke] PASS checks=18 failures=0 mode=u-local`；
+  - `--dev-test-identity dashboard-smoke`：assert `[dashboard-smoke] PASS checks=16 failures=0 mode=dev-test`。
+  不跑真实桌面键鼠；不启动窗口。显式 dev-test identity 只是 smoke 的 opt-in。
+- **证据**：logs 到 `artifacts/dashboard-windows/logs/`（`00-kitx-node-build.log`、`01-restore-app.log`、`02-build-app.log`、`03-publish-aot.log`、`04-native-version.log`、`05-restore-smoke.log`、`06-build-smoke.log`、`07-smoke-u-local.log`、`08-smoke-dev-test.log` + `context.txt`），上传 `dashboard-windows-evidence-<run_id>-<run_attempt>` 14 天；工作树 clean 断言保留。不替换现有 M0–M4 gate，也不做全 workspace 重跑。
 
 ## M1 Standard CI（`.github/workflows/m1-standard.yml`）
 
