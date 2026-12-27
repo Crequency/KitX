@@ -7,7 +7,7 @@ namespace KitX.Dashboard.Core;
 /// It owns a single dashboard overview refresh: capabilities, grants, recent invocations and audit totals.
 /// It does not duplicate protocol framing or JSON parsing; that remains in KitX.Console.Node.
 /// </summary>
-public sealed class DashboardSession : IAsyncDisposable
+public sealed class DashboardSession : IDashboardNodeSession
 {
     private readonly NodeIpcClient _client;
 
@@ -23,12 +23,15 @@ public sealed class DashboardSession : IAsyncDisposable
             ? NodeIpcOptions.ForKitxNode(NodePath)
             : NodeIpcOptions.ForKitxNodeWithIsolatedTestIdentity(NodePath, DevTestIdentity);
         _client = new NodeIpcClient(options);
+        _client.StateChanged += OnClientStateChanged;
     }
 
     public string NodePath { get; }
 
     /// <summary>Only set by an explicit developer/test CLI opt-in. Null means default u-local.</summary>
     public string? DevTestIdentity { get; }
+
+    public event EventHandler<NodeConnectionStateChangedEventArgs>? StateChanged;
 
     public NodeConnectionState State => _client.State;
     public NodeReadyInfo? ReadyInfo => _client.ReadyInfo;
@@ -67,22 +70,39 @@ public sealed class DashboardSession : IAsyncDisposable
     }
 
     /// <summary>
-    /// Explicit user-triggered invoke of kitx.system.info@1. The default u-local identity has no Grant,
-    /// so the real Node returns a failed result (permission.denied); keep that result factual.
+    /// Generic capability invocation: the caller supplies the exact JSON input and the Node remains
+    /// the authority for grants / approval / contract checks. Failed Node results are returned
+    /// factually (for example u-local permission.denied); transport failures throw NodeIpcException.
     /// </summary>
-    public async Task<NodeInvokeResult> InvokeSystemInfoAsync(bool includeProcess = false, CancellationToken cancellationToken = default)
+    public async Task<NodeInvokeResult> InvokeAsync(NodeInvokeRequest request, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(request);
         if (!IsConnected)
             throw new InvalidOperationException("The local Node is not connected.");
 
-        var result = await _client.InvokeAsync(NodeIpcRequestFactory.SystemInfo(includeProcess), cancellationToken);
+        var result = await _client.InvokeAsync(request, cancellationToken);
+        if (string.Equals(request.Capability, "kitx.system.info", StringComparison.Ordinal) && request.Major == 1)
+            LastSystemInfo = result;
+        return result;
+    }
+
+    /// <summary>Convenience used by queue-free callers / earlier smoke tests.</summary>
+    public async Task<NodeInvokeResult> InvokeSystemInfoAsync(bool includeProcess = false, CancellationToken cancellationToken = default)
+    {
+        var result = await InvokeAsync(NodeIpcRequestFactory.SystemInfo(includeProcess), cancellationToken);
         LastSystemInfo = result;
         return result;
     }
 
     public async ValueTask DisposeAsync()
     {
+        _client.StateChanged -= OnClientStateChanged;
         await _client.DisposeAsync();
+    }
+
+    private void OnClientStateChanged(object? sender, NodeConnectionStateChangedEventArgs args)
+    {
+        StateChanged?.Invoke(this, args);
     }
 }
 

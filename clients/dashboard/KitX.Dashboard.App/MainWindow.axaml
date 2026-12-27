@@ -122,6 +122,23 @@
         <Style Selector="Button.nav.active Border.navIndexBg">
             <Setter Property="Background" Value="#D7E6FF"/>
         </Style>
+        <Style Selector="ListBox#ToolboxCapabilityList">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="Padding" Value="0"/>
+        </Style>
+        <Style Selector="ListBox#ToolboxCapabilityList ListBoxItem">
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Margin" Value="0,0,0,7"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        </Style>
+        <Style Selector="ListBox#ToolboxCapabilityList ListBoxItem:pointerover /template/ ContentPresenter">
+            <Setter Property="Background" Value="#F4F8FE"/>
+        </Style>
+        <Style Selector="ListBox#ToolboxCapabilityList ListBoxItem:selected /template/ ContentPresenter">
+            <Setter Property="Background" Value="#EAF1FF"/>
+        </Style>
     </Window.Styles>
 
     <Grid ColumnDefinitions="236,*">
@@ -279,7 +296,7 @@
                         <Border x:Name="HomeInvokeResultCard" Classes="card" IsVisible="False" Padding="16,14" Background="#F8FBFF">
                             <StackPanel Spacing="5">
                                 <Grid ColumnDefinitions="*,Auto">
-                                    <TextBlock Text="本机信息 · kitx.system.info@1" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
+                                    <TextBlock x:Name="HomeInvokeResultTitleText" Text="最近一次调用" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                     <Border Grid.Column="1" Background="{StaticResource KitXAccentSoft}" CornerRadius="5" Padding="7,2">
                                         <TextBlock Text="INVOKE RESULT" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource KitXAccentDeep}"/>
                                     </Border>
@@ -434,39 +451,112 @@
                             </Grid>
                         </Border>
 
-                        <Border x:Name="ToolboxEmptyPanel" Classes="card" Background="#F8FAFD" Padding="24">
-                            <StackPanel Spacing="5" HorizontalAlignment="Center">
-                                <TextBlock Text="◇" FontSize="24" Foreground="{StaticResource KitXFaint}" HorizontalAlignment="Center"/>
-                                <TextBlock x:Name="ToolboxEmptyText" Text="连接 Node 后加载能力目录。" Classes="caption" TextAlignment="Center"/>
-                            </StackPanel>
-                        </Border>
+                        <Grid ColumnDefinitions="2*,3*">
+                            <Border Grid.Column="0" Classes="card" Padding="10">
+                                <Grid>
+                                    <Border x:Name="ToolboxEmptyPanel" Background="#F8FAFD" CornerRadius="7" Padding="20">
+                                        <StackPanel Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                            <TextBlock Text="◇" FontSize="24" Foreground="{StaticResource KitXFaint}" HorizontalAlignment="Center"/>
+                                            <TextBlock x:Name="ToolboxEmptyText" Text="连接 Node 后加载能力目录。" Classes="caption" TextAlignment="Center"/>
+                                        </StackPanel>
+                                    </Border>
+                                    <ListBox x:Name="ToolboxCapabilityList" Background="Transparent" BorderThickness="0" Padding="0" SelectionChanged="OnCapabilitySelectionChanged">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate x:DataType="local:CapabilityItem">
+                                                <Border Background="Transparent" BorderBrush="{StaticResource KitXStroke}" BorderThickness="1" CornerRadius="8" Padding="12,10">
+                                                    <Grid ColumnDefinitions="34,*,Auto">
+                                                        <Border Width="28" Height="28" CornerRadius="7" Background="{StaticResource KitXAccentSoft}" VerticalAlignment="Top" HorizontalAlignment="Left">
+                                                            <TextBlock Text="{Binding Index}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource KitXAccentDeep}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                        </Border>
+                                                        <StackPanel Grid.Column="1" Spacing="3" Margin="2,0,10,0">
+                                                            <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                            <TextBlock Text="{Binding Summary}" FontSize="11.5" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
+                                                            <TextBlock Text="{Binding Meta}" FontSize="10.5" Foreground="{StaticResource KitXFaint}" TextWrapping="Wrap"/>
+                                                        </StackPanel>
+                                                        <Border Grid.Column="2" Background="{Binding BadgeBackground}" CornerRadius="5" Padding="7,3" VerticalAlignment="Top">
+                                                            <TextBlock Text="{Binding BadgeText}" Foreground="{Binding BadgeForeground}" FontSize="10.5" FontWeight="SemiBold"/>
+                                                        </Border>
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                </Grid>
+                            </Border>
 
-                        <ItemsControl x:Name="ToolboxCapabilityList">
-                            <ItemsControl.ItemTemplate>
-                                <DataTemplate x:DataType="local:CapabilityItem">
-                                    <Border Background="{StaticResource KitXSurface}" BorderBrush="{StaticResource KitXStroke}" BorderThickness="1" CornerRadius="8" Padding="16,12" Margin="0,0,0,8">
-                                        <Grid ColumnDefinitions="40,*,Auto">
-                                            <Border Width="30" Height="30" CornerRadius="7" Background="{StaticResource KitXAccentSoft}" VerticalAlignment="Top" HorizontalAlignment="Left">
-                                                <TextBlock Text="{Binding Index}" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource KitXAccentDeep}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                            </Border>
-                                            <StackPanel Grid.Column="1" Spacing="3" Margin="4,0,12,0">
-                                                <TextBlock Text="{Binding Title}" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
-                                                <TextBlock Text="{Binding Summary}" FontSize="12" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
-                                                <TextBlock Text="{Binding Meta}" FontSize="11" Foreground="{StaticResource KitXFaint}" TextWrapping="Wrap"/>
+                            <Border Grid.Column="1" Classes="card" Margin="10,0,0,0" Padding="18,16">
+                                <StackPanel Spacing="10">
+                                    <TextBlock x:Name="ToolboxDetailPlaceholderText" Text="从左侧能力目录选择一个能力，查看详情并试调用。" Classes="caption" TextWrapping="Wrap"/>
+                                    <StackPanel x:Name="ToolboxDetailPanel" IsVisible="False" Spacing="10">
+                                        <Grid ColumnDefinitions="*,Auto">
+                                            <StackPanel Spacing="3">
+                                                <TextBlock x:Name="ToolboxDetailTitleText" Text="—" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                <TextBlock x:Name="ToolboxDetailSummaryText" Text="" FontSize="12" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
                                             </StackPanel>
-                                            <Border Grid.Column="2" Background="{Binding BadgeBackground}" CornerRadius="6" Padding="8,4" VerticalAlignment="Top">
-                                                <TextBlock Text="{Binding BadgeText}" Foreground="{Binding BadgeForeground}" FontSize="11" FontWeight="SemiBold"/>
+                                            <Border Grid.Column="1" Background="{StaticResource KitXAccentSoft}" CornerRadius="6" Padding="8,4" VerticalAlignment="Top">
+                                                <TextBlock x:Name="ToolboxDetailBadgeText" Text="可用" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource KitXAccentDeep}"/>
                                             </Border>
                                         </Grid>
-                                    </Border>
-                                </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ItemsControl>
+
+                                        <Border Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="12,9">
+                                            <StackPanel Spacing="5">
+                                                <StackPanel Spacing="1">
+                                                    <TextBlock Classes="eyebrow" Text="EFFECTS"/>
+                                                    <TextBlock x:Name="ToolboxDetailEffectsText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                                <StackPanel Spacing="1">
+                                                    <TextBlock Classes="eyebrow" Text="APPROVAL"/>
+                                                    <TextBlock x:Name="ToolboxDetailApprovalText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                                <StackPanel Spacing="1">
+                                                    <TextBlock Classes="eyebrow" Text="PROVIDER / CONTRACT"/>
+                                                    <TextBlock x:Name="ToolboxDetailProviderText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                                <StackPanel Spacing="1">
+                                                    <TextBlock Classes="eyebrow" Text="PERMISSIONS"/>
+                                                    <TextBlock x:Name="ToolboxDetailPermissionsText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                                <StackPanel Spacing="1">
+                                                    <TextBlock Classes="eyebrow" Text="FLAGS"/>
+                                                    <TextBlock x:Name="ToolboxDetailFlagsText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                </StackPanel>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <TextBlock x:Name="ToolboxGateNoticeText" IsVisible="False" Text="" FontSize="12" Foreground="{StaticResource KitXWarning}" TextWrapping="Wrap"/>
+
+                                        <StackPanel Spacing="4">
+                                            <TextBlock Text="JSON 输入（必须是一个简单 JSON object）" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
+                                            <TextBox x:Name="ToolboxInputBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="90" MaxHeight="160" FontSize="12" PlaceholderText="例如 { &quot;includeProcess&quot;: false }" TextChanged="OnToolboxInputChanged"/>
+                                            <TextBlock x:Name="ToolboxValidationText" Text="" FontSize="11.5" Foreground="{StaticResource KitXDanger}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+
+                                        <Grid ColumnDefinitions="Auto,*">
+                                            <Button x:Name="ToolboxInvokeButton" Classes="primary" Content="调用能力" Click="OnToolboxInvokeClick"/>
+                                            <TextBlock x:Name="ToolboxBusyText" Grid.Column="1" Text="" FontSize="11.5" Foreground="{StaticResource KitXMuted}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                        </Grid>
+
+                                        <Border x:Name="ToolboxResultPanel" IsVisible="False" Background="#F8FBFF" BorderBrush="#DDE8F8" BorderThickness="1" CornerRadius="7" Padding="12,10">
+                                            <StackPanel Spacing="5">
+                                                <Grid ColumnDefinitions="*,Auto">
+                                                    <TextBlock x:Name="ToolboxResultTitleText" Text="最近一次调用" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                    <Border Grid.Column="1" Background="{StaticResource KitXAccentSoft}" CornerRadius="5" Padding="7,2">
+                                                        <TextBlock x:Name="ToolboxResultStatusText" Text="—" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource KitXAccentDeep}"/>
+                                                    </Border>
+                                                </Grid>
+                                                <TextBlock x:Name="ToolboxResultMetaText" Text="" FontSize="11" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
+                                                <TextBox x:Name="ToolboxResultBodyText" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" FontSize="11.5" MinHeight="64" MaxHeight="180" Background="#FFFFFF" BorderBrush="{StaticResource KitXStroke}" BorderThickness="1" CornerRadius="6" Padding="8,6"/>
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
 
                         <Border Classes="card" Background="#F7FAFF" BorderBrush="#DDE8F8">
                             <StackPanel Spacing="5">
-                                <TextBlock Classes="eyebrow" Text="提示"/>
-                                <TextBlock Text="能力目录来自 Node capabilities.list。默认 u-local 的 grants=0：目录可读，真正调用仍要经过 Node 的 Grant 与审批治理。" Classes="caption" TextWrapping="Wrap"/>
+                                <TextBlock Classes="eyebrow" Text="调用边界"/>
+                                <TextBlock Text="能力目录来自 Node capabilities.list。这里只发送 JSON object 并显示 Node 的真实结果；不签发 Grant、不绕过审批。默认 u-local grants=0 时调用会得到 permission.denied。approval=required 的能力不会从本入口静默执行，请到 Console 处理审批/授权。" Classes="caption" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>

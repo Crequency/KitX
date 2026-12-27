@@ -12,6 +12,7 @@ public sealed record DashboardCli
     public bool ShowVersion { get; init; }
     public int AutoCloseMs { get; init; }
     public bool AutoInvokeInfo { get; init; }
+    public bool AutoToolboxInfo { get; init; }
 
     public string? ResolveNodePath()
     {
@@ -29,6 +30,7 @@ public sealed record DashboardCli
         var version = false;
         var autoCloseMs = 0;
         var autoInvokeInfo = false;
+        var autoToolboxInfo = false;
 
         for (var index = 0; index < args.Length; index++)
         {
@@ -55,6 +57,9 @@ public sealed record DashboardCli
                 case "--auto-invoke-info":
                     autoInvokeInfo = true;
                     break;
+                case "--auto-toolbox-info":
+                    autoToolboxInfo = true;
+                    break;
                 default:
                     throw new ArgumentException("Unknown argument: " + args[index]);
             }
@@ -71,6 +76,7 @@ public sealed record DashboardCli
             ShowVersion = version,
             AutoCloseMs = autoCloseMs,
             AutoInvokeInfo = autoInvokeInfo,
+            AutoToolboxInfo = autoToolboxInfo,
         };
     }
 
@@ -93,6 +99,7 @@ public sealed record DashboardCli
         "                               Omit for the default u-local identity (grants=0)." + Environment.NewLine +
         "  --auto-close-ms <ms>         LOCAL UI VERIFICATION ONLY: close the window after N ms." + Environment.NewLine +
         "  --auto-invoke-info           LOCAL UI VERIFICATION ONLY: after auto-connect, call kitx.system.info@1 once." + Environment.NewLine +
+        "  --auto-toolbox-info          LOCAL UI VERIFICATION ONLY: select kitx.system.info in Toolbox and invoke its prefilled JSON." + Environment.NewLine +
         "  --help, -h                   Show this help." + Environment.NewLine +
         "  --version                    Show version." + Environment.NewLine +
         "" + Environment.NewLine +
