@@ -111,9 +111,9 @@ public sealed record NodeInvokeRequest(
 {
     public static NodeInvokeRequest ForSystemInfo(bool includeProcess = false, string? requestId = null)
     {
-        var input = includeProcess
-            ? JsonSerializer.SerializeToElement(new Dictionary<string, object?> { ["includeProcess"] = true })
-            : JsonSerializer.SerializeToElement(new Dictionary<string, object?>());
+        var input = JsonSerializer.SerializeToElement(
+            new SystemInfoInputWire { IncludeProcess = includeProcess ? true : null },
+            NodeIpcJsonContext.Default.SystemInfoInputWire);
         return new NodeInvokeRequest("kitx.system.info", 1, input, requestId);
     }
 }

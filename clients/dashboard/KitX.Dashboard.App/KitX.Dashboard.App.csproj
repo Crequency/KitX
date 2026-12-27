@@ -16,12 +16,6 @@
     <IsPackable>false</IsPackable>
     <PublishAot>true</PublishAot>
     <IsAotCompatible>true</IsAotCompatible>
-    <!-- Shared Console.Node still uses System.Text.Json reflection for small protocol dictionaries.
-         Enable the reflection fallback for those calls and keep the three AOT type checks below.
-         The 14 IL2026/IL3050 notes point only at Console.Node call sites; every dashboard path is
-         exercised in the native exe (see README). Follow-up: move Console.Node to source-generated JSON. -->
-    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
-    <NoWarn>$(NoWarn);IL2026;IL3050</NoWarn>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
   </PropertyGroup>
 
