@@ -4,7 +4,8 @@ name: Dashboard · New slice
 # clients/desktop Dashboard and from Console. Headless only; no desktop UI automation.
 # Builds the real kitx-node binary (kitx-cli's "kitx-node" bin, Rust 1.101.0), builds
 # Dashboard App/Smoke on .NET 10 (warnings as errors), runs both Smoke modes with a
-# node path argument, then verifies the NativeAOT win-x64 publish and its --version CLI.
+# node path argument, runs the node-free KitX.Console.Node.SerializationSmoke (30 exact
+# raw JSON-shape checks), then verifies the NativeAOT win-x64 publish and its --version CLI.
 # Required-check context (this job's name): Windows · Dashboard new slice gate
 # Docs: engineering/ci/README.md.
 
@@ -83,7 +84,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.nuget/packages
-          key: dashboard-windows-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'nuget.config', 'engineering/ci/m1-dotnet/global.json', 'clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj', 'clients/dashboard/KitX.Dashboard.Core/KitX.Dashboard.Core.csproj', 'clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj', 'clients/console/KitX.Console.Node/KitX.Console.Node.csproj', '.github/workflows/dashboard-windows.yml') }}
+          key: dashboard-windows-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'nuget.config', 'engineering/ci/m1-dotnet/global.json', 'clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj', 'clients/dashboard/KitX.Dashboard.Core/KitX.Dashboard.Core.csproj', 'clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj', 'clients/console/KitX.Console.Node/KitX.Console.Node.csproj', 'clients/console/KitX.Console.Node.SerializationSmoke/KitX.Console.Node.SerializationSmoke.csproj', '.github/workflows/dashboard-windows.yml') }}
           restore-keys: |
             dashboard-windows-deps-${{ runner.os }}-${{ runner.arch }}-
 
@@ -222,6 +223,45 @@ jobs:
           Write-Host "Dashboard Smoke dev-test exit=$code"
           if ($code -ne 0) { exit $code }
           if (-not $out.Contains('[dashboard-smoke] PASS checks=16 failures=0 mode=dev-test')) { Write-Host '::error title=Dashboard Smoke dev-test mismatch::expected [dashboard-smoke] PASS checks=16 failures=0 mode=dev-test'; exit 1 }
+
+      - name: Restore Node Serialization Smoke (temporary nuget.org source)
+        working-directory: engineering/ci/m1-dotnet
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\09-restore-node-serialization-smoke.log'
+          $project = Join-Path $root 'clients\console\KitX.Console.Node.SerializationSmoke\KitX.Console.Node.SerializationSmoke.csproj'
+          dotnet restore $project --source https://api.nuget.org/v3/index.json -m:4 -nodeReuse:false 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "Node Serialization Smoke restore exit=$code"
+          exit $code
+
+      - name: Build Node Serialization Smoke (Release; warnings as errors)
+        working-directory: engineering/ci/m1-dotnet
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\10-build-node-serialization-smoke.log'
+          $project = Join-Path $root 'clients\console\KitX.Console.Node.SerializationSmoke\KitX.Console.Node.SerializationSmoke.csproj'
+          dotnet build $project -c Release --no-restore -m:4 -nodeReuse:false -p:TreatWarningsAsErrors=true 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "Node Serialization Smoke build exit=$code"
+          exit $code
+
+      - name: Node Serialization Smoke (expect 30 checks failures=0 PASS)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $exe = Join-Path $root 'clients\console\KitX.Console.Node.SerializationSmoke\bin\Release\net10.0\KitX.Console.Node.SerializationSmoke.exe'
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\11-node-serialization-smoke.log'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Write-Host "::error title=Serialization Smoke output missing::expected $exe"; exit 1 }
+          $out = (& $exe 2>&1 | Tee-Object -FilePath $log | Out-String).Trim()
+          $code = $LASTEXITCODE
+          Write-Host $out
+          Write-Host "Node Serialization Smoke exit=$code"
+          if ($code -ne 0) { exit $code }
+          $expected = '[serialization-smoke] PASS checks=30 failures=0'
+          if ($out -ne $expected) { Write-Host "::error title=Node Serialization Smoke mismatch::expected $expected"; exit 1 }
 
       - name: Assert worktree stays clean after Dashboard run
         if: success()
