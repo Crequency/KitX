@@ -8,17 +8,17 @@
       "hint": "未找到 rustup。请先安装 rustup（例如 https://rustup.rs），再重试 cheese bootstrap。"
     },
     {
-      "name": "rustc 1.99.0",
+      "name": "rustc 1.101.0",
       "probe": ["rustc", "--version"],
-      "expect": "^rustc 1\\.99\\.0 ",
-      "install": ["rustup", "toolchain", "install", "1.99.0", "--profile", "minimal", "--component", "rustfmt", "--component", "clippy"],
-      "hint": "需要 rust-toolchain.toml 固定的 1.99.0；可运行 rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy 后重试。"
+      "expect": "^rustc 1\\.101\\.0 ",
+      "install": ["rustup", "toolchain", "install", "1.101.0", "--profile", "minimal", "--component", "rustfmt", "--component", "clippy"],
+      "hint": "需要 rust-toolchain.toml 固定的 1.101.0；可运行 rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy 后重试。"
     },
     {
-      "name": "cargo 1.99.0",
+      "name": "cargo 1.101.0",
       "probe": ["cargo", "--version"],
-      "expect": "^cargo 1\\.99\\.0 ",
-      "hint": "cargo 应使用仓库根 rust-toolchain.toml 的 1.99.0；检查 rustup 与 rust-toolchain.toml。"
+      "expect": "^cargo 1\\.101\\.0 ",
+      "hint": "cargo 应使用仓库根 rust-toolchain.toml 的 1.101.0；检查 rustup 与 rust-toolchain.toml。"
     }
   ],
   "restore": [
