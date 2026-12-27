@@ -4,6 +4,7 @@
 > 它不是 Console 换皮，也不引用旧 clients/desktop 的 KitX.Core / Workflow / Standard。
 > 旧 Dashboard 只作为视觉语言参考（#3873D9 主色、8px 卡片圆角、左侧导航心智、KitX 图标）。
 > 第二片把首片的只读概览推进为**可用的工具工作台**，并加固连接/异步状态层。
+> P2 收尾补上 invocation attempt 清理、协议 cancel 请求、真实 Node 断线/重连 e2e 与生命周期清理。
 
 ## 与 Console 的分工
 
@@ -23,8 +24,8 @@ Standard、Avalonia 11、FluentAvalonia、Material.Icons 或 Material.Avalonia �
 |---|---|
 | KitX.Dashboard.App/ | Avalonia 12.2.2 桌面应用（net10.0，NativeAOT）；左侧导航 AppShell + 四页；MainWindow 只负责 UI 渲染/事件 |
 | KitX.Dashboard.Core/ | BCL-only：IDashboardNodeSession、DashboardSession（Node I/O）、DashboardController（状态机/并发/取消/代际 fencing）、DashboardStateSnapshot |
-| KitX.Dashboard.Core.Tests/ | 无头、无外部包的状态机/并发测试：12 场景 100 checks（FakeDashboardSession + Task gate） |
-| KitX.Dashboard.Smoke/ | 真正 Node 的 headless selftest；原 18/16 checks 不变，新增独立 --controller-smoke 模式 |
+| KitX.Dashboard.Core.Tests/ | 无头、无外部包的状态机/并发测试：20 场景 197 checks（FakeDashboardSession + Task gate） |
+| KitX.Dashboard.Smoke/ | 真正 Node 的 headless selftest；原 18/16 checks 不变，独立模式 --controller-smoke / --fault-smoke / --cancel-smoke |
 | KitX.Console.Node.SerializationSmoke/ | Console.Node 的 source-gen wire-shape smoke（30 checks） |
 
 依赖方向：App -> Core -> ..\..\console\KitX.Console.Node（另在 App / Smoke 直接
@@ -49,14 +50,22 @@ ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用�
 - **单一操作 busy**：Refresh / Invoke 同时只允许一个；busy 时第二次调用被拒绝并显示
   “有操作正在进行”。Connect / Disconnect 是生命周期操作，可抢占并取消旧操作。
 - **generation + CancellationToken**：每次 Connect/Disconnect/掉线都会递增 generation 并
-  cancel 当前 scope；旧连接/旧请求的晚到结果经过 generation + session identity 双重检查，
-  不能覆盖新连接、不会清掉新连接的 busy/message。
-- **关闭/断开取消**：窗口 Closed → DashboardController.DisposeAsync → disconnect + cancel；
-  断开时取消 in-flight connect / refresh / invoke 并 dispose 旧 session。
+  cancel + dispose 当前 scope；旧连接/旧请求的晚到结果经过 generation + session identity
+  双重检查，不能覆盖新连接、不会清掉新连接的 busy/message。
+- **关闭/断开取消**：窗口 Closed → 退订 Changed → DashboardController.DisposeAsync → disconnect + cancel；
+  断开或新 Connect 抢占时，若 invoke 在飞，先按 requestId 发送协议 cancel，再取消本地 scope
+  并 dispose 旧 session。取消语义/边界见下。
 - **Node 掉线感知**：DashboardSession 转发 NodeIpcClient.StateChanged（Faulted）；控制器立即
-  取消 scope、清除 busy、给出可见的断开 message，并 fence 正在进行的 refresh/invoke。
-  没有额外轮询定时器；若事件未到达，下一次操作的 transport.* 失败/StateChanged 也会进入
-  同一 disconnected 状态（限制如实记录）。
+  释放并 dispose 已 Faulted 的 session（不再留到下一次操作）、取消并 dispose scope、清除
+  busy 与旧 LastInvoke、给出可见的断开 message，并 fence 正在进行的 refresh/invoke。
+  snapshot.State 保留 Faulted 供 UI 显示“Node 已掉线”；HasSession=false，可直接重新 Connect
+  （新 generation、新 session）。没有额外轮询定时器；若事件未到达，下一次操作的
+  transport.* 失败也会进入同一 disconnected 状态（限制如实记录）。
+- **Invocation attempt**：仅被接受并发送的 invoke 递增 attempt 并分配
+  `dashboard-invoke-<n>` requestId；gate / busy（无 invoke 在飞）/ 未连接拒绝时清空旧的
+  LastInvoke / LastInvokeCapability / LastInvokeAttempt；结果只在 generation + session + attempt
+  全部匹配时写成 LastInvoke。卡面标题为“最近一次调用结果（上次尝试）”，进行中显示
+  “正在调用 …”，被拒尝试不会显示旧成功卡或重复打印旧结果。
 - **错误分类**：Node 的失败 InvokeResult（例如 permission.denied）是业务结果，不是掉线，
   仍保存 LastInvoke；transport.* 失败才标记 Node 掉线。
 
@@ -80,18 +89,45 @@ ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用�
 ## 状态机/并发模型（可单测）
 
 - `DashboardController.ConnectAsync` 创建新 generation / scope；此前 session 的
-  CancellationToken 被 cancel 并 dispose；旧 generation 的 await 回来的结果全部 fenced。
+  CancellationTokenSource 被 cancel + dispose；旧 generation 的晚到结果全部 fenced；
+  Connect 失败也会 dispose 自己的 scope（不遗留 CTS）。
 - `RefreshAsync` / `InvokeAsync` 需要 idle；否则返回 false 并置 OperationMessage。
-  Invocation 进入时保存 capability/major；完成后（无论业务 succeeded/failed）刷新 overview。
-- `DisconnectAsync` / `DisposeAsync` 始终允许：++generation → cancel → detach → dispose；
-  可取消 in-flight connect/refresh/invoke。
-- `StateChanged(Faulted)`：若当前 session 掉线 → invalidate generation、cancel scope、
-  清 busy、ConnectionMessage 记录掉线；迟到结果不再发布。
-- 所有 snapshot getter 使用同一 lock 读取 generation/session/status；
-  Changed 事件可能在 worker thread 发出，Avalonia 端用 Dispatcher.UIThread post 渲染。
-- 测试见 `KitX.Dashboard.Core.Tests`：12 场景、100 checks，覆盖 busy 单飞、断开取消、
-  新连接 fence 旧 refresh/旧 connect、Faulted 掉线、approval/unavailable gate、
-  invoke 真实记录与 overview refresh、connect failure 清理。
+  Invocation 进入时保存 capability/major，生成 attempt 与 requestId；完成后（无论业务
+  succeeded/failed）刷新 overview。gate / 未连接 / busy（非 invoke 在飞）拒绝先清空旧
+  LastInvoke 等字段；busy 由另一个 invoke 造成时不清正在进行的 attempt；结果写入前再校验
+  generation + session + attempt + requestId。
+- `DisconnectAsync` / `DisposeAsync` 始终允许：++generation → cancel+dispose scope →
+  （有 in-flight invoke 时）发协议 cancel → detach → dispose session。取消请求有独立
+  750ms 超时且失败不影响后续 dispose；可取消 in-flight connect/refresh/invoke。
+- `StateChanged(Faulted)`：只处理当前 session；连接中出错交给 ConnectAsync 收尾；空闲/操作中
+  则 invalidate generation、cancel+dispose scope、清 busy、释放并立即 dispose 该 session、
+  清旧 LastInvoke、ConnectionMessage 记录掉线、snapshot.State=Faulted；迟到结果不再发布。
+- 所有 snapshot getter 使用同一 lock 读取 generation/session/status；State 由 controller 保存，
+  Faulted session 释放后仍能显示“Node 已掉线”；Connect/Disconnect 重置状态。
+  Changed 事件可能在 worker thread 发出，Avalonia 端用 Dispatcher.UIThread post 渲染；
+  窗口 Closed 先 `_controller.Changed -= OnControllerChanged` 再 DisposeAsync。
+- 测试见 `KitX.Dashboard.Core.Tests`：20 场景、197 checks，覆盖 busy 单飞、prior-result→gate/
+  busy 清理、busy 拒绝保留 in-flight attempt、断开/新 Connect 发送 cancel（先 cancel 后
+  dispose；cancel 抛错不阻断）、断开取消、新连接 fence 旧 refresh/旧 connect、Faulted 释放
+  session + 重连、approval/unavailable gate、invoke 真实记录与 overview refresh、connect
+  failure 清理、CTS 创建/释放计数。
+
+### 取消语义（P2 边界）
+
+- `NodeIpcClient.CancelAsync(requestId)` 是 Console.Node 既有协议 `cancel` 调用；本片没有改
+  Console/Node 生产 API，也没有伪造 in-flight cancel。每次被接受的 invoke 由 controller 分配
+  `dashboard-invoke-<n>` 作为 requestId，传给 `NodeIpcClient.InvokeAsync`。
+- 在 Disconnect / 新 Connect 抢占（旧 invoke 还在等结果）时，controller 在 dispose 旧 session
+  之前用独立 750ms 超时调用 `IDashboardNodeSession.CancelInvokeAsync` →
+  `NodeIpcClient.CancelAsync` 发协议 cancel；同时 cancel 本地 scope（Task.WaitAsync 立即
+  取消等待）并 dispose 旧 session（关停旧 Node 进程）。
+- 这是 cooperative、best-effort 的取消请求：Node 可能回答 `already_completed` 或 `not_found`
+  （本片 `--cancel-smoke` 在真实 Node 上验证过），不会假装已取消成功；已开始或已完成的
+  副作用不会回滚，旧结果也只会被 generation fence 丢弃而不会展示。若未来需要强副作用保证，
+  仍需协议级幂等键/对账或可取消 Provider 支持。
+- 现有 dashboard 可见能力都是毫秒级完成，无法稳定构造“在途 cancel 成功”的真实 e2e；
+  controller 侧 cancel 的时机/顺序/失败容忍由 Core.Tests 的 Fake session 断言，
+  `--cancel-smoke` 验证真实 Node 的 cancel 帧往返与诚实 reason。
 
 ## 构建 / 运行 / 测试
 
@@ -113,6 +149,14 @@ dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke
 # 新增：DashboardController + 真实 Node 的通用 invoke/gate/refresh smoke（独立 mode）
 dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --controller-smoke
 dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --dev-test-identity dashboard-smoke --controller-smoke
+
+# 新增：真实 Node 断线/重连 e2e（kill 自己启动的 kitx-node 子进程；32/0 u-local，32/0 dev-test）
+dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --fault-smoke
+dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --dev-test-identity dashboard-p2-fault --fault-smoke
+
+# 新增：真实 Node cancel 帧往返（completed invoke 不会被报 cancelled；7/0 u-local，7/0 dev-test）
+dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --cancel-smoke
+dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --dev-test-identity dashboard-p2-cancel --cancel-smoke
 
 # 启动 Dashboard（--node 优先，其次 KITX_NODE_PATH，也可在设置页填）
 dotnet run --project clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -- --node target/debug/kitx-node.exe
@@ -142,13 +186,13 @@ dotnet publish clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -c
 # exit 0；warning lines = 0
 ```
 
-**实际验证（2026-12-28，win-x64，BelowNormal）**
+**实际验证（2026-12-28，win-x64，BelowNormal；P2 收尾后重新 publish）**
 
 - 发布路径：clients/dashboard/KitX.Dashboard.App/bin/Release/net10.0/win-x64/publish/。
-- **KitX.Dashboard.App.exe：21,766,656 bytes**。
-- 非 PDB 运行时文件：**40,605,736 bytes**；publish 目录：**221,497,860 bytes**
-  （5 个 .pdb 共 180,892,124 bytes）。
-- native exe --version → exit 0（KitX Dashboard 0.1.0-preview (Avalonia 12.2.2, net10.0)）。
+ - **KitX.Dashboard.App.exe：21,783,552 bytes**。
+ - 非 PDB 运行时文件：**40,622,632 bytes**；publish 目录：**221,589,792 bytes**
+   （5 个 .pdb 共 180,967,160 bytes）。
+ - native exe --version → exit 0（KitX Dashboard 0.1.0-preview (Avalonia 12.2.2, net10.0)）。
 - native exe --node <kitx-node> --auto-toolbox-info --auto-close-ms 12000 → exit 0，12.7s：
   selected=kitx.system.info@1，prefill example，invoke status=failed error=permission.denied（u-local）。
 - native exe --dev-test-identity dashboard-aot --auto-toolbox-info → exit 0，12.9s：
@@ -167,15 +211,28 @@ NativeAOT publish（含 TreatWarningsAsErrors）0 warnings / 0 errors；
   u-local **PASS checks=17 failures=0**；dev-test **PASS checks=16 failures=0**。
   覆盖 controller connect、catalogue、unavailable gate（不触达 Node）、通用 invoke、
   LastInvoke、invocations/audit 刷新、单人 refresh、disconnect。
-- Core.Tests：**PASS checks=100 failures=0**（12 场景，见上）。
+- 新 --fault-smoke（真实 Node 进程 kill → Faulted → 重连）：
+  u-local **PASS checks=32 failures=0**；dev-test **PASS checks=32 failures=0**。
+  覆盖 child 进程定位/路径/启动时间核验、kill 后 StateChanged(Faulted) → 断开快照 +
+  ConnectionMessage、旧 LastInvoke/能力快照清除、faulted session 立即释放、late invoke 被拒、
+  新 generation 重连并 spawn 新 child、重连后 invoke（u-local denied / dev-test succeeded）、
+  disconnect 收尾。
+- 新 --cancel-smoke（真实 Node）：u-local **PASS checks=7 failures=0**；dev-test **PASS checks=7 failures=0**。
+  验证 completed invoke 的 cancel 回答 `cancelled=false reason=already_completed`，
+  unknown requestId 回答 `not_found`（不伪造 in-flight cancel 成功）。
+- Core.Tests：**PASS checks=197 failures=0**（20 场景，见上）。
 - 窗口自动验证（--auto-*）不使用键鼠模拟；--auto-toolbox-info 走与按钮相同的
   SelectedItem/TextChanged/TryParse JSON/InvokeSelectedToolboxAsync 代码路径。
 
 ## 验证记录（2026-12-28）
 
-- App（Release win-x64）/ Smoke（Release）/ Core.Tests（Release）build：exit 0，
-  **0 warnings / 0 errors**（-p:TreatWarningsAsErrors=true）。
-- Core.Tests：100/0；原 Smoke：u-local 18/0、dev-test 16/0；controller smoke：17/0、16/0。
-- 真实 Debug 窗口 auto 路径：exit 0；u-local permission.denied；dev-test succeeded。
-- NativeAOT publish：exit 0，0 warnings；native exe 自动 toolbox 调用通过（见上）。
-- 本轮未改 Console App UI / 旧 Dashboard / CI workflow / Dependabot；主 worktree 未动。
+- P2 收尾（dashboard-p2 worktree，base afa08fe0）：build App Release win-x64 / Smoke（Release）/
+  Core.Tests（Release）exit 0，**0 warnings / 0 errors**（-p:TreatWarningsAsErrors=true）。
+- Core.Tests：197/0（20 场景）；原 Smoke：u-local 18/0、dev-test 16/0；controller smoke：
+  u-local 17/0、dev-test 16/0（计数与第二片一致）；fault-smoke 32/0（两种身份）；
+  cancel-smoke 7/0（两种身份）。
+- NativeAOT publish：exit 0，0 warnings / 0 errors；native exe --version exit 0。
+- 之前第二片的真实 Debug 窗口 auto 路径记录：exit 0；u-local permission.denied；
+  dev-test succeeded（P2 未改该路径）。
+- P2 未改 Console/Node 生产 API、.github/workflows、.cheese；主 worktree 未动。
+- 日志：records/m0-desktop-dashboard-p2-*.log。

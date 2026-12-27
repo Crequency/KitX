@@ -146,6 +146,13 @@ public static class DashboardPresentation
             + details;
     }
 
+    /// <summary>
+    /// Title for the latest finished invoke. It is deliberately worded as a past attempt: the
+    /// controller clears it on every new attempt, so it is never shown for a rejected call.
+    /// </summary>
+    public static string FormatLastInvokeTitle(string? capability) =>
+        "最近一次调用结果（上次尝试） · " + (capability ?? "—");
+
     public static string FormatResultMeta(NodeInvokeResult result) =>
         "invocationId=" + (string.IsNullOrWhiteSpace(result.InvocationId) ? "—" : result.InvocationId)
         + " · traceId=" + (result.TraceId ?? "—")
