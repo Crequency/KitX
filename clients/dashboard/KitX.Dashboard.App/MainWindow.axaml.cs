@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
@@ -11,12 +12,18 @@ namespace KitX.Dashboard.App;
 public partial class MainWindow : Window
 {
     private readonly DashboardCli _cli;
-    private DashboardSession? _session;
-    private bool _connecting;
+    private readonly DashboardController _controller;
+    private bool _uiReady;
     private bool _closed;
-    private string? _connectionMessage;
-    private string? _invokeFeedback;
+
     private IReadOnlyList<CapabilityItem> _allCapabilityItems = Array.Empty<CapabilityItem>();
+    private string? _selectedCapabilityKey;
+    private string? _inputCapabilityKey;
+    private bool _suppressCapabilitySelection;
+    private bool _suppressToolboxInput;
+
+    private static readonly JsonElement EmptyObjectInput = JsonDocument.Parse("{}").RootElement.Clone();
+    private static readonly JsonElement SystemInfoPrefill = JsonDocument.Parse("{\"includeProcess\":false}").RootElement.Clone();
 
     public MainWindow() : this(DashboardCli.Current ?? DashboardCli.Default)
     {
@@ -25,8 +32,11 @@ public partial class MainWindow : Window
     public MainWindow(DashboardCli cli)
     {
         _cli = cli;
+        _controller = new DashboardController();
         InitializeComponent();
+        _uiReady = true;
 
+        _controller.Changed += OnControllerChanged;
         SettingsNodePathBox.Text = cli.ResolveNodePath() ?? string.Empty;
         ShowPage("home");
         ApplySnapshot();
@@ -44,20 +54,38 @@ public partial class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(path))
             await ConnectFromUiAsync();
 
-        if (_cli.AutoInvokeInfo && _session is { IsConnected: true })
+        if (_cli.AutoInvokeInfo && _controller.GetSnapshot().IsConnected)
             await ShowSystemInfoAsync();
+
+        if (_cli.AutoToolboxInfo && _controller.GetSnapshot().IsConnected)
+            await ShowToolboxInfoAutomaticallyAsync();
     }
 
     private async void OnWindowClosed(object? sender, EventArgs e)
     {
         _closed = true;
-        var session = _session;
-        _session = null;
-        if (session is not null)
+        try { await _controller.DisposeAsync(); }
+        catch (Exception exception)
         {
-            try { await session.DisposeAsync(); }
-            catch { /* closing path: no UI left to report */ }
+            System.Console.WriteLine("[dashboard] close dispose warning: " + DashboardController.DescribeException(exception));
         }
+    }
+
+    // ------------------------------------------------------------------ controller notifications
+
+    private void OnControllerChanged(object? sender, EventArgs e)
+    {
+        if (_closed || !_uiReady)
+            return;
+
+        if (Dispatcher.UIThread.CheckAccess())
+            ApplySnapshot();
+        else
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!_closed)
+                    ApplySnapshot();
+            });
     }
 
     // ------------------------------------------------------------------ navigation
@@ -88,7 +116,7 @@ public partial class MainWindow : Window
         (TopPageTitleText.Text, TopPageSubtitleText.Text) = page switch
         {
             "devices" => ("设备", "本机 Node 与设备身份"),
-            "toolbox" => ("工具箱", "由 Node capabilities.list 提供的真实能力目录"),
+            "toolbox" => ("工具箱", "选择能力、编辑 JSON 输入并调用真实 Node"),
             "settings" => ("设置", "连接、身份与这一片的边界"),
             _ => ("首页", "你的设备、能力与活动，一屏掌握"),
         };
@@ -109,164 +137,134 @@ public partial class MainWindow : Window
         }
     }
 
-    // ------------------------------------------------------------------ connection actions
+    // ------------------------------------------------------------------ controller actions
 
     private async void OnConnectClick(object? sender, RoutedEventArgs e) => await ConnectFromUiAsync();
     private async void OnDisconnectClick(object? sender, RoutedEventArgs e) => await DisconnectFromUiAsync();
     private async void OnRefreshClick(object? sender, RoutedEventArgs e) => await RefreshFromUiAsync();
     private async void OnShowInfoClick(object? sender, RoutedEventArgs e) => await ShowSystemInfoAsync();
+    private async void OnToolboxInvokeClick(object? sender, RoutedEventArgs e) => await InvokeSelectedToolboxAsync();
 
     private async Task ConnectFromUiAsync()
     {
-        if (_connecting)
-            return;
-
-        var nodePath = SettingsNodePathBox.Text?.Trim();
-        if (string.IsNullOrWhiteSpace(nodePath))
+        var ok = await _controller.ConnectAsync(SettingsNodePathBox.Text ?? string.Empty, _cli.DevTestIdentity);
+        var snapshot = _controller.GetSnapshot();
+        if (ok)
         {
-            _connectionMessage = "请先填写 kitx-node(.exe) 的路径。";
-            ApplySnapshot();
-            return;
-        }
-
-        _connecting = true;
-        _connectionMessage = null;
-        _invokeFeedback = null;
-
-        var oldSession = _session;
-        _session = null;
-        if (oldSession is not null)
-        {
-            try { await oldSession.DisposeAsync(); }
-            catch { /* previous session is gone; start a clean one below */ }
-        }
-
-        ApplySnapshot();
-
-        var session = new DashboardSession(nodePath, _cli.DevTestIdentity);
-        _session = session;
-        try
-        {
-            await session.ConnectAsync();
-            await session.RefreshOverviewAsync();
-
-            var ready = session.ReadyInfo;
+            var ready = snapshot.ReadyInfo;
             System.Console.WriteLine("[dashboard] connected instanceId=" + (ready?.InstanceId ?? "—")
                 + " principal=" + (ready?.Principal?.Id ?? "—")
-                + " capabilities=" + (session.Capabilities?.Capabilities.Count.ToString() ?? "—")
-                + " grants=" + (session.Grants?.Total.ToString() ?? "—")
+                + " capabilities=" + (snapshot.Capabilities?.Capabilities.Count.ToString() ?? "—")
+                + " grants=" + (snapshot.Grants?.Total.ToString() ?? "—")
                 + " isolated=" + (ready?.IsolatedTestIdentity == true ? "true" : "false"));
         }
-        catch (Exception exception)
+        else if (snapshot.ConnectionMessage is not null)
         {
-            _connectionMessage = "连接失败：" + DescribeException(exception);
-            System.Console.WriteLine("[dashboard] connect failed: " + DescribeException(exception));
-            try { await session.DisposeAsync(); }
-            catch { }
-            if (ReferenceEquals(_session, session))
-                _session = null;
+            System.Console.WriteLine("[dashboard] connect failed: " + snapshot.ConnectionMessage);
         }
-        finally
-        {
-            _connecting = false;
-            if (!_closed)
-                ApplySnapshot();
-        }
+        if (!_closed)
+            ApplySnapshot();
     }
 
     private async Task DisconnectFromUiAsync()
     {
-        if (_connecting)
-            return;
-
-        var session = _session;
-        _session = null;
-        _connectionMessage = null;
-        _invokeFeedback = null;
-        if (session is not null)
-        {
-            try { await session.DisposeAsync(); }
-            catch (Exception exception)
-            {
-                System.Console.WriteLine("[dashboard] disconnect warning: " + DescribeException(exception));
-            }
-        }
+        await _controller.DisconnectAsync();
         System.Console.WriteLine("[dashboard] disconnected");
-        ApplySnapshot();
+        if (!_closed)
+            ApplySnapshot();
     }
 
     private async Task RefreshFromUiAsync()
     {
-        var session = _session;
-        if (_connecting || session is not { IsConnected: true })
+        var ok = await _controller.RefreshAsync();
+        var snapshot = _controller.GetSnapshot();
+        if (ok)
         {
-            _connectionMessage = "请先连接 Node。";
-            ApplySnapshot();
-            return;
+            System.Console.WriteLine("[dashboard] refreshed capabilities=" + (snapshot.Capabilities?.Capabilities.Count.ToString() ?? "—")
+                + " grants=" + (snapshot.Grants?.Total.ToString() ?? "—")
+                + " invocations=" + (snapshot.Invocations?.Total.ToString() ?? "—")
+                + " audit=" + (snapshot.Audit?.Total.ToString() ?? "—"));
         }
-
-        try
+        else if (snapshot.OperationMessage is not null)
         {
-            await session.RefreshOverviewAsync();
-            if (!ReferenceEquals(_session, session))
-                return;
-            _connectionMessage = null;
-            System.Console.WriteLine("[dashboard] refreshed capabilities=" + (session.Capabilities?.Capabilities.Count.ToString() ?? "—")
-                + " grants=" + (session.Grants?.Total.ToString() ?? "—")
-                + " invocations=" + (session.Invocations?.Total.ToString() ?? "—")
-                + " audit=" + (session.Audit?.Total.ToString() ?? "—"));
+            System.Console.WriteLine("[dashboard] refresh: " + snapshot.OperationMessage);
         }
-        catch (Exception exception)
-        {
-            _connectionMessage = "刷新失败：" + DescribeException(exception);
-            System.Console.WriteLine("[dashboard] refresh failed: " + DescribeException(exception));
-        }
-
         if (!_closed)
             ApplySnapshot();
     }
 
     private async Task ShowSystemInfoAsync()
     {
-        var session = _session;
-        if (_connecting || session is not { IsConnected: true })
+        await _controller.InvokeAsync("kitx.system.info", 1, EmptyObjectInput);
+        var snapshot = _controller.GetSnapshot();
+        if (snapshot.LastInvoke is { } result)
         {
-            _connectionMessage = "请先连接 Node。";
-            ApplySnapshot();
-            return;
-        }
-
-        _invokeFeedback = "正在调用 kitx.system.info@1…";
-        ApplySnapshot();
-
-        try
-        {
-            var result = await session.InvokeSystemInfoAsync();
-            if (!ReferenceEquals(_session, session))
-                return;
-
-            _invokeFeedback = FormatInvokeResult(result);
             System.Console.WriteLine("[dashboard] system.info status=" + result.Status
                 + " error=" + (result.Error?.Code ?? "—")
                 + " invocationId=" + result.InvocationId);
-
-            try
-            {
-                await session.RefreshOverviewAsync();
-                if (ReferenceEquals(_session, session))
-                    _connectionMessage = null;
-            }
-            catch (Exception exception)
-            {
-                _connectionMessage = "调用后刷新失败：" + DescribeException(exception);
-            }
         }
-        catch (Exception exception)
+        else if (snapshot.OperationMessage is not null)
         {
-            _invokeFeedback = "调用失败：" + DescribeException(exception);
-            System.Console.WriteLine("[dashboard] system.info transport failure: " + DescribeException(exception));
+            System.Console.WriteLine("[dashboard] system.info blocked: " + snapshot.OperationMessage);
+        }
+        if (!_closed)
+            ApplySnapshot();
+    }
+
+    /// <summary>Local UI verification only: select kitx.system.info in the real Toolbox list,
+    /// use its prefilled JSON example, and invoke via the same button handler path.</summary>
+    private async Task ShowToolboxInfoAutomaticallyAsync()
+    {
+        ShowPage("toolbox");
+        ApplySnapshot();
+        var item = _allCapabilityItems.FirstOrDefault(row => row.Key == "kitx.system.info@1");
+        if (item is null)
+        {
+            System.Console.WriteLine("[dashboard] auto-toolbox-info failed: kitx.system.info@1 not in list");
+            return;
         }
 
+        ToolboxCapabilityList.SelectedItem = item;
+        if (_selectedCapabilityKey != item.Key)
+        {
+            _selectedCapabilityKey = item.Key;
+            EnsureInputForSelection(_controller.GetSnapshot());
+            RenderSelectedCapability(_controller.GetSnapshot());
+        }
+        ApplySnapshot();
+        System.Console.WriteLine("[dashboard] auto-toolbox-info selected=" + (_selectedCapabilityKey ?? "—")
+            + " prefill=" + (ToolboxInputBox.Text ?? string.Empty).Replace("\n", " "));
+        await InvokeSelectedToolboxAsync();
+    }
+
+    private async Task InvokeSelectedToolboxAsync()
+    {
+        var snapshot = _controller.GetSnapshot();
+        if (!snapshot.IsConnected || _selectedCapabilityKey is null)
+            return;
+
+        var capability = FindCapability(snapshot, _selectedCapabilityKey);
+        if (capability is null || !capability.Available || DashboardController.RequiresApproval(capability))
+        {
+            RenderSelectedCapability(snapshot);
+            return;
+        }
+        if (!TryParseToolboxInput(out var input))
+            return;
+
+        await _controller.InvokeAsync(capability.Capability, capability.Major, input);
+        var after = _controller.GetSnapshot();
+        if (after.LastInvoke is { } result && after.LastInvokeCapability == _selectedCapabilityKey)
+        {
+            System.Console.WriteLine("[dashboard] invoke " + after.LastInvokeCapability
+                + " status=" + result.Status
+                + " error=" + (result.Error?.Code ?? "—")
+                + " invocationId=" + result.InvocationId);
+        }
+        else if (after.OperationMessage is not null)
+        {
+            System.Console.WriteLine("[dashboard] invoke blocked: " + after.OperationMessage);
+        }
         if (!_closed)
             ApplySnapshot();
     }
@@ -275,55 +273,55 @@ public partial class MainWindow : Window
 
     private void ApplySnapshot()
     {
-        if (_closed)
+        if (_closed || !_uiReady)
             return;
 
-        var session = _session;
-        var connected = !_connecting && session is { IsConnected: true };
-        var ready = connected ? session!.ReadyInfo : null;
+        var snapshot = _controller.GetSnapshot();
+        var connected = snapshot.IsConnected;
+        var ready = snapshot.ReadyInfo;
         var principal = ready?.Principal;
-        var capabilities = connected ? session!.Capabilities : null;
-        var grants = connected ? session!.Grants : null;
-        var invocationResult = connected ? session!.Invocations : null;
-        var audit = connected ? session!.Audit : null;
-
+        var capabilities = snapshot.Capabilities;
+        var grants = snapshot.Grants;
         var capabilityCount = capabilities?.Capabilities.Count ?? ready?.CapabilityCount;
-        var grantTotal = grants?.Total ?? (ready?.GrantCount is int readyGrants ? readyGrants : null);
-        var activeGrants = connected ? session!.ActiveGrantCount : 0;
+        long? grantTotal = grants?.Total ?? (ready?.GrantCount is int readyGrants ? readyGrants : null);
+        var activeGrants = snapshot.ActiveGrantCount;
+        var isConnecting = snapshot.IsConnecting;
+        var broken = !connected && !isConnecting && snapshot.State == NodeConnectionState.Faulted;
+        var connectionMessage = snapshot.ConnectionMessage;
+        var operationMessage = snapshot.OperationMessage;
 
-        var statusText = _connecting ? "正在连接" : connected ? "Node 在线" : "Node 未连接";
+        var statusText = isConnecting ? "正在连接" : connected ? "Node 在线" : broken ? "Node 已掉线" : "Node 未连接";
         ConnectionStatusText.Text = statusText;
-        ConnectionStatusDot.Fill = BrushOf(connected ? "#199269" : _connecting ? "#D5912D" : "#9BA9BC");
-        ConnectionStatusBadge.Background = BrushOf(connected ? "#E9F7F2" : _connecting ? "#FFF4DE" : "#F1F5FA");
+        ConnectionStatusDot.Fill = BrushOf(connected ? "#199269" : isConnecting ? "#D5912D" : broken ? "#B4473D" : "#9BA9BC");
+        ConnectionStatusBadge.Background = BrushOf(connected ? "#E9F7F2" : isConnecting ? "#FFF4DE" : broken ? "#FDECEA" : "#F1F5FA");
 
-        SidebarNodeText.Text = _connecting ? "正在连接 Node…" : connected ? "Node 已连接" : "Node 未连接";
+        SidebarNodeText.Text = isConnecting ? "正在连接 Node…" : connected ? "Node 已连接" : broken ? "Node 已掉线" : "Node 未连接";
         SidebarNodeSubText.Text = connected
             ? (principal?.Id ?? "—") + " · " + (capabilityCount?.ToString() ?? "—") + " 项能力"
-            : _connecting ? "等待 Node ready…" : "在设置中连接本机 Node";
-        SidebarNodeDot.Fill = BrushOf(connected ? "#199269" : _connecting ? "#D5912D" : "#9BA9BC");
+            : isConnecting ? "等待 Node ready…" : connectionMessage ?? "在设置中连接本机 Node";
+        SidebarNodeDot.Fill = BrushOf(connected ? "#199269" : isConnecting ? "#D5912D" : broken ? "#B4473D" : "#9BA9BC");
 
-        var devIdentityActive = !string.IsNullOrWhiteSpace(_cli.DevTestIdentity) || ready?.IsolatedTestIdentity == true;
+        var devLabel = _cli.DevTestIdentity ?? snapshot.DevTestIdentity;
+        var devIdentityActive = !string.IsNullOrWhiteSpace(devLabel) || ready?.IsolatedTestIdentity == true;
         DevTestBanner.IsVisible = devIdentityActive;
         if (devIdentityActive)
-        {
-            var devLabel = _cli.DevTestIdentity ?? ready?.Principal?.Id ?? "unknown";
-            DevTestBannerText.Text = "DEV / TEST · 隔离测试身份 " + devLabel + " · 仅开发验证";
-        }
+            DevTestBannerText.Text = "DEV / TEST · 隔离测试身份 " + (devLabel ?? ready?.Principal?.Id ?? "unknown") + " · 仅开发验证";
 
-        TopRefreshButton.IsEnabled = connected && !_connecting;
-        SettingsRefreshButton.IsEnabled = connected && !_connecting;
-        SettingsDisconnectButton.IsEnabled = session is not null && !_connecting;
-        SettingsConnectButton.IsEnabled = !_connecting;
-        SettingsConnectButton.Content = _connecting ? "连接中…" : connected ? "重新连接" : "连接 Node";
-        SettingsNodePathBox.IsEnabled = !_connecting;
+        TopRefreshButton.IsEnabled = connected && !snapshot.IsBusy;
+        SettingsRefreshButton.IsEnabled = connected && !snapshot.IsBusy;
+        SettingsDisconnectButton.IsEnabled = snapshot.HasSession || isConnecting;
+        SettingsDisconnectButton.Content = isConnecting ? "取消连接" : "断开";
+        SettingsConnectButton.IsEnabled = !isConnecting;
+        SettingsConnectButton.Content = isConnecting ? "连接中…" : connected ? "重新连接" : "连接 Node";
+        SettingsNodePathBox.IsEnabled = !isConnecting;
 
-        var settingsMessage = _connecting
-            ? "正在连接 Node…"
-            : _connectionMessage ?? (connected && ready is not null
-                ? "已连接 · " + ready.InstanceId + " · protocol " + ready.Protocol
-                : "尚未连接");
+        var settingsMessage = connectionMessage ?? operationMessage;
+        if (settingsMessage is null)
+            settingsMessage = isConnecting ? "正在连接 Node…"
+                : connected && ready is not null ? "已连接 · " + ready.InstanceId + " · protocol " + ready.Protocol
+                : "尚未连接";
         SettingsConnectionMessageText.Text = settingsMessage;
-        SettingsConnectionMessageText.Foreground = BrushOf(_connectionMessage is not null ? "#B4473D" : "#66768C");
+        SettingsConnectionMessageText.Foreground = BrushOf(connectionMessage is not null || operationMessage is not null ? "#B4473D" : "#66768C");
 
         SettingsIdentityValueText.Text = connected && principal is not null
             ? principal.Id
@@ -335,41 +333,53 @@ public partial class MainWindow : Window
                 : "默认 u-local · grants=0 时不授予调用权限";
 
         // ---- home hero + metrics ----
-        HeroStatusBadgeText.Text = _connecting
+        HeroStatusBadgeText.Text = isConnecting
             ? "正在连接本机 Node…"
-            : connected
-                ? "本机 Node 在线 · " + (principal?.Id ?? "—")
-                : "等待连接本机 Node";
+            : connected ? "本机 Node 在线 · " + (principal?.Id ?? "—") : broken ? "Node 已掉线" : "等待连接本机 Node";
         HeroSubtitleText.Text = connected
             ? (capabilityCount?.ToString() ?? "—") + " 项能力已经就绪。让设备与工具在你的工作台里各就各位。"
-            : _connecting
-                ? "正在等待本机 Node 的 ready 帧…"
-                : "连接本机 Node，Dashboard 会在这里展示真实的状态、能力与活动。";
+            : isConnecting ? "正在等待本机 Node 的 ready 帧…"
+            : connectionMessage ?? "连接本机 Node，Dashboard 会在这里展示真实的状态、能力与活动。";
 
-        HomeNodeStateText.Text = _connecting ? "连接中" : connected ? "已连接" : "未连接";
+        HomeNodeStateText.Text = isConnecting ? "连接中" : connected ? "已连接" : broken ? "已掉线" : "未连接";
         HomeNodeDetailText.Text = connected && ready is not null
-            ? "protocol " + ready.Protocol + " · Node " + ready.NodeVersion
-            : _connecting ? "等待 Node ready…" : _connectionMessage ?? "在设置中连接本机 Node";
-        HomeNodeDot.Fill = BrushOf(connected ? "#199269" : _connecting ? "#D5912D" : "#9BA9BC");
+            ? operationMessage ?? "protocol " + ready.Protocol + " · Node " + ready.NodeVersion
+            : isConnecting ? "等待 Node ready…" : connectionMessage ?? "在设置中连接本机 Node";
+        HomeNodeDot.Fill = BrushOf(connected ? "#199269" : isConnecting ? "#D5912D" : broken ? "#B4473D" : "#9BA9BC");
 
         HomeIdentityText.Text = connected ? principal?.Id ?? "—" : "—";
         HomeIdentityDetailText.Text = connected
             ? (principal?.Kind ?? "principal") + (ready?.IsolatedTestIdentity == true ? " · 隔离测试身份" : " · 本机默认身份")
             : "尚未连接";
 
-        HomeCapabilityCountText.Text = connected ? (capabilityCount?.ToString() ?? "—") : "—";
+        HomeCapabilityCountText.Text = connected ? capabilityCount?.ToString() ?? "—" : "—";
         HomeCapabilityDetailText.Text = connected ? "capabilities.list 返回" : "capabilities.list";
 
-        HomeGrantCountText.Text = connected ? (grantTotal?.ToString() ?? "—") : "—";
+        HomeGrantCountText.Text = connected ? grantTotal?.ToString() ?? "—" : "—";
         HomeGrantDetailText.Text = connected
             ? "生效 " + activeGrants + " / 总 " + (grantTotal?.ToString() ?? "—")
             : "grants.list";
 
-        HomeInvokeResultCard.IsVisible = !string.IsNullOrWhiteSpace(_invokeFeedback);
-        HomeInvokeResultText.Text = _invokeFeedback ?? string.Empty;
+        if (snapshot.LastInvoke is { } lastInvoke)
+        {
+            HomeInvokeResultCard.IsVisible = true;
+            HomeInvokeResultTitleText.Text = "最近一次调用 · " + (snapshot.LastInvokeCapability ?? "—");
+            HomeInvokeResultText.Text = DashboardPresentation.FormatInvokeText(lastInvoke);
+        }
+        else if (snapshot.IsInvoking)
+        {
+            HomeInvokeResultCard.IsVisible = true;
+            HomeInvokeResultTitleText.Text = "最近一次调用 · " + (snapshot.LastInvokeCapability ?? "—");
+            HomeInvokeResultText.Text = "正在调用 " + (snapshot.LastInvokeCapability ?? "能力") + "…";
+        }
+        else
+        {
+            HomeInvokeResultCard.IsVisible = false;
+            HomeInvokeResultText.Text = string.Empty;
+        }
 
-        HomeDeviceStateText.Text = connected ? "在线" : _connecting ? "连接中" : "未连接";
-        HomeDeviceStateText.Foreground = BrushOf(connected ? "#15805E" : "#66768C");
+        HomeDeviceStateText.Text = connected ? "在线" : broken ? "已掉线" : "未连接";
+        HomeDeviceStateText.Foreground = BrushOf(connected ? "#15805E" : broken ? "#B4473D" : "#66768C");
         HomeInstanceIdText.Text = connected && ready is not null ? ready.InstanceId : "—";
         HomeDeviceProtocolText.Text = connected && ready is not null
             ? ready.NodeVersion + " · p" + ready.Protocol
@@ -381,8 +391,8 @@ public partial class MainWindow : Window
         DevicesSubtitleText.Text = connected && ready is not null
             ? ready.InstanceId + " · " + ready.NodeVersion
             : "连接 Node 后，这里显示真实设备身份与就绪信息。";
-        DevicesStateText.Text = connected ? "已连接" : _connecting ? "连接中" : "未连接";
-        DevicesStateText.Foreground = BrushOf(connected ? "#15805E" : "#66768C");
+        DevicesStateText.Text = connected ? "已连接" : isConnecting ? "连接中" : broken ? "已掉线" : "未连接";
+        DevicesStateText.Foreground = BrushOf(connected ? "#15805E" : broken ? "#B4473D" : "#66768C");
         DevicesInstanceIdText.Text = connected && ready is not null ? ready.InstanceId : "—";
         DevicesNodeVersionText.Text = connected && ready is not null ? ready.NodeVersion : "—";
         DevicesStandardVersionText.Text = connected && ready is not null ? ready.StandardVersion : "—";
@@ -400,155 +410,91 @@ public partial class MainWindow : Window
               + " 个 grant（生效 " + activeGrants + "）"
             : "—";
 
-        UpdateActivity(connected, invocationResult, audit);
-        UpdateCapabilityCatalogue(connected, capabilities);
+        UpdateActivity(snapshot);
+        UpdateToolbox(snapshot);
     }
 
-    private void UpdateActivity(bool connected, NodeInvocationsListResult? invocations, NodeAuditListResult? audit)
+    private void UpdateActivity(DashboardStateSnapshot snapshot)
     {
-        var rows = new List<ActivityItem>();
-
-        if (connected && invocations is not null)
-        {
-            foreach (var item in invocations.Invocations.Take(4))
-            {
-                var isSuccess = string.Equals(item.Status, "succeeded", StringComparison.Ordinal);
-                var detail = item.Status + (item.ErrorCode is null ? string.Empty : " · " + item.ErrorCode)
-                    + " · " + DateTimeOffset.FromUnixTimeMilliseconds(item.StartedAtUnixMs).ToLocalTime().ToString("HH:mm:ss");
-                rows.Add(new ActivityItem
-                {
-                    Index = (rows.Count + 1).ToString("00"),
-                    Title = item.Capability + "@" + item.Major,
-                    Detail = detail,
-                    BadgeText = isSuccess ? "成功" : "未通过",
-                    BadgeBackground = BrushOf(isSuccess ? "#E8F7F1" : "#FDECEA"),
-                    BadgeForeground = BrushOf(isSuccess ? "#15805E" : "#B4473D"),
-                });
-            }
-        }
-
-        if (rows.Count == 0)
-        {
-            rows.Add(new ActivityItem
-            {
-                Index = "—",
-                Title = "暂无活动",
-                Detail = connected
-                    ? "点击“查看本机信息”后，调用与审计摘要会记录在这里。"
-                    : "连接 Node 后显示最近的调用摘要。",
-                BadgeText = "待开始",
-                BadgeBackground = BrushOf("#EEF3FA"),
-                BadgeForeground = BrushOf("#66768C"),
-            });
-        }
-
-        HomeActivityList.ItemsSource = rows;
-        HomeActivitySummaryText.Text = connected
-            ? "invocations " + (invocations?.Total ?? 0) + " · audit " + (audit?.Total ?? 0)
+        HomeActivityList.ItemsSource = DashboardPresentation.BuildActivity(snapshot);
+        HomeActivitySummaryText.Text = snapshot.IsConnected
+            ? "invocations " + (snapshot.Invocations?.Total ?? 0) + " · audit " + (snapshot.Audit?.Total ?? 0)
             : "等待连接";
     }
 
-    private void UpdateCapabilityCatalogue(bool connected, NodeCapabilitiesResult? capabilities)
+    // ------------------------------------------------------------------ toolbox
+
+    private void UpdateToolbox(DashboardStateSnapshot snapshot)
     {
-        if (!connected || capabilities is null)
+        if (!snapshot.IsConnected)
         {
             _allCapabilityItems = Array.Empty<CapabilityItem>();
-            ApplyCapabilityFilter();
-            return;
-        }
-
-        var rows = new List<CapabilityItem>(capabilities.Capabilities.Count);
-        foreach (var capability in capabilities.Capabilities)
-        {
-            string badgeText;
-            string badgeBackground;
-            string badgeForeground;
-            if (!capability.Available)
-            {
-                badgeText = "不可用";
-                badgeBackground = "#FFF1DD";
-                badgeForeground = "#A35B17";
-            }
-            else if (capability.TestOnly)
-            {
-                badgeText = "测试 · 可用";
-                badgeBackground = "#F2EEFF";
-                badgeForeground = "#6B4FBB";
-            }
-            else if (capability.Deprecated)
-            {
-                badgeText = "已弃用";
-                badgeBackground = "#FDECEA";
-                badgeForeground = "#B4473D";
-            }
-            else if (capability.Experimental)
-            {
-                badgeText = "实验";
-                badgeBackground = "#FFF1DD";
-                badgeForeground = "#A35B17";
-            }
-            else
-            {
-                badgeText = "可用";
-                badgeBackground = "#E8F7F1";
-                badgeForeground = "#15805E";
-            }
-
-            var metaParts = new List<string>();
-            if (!string.IsNullOrWhiteSpace(capability.ProviderId))
-                metaParts.Add("provider " + capability.ProviderId + (string.IsNullOrWhiteSpace(capability.ProviderVersion) ? string.Empty : " " + capability.ProviderVersion));
-            if (capability.Permissions.Count > 0)
-                metaParts.Add(capability.Permissions.Count + " 项 permission");
-            if (!string.IsNullOrWhiteSpace(capability.Approval))
-                metaParts.Add("approval " + capability.Approval);
-            if (!string.IsNullOrWhiteSpace(capability.UnavailableReason))
-                metaParts.Add("原因 " + capability.UnavailableReason);
-
-            var summary = string.IsNullOrWhiteSpace(capability.Summary) ? "暂无摘要" : capability.Summary!;
-            var meta = metaParts.Count == 0 ? "未返回额外元数据" : string.Join(" · ", metaParts);
-            var title = capability.Capability + "@" + capability.Major;
-
-            rows.Add(new CapabilityItem
-            {
-                Index = (rows.Count + 1).ToString("00"),
-                Title = title,
-                Summary = summary,
-                Meta = meta,
-                BadgeText = badgeText,
-                BadgeBackground = BrushOf(badgeBackground),
-                BadgeForeground = BrushOf(badgeForeground),
-                SearchText = title + " " + summary + " " + meta,
-            });
-        }
-
-        _allCapabilityItems = rows;
-        ApplyCapabilityFilter();
-    }
-
-    private void OnToolboxSearchChanged(object? sender, TextChangedEventArgs e) => ApplyCapabilityFilter();
-
-    private void ApplyCapabilityFilter()
-    {
-        var connected = !_connecting && _session is { IsConnected: true };
-        if (!connected)
-        {
+            _selectedCapabilityKey = null;
+            _inputCapabilityKey = null;
+            _suppressCapabilitySelection = true;
+            ToolboxCapabilityList.ItemsSource = _allCapabilityItems;
+            ToolboxCapabilityList.SelectedItem = null;
+            _suppressCapabilitySelection = false;
             ToolboxSearchBox.IsEnabled = false;
-            ToolboxCountText.Text = "尚未连接 Node";
-            ToolboxCapabilityList.ItemsSource = Array.Empty<CapabilityItem>();
+            ToolboxCountText.Text = snapshot.IsConnecting ? "正在连接 Node…" : "尚未连接 Node";
             ToolboxEmptyPanel.IsVisible = true;
-            ToolboxEmptyText.Text = "连接 Node 后加载能力目录。";
+            ToolboxEmptyText.Text = snapshot.IsConnecting ? "正在读取能力目录…" : "连接 Node 后加载能力目录。";
+            ToolboxDetailPlaceholderText.IsVisible = true;
+            ToolboxDetailPlaceholderText.Text = "连接 Node 后从左侧选择能力，查看详情并试调用。";
+            ToolboxDetailPanel.IsVisible = false;
+            ToolboxGateNoticeText.IsVisible = false;
+            ToolboxResultPanel.IsVisible = false;
+            ToolboxBusyText.Text = string.Empty;
+            ToolboxInvokeButton.IsEnabled = false;
+            _suppressToolboxInput = true;
+            ToolboxInputBox.Text = string.Empty;
+            _suppressToolboxInput = false;
+            ToolboxValidationText.Text = string.Empty;
             return;
         }
 
         ToolboxSearchBox.IsEnabled = true;
+        _allCapabilityItems = DashboardPresentation.BuildCapabilities(snapshot.Capabilities);
+        if (_selectedCapabilityKey is not null && !_allCapabilityItems.Any(i => i.Key == _selectedCapabilityKey))
+            _selectedCapabilityKey = null;
+        if (_selectedCapabilityKey is null && _allCapabilityItems.Count > 0)
+        {
+            var preferred = _allCapabilityItems.FirstOrDefault(i => i.Key == "kitx.system.info@1")
+                            ?? _allCapabilityItems.FirstOrDefault(i => i.BadgeText == "可用")
+                            ?? _allCapabilityItems[0];
+            _selectedCapabilityKey = preferred.Key;
+        }
+
+        ApplyCapabilityFilter(snapshot);
+        EnsureInputForSelection(snapshot);
+        RenderSelectedCapability(snapshot);
+    }
+
+    private void ApplyCapabilityFilter(DashboardStateSnapshot snapshot)
+    {
+        if (!snapshot.IsConnected)
+            return;
+
         var query = ToolboxSearchBox.Text?.Trim() ?? string.Empty;
         var filtered = query.Length == 0
             ? _allCapabilityItems.ToList()
             : _allCapabilityItems.Where(item => item.SearchText.Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
 
+        _suppressCapabilitySelection = true;
         ToolboxCapabilityList.ItemsSource = filtered;
-        ToolboxEmptyPanel.IsVisible = filtered.Count == 0;
+        var selected = _selectedCapabilityKey is null
+            ? null
+            : filtered.FirstOrDefault(item => item.Key == _selectedCapabilityKey);
+        ToolboxCapabilityList.SelectedItem = selected;
+        _suppressCapabilitySelection = false;
 
+        if (selected is null)
+        {
+            _selectedCapabilityKey = null;
+            _inputCapabilityKey = null;
+        }
+
+        ToolboxEmptyPanel.IsVisible = filtered.Count == 0;
         if (query.Length == 0)
         {
             ToolboxCountText.Text = "共 " + _allCapabilityItems.Count + " 项能力";
@@ -561,32 +507,167 @@ public partial class MainWindow : Window
         }
     }
 
-    // ------------------------------------------------------------------ formatting helpers
-
-    private static IBrush BrushOf(string hex) => new SolidColorBrush(Color.Parse(hex));
-
-    private static string DescribeException(Exception exception) =>
-        exception is NodeIpcException ipc
-            ? ipc.Code + ": " + ipc.Message
-            : exception.GetType().Name + ": " + exception.Message;
-
-    private static string FormatInvokeResult(NodeInvokeResult result)
+    private void OnToolboxSearchChanged(object? sender, TextChangedEventArgs e)
     {
-        if (result.IsSuccess)
+        if (!_uiReady || _closed || _suppressCapabilitySelection)
+            return;
+        ApplySnapshot();
+    }
+
+    private void OnCapabilitySelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (!_uiReady || _closed || _suppressCapabilitySelection)
+            return;
+        var key = (ToolboxCapabilityList.SelectedItem as CapabilityItem)?.Key;
+        if (key == _selectedCapabilityKey)
+            return;
+
+        _selectedCapabilityKey = key;
+        if (key is null)
+            _inputCapabilityKey = null;
+        var snapshot = _controller.GetSnapshot();
+        EnsureInputForSelection(snapshot);
+        RenderSelectedCapability(snapshot);
+    }
+
+    private void EnsureInputForSelection(DashboardStateSnapshot snapshot)
+    {
+        if (_selectedCapabilityKey is null || _inputCapabilityKey == _selectedCapabilityKey)
+            return;
+        var capability = FindCapability(snapshot, _selectedCapabilityKey);
+        if (capability is null)
+            return;
+
+        _inputCapabilityKey = _selectedCapabilityKey;
+        _suppressToolboxInput = true;
+        ToolboxInputBox.Text = DefaultInputFor(capability);
+        _suppressToolboxInput = false;
+        ToolboxValidationText.Text = string.Empty;
+    }
+
+    private void OnToolboxInputChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (!_uiReady || _closed || _suppressToolboxInput || _selectedCapabilityKey is null)
+            return;
+        TryParseToolboxInput(out _);
+    }
+
+    private bool TryParseToolboxInput(out JsonElement input)
+    {
+        input = default;
+        var text = ToolboxInputBox.Text ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(text))
         {
-            var raw = result.Output?.GetRawText() ?? "(no output)";
-            if (raw.Length > 1600)
-                raw = raw[..1600] + "…";
-            return "status=succeeded · invocationId=" + result.InvocationId
-                + " · traceId=" + (result.TraceId ?? "—") + Environment.NewLine + raw;
+            ToolboxValidationText.Text = "请输入 JSON object，例如 {}。";
+            return false;
+        }
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                ToolboxValidationText.Text = "JSON 输入必须是一个 object（{ ... }）。";
+                return false;
+            }
+            input = document.RootElement.Clone();
+            ToolboxValidationText.Text = string.Empty;
+            return true;
+        }
+        catch (JsonException exception)
+        {
+            ToolboxValidationText.Text = "JSON 解析失败：" + exception.Message;
+            return false;
+        }
+    }
+
+    private static string DefaultInputFor(NodeCapabilityInfo capability) =>
+        capability.Capability == "kitx.system.info" && capability.Major == 1
+            ? "{\n  \"includeProcess\": false\n}"
+            : "{}";
+
+    private static string KeyOf(NodeCapabilityInfo capability) => capability.Capability + "@" + capability.Major;
+
+    private static NodeCapabilityInfo? FindCapability(DashboardStateSnapshot snapshot, string key) =>
+        snapshot.Capabilities?.Capabilities.FirstOrDefault(capability => KeyOf(capability) == key);
+
+    private void RenderSelectedCapability(DashboardStateSnapshot snapshot)
+    {
+        var capability = snapshot.IsConnected && _selectedCapabilityKey is not null
+            ? FindCapability(snapshot, _selectedCapabilityKey)
+            : null;
+        var item = _selectedCapabilityKey is null
+            ? null
+            : _allCapabilityItems.FirstOrDefault(row => row.Key == _selectedCapabilityKey);
+
+        if (capability is null || item is null)
+        {
+            ToolboxDetailPlaceholderText.IsVisible = true;
+            ToolboxDetailPlaceholderText.Text = snapshot.IsConnected
+                ? "从左侧选择一个能力，查看详情并试调用。"
+                : "连接 Node 后从左侧选择能力，查看详情并试调用。";
+            ToolboxDetailPanel.IsVisible = false;
+            ToolboxInvokeButton.IsEnabled = false;
+            ToolboxBusyText.Text = string.Empty;
+            return;
         }
 
-        var error = result.Error;
-        var details = error?.Details is { } detail ? Environment.NewLine + "details=" + detail.GetRawText() : string.Empty;
-        return "status=" + result.Status
-            + " · error.code=" + (error?.Code ?? "unknown")
-            + " · layer=" + (error?.Layer ?? "unknown")
-            + Environment.NewLine + (error?.Message ?? "Node 未返回错误说明")
-            + details;
+        ToolboxDetailPlaceholderText.IsVisible = false;
+        ToolboxDetailPanel.IsVisible = true;
+        ToolboxDetailTitleText.Text = item.Title;
+        ToolboxDetailSummaryText.Text = item.Summary;
+        ToolboxDetailBadgeText.Text = item.BadgeText;
+        ToolboxDetailBadgeText.Foreground = item.BadgeForeground;
+
+        ToolboxDetailEffectsText.Text = string.IsNullOrWhiteSpace(capability.Effects) ? "未返回" : capability.Effects!;
+        ToolboxDetailApprovalText.Text = (string.IsNullOrWhiteSpace(capability.Approval) ? "未返回" : capability.Approval!)
+            + (DashboardController.RequiresApproval(capability) ? " · Dashboard 不执行审批流" : string.Empty);
+        ToolboxDetailProviderText.Text = (string.IsNullOrWhiteSpace(capability.ProviderId) ? "未返回" : capability.ProviderId!)
+            + (string.IsNullOrWhiteSpace(capability.ProviderVersion) ? string.Empty : " · version " + capability.ProviderVersion)
+            + (string.IsNullOrWhiteSpace(capability.ContractDigest) ? string.Empty : " · digest " + capability.ContractDigest);
+        ToolboxDetailPermissionsText.Text = capability.Permissions.Count == 0
+            ? "无（permissions=[]）"
+            : string.Join("\n", capability.Permissions.Select(permission =>
+                "• " + permission.Scope + (string.IsNullOrWhiteSpace(permission.Resource) ? string.Empty : " → " + permission.Resource)));
+
+        var flags = new List<string> { "available=" + (capability.Available ? "true" : "false") };
+        if (capability.TestOnly) flags.Add("testOnly=true");
+        if (capability.Deprecated) flags.Add("deprecated=true");
+        if (capability.Experimental) flags.Add("experimental=true");
+        if (!string.IsNullOrWhiteSpace(capability.UnavailableReason)) flags.Add("unavailableReason=" + capability.UnavailableReason);
+        ToolboxDetailFlagsText.Text = string.Join(" · ", flags);
+
+        string? gateNotice = null;
+        if (!capability.Available)
+            gateNotice = "该能力当前不可用：" + (string.IsNullOrWhiteSpace(capability.UnavailableReason) ? "available=false" : capability.UnavailableReason);
+        else if (DashboardController.RequiresApproval(capability))
+            gateNotice = "该能力声明 approval=required；Dashboard 不提供审批/授权流程，请到 Console 中处理。";
+        if (gateNotice is null && snapshot.OperationMessage is not null)
+            gateNotice = snapshot.OperationMessage;
+        ToolboxGateNoticeText.Text = gateNotice ?? string.Empty;
+        ToolboxGateNoticeText.IsVisible = !string.IsNullOrWhiteSpace(gateNotice);
+
+        ToolboxInvokeButton.IsEnabled = snapshot.IsConnected && capability.Available
+            && !DashboardController.RequiresApproval(capability) && !snapshot.IsBusy;
+        ToolboxBusyText.Text = snapshot.IsInvoking ? "正在调用能力…"
+            : snapshot.IsRefreshing ? "正在刷新概览…"
+            : snapshot.IsConnecting ? "正在连接 Node…" : string.Empty;
+
+        if (snapshot.LastInvoke is { } result && snapshot.LastInvokeCapability == _selectedCapabilityKey)
+        {
+            ToolboxResultPanel.IsVisible = true;
+            ToolboxResultTitleText.Text = "最近一次调用 · " + snapshot.LastInvokeCapability;
+            ToolboxResultStatusText.Text = result.Status;
+            ToolboxResultStatusText.Foreground = BrushOf(result.IsSuccess ? "#15805E" : "#B4473D");
+            ToolboxResultMetaText.Text = DashboardPresentation.FormatResultMeta(result);
+            ToolboxResultBodyText.Text = DashboardPresentation.FormatResultBody(result);
+        }
+        else
+        {
+            ToolboxResultPanel.IsVisible = false;
+            ToolboxResultMetaText.Text = string.Empty;
+            ToolboxResultBodyText.Text = string.Empty;
+        }
     }
+
+    private static IBrush BrushOf(string hex) => DashboardPresentation.BrushOf(hex);
 }
