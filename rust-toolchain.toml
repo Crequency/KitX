@@ -1,6 +1,7 @@
-# M0 固定工具链。选择已在本机安装的 1.99.0（含 rustfmt/clippy），
+# 工作区固定工具链 1.101.0；MSRV（各 Cargo.toml rust-version）保持 1.99。
 # 首次在干净机器/CI 上使用时由 rustup 按本文件安装，无需手工指定。
+# CI 只安装 rustfmt，这里不再声明未使用的 clippy，保持 components 一致。
 [toolchain]
-channel = "1.99.0"
+channel = "1.101.0"
 profile = "minimal"
-components = ["rustfmt", "clippy"]
+components = ["rustfmt"]

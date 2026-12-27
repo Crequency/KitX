@@ -64,15 +64,15 @@ jobs:
           }
           Write-Host "HEAD: $(git rev-parse HEAD)"
 
-      - name: Setup Rust 1.99.0 (pinned by rust-toolchain.toml)
+      - name: Setup Rust 1.101.0 (pinned by rust-toolchain.toml)
         run: |
-          rustup toolchain install 1.99.0 --profile minimal --component rustfmt
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $rustcVersion = (& rustc --version | Out-String).Trim()
           $cargoVersion = (& cargo --version | Out-String).Trim()
           Write-Host $rustcVersion
           Write-Host $cargoVersion
-          if ($rustcVersion -notmatch '^rustc 1\.99\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustcVersion"; exit 1 }
+          if ($rustcVersion -notmatch '^rustc 1\.101\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustcVersion"; exit 1 }
 
       # 仅可丢弃的下载缓存：不缓存 target/ 或任何构建产物。
       - name: Restore dependency download caches (non-authoritative)
