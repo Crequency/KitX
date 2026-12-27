@@ -9,7 +9,7 @@
 |---|---|
 | `KitX.Console.Node/` | 纯 BCL（net10.0）的本地 Node IPC 适配层：`NodeIpcClient`、协议 1 DTO、`NodeIpcOptions`、`NodeIpcException` |
 | `KitX.Console.Smoke/` | 无头（headless）vertical slice：连接 Node → ready/ping → capabilities → invoke `kitx.system.info@1` → 错误 / permission 拒绝 |
-| `KitX.Console.App/` | Avalonia 应用（11.3.22）：启动页（连接/ready/capabilities/invoke）+ 授权（grants）/ 审批（approvals）/ Agent 运行（run.*）/ 工作流（workflow）/ 运行历史（invocations）/ 审计（audit）页面。`--probe` 为同一会话逻辑的无头模式 |
+| `KitX.Console.App/` | Avalonia 应用（11.3.24）：启动页（连接/ready/capabilities/invoke）+ 授权（grants）/ 审批（approvals）/ Agent 运行（run.*）/ 工作流（workflow）/ 运行历史（invocations）/ 审计（audit）页面。`--probe` 为同一会话逻辑的无头模式 |
 
 Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见下）；设计评估与后续页面依赖见
 `.meta/crequency/kitx/relaunch/records/2026-12-21-console-startup-design.md`。
@@ -79,7 +79,7 @@ Avalonia 应用工程（`KitX.Console.App`）已建立为最小启动页（见�
   - 默认 u-local 无 grant 时：grants 列表正常显示 total=0 的空列表；若已触发过一次被拒绝的 invoke，audit/invocations 各自出现 deny / failed(permission.denied) 的记录——不需要 dev-test 身份。
 - **默认身份**：子进程用 `NodeIpcOptions.ForKitxNode`（无 `--identity`）→ `local_user/u-local`、grants=0；invoke 会得到 `permission.denied`，页面以中文说明这是 Node 的安全默认，不当作 UI 崩溃。**只有显式 `--dev-test-identity <label>` 才会给子进程加 `--identity <label>`**（隔离测试身份 + wildcard 测试 Grant，isolatedTestIdentity=true），此时页面顶部有常驻橙色的 **DEV/TEST** 横幅，明确「仅用于开发验证，不是生产身份」。若 ready.isolatedTestIdentity=true 也会显示横幅。
 - **Node 路径**：`--node <path>`（相对路径按当前目录解析）优先；否则读 `KITX_NODE_PATH`；都没有时启动后状态「未连接」，可在输入框填路径再点连接。没有硬编码机器绝对路径。
-- 包版本：`Avalonia` / `Avalonia.Desktop` / `Avalonia.Themes.Fluent` / `Avalonia.Fonts.Inter` 都是 **11.3.22**，取自本机 global NuGet cache（旧 Dashboard 的 11.3.13 / FluentAvalonia 2.5.1 / ReactiveUI.Avalonia 11.3.8 **不在**缓存里）。没有改 `nuget.config`，没有加新 source；restore 后没有新包目录写入（未新增缓存包）。
+- 包版本：`Avalonia` / `Avalonia.Desktop` / `Avalonia.Themes.Fluent` / `Avalonia.Fonts.Inter` 都是 **11.3.24**（同 major patch 升级，NuGet 最新 11.x）。本机 global NuGet cache 原有 11.3.22；11.3.24 未在 cache 时通过 nuget.org 正规源 restore（可用临时 source/config，不修改仓库 `nuget.config`，不修改系统全局 NuGet 配置）。
 - 命令行（全部在 `AppCli`）：
 
   | 参数 | 作用 |
