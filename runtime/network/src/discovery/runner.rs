@@ -334,7 +334,20 @@ pub fn spawn_discovery_runner(
         None => None,
     };
 
-    let mut socket = UdpDiscoverySocket::bind(config.bind_addr, multicast_ipv4)?;
+    let socket = UdpDiscoverySocket::bind(config.bind_addr, multicast_ipv4)?;
+    spawn_discovery_runner_with_socket(config, socket, crypto, identity, clock, on_notice)
+}
+
+/// 内部接缝：调用方提供已绑定的 socket（生产由 `spawn_discovery_runner` 直接 bind）。
+/// 测试用 OS 实际分配的端口构造 runner，避免 `bind(0) → drop → 重绑` 的 TOCTOU 窗口。
+fn spawn_discovery_runner_with_socket(
+    config: DiscoveryRunnerConfig,
+    mut socket: UdpDiscoverySocket,
+    crypto: Arc<dyn CryptoSuite>,
+    identity: Arc<dyn IdentityProvider>,
+    clock: Arc<dyn Clock>,
+    on_notice: Box<dyn Fn(DiscoveryNotice) + Send + 'static>,
+) -> Result<DiscoveryRunner> {
     socket.set_read_timeout(Some(Duration::from_millis(config.poll_timeout_ms.max(1))))?;
     let udp_local_addr = socket.local_addr()?;
 
@@ -496,11 +509,15 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Instant;
 
-    fn free_udp_addr() -> SocketAddr {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = socket.local_addr().unwrap();
-        drop(socket);
-        addr
+    /// 绑定后一直持有同一 socket（不 drop 后按端口重绑），把 OS 实际分配的端口
+    /// 直接交给 runner。这样两个测试并行或其它 ephemeral bind 都不会偷走该端口。
+    fn bound_loopback_udp_socket() -> (UdpDiscoverySocket, SocketAddr) {
+        let socket = UdpDiscoverySocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), None)
+            .expect("bind ephemeral loopback UDP socket");
+        let addr = socket
+            .local_addr()
+            .expect("ephemeral UDP socket local_addr");
+        (socket, addr)
     }
 
     #[test]
@@ -525,13 +542,13 @@ mod tests {
         let node_a = identity_a.local_identity().unwrap().view.node_id;
         let node_b = identity_b.local_identity().unwrap().view.node_id;
 
-        let udp_a = free_udp_addr();
-        let udp_b = free_udp_addr();
+        let (socket_a, udp_a) = bound_loopback_udp_socket();
+        let (socket_b, udp_b) = bound_loopback_udp_socket();
 
         let (tx, rx) = mpsc::channel::<DiscoveryNotice>();
         let tx_a = tx.clone();
         let tx_b = tx.clone();
-        let runner_a = spawn_discovery_runner(
+        let runner_a = spawn_discovery_runner_with_socket(
             DiscoveryRunnerConfig {
                 bind_addr: udp_a,
                 advertised_endpoints: vec![udp_a],
@@ -541,6 +558,7 @@ mod tests {
                 poll_timeout_ms: 20,
                 ..DiscoveryRunnerConfig::default()
             },
+            socket_a,
             crypto.clone(),
             identity_a.clone(),
             clock.clone(),
@@ -549,7 +567,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let runner_b = spawn_discovery_runner(
+        let runner_b = spawn_discovery_runner_with_socket(
             DiscoveryRunnerConfig {
                 bind_addr: udp_b,
                 advertised_endpoints: vec![udp_b],
@@ -559,6 +577,7 @@ mod tests {
                 poll_timeout_ms: 20,
                 ..DiscoveryRunnerConfig::default()
             },
+            socket_b,
             crypto,
             identity_b.clone(),
             clock,
@@ -636,11 +655,11 @@ mod tests {
         ));
         let node_a = identity_a.local_identity().unwrap().view.node_id;
 
-        let udp_a = free_udp_addr();
-        let udp_b = free_udp_addr();
+        let (socket_a, udp_a) = bound_loopback_udp_socket();
+        let (socket_b, udp_b) = bound_loopback_udp_socket();
 
         // A 主动（向 B 的 UDP 地址发 Announce，advertised endpoint = udp_a）。
-        let mut runner_a = spawn_discovery_runner(
+        let mut runner_a = spawn_discovery_runner_with_socket(
             DiscoveryRunnerConfig {
                 bind_addr: udp_a,
                 advertised_endpoints: vec![udp_a],
@@ -650,6 +669,7 @@ mod tests {
                 poll_timeout_ms: 20,
                 ..DiscoveryRunnerConfig::default()
             },
+            socket_a,
             crypto.clone(),
             identity_a.clone(),
             clock.clone(),
@@ -657,7 +677,7 @@ mod tests {
         )
         .unwrap();
         // B 被动：advertised_endpoints 为空（只收公告/验签/tick，不发送 Announce）。
-        let mut runner_b = spawn_discovery_runner(
+        let mut runner_b = spawn_discovery_runner_with_socket(
             DiscoveryRunnerConfig {
                 bind_addr: udp_b,
                 advertised_endpoints: vec![],
@@ -667,6 +687,7 @@ mod tests {
                 poll_timeout_ms: 20,
                 ..DiscoveryRunnerConfig::default()
             },
+            socket_b,
             crypto,
             identity_b.clone(),
             clock.clone(),
