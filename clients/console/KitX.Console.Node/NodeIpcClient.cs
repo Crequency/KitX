@@ -225,10 +225,9 @@ public sealed class NodeIpcClient : IAsyncDisposable
         CancellationToken cancellationToken = default
     )
     {
-        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
-        {
-            ["includeTestOnly"] = includeTestOnly,
-        });
+        var parameters = JsonSerializer.SerializeToElement(
+            new CapabilitiesParamsWire { IncludeTestOnly = includeTestOnly },
+            NodeIpcJsonContext.Default.CapabilitiesParamsWire);
         var frame = await SendRequestAsync(NewRequestId("console-capabilities"), "capabilities", parameters, cancellationToken)
             .ConfigureAwait(false);
         var result = RequireResult(frame, "capabilities");
@@ -260,20 +259,22 @@ public sealed class NodeIpcClient : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(request), "Major must be >= 1.");
 
         var id = string.IsNullOrWhiteSpace(request.RequestId) ? NewRequestId("console") : request.RequestId!;
-        var parameters = new Dictionary<string, object?>
+        var parameters = new InvokeParamsWire
         {
-            ["capability"] = request.Capability,
-            ["major"] = request.Major,
-            ["input"] = request.Input,
+            Capability = request.Capability,
+            Major = request.Major,
+            Input = request.Input,
+            TimeoutMs = request.TimeoutMs,
+            IdempotencyKey = string.IsNullOrWhiteSpace(request.IdempotencyKey) ? null : request.IdempotencyKey,
+            TraceId = string.IsNullOrWhiteSpace(request.TraceId) ? null : request.TraceId,
         };
-        if (request.TimeoutMs is not null)
-            parameters["timeoutMs"] = request.TimeoutMs.Value;
-        if (!string.IsNullOrWhiteSpace(request.IdempotencyKey))
-            parameters["idempotencyKey"] = request.IdempotencyKey;
-        if (!string.IsNullOrWhiteSpace(request.TraceId))
-            parameters["traceId"] = request.TraceId;
 
-        var frame = await SendRequestAsync(id, "invoke", JsonSerializer.SerializeToElement(parameters), cancellationToken)
+        var frame = await SendRequestAsync(
+                id,
+                "invoke",
+                JsonSerializer.SerializeToElement(parameters, NodeIpcJsonContext.Default.InvokeParamsWire),
+                cancellationToken
+            )
             .ConfigureAwait(false);
 
         // An error frame (no status) is a protocol/lifecycle failure, not an invocation result.
@@ -309,10 +310,9 @@ public sealed class NodeIpcClient : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(requestId))
             throw new ArgumentException("requestId must be non-empty.", nameof(requestId));
 
-        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
-        {
-            ["requestId"] = requestId,
-        });
+        var parameters = JsonSerializer.SerializeToElement(
+            new CancelParamsWire { RequestId = requestId },
+            NodeIpcJsonContext.Default.CancelParamsWire);
         var frame = await SendRequestAsync(NewRequestId("console-cancel"), "cancel", parameters, cancellationToken)
             .ConfigureAwait(false);
 
@@ -336,10 +336,9 @@ public sealed class NodeIpcClient : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(invocationId))
             throw new ArgumentException("invocationId must be non-empty.", nameof(invocationId));
 
-        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
-        {
-            ["invocationId"] = invocationId,
-        });
+        var parameters = JsonSerializer.SerializeToElement(
+            new StatusParamsWire { InvocationId = invocationId },
+            NodeIpcJsonContext.Default.StatusParamsWire);
         var frame = await SendRequestAsync(NewRequestId("console-status"), "status", parameters, cancellationToken)
             .ConfigureAwait(false);
         var result = RequireResult(frame, "status");
@@ -394,7 +393,9 @@ public sealed class NodeIpcClient : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(grantId))
             throw new ArgumentException("grantId must be non-empty.", nameof(grantId));
 
-        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?> { ["grantId"] = grantId });
+        var parameters = JsonSerializer.SerializeToElement(
+            new GrantRevokeParamsWire { GrantId = grantId },
+            NodeIpcJsonContext.Default.GrantRevokeParamsWire);
         var frame = await SendRequestAsync(NewRequestId("console-grant-revoke"), "grants.revoke", parameters, cancellationToken)
             .ConfigureAwait(false);
         var result = RequireResult(frame, "grants.revoke");
@@ -410,11 +411,9 @@ public sealed class NodeIpcClient : IAsyncDisposable
     /// <summary>audit.list — audit summaries (newest first by default); never input/output plaintext.</summary>
     public async Task<NodeAuditListResult> GetAuditAsync(int limit = 50, int offset = 0, CancellationToken cancellationToken = default)
     {
-        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
-        {
-            ["limit"] = limit,
-            ["offset"] = offset,
-        });
+        var parameters = JsonSerializer.SerializeToElement(
+            new AuditListParamsWire { Limit = limit, Offset = offset },
+            NodeIpcJsonContext.Default.AuditListParamsWire);
         var frame = await SendRequestAsync(NewRequestId("console-audit"), "audit.list", parameters, cancellationToken)
             .ConfigureAwait(false);
         var result = RequireResult(frame, "audit.list");
@@ -446,26 +445,21 @@ public sealed class NodeIpcClient : IAsyncDisposable
     )
     {
         query ??= new NodeInvocationListQuery();
-        var parameters = new Dictionary<string, object?>
+        var parameters = new InvocationsListParamsWire
         {
-            ["limit"] = query.Limit,
-            ["offset"] = query.Offset,
+            Limit = query.Limit,
+            Offset = query.Offset,
+            Status = string.IsNullOrWhiteSpace(query.Status) ? null : query.Status,
+            Capability = string.IsNullOrWhiteSpace(query.Capability) ? null : query.Capability,
+            Major = query.Major,
+            TraceId = string.IsNullOrWhiteSpace(query.TraceId) ? null : query.TraceId,
+            AgentRunId = string.IsNullOrWhiteSpace(query.AgentRunId) ? null : query.AgentRunId,
         };
-        if (!string.IsNullOrWhiteSpace(query.Status))
-            parameters["status"] = query.Status;
-        if (!string.IsNullOrWhiteSpace(query.Capability))
-            parameters["capability"] = query.Capability;
-        if (query.Major is not null)
-            parameters["major"] = query.Major.Value;
-        if (!string.IsNullOrWhiteSpace(query.TraceId))
-            parameters["traceId"] = query.TraceId;
-        if (!string.IsNullOrWhiteSpace(query.AgentRunId))
-            parameters["agentRunId"] = query.AgentRunId;
 
         var frame = await SendRequestAsync(
                 NewRequestId("console-invocations"),
                 "invocations.list",
-                JsonSerializer.SerializeToElement(parameters),
+                JsonSerializer.SerializeToElement(parameters, NodeIpcJsonContext.Default.InvocationsListParamsWire),
                 cancellationToken
             )
             .ConfigureAwait(false);
@@ -503,24 +497,20 @@ public sealed class NodeIpcClient : IAsyncDisposable
     )
     {
         query ??= new NodeApprovalsListQuery();
-        var parameters = new Dictionary<string, object?>
+        var parameters = new ApprovalsListParamsWire
         {
-            ["limit"] = query.Limit,
-            ["offset"] = query.Offset,
+            Limit = query.Limit,
+            Offset = query.Offset,
+            Status = string.IsNullOrWhiteSpace(query.Status) ? null : query.Status,
+            RunId = string.IsNullOrWhiteSpace(query.RunId) ? null : query.RunId,
+            Source = string.IsNullOrWhiteSpace(query.Source) ? null : query.Source,
+            IncludeResolved = query.IncludeResolved,
         };
-        if (!string.IsNullOrWhiteSpace(query.Status))
-            parameters["status"] = query.Status;
-        if (!string.IsNullOrWhiteSpace(query.RunId))
-            parameters["runId"] = query.RunId;
-        if (!string.IsNullOrWhiteSpace(query.Source))
-            parameters["source"] = query.Source;
-        if (query.IncludeResolved is not null)
-            parameters["includeResolved"] = query.IncludeResolved.Value;
 
         var frame = await SendRequestAsync(
                 NewRequestId("console-approvals"),
                 "approvals.list",
-                JsonSerializer.SerializeToElement(parameters),
+                JsonSerializer.SerializeToElement(parameters, NodeIpcJsonContext.Default.ApprovalsListParamsWire),
                 cancellationToken
             )
             .ConfigureAwait(false);
@@ -573,20 +563,18 @@ public sealed class NodeIpcClient : IAsyncDisposable
         if (decision is not ("approve" or "deny"))
             throw new ArgumentException("decision must be approve or deny.", nameof(decision));
 
-        var parameters = new Dictionary<string, object?>
+        var parameters = new ApprovalResolveParamsWire
         {
-            ["approvalId"] = approvalId,
-            ["decision"] = decision,
+            ApprovalId = approvalId,
+            Decision = decision,
+            Reason = string.IsNullOrWhiteSpace(reason) ? null : reason,
+            ExpectedCardDigest = string.IsNullOrWhiteSpace(expectedCardDigest) ? null : expectedCardDigest,
         };
-        if (!string.IsNullOrWhiteSpace(reason))
-            parameters["reason"] = reason;
-        if (!string.IsNullOrWhiteSpace(expectedCardDigest))
-            parameters["expectedCardDigest"] = expectedCardDigest;
 
         var frame = await SendRequestAsync(
                 NewRequestId("console-approval-resolve"),
                 "approvals.resolve",
-                JsonSerializer.SerializeToElement(parameters),
+                JsonSerializer.SerializeToElement(parameters, NodeIpcJsonContext.Default.ApprovalResolveParamsWire),
                 cancellationToken
             )
             .ConfigureAwait(false);
@@ -602,21 +590,18 @@ public sealed class NodeIpcClient : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        var parameters = new Dictionary<string, object?>
+        var parameters = new AgentRunStartParamsWire
         {
-            ["kind"] = "agent",
-            ["goal"] = request.Goal,
-            ["script"] = request.Script,
+            Goal = request.Goal,
+            Script = request.Script,
+            GoalId = string.IsNullOrWhiteSpace(request.GoalId) ? null : request.GoalId,
+            TraceId = string.IsNullOrWhiteSpace(request.TraceId) ? null : request.TraceId,
         };
-        if (!string.IsNullOrWhiteSpace(request.GoalId))
-            parameters["goalId"] = request.GoalId;
-        if (!string.IsNullOrWhiteSpace(request.TraceId))
-            parameters["traceId"] = request.TraceId;
 
         var frame = await SendRequestAsync(
                 NewRequestId("console-run-start"),
                 "run.start",
-                JsonSerializer.SerializeToElement(parameters),
+                JsonSerializer.SerializeToElement(parameters, NodeIpcJsonContext.Default.AgentRunStartParamsWire),
                 cancellationToken
             )
             .ConfigureAwait(false);
@@ -634,7 +619,9 @@ public sealed class NodeIpcClient : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(runId))
             throw new ArgumentException("runId must be non-empty.", nameof(runId));
 
-        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?> { ["runId"] = runId });
+        var parameters = JsonSerializer.SerializeToElement(
+            new RunIdParamsWire { RunId = runId },
+            NodeIpcJsonContext.Default.RunIdParamsWire);
         var frame = await SendRequestAsync(NewRequestId("console-run-status"), "run.status", parameters, cancellationToken)
             .ConfigureAwait(false);
         var result = RequireResult(frame, "run.status");
@@ -691,7 +678,9 @@ public sealed class NodeIpcClient : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(runId))
             throw new ArgumentException("runId must be non-empty.", nameof(runId));
 
-        var parameters = JsonSerializer.SerializeToElement(new Dictionary<string, object?> { ["runId"] = runId });
+        var parameters = JsonSerializer.SerializeToElement(
+            new RunIdParamsWire { RunId = runId },
+            NodeIpcJsonContext.Default.RunIdParamsWire);
         var frame = await SendRequestAsync(NewRequestId("console-run-cancel"), "run.cancel", parameters, cancellationToken)
             .ConfigureAwait(false);
         var result = RequireResult(frame, "run.cancel");
@@ -726,17 +715,17 @@ public sealed class NodeIpcClient : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(expectedCardDigest))
             throw new ArgumentException("expectedCardDigest must be non-empty.", nameof(expectedCardDigest));
 
-        var parameters = new Dictionary<string, object?>
+        var parameters = new RunAuthorizeParamsWire
         {
-            ["runId"] = runId,
-            ["approvalId"] = approvalId,
-            ["expectedCardDigest"] = expectedCardDigest,
+            RunId = runId,
+            ApprovalId = approvalId,
+            ExpectedCardDigest = expectedCardDigest,
         };
 
         var frame = await SendRequestAsync(
                 NewRequestId("console-run-authorize"),
                 "run.authorize",
-                JsonSerializer.SerializeToElement(parameters),
+                JsonSerializer.SerializeToElement(parameters, NodeIpcJsonContext.Default.RunAuthorizeParamsWire),
                 cancellationToken
             )
             .ConfigureAwait(false);
@@ -754,16 +743,18 @@ public sealed class NodeIpcClient : IAsyncDisposable
     public Task<NodeWorkflowValidateResult> ValidateWorkflowAsync(string definitionJsonText, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(definitionJsonText);
-        return ValidateWorkflowCoreAsync(JsonSerializer.SerializeToElement(definitionJsonText), cancellationToken);
+        return ValidateWorkflowCoreAsync(
+            JsonSerializer.SerializeToElement(definitionJsonText, NodeIpcJsonContext.Default.String),
+            cancellationToken);
     }
 
     private async Task<NodeWorkflowValidateResult> ValidateWorkflowCoreAsync(JsonElement workflow, CancellationToken cancellationToken)
     {
-        var parameters = new Dictionary<string, object?> { ["workflow"] = workflow };
+        var parameters = new WorkflowValidateParamsWire { Workflow = workflow };
         var frame = await SendRequestAsync(
                 NewRequestId("console-workflow-validate"),
                 "workflow.validate",
-                JsonSerializer.SerializeToElement(parameters),
+                JsonSerializer.SerializeToElement(parameters, NodeIpcJsonContext.Default.WorkflowValidateParamsWire),
                 cancellationToken
             )
             .ConfigureAwait(false);
@@ -882,30 +873,23 @@ public sealed class NodeIpcClient : IAsyncDisposable
         if (request.Workflow.ValueKind is not (JsonValueKind.Object or JsonValueKind.String))
             throw new ArgumentException("Workflow must be a JSON object or JSON text string.", nameof(request));
 
-        var parameters = new Dictionary<string, object?>
+        if (request.Inputs is { ValueKind: not JsonValueKind.Object })
+            throw new ArgumentException("Inputs must be a JSON object keyed by workflow input name.", nameof(request));
+
+        var parameters = new WorkflowRunStartParamsWire
         {
-            ["kind"] = "workflow",
-            ["workflow"] = request.Workflow,
+            Workflow = request.Workflow,
+            Inputs = request.Inputs,
+            RunId = string.IsNullOrWhiteSpace(request.RunId) ? null : request.RunId,
+            TraceId = string.IsNullOrWhiteSpace(request.TraceId) ? null : request.TraceId,
+            Deadline = request.DeadlineMs,
+            AuthorizationPlanDigest = string.IsNullOrWhiteSpace(request.AuthorizationPlanDigest) ? null : request.AuthorizationPlanDigest,
         };
-        if (request.Inputs is { } inputs)
-        {
-            if (inputs.ValueKind != JsonValueKind.Object)
-                throw new ArgumentException("Inputs must be a JSON object keyed by workflow input name.", nameof(request));
-            parameters["inputs"] = inputs;
-        }
-        if (!string.IsNullOrWhiteSpace(request.RunId))
-            parameters["runId"] = request.RunId;
-        if (!string.IsNullOrWhiteSpace(request.TraceId))
-            parameters["traceId"] = request.TraceId;
-        if (request.DeadlineMs is not null)
-            parameters["deadline"] = request.DeadlineMs.Value;
-        if (!string.IsNullOrWhiteSpace(request.AuthorizationPlanDigest))
-            parameters["authorizationPlanDigest"] = request.AuthorizationPlanDigest;
 
         var frame = await SendRequestAsync(
                 NewRequestId("console-workflow-run-start"),
                 "run.start",
-                JsonSerializer.SerializeToElement(parameters),
+                JsonSerializer.SerializeToElement(parameters, NodeIpcJsonContext.Default.WorkflowRunStartParamsWire),
                 cancellationToken
             )
             .ConfigureAwait(false);
@@ -937,16 +921,17 @@ public sealed class NodeIpcClient : IAsyncDisposable
         if (limit is < 0)
             throw new ArgumentOutOfRangeException(nameof(limit), "limit must be non-negative.");
 
-        var parameters = new Dictionary<string, object?> { ["runId"] = runId };
-        if (afterSeq is not null)
-            parameters["afterSeq"] = afterSeq.Value;
-        if (limit is not null)
-            parameters["limit"] = limit.Value;
+        var parameters = new WorkflowTraceParamsWire
+        {
+            RunId = runId,
+            AfterSeq = afterSeq,
+            Limit = limit,
+        };
 
         var frame = await SendRequestAsync(
                 NewRequestId("console-run-trace"),
                 "run.trace",
-                JsonSerializer.SerializeToElement(parameters),
+                JsonSerializer.SerializeToElement(parameters, NodeIpcJsonContext.Default.WorkflowTraceParamsWire),
                 cancellationToken
             )
             .ConfigureAwait(false);
@@ -1031,16 +1016,15 @@ public sealed class NodeIpcClient : IAsyncDisposable
                 if (process is null)
                     throw new NodeIpcException("transport.closed", "The Node connection is closed.");
 
-                var frame = new Dictionary<string, object?>
+                var frame = new NodeIpcRequestFrameWire
                 {
-                    ["protocol"] = ProtocolVersion,
-                    ["id"] = id,
-                    ["method"] = method,
+                    Protocol = ProtocolVersion,
+                    Id = id,
+                    Method = method,
+                    Params = parameters,
                 };
-                if (parameters is not null)
-                    frame["params"] = parameters.Value;
 
-                var json = JsonSerializer.Serialize(frame);
+                var json = JsonSerializer.Serialize(frame, NodeIpcJsonContext.Default.NodeIpcRequestFrameWire);
                 if (Encoding.UTF8.GetByteCount(json) > MaxFrameBytes)
                     throw new NodeIpcException("protocol.frame_too_large", "Request frame exceeds 4 MiB.");
 

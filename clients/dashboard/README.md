@@ -24,9 +24,10 @@ Standard、Avalonia 11、FluentAvalonia、Material.Icons 或 Material.Avalonia �
 | KitX.Dashboard.App/ | Avalonia 12.2.2 桌面应用（net10.0，NativeAOT-ready），左侧导航 AppShell + 四个页面 |
 | KitX.Dashboard.Core/ | BCL-only 的 DashboardSession：复用 KitX.Console.Node，读取 capabilities / grants / invocations / audit，触发 kitx.system.info@1 |
 | KitX.Dashboard.Smoke/ | 无窗口 selftest：真实 Node 的 ready/能力/grants/permission.denied/活动断言 |
+| KitX.Console.Node.SerializationSmoke/ | Console.Node 的最小 source-gen wire-shape smoke（30 checks）：请求 payload 的字段顺序/大小写/可选省略/null 语义 exact match |
 
 依赖方向：App -> Core -> ..\..\console\KitX.Console.Node（另在 App / Smoke 直接
-ProjectReference Node 以使用 DTO）。**没有复制 NodeIpcClient，没有修改 Console / Node / 旧 Dashboard。**
+ProjectReference Node 以使用 DTO）。**没有复制 NodeIpcClient；本轮只把共享 KitX.Console.Node 的 JSON 序列化迁到 source-gen，未改 Console App UI / 旧 Dashboard 功能。**
 
 ## 这一片做了什么
 
@@ -55,7 +56,7 @@ ProjectReference Node 以使用 DTO）。**没有复制 NodeIpcClient，没有�
 要求 .NET SDK 10（net10.0）和本机 kitx-node(.exe)（例如主仓库的
 target/debug/kitx-node.exe）。命令在仓库根执行：
 
-`@powershell
+```powershell
 # 构建 App / Smoke（限流；实际验证值 0 warnings / 0 errors）
 dotnet build clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -m:4 -nodeReuse:false
 dotnet build clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj -m:4 -nodeReuse:false
@@ -66,14 +67,14 @@ dotnet run --project clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csp
 # Headless selftest（真实 Node；默认 u-local）
 dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe
 # 可选显式 dev-test 验证：--dev-test-identity dashboard-smoke
-`@
+```
 
 若 12.2.2 没有在本机 global cache，restore 时临时加正规 source 即可（不改
 仓库 nuget.config / 全局配置）：
 
-`@powershell
+```powershell
 dotnet restore clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj --source https://api.nuget.org/v3/index.json -m:4 -nodeReuse:false
-`@
+```
 
 ### 命令行
 
@@ -92,6 +93,7 @@ App csproj 配置：
 - PublishAot=true、IsAotCompatible=true
 - AvaloniaUseCompiledBindingsByDefault=true；MainWindow 也设 x:CompileBindings="True"，
   所有 DataTemplate 都带 x:DataType。
+- 共享 KitX.Console.Node 的 JSON 是 source-generated：NodeIpcJsonContext + 17 个 wire payload 类型；全部 19 个 JsonSerializer 调用点走 JsonTypeInfo 重载，JsonElement / JSON string 字段保持原 NDJSON 形状；App csproj 无 JsonSerializerIsReflectionEnabledByDefault / 无 NoWarn IL2026;IL3050。
 - 没有运行时 XAML 加载/反射 ViewModel 定位；资源以 AvaloniaResource 打包。
 - 按 [Avalonia NativeAOT 官方指南](https://docs.avaloniaui.net/docs/deployment/native-aot) 和
   [Avalonia 12 breaking changes](https://docs.avaloniaui.net/docs/avalonia12-breaking-changes)
@@ -99,33 +101,33 @@ App csproj 配置：
 
 **实际验证（2026-12-28，win-x64，BelowNormal）**
 
-`@powershell
+```powershell
 dotnet restore clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -r win-x64 --source https://api.nuget.org/v3/index.json -m:4 -nodeReuse:false
 dotnet publish clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -c Release -r win-x64 --no-restore -m:4 -nodeReuse:false
 # exit 0；最终 publish warnings 0 / errors 0
-`@
+```
 
 - NativeAOT 发布成功，输出位于
   clients/dashboard/KitX.Dashboard.App/bin/Release/net10.0/win-x64/publish/。
-- KitX.Dashboard.App.exe：**22,193,152 bytes**（约 21.2 MiB，native PE）。
-- 运行所需非 PDB 文件合计 **41,032,232 bytes**（约 39.1 MiB：exe + libSkiaSharp.dll +
+- KitX.Dashboard.App.exe：**21,684,224 bytes**（约 20.7 MiB，native PE）。
+- 运行所需非 PDB 文件合计 **40,523,304 bytes**（约 38.6 MiB：exe + libSkiaSharp.dll +
   av_libglesv2.dll + libHarfBuzzSharp.dll）。
-- 整个 publish 目录 **230,245,980 bytes**（约 219.6 MiB；其中 5 个 .pdb 调试符号共 189,213,748 bytes）。
+- 整个 publish 目录 **221,197,628 bytes**（约 211.0 MiB；其中 5 个 .pdb 调试符号共 180,674,324 bytes）。
 - 实际运行 native exe 验证：
   - KitX.Dashboard.App.exe --version → exit 0（KitX Dashboard 0.1.0-preview (Avalonia 12.2.2, net10.0)）；
   - KitX.Dashboard.App.exe --node <kitx-node> --auto-invoke-info --auto-close-ms 12000
     → exit 0，12.7s；日志：connected ... capabilities=6 grants=0 isolated=false；
     system.info status=failed error=permission.denied（u-local 真实拒绝）。
 - 开发构建也实际跑过同样自动连接 + --auto-invoke-info（exit 0，13.2s）。
-- 显式 dev-test opt-in 的 native exe 也验证过：--dev-test-identity dashboard-aot → exit 0，12.5s；isolated=true、grants=1，system.info succeeded（这是仅开发验证身份，不是默认）。
+- 显式 dev-test opt-in 的 native exe 也验证过：--dev-test-identity dashboard-aot → exit 0，12.8s；isolated=true、grants=1，system.info succeeded（这是仅开发验证身份，不是默认）。
 
-**已知 AOT 边界（透明记录）**：共享的 KitX.Console.Node 仍用 System.Text.Json 反射序列化
-几个小的协议字典，首次 publish 报了 14 条来自该依赖的 IL2026/IL3050
-（7 个调用点 × 2）。由于本片不改 Console，App 显式启用
-JsonSerializerIsReflectionEnabledByDefault=true，
-并在 App csproj 里仅针对 IL2026;IL3050 做了有注释的 NoWarn；真实 NativeAOT exe 已走通
-连接 / capabilities / grants / invocations / audit / invoke，故不是仅靠抑制。后续应把
-KitX.Console.Node 迁到 source-generated JSON（共享库改动，另开任务）。
+**AOT / JSON 状态（2026-12-28，source-gen 已完成）**：KitX.Console.Node 已迁移到
+System.Text.Json source generation（NodeIpcJsonContext + NodeIpcRequestFrameWire + 各请求 params wire 类型；
+全部原 Dictionary 反射调用改为 JsonTypeInfo 重载，JsonElement/JSON string 字段保持原 NDJSON 形状）。
+Dashboard App csproj 已移除 JsonSerializerIsReflectionEnabledByDefault=true 与 NoWarn IL2026;IL3050；
+最终 NativeAOT publish（含 -p:TreatWarningsAsErrors=true）exit 0 / **0 warnings**，此前 14 条来自
+Console.Node 的 IL2026/IL3050 真正清零，不再依赖任何反射 fallback。SerializationSmoke exact-shape
+30 checks PASS；真实 native exe 的 u-local（permission.denied）与 dev-test opt-in（succeeded）均再次通过。
 
 ## Headless Smoke
 
@@ -139,9 +141,12 @@ KitX.Console.Node 迁到 source-generated JSON（共享库改动，另开任务�
 
 ## 验证记录（2026-12-28）
 
-- App build：exit 0，**0 warnings / 0 errors**；Smoke build：exit 0，**0 warnings / 0 errors**。
+- source-gen 后：Console App / Smoke build 与 Dashboard App（Release win-x64）/ Smoke build 均 exit 0、**0 warnings / 0 errors**（-p:TreatWarningsAsErrors=true）。
+- Console.Node.SerializationSmoke：PASS checks=30 failures=0（所有 wire payload exact shape）。
+- Console Smoke：[smoke] passed=30 failed=0；7 个 Console probes（default/dev、workflow plan/plan-approval/wrong-digest/approval/cancel）全 exit 0。
 - Dashboard Smoke u-local：18 checks PASS；dev-test：16 checks PASS。
-- 真实 Debug 窗口（--auto-invoke-info + --auto-close-ms 12000）：exit 0，13.2s；
+- 真实 Debug 窗口（--auto-invoke-info + --auto-close-ms 12000）：exit 0，13.2s（本轮之前测得）；
   连接真实 Node capabilities=6 grants=0 isolated=false → 真实 permission.denied。
-- NativeAOT 发布：exit 0，0 warnings；native exe --version 与真实窗口自动连接/invoke exit 0。
-- 本片不修改 CI / Dependabot（之后由 CI 负责接入）；未动 main worktree / Console / 旧 Dashboard。
+- NativeAOT 发布（TreatWarningsAsErrors）：exit 0，0 warnings；native exe --version exit 0；
+  native exe auto connect/invoke exit 0（12.7s）；dev-test native exit 0（12.8s，succeeded）。
+- 本轮未改 CI workflow / Dependabot；未动 main worktree / Console App UI / 旧 Dashboard 功能（共享 Console.Node 仅 sourcegen JSON 迁移）。
