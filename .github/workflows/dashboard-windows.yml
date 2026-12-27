@@ -1,0 +1,245 @@
+name: Dashboard · New slice
+
+# CI gate for the NEW Dashboard slice (clients/dashboard/**), distinct from the legacy
+# clients/desktop Dashboard and from Console. Headless only; no desktop UI automation.
+# Builds the real kitx-node binary (kitx-cli's "kitx-node" bin, Rust 1.101.0), builds
+# Dashboard App/Smoke on .NET 10 (warnings as errors), runs both Smoke modes with a
+# node path argument, then verifies the NativeAOT win-x64 publish and its --version CLI.
+# Required-check context (this job's name): Windows · Dashboard new slice gate
+# Docs: engineering/ci/README.md.
+
+on:
+  push:
+    branches:
+      - "dev=main"
+  pull_request:
+    branches:
+      - "dev=main"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dashboard-windows-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  dashboard-windows:
+    name: Windows · Dashboard new slice gate
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_UI_LANGUAGE: "en-US"
+      KITX_STANDARD: ${{ github.workspace }}/standard
+      KITX_STANDARD_DIR: ${{ github.workspace }}/standard
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          clean: true
+          persist-credentials: false
+
+      - name: Assert clean checkout
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Dirty checkout::checkout 后工作树不是干净的'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host "HEAD: $(git rev-parse HEAD)"
+
+      - name: Setup Rust 1.101.0 (pinned by rust-toolchain.toml)
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rustcVersion = (& rustc --version | Out-String).Trim()
+          $cargoVersion = (& cargo --version | Out-String).Trim()
+          Write-Host $rustcVersion
+          Write-Host $cargoVersion
+          if ($rustcVersion -notmatch '^rustc 1\.101\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustcVersion"; exit 1 }
+
+      - name: Setup .NET SDK 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      # Download caches only; never cache target/, bin/ or obj/.
+      - name: Restore dependency download caches (non-authoritative)
+        id: cache-deps
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.nuget/packages
+          key: dashboard-windows-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock', 'nuget.config', 'engineering/ci/m1-dotnet/global.json', 'clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj', 'clients/dashboard/KitX.Dashboard.Core/KitX.Dashboard.Core.csproj', 'clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj', 'clients/console/KitX.Console.Node/KitX.Console.Node.csproj', '.github/workflows/dashboard-windows.yml') }}
+          restore-keys: |
+            dashboard-windows-deps-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Record Dashboard CI context
+        working-directory: engineering/ci/m1-dotnet
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE/artifacts/dashboard-windows" | Out-Null
+          $dotnetVersion = (& dotnet --version | Out-String).Trim()
+          $rustcVersion = (& rustc --version | Out-String).Trim()
+          $cargoVersion = (& cargo --version | Out-String).Trim()
+          $lines = @(
+            "commit=$env:GITHUB_SHA",
+            "event=$env:GITHUB_EVENT_NAME",
+            "ref=$env:GITHUB_REF",
+            "runner_os=$env:RUNNER_OS",
+            "rustc=$rustcVersion",
+            "cargo=$cargoVersion",
+            "dotnet=$dotnetVersion"
+          )
+          $lines | Set-Content -LiteralPath "$env:GITHUB_WORKSPACE/artifacts/dashboard-windows/context.txt" -Encoding utf8
+          $lines | ForEach-Object { Write-Host $_ }
+          if ($dotnetVersion -notmatch '^10\.') { Write-Host "::error title=Unexpected .NET SDK::got $dotnetVersion, expected 10.x"; exit 1 }
+          if ($rustcVersion -notmatch '^rustc 1\.101\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustcVersion"; exit 1 }
+
+      - name: Build real kitx-node (kitx-cli bin, cargo -j 4)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          New-Item -ItemType Directory -Force -Path artifacts/dashboard-windows/logs | Out-Null
+          cargo build -p kitx-cli --bin kitx-node --locked -j 4 2>&1 | Tee-Object -FilePath artifacts/dashboard-windows/logs/00-kitx-node-build.log
+          $code = $LASTEXITCODE
+          Write-Host "kitx-node build exit=$code"
+          if ($code -ne 0) { exit $code }
+          $node = Join-Path (Get-Location) 'target\debug\kitx-node.exe'
+          if (-not (Test-Path -LiteralPath $node -PathType Leaf)) { Write-Host "::error title=Missing kitx-node binary::expected $node"; exit 1 }
+          Write-Host "kitx-node binary: $node"
+
+      # nuget.config lists only dotnet-experimental. Pass a CLI-only nuget.org source
+      # for this restore (no repo/global config change) to fetch Avalonia 12.2.2.
+      - name: Restore Dashboard App (win-x64; temporary nuget.org source)
+        working-directory: engineering/ci/m1-dotnet
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\01-restore-app.log'
+          $project = Join-Path $root 'clients\dashboard\KitX.Dashboard.App\KitX.Dashboard.App.csproj'
+          dotnet restore $project -r win-x64 --source https://api.nuget.org/v3/index.json -m:4 -nodeReuse:false 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "Dashboard App restore exit=$code"
+          exit $code
+
+      - name: Build Dashboard App (Release win-x64; warnings as errors)
+        working-directory: engineering/ci/m1-dotnet
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\02-build-app.log'
+          $project = Join-Path $root 'clients\dashboard\KitX.Dashboard.App\KitX.Dashboard.App.csproj'
+          dotnet build $project -c Release -r win-x64 --no-restore -m:4 -nodeReuse:false -p:TreatWarningsAsErrors=true 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "Dashboard App build exit=$code"
+          exit $code
+
+      - name: Publish Dashboard App NativeAOT (Release win-x64)
+        working-directory: engineering/ci/m1-dotnet
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\03-publish-aot.log'
+          $project = Join-Path $root 'clients\dashboard\KitX.Dashboard.App\KitX.Dashboard.App.csproj'
+          dotnet publish $project -c Release -r win-x64 --no-restore -m:4 -nodeReuse:false -p:TreatWarningsAsErrors=true 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "Dashboard NativeAOT publish exit=$code"
+          exit $code
+
+      - name: Verify NativeAOT output and --version CLI
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $exe = Join-Path $root 'clients\dashboard\KitX.Dashboard.App\bin\Release\net10.0\win-x64\publish\KitX.Dashboard.App.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Write-Host "::error title=NativeAOT output missing::expected $exe"; exit 1 }
+          $versionOutput = (& $exe --version 2>&1 | Tee-Object -FilePath (Join-Path $root 'artifacts\dashboard-windows\logs\04-native-version.log') | Out-String).Trim()
+          $code = $LASTEXITCODE
+          Write-Host "Dashboard NativeAOT --version exit=$code"
+          Write-Host $versionOutput
+          $expected = 'KitX Dashboard 0.1.0-preview (Avalonia 12.2.2, net10.0)'
+          if ($code -ne 0 -or $versionOutput -ne $expected) { Write-Host "::error title=Unexpected NativeAOT --version::exit=$code output=$versionOutput"; exit 1 }
+
+      - name: Restore Dashboard Smoke (temporary nuget.org source)
+        working-directory: engineering/ci/m1-dotnet
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\05-restore-smoke.log'
+          $project = Join-Path $root 'clients\dashboard\KitX.Dashboard.Smoke\KitX.Dashboard.Smoke.csproj'
+          dotnet restore $project --source https://api.nuget.org/v3/index.json -m:4 -nodeReuse:false 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "Dashboard Smoke restore exit=$code"
+          exit $code
+
+      - name: Build Dashboard Smoke (Release; warnings as errors)
+        working-directory: engineering/ci/m1-dotnet
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\06-build-smoke.log'
+          $project = Join-Path $root 'clients\dashboard\KitX.Dashboard.Smoke\KitX.Dashboard.Smoke.csproj'
+          dotnet build $project -c Release --no-restore -m:4 -nodeReuse:false -p:TreatWarningsAsErrors=true 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          Write-Host "Dashboard Smoke build exit=$code"
+          exit $code
+
+      - name: Dashboard Smoke — u-local (expect checks=18 failures=0)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $smokeExe = Join-Path $root 'clients\dashboard\KitX.Dashboard.Smoke\bin\Release\net10.0\KitX.Dashboard.Smoke.exe'
+          $node = Join-Path $root 'target\debug\kitx-node.exe'
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\07-smoke-u-local.log'
+          $out = (& $smokeExe --node $node 2>&1 | Tee-Object -FilePath $log | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host $out
+          Write-Host "Dashboard Smoke u-local exit=$code"
+          if ($code -ne 0) { exit $code }
+          if (-not $out.Contains('[dashboard-smoke] PASS checks=18 failures=0 mode=u-local')) { Write-Host '::error title=Dashboard Smoke u-local mismatch::expected [dashboard-smoke] PASS checks=18 failures=0 mode=u-local'; exit 1 }
+
+      - name: Dashboard Smoke — explicit --dev-test-identity dashboard-smoke (expect checks=16 failures=0)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $smokeExe = Join-Path $root 'clients\dashboard\KitX.Dashboard.Smoke\bin\Release\net10.0\KitX.Dashboard.Smoke.exe'
+          $node = Join-Path $root 'target\debug\kitx-node.exe'
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\08-smoke-dev-test.log'
+          $out = (& $smokeExe --node $node --dev-test-identity dashboard-smoke 2>&1 | Tee-Object -FilePath $log | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host $out
+          Write-Host "Dashboard Smoke dev-test exit=$code"
+          if ($code -ne 0) { exit $code }
+          if (-not $out.Contains('[dashboard-smoke] PASS checks=16 failures=0 mode=dev-test')) { Write-Host '::error title=Dashboard Smoke dev-test mismatch::expected [dashboard-smoke] PASS checks=16 failures=0 mode=dev-test'; exit 1 }
+
+      - name: Assert worktree stays clean after Dashboard run
+        if: success()
+        run: |
+          $status = git status --porcelain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($status) {
+            Write-Host '::error title=Worktree polluted::Dashboard build/smoke left files in the worktree'
+            $status | ForEach-Object { Write-Host $_ }
+            exit 1
+          }
+          Write-Host 'Worktree clean: build output and logs stayed ignored.'
+
+      - name: Upload Dashboard CI evidence (always)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dashboard-windows-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/dashboard-windows
+          if-no-files-found: warn
+          retention-days: 14
