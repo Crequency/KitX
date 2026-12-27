@@ -2,6 +2,8 @@
 
 本目录是 KitX Relaunch M0 的 **CI / 工程编排配置** 入口，责任人 `m0-ci-engineering`，覆盖 `m0-foundation.md` 的 §6 与 `kickoff.md` 的 D 工作包。
 
+> **2026-12-27 Rust toolchain 更新**：根 `rust-toolchain.toml` 固定 **1.101.0**（components 仅 `rustfmt`；各 `Cargo.toml` 的 MSRV `rust-version = "1.99"` 不变），M1–M4 workflow 已同步 1.101.0。以下 2026-12-18 的 M0 状态文字是历史快照；`.cheese/workspace.json` 的 Cheese tools 仍固定 1.99.0，属 M0/Cheese 范围，本轮未改。
+
 写范围：`.github/workflows/**`、`engineering/**`，以及 Lead 后续授权的 `.cheese/**`（用于落盘 `KitX/.cheese/workspace.json`）；Cheese、runtime、hello-kitx 与其他模块的文件只读。工程计划与进度记录在仓库外工作区的 relaunch 记录中（不随仓库分发）。
 
 ## 当前内容

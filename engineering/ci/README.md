@@ -2,6 +2,13 @@
 
 2026-12-17 · 责任人 `m0-ci-engineering`（M0 D + M0 `6）· 入口：[engineering/README.md](../README.md)
 
+## 2026-12-27 补：Rust toolchain 1.101.0 upgrade
+
+- `rust-toolchain.toml` 1.99.0 → **1.101.0**；M1/M2/M3/M4 四个 workflow 的 setup step、`rustup toolchain install` 与 `rustc` 断言同步到 1.101.0。M0 workflow 走 Cheese，不直接安装 Rust（本轮不碰 `.cheese/` 或 M0 pipeline；其 `.cheese/workspace.json` 仍固定 1.99.0）。
+- `rust-toolchain.toml` components 只保留 `rustfmt`（与 M3/M4 workflow 一致；全 repo 无 clippy gate，M1/M2 仍 `--profile minimal` 并依赖 toolchain 文件的 rustfmt）。
+- 各 `Cargo.toml` 的 `rust-version = "1.99"` **保持 MSRV 1.99 不变**（新 compiler 向后兼容，不把 MSRV 提升混入工具链 PR）。
+- Cargo.lock 只做 4 个 semver-compatible 更新：cc 1.14.0→1.16.0、curve25519-dalek 4.1.3→4.1.4、libc 0.2.191→0.2.192、proc-macro2 1.0.107→1.0.112；未升 major。
+
 ## 2026-12-27 CI 优化与当前基线（`ci/optimize-gates`，base `b0843fc1`）
 
 - **当前基线与 de-dupe（2026-12-27）**：**full workspace gate 只由 required `M2 · Kernel integration` 唯一承担**：`cargo check --workspace --all-targets`、`cargo test --workspace --locked`、`cargo build --workspace --all-targets`（M2 build 升级为 all-targets）；baseline workspace **995 passed / 0 failed / 3 ignored**（121 blocks）；M2 仍 11 steps。**同一 PR 的五个 required checks 一起判断；M3/M4 不再跑或断言 workspace gate，不是独立全量 gate。** **M3 stage-specific gate：53/53 PASS / 30 suites**（node-cli-loopback **254**、node-lib **127**、agent_cli **13**、FFI 40、gateway openai_compat 19/1 ignored、gateway lib 5、agent-runtime lib 96，其余原阈值；35 steps / 27 logs）。**M4 stage-specific gate：17/17 PASS / 13 suites**（node-lib127、agent-runtime-lib96 等，其余原阈值；22 steps / 14 logs）。去重前 run 52015474245 / 52015473809 的 workspace 结果仅作历史基线。
@@ -12,7 +19,7 @@
   - **下载缓存**：M1–M4 新增 `actions/cache` 恢复 `~/.cargo/registry`、`~/.cargo/git`；M1 另加 `~/.nuget/packages`；**不缓存 `target/` 或构建产物**。key 为各自 `<mN>-ci-deps-<os>-<arch>-` + `hashFiles(rust-toolchain.toml, Cargo.toml, Cargo.lock, …工作流自身)`（M1 含 `sdk/rust/Cargo.lock`、`tools/kitx-conformance/Cargo.lock`），并沿用前缀 `restore-keys`。
   - **Action SHA pin**：五个 workflow 的 action 升级并 pin 到 40 位 commit SHA（行尾版本注释）：`actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`、`actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0`、`actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0`、`actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2`、`dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0`；版本 tag 经 GitHub API 解 annotated tag 到 commit。
   - **Dependabot**：`.github/dependabot.yml` 以 weekly 覆盖 `github-actions`、`cargo`、`nuget`；每类一个 group 仅 minor/patch，major 保持单条 PR；SHA pin 下自动更新。
-  - **清理 component**：M1/M2 去掉未使用的 `rustfmt` + `clippy` 显式安装（只 `--profile minimal`）；M3/M4 去 `clippy`、保留 `rustfmt`。全 repo workflow 无 clippy gate；`rust-toolchain.toml` 未改。
+  - **清理 component**：M1/M2 去掉未使用的 `rustfmt` + `clippy` 显式安装（只 `--profile minimal`）；M3/M4 去 `clippy`、保留 `rustfmt`。全 repo workflow 无 clippy gate；当时 `rust-toolchain.toml` 未改；2026-12-27 工具链升级时 components 去掉 clippy，只保留 rustfmt。
   - **M3/M4 workspace gate 去重（2026-12-27 续）**：M3/M4 删除重复的 `cargo check --workspace --all-targets`、`cargo test --workspace`、`cargo build --workspace --all-targets` 三条步骤以及 `01-check.log`/`02-test.log`/`03-build-all.log` 的 gate 断言与 suite；full workspace gate 唯一归 required M2（build 升级 `--all-targets`）。M3/M4 保留所有 stage-specific 测试；gate 从 56→53 checks、31→30 suites、30→27 logs、38→35 steps；M4 从 20→17 checks、14→13 suites、17→14 logs、25→22 steps。fmt log 仍为 `05-fmt.log`，并修正 fmt check 在 ok=true 时 detail 误写 missing 的文案。
   - **步骤数**：M1 16、M2 11、M3 35、M4 22 steps（M3/M4 去重各 -3；M1–M4 各保留 cache 恢复 step）。以下 2026-12-21 及更早的逐节明细保留为历史快照（其中旧 workspace 数字与独立 gate 说法是去重前状态）。
 
@@ -55,7 +62,7 @@
 ## M1 Standard CI（`.github/workflows/m1-standard.yml`）
 
 - **触发**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m1-standard-<ref>`；`cancel-in-progress` 只在 `pull_request` 为 true（旧 PR run 取消；push 不取消）。2026-12-27 同步 CI 优化见文首。
-- **工具链**：Rust `1.99.0`（`rustup toolchain install 1.99.0 --profile minimal`；根 `rust-toolchain.toml` 固定）；.NET SDK 10（`actions/setup-dotnet@v6.1.0`，commit SHA pin，`dotnet-version: '10.0.x'`）；Dart `3.13.5`（`dart-lang/setup-dart@v1.9.0`，commit SHA pin，`sdk: '3.13.5'`）。2026-12-17 查 `releases-index.json` 显示 .NET latest SDK `10.0.405`；Dart archive 的 3.13.5 VERSION 存在（date 2026-09-29）。
+- **工具链**：Rust `1.101.0`（`rustup toolchain install 1.101.0 --profile minimal`；根 `rust-toolchain.toml` 固定）；.NET SDK 10（`actions/setup-dotnet@v6.1.0`，commit SHA pin，`dotnet-version: '10.0.x'`）；Dart `3.13.5`（`dart-lang/setup-dart@v1.9.0`，commit SHA pin，`sdk: '3.13.5'`）。2026-12-17 查 `releases-index.json` 显示 .NET latest SDK `10.0.405`；Dart archive 的 3.13.5 VERSION 存在（date 2026-09-29）。
 - **`engineering/ci/m1-dotnet/global.json` 的作用**：KitX 根没有 global.json；多 SDK 并存时 `dotnet --version` 会选 runner 最新（11.x，M0 首跑已见）。该文件 `{ "version": "10.0.100", "rollForward": "latestFeature", "allowPrerelease": false }` 让 .NET muxer 选中已装的 10.0.x；因此 “Record toolchain versions” 与 `dotnet build` 两步的 `working-directory` 均为 `engineering/ci/m1-dotnet`（build 传入 `$env:GITHUB_WORKSPACE/sdk/dotnet/...csproj` 绝对路径）。若版本断言不是 `^10\.` 则提前 exit 1。
 - **构建命令**（除注明外 cwd 为 repo root）：
   - `cargo build --manifest-path sdk/rust/Cargo.toml --lib --bins -j 4 --release`
@@ -73,7 +80,7 @@
 ## M2 Kernel CI（`.github/workflows/m2-kernel.yml`）
 
 - **触发**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m2-kernel-<ref>`；`cancel-in-progress` 只在 `pull_request` 为 true（旧 PR run 取消；push 不取消）。2026-12-27 同步 CI 优化见文首。
-- **Rust + 上下文**：`rustup toolchain install 1.99.0 --profile minimal`（根 `rust-toolchain.toml` 固定）；断言 `rustc --version` 为 `^rustc 1\.99\.0 `；写 `artifacts/m2-kernel/context.txt`（commit/event/ref/runner_os/rustc/cargo）。
+- **Rust + 上下文**：`rustup toolchain install 1.101.0 --profile minimal`（根 `rust-toolchain.toml` 固定）；断言 `rustc --version` 为 `^rustc 1\.101\.0 `；写 `artifacts/m2-kernel/context.txt`（commit/event/ref/runner_os/rustc/cargo）。
 - **唯一 full workspace gate owner（required check）**：M2 运行 `cargo check --workspace --all-targets`、`cargo test --workspace --locked`、`cargo build --workspace --all-targets`（2026-12-27 起 build 升级为 `--all-targets`）；M3/M4 已去重、不再各自跑 workspace gate。M2 是五个 required checks 之一，M3/M4 stage-specific gate 依赖五项一起判断。
 - **构建 / 测试（cwd = repo root；stdout+stderr 各写 `artifacts/m2-kernel/logs/0{1,2,3}-{check,test,build}.log`）**：
   - `cargo check --workspace --all-targets --locked -j 4`
@@ -132,7 +139,7 @@
 - **认证 LAP（round29）**：真 CAP 3 state-dir e2e **1 passed / 5.52s 非 skip**（脚本 env）；R18P1-02 仅按 authenticated coordinator 关闭/降级，不是 consensus/BFT/security-fixed；member book 本地输入无权威签名、fencing 本地 high-water、3 state dirs 同机、legacy coordination 仍在。
 - **Console scaffold（round31/32）**：KitX.Console.Node protocol-1 stdio adapter、KitX.Console.Smoke headless（FakeNode 14/14 + total Smoke **24/24**）、KitX.Console.App 最小 Avalonia 启动页（11.3.22 from global NuGet cache，nuget.config 未改；App+Smoke build 0w/0e；dev probe hard assertions PASS）。**App/Console 未纳入 m3-network.yml；后续 dotnet CI**。
 - **范围/边界（不可扩大）**：门禁是 loopback/本地状态和单元测试增量，非 roadmap M3 验收；认证 LAP 是 authenticated coordinator 不是 BFT；FFI LAN 仅 Linux x86_64 C harness + VM + testOnly simulated camera，LAN revoked 未测；C harness 仅 Linux、Android/iOS/Dart/Flutter 未跑；ResourceBytes 无 cap、SimulatedCamera testOnly 无编译期门；workflow text 仍自由文本、approvals/run 无全局并发上限/TTL上限/nested input 等 P2。**不是 M3 roadmap 完成**。
-- **触发/公共配置**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m3-network-<ref>`；`cancel-in-progress` 只在 `pull_request` 为 true（旧 PR run 取消；push 不取消）；`M3_OUT_DIR=artifacts/m3-network`、`KITX_STANDARD`/`KITX_STANDARD_DIR` 指向 repo `standard`；Rust 1.99.0；`context.txt` 记录 commit/event/ref/runner_os/rustc/cargo。
+- **触发/公共配置**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m3-network-<ref>`；`cancel-in-progress` 只在 `pull_request` 为 true（旧 PR run 取消；push 不取消）；`M3_OUT_DIR=artifacts/m3-network`、`KITX_STANDARD`/`KITX_STANDARD_DIR` 指向 repo `standard`；Rust 1.101.0；`context.txt` 记录 commit/event/ref/runner_os/rustc/cargo。
 - **Stage-specific 门禁步骤（共 35 steps；cwd=repo root；各步 `$ErrorActionPreference='Continue'` + `2>&1 | Tee-Object` + 显式 `$LASTEXITCODE` → `exit $code`）**：2026-12-27 起 `cargo fmt` 紧跟 Record context（05-fmt.log）；full workspace gate 归 required M2，M3 不跑 01–03。以下编号沿用日志编号 04–30（01–03 已移除）。
   4. `cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4` → `04-ffi-test.log`（40）
   5. `cargo fmt --all -- --check` → `05-fmt.log`
@@ -172,7 +179,7 @@
 - **2026-12-27 去重后 stage-specific 基线**：不再读/断言 workspace，full workspace gate 归 required M2；**M4 stage gate = 17/17 PASS / 13 suites**（node-lib **127**、agent-runtime-lib **96** 等其余原阈值）；22 steps / 14 logs。去重前 run 52015473809 的 workspace 995/0/3（121 blocks）仅作历史基线，已移交 M2。
 - **行为提示（R18-P2-1/P2-2，CLI help 同步）**：启动重放要求**已安装带签 Provider 的每条命令**都显式带同一 `--trusted-keys`；不带时重验得 present-unverified → `receipt_consistent=false` → 包被跳过并 stderr 告警。新增/轮换 trusted key 后，旧的未验证安装的回执可能仍不一致；这类安装需重新安装才能重放。详见 `clients/cli/src/cli.rs` USAGE 的 `--trusted-keys` 行。
 - **触发**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m4-intelligence-<ref>`；`cancel-in-progress` 只在 `pull_request` 为 true（旧 PR run 取消；push 不取消）。`M4_OUT_DIR=artifacts/m4-intelligence`、`KITX_STANDARD`/`KITX_STANDARD_DIR` 指向 repo `standard`。2026-12-27 五 workflow 同步 CI 优化（见文首）。
-- **Rust**：`rustup toolchain install 1.99.0 --profile minimal --component rustfmt`；断言 rustc 版本 `^rustc 1\.99\.0 `；`context.txt` 记录 commit/event/ref/runner_os/rustc/cargo。
+- **Rust**：`rustup toolchain install 1.101.0 --profile minimal --component rustfmt`；断言 rustc 版本 `^rustc 1\.101\.0 `；`context.txt` 记录 commit/event/ref/runner_os/rustc/cargo。
 - **Stage-specific 门禁步骤（cwd=repo root；共 22 steps；每步 `$ErrorActionPreference='Continue'` + `2>&1 | Tee-Object` + 显式 `$LASTEXITCODE` → exit）**：2026-12-27 起 `cargo fmt` 紧跟 Record context（05-fmt.log）；full workspace gate 归 required M2，M4 不跑 01–03。以下编号沿用日志编号 04–18（01–03 已移除）。
   4. `cargo test -p kitx-node-ffi --features test-support --locked -j 4 -- --test-threads=4` → `04-ffi-test.log`（24 passed）
   5. `cargo fmt --all -- --check` → `05-fmt.log`（先建文件，成功空日志）

@@ -55,9 +55,9 @@ jobs:
           }
           Write-Host "HEAD: $(git rev-parse HEAD)"
 
-      - name: Setup Rust 1.99.0 (pinned by rust-toolchain.toml)
+      - name: Setup Rust 1.101.0 (pinned by rust-toolchain.toml)
         run: |
-          rustup toolchain install 1.99.0 --profile minimal
+          rustup toolchain install 1.101.0 --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --version
           cargo --version
@@ -106,7 +106,7 @@ jobs:
           $lines | Set-Content -LiteralPath "$env:GITHUB_WORKSPACE/artifacts/m1-standard/toolchain-versions.txt" -Encoding utf8
           $lines | ForEach-Object { Write-Host $_ }
           if ($dotnetVersion -notmatch '^10\.') { Write-Host "::error title=Unexpected .NET SDK::got $dotnetVersion, expected 10.x"; exit 1 }
-          if ($rustVersion -notmatch '^rustc 1\.99\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustVersion"; exit 1 }
+          if ($rustVersion -notmatch '^rustc 1\.101\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustVersion"; exit 1 }
           if ($dartVersion -notmatch '3\.13\.5') { Write-Host "::error title=Unexpected Dart SDK::got $dartVersion"; exit 1 }
 
       - name: Build Rust SDK adapter (release, -j 4)
