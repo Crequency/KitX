@@ -18,7 +18,7 @@
   - **fmt 提前**：M3/M4 的 `cargo fmt --all -- --check` 从 heavy steps 后移到 Record context 之后、`cargo check` 之前；继续写原日志 `05-fmt.log`，gate 的 log 定位不变。
   - **下载缓存**：M1–M4 新增 `actions/cache` 恢复 `~/.cargo/registry`、`~/.cargo/git`；M1 另加 `~/.nuget/packages`；**不缓存 `target/` 或构建产物**。key 为各自 `<mN>-ci-deps-<os>-<arch>-` + `hashFiles(rust-toolchain.toml, Cargo.toml, Cargo.lock, …工作流自身)`（M1 含 `sdk/rust/Cargo.lock`、`tools/kitx-conformance/Cargo.lock`），并沿用前缀 `restore-keys`。
   - **Action SHA pin**：五个 workflow 的 action 升级并 pin 到 40 位 commit SHA（行尾版本注释）：`actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`、`actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0`、`actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0`、`actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2`、`dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0`；版本 tag 经 GitHub API 解 annotated tag 到 commit。
-  - **Dependabot**：新增 `.github/dependabot.yml`，`github-actions`、`weekly`、单个 group（`patterns: ["*"]`），保持 SHA pin 下自动更新。
+  - **Dependabot**：`.github/dependabot.yml` 以 weekly 覆盖 `github-actions`、`cargo`、`nuget`；每类一个 group 仅 minor/patch，major 保持单条 PR；SHA pin 下自动更新。
   - **清理 component**：M1/M2 去掉未使用的 `rustfmt` + `clippy` 显式安装（只 `--profile minimal`）；M3/M4 去 `clippy`、保留 `rustfmt`。全 repo workflow 无 clippy gate；当时 `rust-toolchain.toml` 未改；2026-12-27 工具链升级时 components 去掉 clippy，只保留 rustfmt。
   - **M3/M4 workspace gate 去重（2026-12-27 续）**：M3/M4 删除重复的 `cargo check --workspace --all-targets`、`cargo test --workspace`、`cargo build --workspace --all-targets` 三条步骤以及 `01-check.log`/`02-test.log`/`03-build-all.log` 的 gate 断言与 suite；full workspace gate 唯一归 required M2（build 升级 `--all-targets`）。M3/M4 保留所有 stage-specific 测试；gate 从 56→53 checks、31→30 suites、30→27 logs、38→35 steps；M4 从 20→17 checks、14→13 suites、17→14 logs、25→22 steps。fmt log 仍为 `05-fmt.log`，并修正 fmt check 在 ok=true 时 detail 误写 missing 的文案。
   - **步骤数**：M1 16、M2 11、M3 35、M4 22 steps（M3/M4 去重各 -3；M1–M4 各保留 cache 恢复 step）。以下 2026-12-21 及更早的逐节明细保留为历史快照（其中旧 workspace 数字与独立 gate 说法是去重前状态）。
@@ -45,9 +45,19 @@
 | `engineering/ci/Test-M3GateResults.ps1` | 读 27 个 M3 stage-specific gate 日志并断言 FFI 40+（lib 18+、abi_v1 14+、cap 6+、network_listener 2+）、node+cli 254+（node lib 127+）、console_api 4+（4/4 names）、console_approvals_wire 3+（3/3 names）、console_agent_approval_e2e 7+（7/7 names）、console_approvals_stdio_e2e 13+（13/13 names）、agent-runtime lib 96+、gateway openai_compat 19+（1 ignored）、gateway lib 5+、revocation_audit 3+（3/3 names）、governance kernel-adapter 40+、kitx-remote 24+、lap_persistence 3+、lap_auth 5+、lap_cli 2+、account_offline_wp5_e2e 1+（env-gated）、lap_wp4_real_cap_e2e 1+（env-gated）、lap_wp4_auth_e2e 1+（env-gated）、kitx-network 104+、discover 4+、operator 4+、cap 6+、三条 live 各 1+、loopback/snapshot 证据、05 fmt exists、FFI release Finished；写 gate-summary（53 checks / 30 suites） |
 | `.github/workflows/m4-intelligence.yml` | M4 Intelligence CI（stage-specific；full workspace gate 归 required M2）：FFI test-support + kitx-workflow test-support + kernel-adapter + governance kernel-adapter + CLI targets + harness import + agent-runtime lib + node lib + kitx-packages + trusted_keys_cli + observability + fmt（windows-latest，22 steps） |
 | `engineering/ci/Test-M4GateResults.ps1` | 读 14 个 M4 stage-specific gate 日志并断言 FFI 24+、workflow test-support/kernel-adapter 各 116+、governance kernel-adapter 29+、kitx-cli targets 35+（agent_cli 13+ / draft_cli 7+ / trace_privacy_cli 1+ / workflow_cli 7+ / workflow_scenario_cli 10+）、harness import 8+、agent-runtime lib 96+、node lib 127+、kitx-packages 29+（kxp_install 24+）、trusted_keys_cli 13+、kitx-cli lib 16+、workflow/harness observability 各 5+、AllowAllBroker gate test 名、fmt log exists；写 gate-summary（17 checks / 13 suites） |
-| `.github/dependabot.yml` | Dependabot：github-actions weekly（groups.patterns: "*"；commit-message prefix ci） |
+| `.github/dependabot.yml` | Dependabot：GitHub Actions + Cargo + NuGet，weekly；minor/patch groups，majors 单条 PR；commit-message prefix ci |
 
 日志默认写 `artifacts/ci/`；仓库 `.gitignore` 已忽略 `artifacts/`，不会污染工作树。
+
+## Dependabot 覆盖（GitHub Actions / Cargo / NuGet）
+
+`.github/dependabot.yml`（version 2）每周一 04:17 UTC 对三个 ecosystem 运行 version updates：
+
+- `github-actions`（`directory: "/"`）：`github-actions` group 仅 minor/patch；major action 更新不归组，保持单条 PR 审阅；SHA pin 更新按仓库惯例处理。
+- `cargo`（`directory: "/"`，root workspace 的 `Cargo.toml` / `Cargo.lock`）：`cargo-minor-patch` group 仅 minor/patch。**major（尤其 crypto crates）不进入大组**，保持单条 PR，由维护者审。
+- `nuget`（`directories: ["/clients/console/*"]`，覆盖 Console.App / Node / Smoke 三个 csproj 目录）：`nuget-minor-patch` group 仅 minor/patch。**Avalonia 12 等 major 不进入大组**，保持单条 PR，需人工评估。
+- `open-pull-requests-limit`：github-actions 5、cargo 10、nuget 5。Dependabot 不会自动 merge。
+- **仍需人工**：major 依赖（尤其 crypto、Avalonia 12）以及 M0 Cheese 的 .NET 8.0.414（由 `engineering/ci/cheese.lock.json` 固定，不在 NuGet 的 clients/console 覆盖范围）等工具链版本不自动升级；需维护者确认兼容后处理。
 
 ## M1 Standard CI（`.github/workflows/m1-standard.yml`）
 
