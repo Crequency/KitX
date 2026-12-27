@@ -2,9 +2,9 @@
 
   <!--
     KitX Console - minimal Avalonia startup page (2026-12-21).
-    Packages: Avalonia 11.3.24 - same-major patch upgrade from 11.3.22 (NuGet latest 11.x).
+    Packages: Avalonia 12.2.2 - major upgrade from 11.3.24 (net10.0; NuGet latest 12.x).
     No extra NuGet source is added here; nuget.config is untouched. Restore may use a
-    transient nuget.org source to fetch 11.3.24 when it is not in the global cache.
+    transient nuget.org source to fetch 12.2.2 when it is not in the global cache.
     Depends only on the existing BCL protocol-1 adapter (KitX.Console.Node).
   -->
   <PropertyGroup>
@@ -21,10 +21,10 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Avalonia" Version="11.3.24" />
-    <PackageReference Include="Avalonia.Desktop" Version="11.3.24" />
-    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.24" />
-    <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.24" />
+    <PackageReference Include="Avalonia" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.2" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="12.2.2" />
   </ItemGroup>
 
   <ItemGroup>

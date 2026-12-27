@@ -100,7 +100,7 @@
                 <StackPanel Spacing="8">
                     <TextBlock Classes="sectionLabel" Text="NODE 路径 · --node 或 KITX_NODE_PATH"/>
                     <Grid ColumnDefinitions="*,Auto,Auto,Auto">
-                        <TextBox x:Name="NodePathBox" Grid.Column="0" Watermark="path/to/kitx-node(.exe)" FontSize="12"/>
+                        <TextBox x:Name="NodePathBox" Grid.Column="0" PlaceholderText="path/to/kitx-node(.exe)" FontSize="12"/>
                         <Button x:Name="ConnectButton" Grid.Column="1" Content="连接" Margin="8,0,0,0" Classes="primary"/>
                         <Button x:Name="DisconnectButton" Grid.Column="2" Content="断开" Margin="8,0,0,0"/>
                         <Button x:Name="RefreshButton" Grid.Column="3" Content="刷新" Margin="8,0,0,0"/>
@@ -235,11 +235,11 @@
                 <WrapPanel Grid.Row="1" Margin="0,12,0,0">
                     <StackPanel Spacing="2" Margin="0,0,12,6">
                         <TextBlock Text="status（可选，如 succeeded / failed）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
-                        <TextBox x:Name="InvStatusFilterBox" Width="190" FontSize="12" Watermark="succeeded"/>
+                        <TextBox x:Name="InvStatusFilterBox" Width="190" FontSize="12" PlaceholderText="succeeded"/>
                     </StackPanel>
                     <StackPanel Spacing="2" Margin="0,0,12,6">
                         <TextBlock Text="capability（可选，如 kitx.system.info）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
-                        <TextBox x:Name="InvCapabilityFilterBox" Width="220" FontSize="12" Watermark="kitx.system.info"/>
+                        <TextBox x:Name="InvCapabilityFilterBox" Width="220" FontSize="12" PlaceholderText="kitx.system.info"/>
                     </StackPanel>
                     <StackPanel Spacing="2" Margin="0,0,12,6">
                         <TextBlock Text="traceId（可选）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
@@ -247,7 +247,7 @@
                     </StackPanel>
                     <StackPanel Spacing="2" Margin="0,0,12,6">
                         <TextBlock Text="agentRunId（可选，如 run-...）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
-                        <TextBox x:Name="InvAgentRunFilterBox" Width="250" FontSize="12" Watermark="run-..."/>
+                        <TextBox x:Name="InvAgentRunFilterBox" Width="250" FontSize="12" PlaceholderText="run-..."/>
                     </StackPanel>
                     <Button x:Name="InvocationsApplyFilterButton" Content="应用筛选" Margin="0,18,8,0" VerticalAlignment="Top"/>
                     <Button x:Name="InvocationsClearFilterButton" Content="清空筛选" Margin="0,18,0,0" VerticalAlignment="Top"/>
@@ -338,11 +338,11 @@
                     <WrapPanel>
                         <StackPanel Spacing="2" Margin="0,0,12,6">
                             <TextBlock Text="runId 过滤（可选）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
-                            <TextBox x:Name="ApprovalsRunIdFilterBox" Width="220" FontSize="12" Watermark="run-..."/>
+                            <TextBox x:Name="ApprovalsRunIdFilterBox" Width="220" FontSize="12" PlaceholderText="run-..."/>
                         </StackPanel>
                         <StackPanel Spacing="2" Margin="0,0,12,6">
                             <TextBlock Text="source 过滤（可选，如 agent）" FontSize="11" Foreground="{DynamicResource KitXTextMuted}"/>
-                            <TextBox x:Name="ApprovalsSourceFilterBox" Width="150" FontSize="12" Watermark="agent"/>
+                            <TextBox x:Name="ApprovalsSourceFilterBox" Width="150" FontSize="12" PlaceholderText="agent"/>
                         </StackPanel>
                         <Button x:Name="ApprovalsApplyFilterButton" Content="应用筛选" Margin="0,18,8,0" VerticalAlignment="Top"/>
                         <Button x:Name="ApprovalsClearFilterButton" Content="清空筛选" Margin="0,18,0,0" VerticalAlignment="Top"/>
@@ -360,7 +360,7 @@
                         <Button x:Name="ApprovalDenySelectedButton" Content="Deny…" IsEnabled="False"/>
                         <TextBlock Text="主行动 = run.authorize → approvals.resolve approve（下方二次确认）；仅批准（不授权）是高级负例：无匹配 grant 时 governance 会 permission.denied。" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" VerticalAlignment="Center"/>
                     </StackPanel>
-                    <TextBox x:Name="ApprovalReasonBox" FontSize="12" Watermark="reason（可选，≤512；仅审计/展示）" MaxLength="512"/>
+                    <TextBox x:Name="ApprovalReasonBox" FontSize="12" PlaceholderText="reason（可选，≤512；仅审计/展示）" MaxLength="512"/>
                     <Border x:Name="ApprovalConfirmPanel" IsVisible="False" Background="#3A2318" BorderBrush="#C9823B" BorderThickness="1" CornerRadius="6" Padding="12,10">
                         <StackPanel Spacing="8">
                             <TextBlock x:Name="ApprovalConfirmText" FontSize="12" Foreground="#FFD19A" TextWrapping="Wrap"/>
@@ -405,7 +405,7 @@
                 <Border Grid.Row="1" Classes="card" Margin="0,12,0,10">
                     <StackPanel Spacing="8">
                         <TextBlock Classes="sectionLabel" Text="GOAL（非空，≤4096 字符）"/>
-                        <TextBox x:Name="AgentGoalBox" FontSize="12" Watermark="goal…"/>
+                        <TextBox x:Name="AgentGoalBox" FontSize="12" PlaceholderText="goal…"/>
                         <TextBlock Classes="sectionLabel" Text="SCRIPT JSON（非空数组，≤128 条；每条必须含 kind）"/>
                         <TextBox x:Name="AgentScriptBox" FontSize="11" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="110" MaxHeight="170"/>
                         <TextBlock Text="示例是 finish-only。可用 kind：search_capabilities / call_tool / finish；call_tool 决策带 capability、major、input 等（这些文本只在本机输入框内，不会被本页回显为日志）。" FontSize="11" Foreground="{DynamicResource KitXTextFaint}" TextWrapping="Wrap"/>
