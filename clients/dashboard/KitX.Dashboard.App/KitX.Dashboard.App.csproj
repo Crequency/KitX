@@ -28,6 +28,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\KitX.Dashboard.Core\KitX.Dashboard.Core.csproj" />
+    <ProjectReference Include="..\KitX.Dashboard.Presentation\KitX.Dashboard.Presentation.csproj" />
     <ProjectReference Include="..\..\console\KitX.Console.Node\KitX.Console.Node.csproj" />
   </ItemGroup>
 

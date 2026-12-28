@@ -1,10 +1,11 @@
-# KitX Dashboard（新桌面产品层 · 第二片：可用工具工作台）
+# KitX Dashboard（新桌面产品层 · 第三片：呈现层 ViewModel）
 
-> 2026-12-28 · **新 Dashboard** 是 KitX 的**用户产品层**：首页、设备、工具箱、设置。
+> 2026-12-29 · **新 Dashboard** 是 KitX 的**用户产品层**：首页、设备、工具箱、设置。
 > 它不是 Console 换皮，也不引用旧 clients/desktop 的 KitX.Core / Workflow / Standard。
 > 旧 Dashboard 只作为视觉语言参考（#3873D9 主色、8px 卡片圆角、左侧导航心智、KitX 图标）。
 > 第二片把首片的只读概览推进为**可用的工具工作台**，并加固连接/异步状态层。
 > P2 收尾补上 invocation attempt 清理、协议 cancel 请求、真实 Node 断线/重连 e2e 与生命周期清理。
+> 第三片把 MainWindow 的状态派生/文案/筛选/选中/命令状态抽成 BCL-only 的 Presenter/ViewModel。
 
 ## 与 Console 的分工
 
@@ -24,7 +25,9 @@ Standard、Avalonia 11、FluentAvalonia、Material.Icons 或 Material.Avalonia �
 |---|---|
 | KitX.Dashboard.App/ | Avalonia 12.2.2 桌面应用（net10.0，NativeAOT）；左侧导航 AppShell + 四页；MainWindow 只负责 UI 渲染/事件 |
 | KitX.Dashboard.Core/ | BCL-only：IDashboardNodeSession、DashboardSession（Node I/O）、DashboardController（状态机/并发/取消/代际 fencing）、DashboardStateSnapshot |
+| KitX.Dashboard.Presentation/ | BCL-only：DashboardViewModel（INotifyPropertyChanged；派生文案/状态/筛选/选中/校验/命令可用性）、DashboardPresentation 纯格式化与行模型（hex 颜色） |
 | KitX.Dashboard.Core.Tests/ | 无头、无外部包的状态机/并发测试：20 场景 197 checks（FakeDashboardSession + Task gate） |
+| KitX.Dashboard.Presentation.Tests/ | 无头呈现层测试：状态/文案、busy、命令可用性、过滤、选中/输入校验、result attempt、controller 集成（451 checks） |
 | KitX.Dashboard.Smoke/ | 真正 Node 的 headless selftest；原 18/16 checks 不变，独立模式 --controller-smoke / --fault-smoke / --cancel-smoke |
 | KitX.Console.Node.SerializationSmoke/ | Console.Node 的 source-gen wire-shape smoke（30 checks） |
 
@@ -86,6 +89,15 @@ ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用�
 - **仍未做（边界）**：设备配对/发现/同步、插件安装/卸载、控件/工具组装、账号云同步、
   自动更新、审批/授权流本身。高级治理（审批、workflow、grant 签发等）仍在 Console。
 
+### 第三片新增：呈现层 ViewModel（不改变 controller 语义）
+
+- `MainWindow.axaml` 使用 Avalonia 12 compiled bindings + `x:DataType="vm:DashboardViewModel"`，`DataContext` 在 code-behind 中绑定；颜色经 `HexBrushConverter` 把 ViewModel 的 hex 字符串转成 `IBrush`，无反射绑定。
+- `DashboardViewModel`（`KitX.Dashboard.Presentation`，BCL-only，无 Avalonia 依赖）从 `DashboardStateSnapshot` 派生全部文案、状态点/徽标颜色、DEV/TEST banner、首页/设备/设置/工具箱数据、`CanRefresh`/`CanConnect`/`CanDisconnect`/`CanInvokeSelected` 等命令可用性、activity 行、capability 过滤与选中、默认 JSON prefill、JSON object 校验，以及“最近一次调用结果（上次尝试）”按选中 capability + attempt fence 显示的条件。
+- 窗口 code-behind 只保留：构造 controller/ViewModel、`DataContext`、`Opened`/`Closed` 生命周期、`Changed` → `Dispatcher.UIThread` → `Apply(snapshot)`、导航/按钮点击转发、ListBox selection 同步（带抑制标记避免回灌）。
+- ViewModel 的动作方法（Connect / Disconnect / Refresh / InvokeSystemInfo / InvokeSelected / ShowToolboxInfoAutomatically）只调用 `DashboardController` 并 `Apply(controller.GetSnapshot())`；未改 `DashboardController` 的 generation/session/attempt/cancel/fault 语义。
+- 新增 `KitX.Dashboard.Presentation.Tests`（无头、无外部包）：**PASS checks=451 failures=0**，覆盖状态/文案、busy/命令可用性、过滤与选中保留、默认 JSON 与校验、result 选中 capability + attempt fence、分页标题、DEV/TEST banner 来源、纯格式化，以及与真实 controller + fake session 的集成。
+- CI 既有 `KitX.Dashboard.Core.Tests` 仍为 **197/0**，未改 `.github/workflows`；新测试为独立项目（运行命令见下）。
+
 ## 状态机/并发模型（可单测）
 
 - `DashboardController.ConnectAsync` 创建新 generation / scope；此前 session 的
@@ -141,6 +153,9 @@ dotnet build clients/dashboard/KitX.Dashboard.Core.Tests/KitX.Dashboard.Core.Tes
 
 # 无头状态机测试（Fake session / TaskCompletionSource；不需要 Node）
 dotnet run --project clients/dashboard/KitX.Dashboard.Core.Tests/KitX.Dashboard.Core.Tests.csproj --no-build -c Release
+
+# 无头呈现层测试（ViewModel + 纯格式化 + controller 集成；不需要 Node / Avalonia 运行时）
+dotnet run --project clients/dashboard/KitX.Dashboard.Presentation.Tests/KitX.Dashboard.Presentation.Tests.csproj --no-build -c Release
 
 # 原有 Smoke（真实 Node；18/0 u-local，16/0 dev-test，CI 断言保持不变）
 dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe
@@ -236,3 +251,11 @@ NativeAOT publish（含 TreatWarningsAsErrors）0 warnings / 0 errors；
   dev-test succeeded（P2 未改该路径）。
 - P2 未改 Console/Node 生产 API、.github/workflows、.cheese；主 worktree 未动。
 - 日志：records/m0-desktop-dashboard-p2-*.log。
+## 验证记录（2026-12-29 · 第三片）
+
+- App Release win-x64 build：exit 0，**0 warnings / 0 errors**（`-p:TreatWarningsAsErrors=true`）。
+- Presentation.Tests：**PASS checks=451 failures=0**（无头；含 view model + controller + fake session 集成）。
+- Core.Tests：**PASS checks=197 failures=0**（未改）；原 Smoke：u-local **18/0**、dev-test **16/0**；controller-smoke：u-local **17/0**、dev-test **16/0**；fault-smoke：**32/32**（两种身份）；cancel-smoke：**7/7**（两种身份）。
+- NativeAOT publish：exit 0，**0 warnings / 0 errors**；native exe `--version` exit 0。
+- Native 自动窗口路径（无键鼠模拟）：`--auto-invoke-info` u-local exit 0（permission.denied）；`--auto-toolbox-info` dev-test exit 0（succeeded）；`--auto-toolbox-info` u-local exit 0（permission.denied）；三者日志均确认 selected=kitx.system.info@1 与 JSON prefill。
+- 未改 DashboardController 语义、`.github/workflows`、Console/Node 生产 API、`.cheese`；主 worktree 未动；验证日志仅保存在 `.meta` 私有目录（未入库）。

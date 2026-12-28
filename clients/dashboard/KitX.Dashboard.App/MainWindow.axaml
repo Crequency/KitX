@@ -1,7 +1,9 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="using:KitX.Dashboard.App"
+        xmlns:vm="using:KitX.Dashboard.Presentation"
         x:Class="KitX.Dashboard.App.MainWindow"
+        x:DataType="vm:DashboardViewModel"
         x:CompileBindings="True"
         Title="KitX Dashboard"
         Width="1280" Height="840"
@@ -9,6 +11,9 @@
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource KitXCanvas}"
         Icon="/Assets/KitX-Icon-256x.png">
+    <Window.Resources>
+        <local:HexBrushConverter x:Key="HexBrush"/>
+    </Window.Resources>
     <Window.Styles>
         <Style Selector="TextBlock.eyebrow">
             <Setter Property="FontSize" Value="11"/>
@@ -156,7 +161,7 @@
 
                 <StackPanel Grid.Row="1" Spacing="4">
                     <TextBlock Classes="eyebrow" Text="工作台" Margin="10,0,0,8"/>
-                    <Button x:Name="NavHomeButton" Classes="nav active" Tag="home" Click="OnNavClick">
+                    <Button x:Name="NavHomeButton" Classes="nav" Classes.active="{Binding IsHomePage}" Tag="home" Click="OnNavClick">
                         <Grid ColumnDefinitions="28,*">
                             <Border Classes="navIndexBg" Width="24" Height="24" CornerRadius="6" VerticalAlignment="Center">
                                 <TextBlock Classes="navIndex" Text="01" HorizontalAlignment="Center" VerticalAlignment="Center"/>
@@ -164,7 +169,7 @@
                             <TextBlock Grid.Column="1" Classes="navTitle" Text="首页" VerticalAlignment="Center"/>
                         </Grid>
                     </Button>
-                    <Button x:Name="NavDevicesButton" Classes="nav" Tag="devices" Click="OnNavClick">
+                    <Button x:Name="NavDevicesButton" Classes="nav" Classes.active="{Binding IsDevicesPage}" Tag="devices" Click="OnNavClick">
                         <Grid ColumnDefinitions="28,*">
                             <Border Classes="navIndexBg" Width="24" Height="24" CornerRadius="6" VerticalAlignment="Center">
                                 <TextBlock Classes="navIndex" Text="02" HorizontalAlignment="Center" VerticalAlignment="Center"/>
@@ -172,7 +177,7 @@
                             <TextBlock Grid.Column="1" Classes="navTitle" Text="设备" VerticalAlignment="Center"/>
                         </Grid>
                     </Button>
-                    <Button x:Name="NavToolboxButton" Classes="nav" Tag="toolbox" Click="OnNavClick">
+                    <Button x:Name="NavToolboxButton" Classes="nav" Classes.active="{Binding IsToolboxPage}" Tag="toolbox" Click="OnNavClick">
                         <Grid ColumnDefinitions="28,*">
                             <Border Classes="navIndexBg" Width="24" Height="24" CornerRadius="6" VerticalAlignment="Center">
                                 <TextBlock Classes="navIndex" Text="03" HorizontalAlignment="Center" VerticalAlignment="Center"/>
@@ -180,7 +185,7 @@
                             <TextBlock Grid.Column="1" Classes="navTitle" Text="工具箱" VerticalAlignment="Center"/>
                         </Grid>
                     </Button>
-                    <Button x:Name="NavSettingsButton" Classes="nav" Tag="settings" Click="OnNavClick">
+                    <Button x:Name="NavSettingsButton" Classes="nav" Classes.active="{Binding IsSettingsPage}" Tag="settings" Click="OnNavClick">
                         <Grid ColumnDefinitions="28,*">
                             <Border Classes="navIndexBg" Width="24" Height="24" CornerRadius="6" VerticalAlignment="Center">
                                 <TextBlock Classes="navIndex" Text="04" HorizontalAlignment="Center" VerticalAlignment="Center"/>
@@ -194,10 +199,10 @@
                     <Border Classes="card" Padding="12" Background="#F5F8FD" BorderBrush="#E0E9F6">
                         <StackPanel Spacing="5">
                             <StackPanel Orientation="Horizontal" Spacing="7">
-                                <Ellipse x:Name="SidebarNodeDot" Width="8" Height="8" Fill="#9BA9BC" VerticalAlignment="Center"/>
-                                <TextBlock x:Name="SidebarNodeText" Text="Node 未连接" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
+                                <Ellipse x:Name="SidebarNodeDot" Width="8" Height="8" Fill="{Binding SidebarNodeDotColor, Converter={StaticResource HexBrush}}" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="SidebarNodeText" Text="{Binding SidebarNodeText}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
                             </StackPanel>
-                            <TextBlock x:Name="SidebarNodeSubText" Text="在设置中连接本机 Node" Classes="caption" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="SidebarNodeSubText" Text="{Binding SidebarNodeSubText}" Classes="caption" TextWrapping="Wrap"/>
                         </StackPanel>
                     </Border>
                     <TextBlock Text="LOCAL-FIRST · PREVIEW 0.1" FontSize="9.5" Foreground="{StaticResource KitXFaint}" HorizontalAlignment="Center" LetterSpacing="1"/>
@@ -209,20 +214,20 @@
             <Border Grid.Row="0" Background="{StaticResource KitXSurface}" BorderBrush="{StaticResource KitXStroke}" BorderThickness="0,0,0,1">
                 <Grid ColumnDefinitions="*,Auto" Margin="28,0,24,0">
                     <StackPanel VerticalAlignment="Center" Spacing="1">
-                        <TextBlock x:Name="TopPageTitleText" Text="首页" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
-                        <TextBlock x:Name="TopPageSubtitleText" Text="你的设备、能力与活动，一屏掌握" FontSize="11.5" Foreground="{StaticResource KitXMuted}"/>
+                        <TextBlock x:Name="TopPageTitleText" Text="{Binding PageTitle}" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
+                        <TextBlock x:Name="TopPageSubtitleText" Text="{Binding PageSubtitle}" FontSize="11.5" Foreground="{StaticResource KitXMuted}"/>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                        <Border x:Name="DevTestBanner" IsVisible="False" Background="{StaticResource KitXWarningSoft}" BorderBrush="#EBC892" BorderThickness="1" CornerRadius="8" Padding="10,5">
-                            <TextBlock x:Name="DevTestBannerText" Text="DEV / TEST · 仅开发验证" FontSize="11" Foreground="{StaticResource KitXWarning}" FontWeight="SemiBold"/>
+                        <Border x:Name="DevTestBanner" IsVisible="{Binding IsDevTestBannerVisible}" Background="{StaticResource KitXWarningSoft}" BorderBrush="#EBC892" BorderThickness="1" CornerRadius="8" Padding="10,5">
+                            <TextBlock x:Name="DevTestBannerText" Text="{Binding DevTestBannerText}" FontSize="11" Foreground="{StaticResource KitXWarning}" FontWeight="SemiBold"/>
                         </Border>
-                        <Border x:Name="ConnectionStatusBadge" Background="#F1F5FA" CornerRadius="8" Padding="10,5">
+                        <Border x:Name="ConnectionStatusBadge" Background="{Binding ConnectionStatusBadgeBackground, Converter={StaticResource HexBrush}}" CornerRadius="8" Padding="10,5">
                             <StackPanel Orientation="Horizontal" Spacing="6">
-                                <Ellipse x:Name="ConnectionStatusDot" Width="8" Height="8" VerticalAlignment="Center" Fill="#9BA9BC"/>
-                                <TextBlock x:Name="ConnectionStatusText" Text="Node 未连接" FontSize="12" Foreground="{StaticResource KitXText}"/>
+                                <Ellipse x:Name="ConnectionStatusDot" Width="8" Height="8" VerticalAlignment="Center" Fill="{Binding ConnectionStatusDotColor, Converter={StaticResource HexBrush}}"/>
+                                <TextBlock x:Name="ConnectionStatusText" Text="{Binding ConnectionStatusText}" FontSize="12" Foreground="{StaticResource KitXText}"/>
                             </StackPanel>
                         </Border>
-                        <Button x:Name="TopRefreshButton" Classes="secondary" Content="刷新" Click="OnRefreshClick"/>
+                        <Button x:Name="TopRefreshButton" Classes="secondary" Content="刷新" Click="OnRefreshClick" IsEnabled="{Binding CanRefresh}"/>
                     </StackPanel>
                 </Grid>
             </Border>
@@ -231,7 +236,7 @@
                 <Grid Margin="28,24,28,32">
 
                     <!-- ============================== HOME ============================== -->
-                    <StackPanel x:Name="HomePage" Spacing="16">
+                    <StackPanel x:Name="HomePage" Spacing="16" IsVisible="{Binding IsHomePage}">
                         <Border CornerRadius="14" Padding="26,22" ClipToBounds="True">
                             <Border.Background>
                                 <LinearGradientBrush StartPoint="0%,0%" EndPoint="100%,100%">
@@ -242,10 +247,10 @@
                             <Grid ColumnDefinitions="*,240">
                                 <StackPanel Spacing="10">
                                     <Border Background="#26FFFFFF" CornerRadius="999" Padding="10,4" HorizontalAlignment="Left">
-                                        <TextBlock x:Name="HeroStatusBadgeText" Text="等待连接本机 Node" FontSize="11" Foreground="#F5F9FF"/>
+                                        <TextBlock x:Name="HeroStatusBadgeText" Text="{Binding HeroStatusBadgeText}" FontSize="11" Foreground="#F5F9FF"/>
                                     </Border>
                                     <TextBlock Text="把设备，放回你的工作台。" FontSize="30" FontWeight="Bold" Foreground="White"/>
-                                    <TextBlock x:Name="HeroSubtitleText" Text="连接本机 Node，Dashboard 会在这里展示真实的状态、能力与活动。" FontSize="13" Foreground="#E3EEFF" TextWrapping="Wrap" MaxWidth="610" HorizontalAlignment="Left"/>
+                                    <TextBlock x:Name="HeroSubtitleText" Text="{Binding HeroSubtitleText}" FontSize="13" Foreground="#E3EEFF" TextWrapping="Wrap" MaxWidth="610" HorizontalAlignment="Left"/>
                                     <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0">
                                         <Button Classes="heroPrimary" Content="刷新概览" Click="OnRefreshClick"/>
                                         <Button Classes="heroGhost" Content="查看本机信息" Click="OnShowInfoClick"/>
@@ -264,44 +269,44 @@
                                 <StackPanel Spacing="4">
                                     <TextBlock Classes="eyebrow" Text="NODE 状态"/>
                                     <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Ellipse x:Name="HomeNodeDot" Width="10" Height="10" Fill="#9BA9BC" VerticalAlignment="Center"/>
-                                        <TextBlock x:Name="HomeNodeStateText" Classes="metric" Text="未连接"/>
+                                        <Ellipse x:Name="HomeNodeDot" Width="10" Height="10" Fill="{Binding HomeNodeDotColor, Converter={StaticResource HexBrush}}" VerticalAlignment="Center"/>
+                                        <TextBlock x:Name="HomeNodeStateText" Classes="metric" Text="{Binding HomeNodeStateText}"/>
                                     </StackPanel>
-                                    <TextBlock x:Name="HomeNodeDetailText" Classes="caption" Text="等待连接" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="HomeNodeDetailText" Classes="caption" Text="{Binding HomeNodeDetailText}" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </Border>
                             <Border Grid.Column="1" Classes="card" Margin="6,0,6,0" Padding="18,15">
                                 <StackPanel Spacing="4">
                                     <TextBlock Classes="eyebrow" Text="当前身份"/>
-                                    <TextBlock x:Name="HomeIdentityText" Classes="metric" Text="—" TextTrimming="CharacterEllipsis"/>
-                                    <TextBlock x:Name="HomeIdentityDetailText" Classes="caption" Text="尚未连接" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="HomeIdentityText" Classes="metric" Text="{Binding HomeIdentityText}" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock x:Name="HomeIdentityDetailText" Classes="caption" Text="{Binding HomeIdentityDetailText}" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </Border>
                             <Border Grid.Column="2" Classes="card" Margin="6,0,6,0" Padding="18,15">
                                 <StackPanel Spacing="4">
                                     <TextBlock Classes="eyebrow" Text="可用能力"/>
-                                    <TextBlock x:Name="HomeCapabilityCountText" Classes="metric" Text="—"/>
-                                    <TextBlock x:Name="HomeCapabilityDetailText" Classes="caption" Text="capabilities.list" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="HomeCapabilityCountText" Classes="metric" Text="{Binding HomeCapabilityCountText}"/>
+                                    <TextBlock x:Name="HomeCapabilityDetailText" Classes="caption" Text="{Binding HomeCapabilityDetailText}" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </Border>
                             <Border Grid.Column="3" Classes="card" Margin="6,0,0,0" Padding="18,15">
                                 <StackPanel Spacing="4">
                                     <TextBlock Classes="eyebrow" Text="GRANT 数"/>
-                                    <TextBlock x:Name="HomeGrantCountText" Classes="metric" Text="—"/>
-                                    <TextBlock x:Name="HomeGrantDetailText" Classes="caption" Text="grants.list" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="HomeGrantCountText" Classes="metric" Text="{Binding HomeGrantCountText}"/>
+                                    <TextBlock x:Name="HomeGrantDetailText" Classes="caption" Text="{Binding HomeGrantDetailText}" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </Border>
                         </Grid>
 
-                        <Border x:Name="HomeInvokeResultCard" Classes="card" IsVisible="False" Padding="16,14" Background="#F8FBFF">
+                        <Border x:Name="HomeInvokeResultCard" Classes="card" IsVisible="{Binding IsHomeInvokeResultVisible}" Padding="16,14" Background="#F8FBFF">
                             <StackPanel Spacing="5">
                                 <Grid ColumnDefinitions="*,Auto">
-                                    <TextBlock x:Name="HomeInvokeResultTitleText" Text="最近一次调用结果（上次尝试）" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="HomeInvokeResultTitleText" Text="{Binding HomeInvokeResultTitle}" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                     <Border Grid.Column="1" Background="{StaticResource KitXAccentSoft}" CornerRadius="5" Padding="7,2">
                                         <TextBlock Text="INVOKE RESULT" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource KitXAccentDeep}"/>
                                     </Border>
                                 </Grid>
-                                <TextBlock x:Name="HomeInvokeResultText" TextWrapping="Wrap" FontSize="12" Foreground="#2B4160"/>
+                                <TextBlock x:Name="HomeInvokeResultText" TextWrapping="Wrap" FontSize="12" Foreground="#2B4160" Text="{Binding HomeInvokeResultText}"/>
                             </StackPanel>
                         </Border>
 
@@ -310,11 +315,11 @@
                                 <StackPanel Spacing="8">
                                     <Grid ColumnDefinitions="*,Auto">
                                         <TextBlock Classes="sectionTitle" Text="最近活动"/>
-                                        <TextBlock x:Name="HomeActivitySummaryText" Grid.Column="1" Classes="caption" VerticalAlignment="Center" Text="等待连接"/>
+                                        <TextBlock x:Name="HomeActivitySummaryText" Grid.Column="1" Classes="caption" VerticalAlignment="Center" Text="{Binding ActivitySummaryText}"/>
                                     </Grid>
-                                    <ItemsControl x:Name="HomeActivityList">
+                                    <ItemsControl x:Name="HomeActivityList" ItemsSource="{Binding ActivityItems}">
                                         <ItemsControl.ItemTemplate>
-                                            <DataTemplate x:DataType="local:ActivityItem">
+                                            <DataTemplate x:DataType="vm:ActivityItem">
                                                 <Border Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="10,8" Margin="0,0,0,6">
                                                     <Grid ColumnDefinitions="30,*,Auto">
                                                         <TextBlock Text="{Binding Index}" FontSize="11" Foreground="#9AA9BC" VerticalAlignment="Center"/>
@@ -322,8 +327,8 @@
                                                             <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                                             <TextBlock Text="{Binding Detail}" FontSize="11.5" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
                                                         </StackPanel>
-                                                        <Border Grid.Column="2" Background="{Binding BadgeBackground}" CornerRadius="5" Padding="7,3" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding BadgeText}" Foreground="{Binding BadgeForeground}" FontSize="10.5" FontWeight="SemiBold"/>
+                                                        <Border Grid.Column="2" Background="{Binding BadgeBackground, Converter={StaticResource HexBrush}}" CornerRadius="5" Padding="7,3" VerticalAlignment="Center">
+                                                            <TextBlock Text="{Binding BadgeText}" Foreground="{Binding BadgeForeground, Converter={StaticResource HexBrush}}" FontSize="10.5" FontWeight="SemiBold"/>
                                                         </Border>
                                                     </Grid>
                                                 </Border>
@@ -338,22 +343,22 @@
                                     <Grid ColumnDefinitions="*,Auto">
                                         <TextBlock Classes="sectionTitle" Text="本机设备"/>
                                         <Border Grid.Column="1" Background="{StaticResource KitXSuccessSoft}" CornerRadius="5" Padding="7,3" VerticalAlignment="Center">
-                                            <TextBlock x:Name="HomeDeviceStateText" Text="未连接" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource KitXSuccess}"/>
+                                            <TextBlock x:Name="HomeDeviceStateText" Text="{Binding HomeDeviceStateText}" FontSize="10.5" FontWeight="SemiBold" Foreground="{Binding HomeDeviceStateColor, Converter={StaticResource HexBrush}}"/>
                                         </Border>
                                     </Grid>
                                     <StackPanel Spacing="3">
                                         <TextBlock Classes="eyebrow" Text="INSTANCE ID"/>
-                                        <TextBlock x:Name="HomeInstanceIdText" Text="—" FontSize="13" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="HomeInstanceIdText" Text="{Binding HomeInstanceIdText}" FontSize="13" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                     <Border Height="1" Background="{StaticResource KitXStroke}"/>
                                     <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto">
                                         <StackPanel Grid.Row="0" Grid.Column="0" Spacing="2">
                                             <TextBlock Classes="eyebrow" Text="NODE / PROTOCOL"/>
-                                            <TextBlock x:Name="HomeDeviceProtocolText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                            <TextBlock x:Name="HomeDeviceProtocolText" Text="{Binding HomeDeviceProtocolText}" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                         </StackPanel>
                                         <StackPanel Grid.Row="0" Grid.Column="1" Spacing="2">
                                             <TextBlock Classes="eyebrow" Text="PRINCIPAL"/>
-                                            <TextBlock x:Name="HomeDevicePrincipalText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                            <TextBlock x:Name="HomeDevicePrincipalText" Text="{Binding HomeDevicePrincipalText}" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                         </StackPanel>
                                     </Grid>
                                     <Button Classes="secondary" Content="打开设备详情" Tag="devices" Click="OnNavClick" HorizontalAlignment="Left"/>
@@ -363,7 +368,7 @@
                     </StackPanel>
 
                     <!-- ============================== DEVICES ============================== -->
-                    <StackPanel x:Name="DevicesPage" IsVisible="False" Spacing="16">
+                    <StackPanel x:Name="DevicesPage" IsVisible="{Binding IsDevicesPage}" Spacing="16">
                         <Border Classes="card" Padding="22,18">
                             <Grid ColumnDefinitions="Auto,*,Auto">
                                 <Border Width="58" Height="58" CornerRadius="14" Background="{StaticResource KitXAccentSoft}">
@@ -371,11 +376,11 @@
                                 </Border>
                                 <StackPanel Grid.Column="1" Margin="16,0,12,0" Spacing="3" VerticalAlignment="Center">
                                     <TextBlock Classes="eyebrow" Text="本机设备"/>
-                                    <TextBlock x:Name="DevicesTitleText" Text="等待连接" FontSize="22" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
-                                    <TextBlock x:Name="DevicesSubtitleText" Text="连接 Node 后，这里显示真实设备身份与就绪信息。" Classes="caption" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="DevicesTitleText" Text="{Binding DevicesTitleText}" FontSize="22" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
+                                    <TextBlock x:Name="DevicesSubtitleText" Text="{Binding DevicesSubtitleText}" Classes="caption" TextWrapping="Wrap"/>
                                 </StackPanel>
                                 <Border Grid.Column="2" Background="#F1F5FA" CornerRadius="6" Padding="9,4" VerticalAlignment="Center">
-                                    <TextBlock x:Name="DevicesStateText" Text="未连接" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource KitXMuted}"/>
+                                    <TextBlock x:Name="DevicesStateText" Text="{Binding DevicesStateText}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding DevicesStateColor, Converter={StaticResource HexBrush}}"/>
                                 </Border>
                             </Grid>
                         </Border>
@@ -386,19 +391,19 @@
                                     <TextBlock Classes="sectionTitle" Text="实例与就绪信息"/>
                                     <StackPanel Spacing="2">
                                         <TextBlock Classes="eyebrow" Text="INSTANCE ID"/>
-                                        <TextBlock x:Name="DevicesInstanceIdText" Text="—" FontSize="13" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="DevicesInstanceIdText" Text="{Binding DevicesInstanceIdText}" FontSize="13" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                     <StackPanel Spacing="2">
                                         <TextBlock Classes="eyebrow" Text="NODE VERSION"/>
-                                        <TextBlock x:Name="DevicesNodeVersionText" Text="—" FontSize="13" Foreground="{StaticResource KitXText}"/>
+                                        <TextBlock x:Name="DevicesNodeVersionText" Text="{Binding DevicesNodeVersionText}" FontSize="13" Foreground="{StaticResource KitXText}"/>
                                     </StackPanel>
                                     <StackPanel Spacing="2">
                                         <TextBlock Classes="eyebrow" Text="STANDARD VERSION"/>
-                                        <TextBlock x:Name="DevicesStandardVersionText" Text="—" FontSize="13" Foreground="{StaticResource KitXText}"/>
+                                        <TextBlock x:Name="DevicesStandardVersionText" Text="{Binding DevicesStandardVersionText}" FontSize="13" Foreground="{StaticResource KitXText}"/>
                                     </StackPanel>
                                     <StackPanel Spacing="2">
                                         <TextBlock Classes="eyebrow" Text="PROTOCOL"/>
-                                        <TextBlock x:Name="DevicesProtocolText" Text="—" FontSize="13" Foreground="{StaticResource KitXText}"/>
+                                        <TextBlock x:Name="DevicesProtocolText" Text="{Binding DevicesProtocolText}" FontSize="13" Foreground="{StaticResource KitXText}"/>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>
@@ -408,23 +413,23 @@
                                     <TextBlock Classes="sectionTitle" Text="身份与权限快照"/>
                                     <StackPanel Spacing="2">
                                         <TextBlock Classes="eyebrow" Text="PRINCIPAL"/>
-                                        <TextBlock x:Name="DevicesPrincipalText" Text="—" FontSize="13" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="DevicesPrincipalText" Text="{Binding DevicesPrincipalText}" FontSize="13" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                     <StackPanel Spacing="2">
                                         <TextBlock Classes="eyebrow" Text="PRINCIPAL KIND"/>
-                                        <TextBlock x:Name="DevicesPrincipalKindText" Text="—" FontSize="13" Foreground="{StaticResource KitXText}"/>
+                                        <TextBlock x:Name="DevicesPrincipalKindText" Text="{Binding DevicesPrincipalKindText}" FontSize="13" Foreground="{StaticResource KitXText}"/>
                                     </StackPanel>
                                     <StackPanel Spacing="2">
                                         <TextBlock Classes="eyebrow" Text="ACCOUNT / DEVICE"/>
-                                        <TextBlock x:Name="DevicesAccountText" Text="—" FontSize="13" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="DevicesAccountText" Text="{Binding DevicesAccountText}" FontSize="13" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                     <StackPanel Spacing="2">
                                         <TextBlock Classes="eyebrow" Text="IDENTITY"/>
-                                        <TextBlock x:Name="DevicesIdentityText" Text="—" FontSize="13" Foreground="{StaticResource KitXText}"/>
+                                        <TextBlock x:Name="DevicesIdentityText" Text="{Binding DevicesIdentityText}" FontSize="13" Foreground="{StaticResource KitXText}"/>
                                     </StackPanel>
                                     <StackPanel Spacing="2">
                                         <TextBlock Classes="eyebrow" Text="CAPABILITIES / GRANTS"/>
-                                        <TextBlock x:Name="DevicesCountsText" Text="—" FontSize="13" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="DevicesCountsText" Text="{Binding DevicesCountsText}" FontSize="13" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>
@@ -440,29 +445,29 @@
                     </StackPanel>
 
                     <!-- ============================== TOOLBOX ============================== -->
-                    <StackPanel x:Name="ToolboxPage" IsVisible="False" Spacing="14">
+                    <StackPanel x:Name="ToolboxPage" IsVisible="{Binding IsToolboxPage}" Spacing="14">
                         <Border Classes="card" Padding="18,15">
                             <Grid ColumnDefinitions="*,Auto">
                                 <StackPanel Spacing="2">
                                     <TextBlock Classes="sectionTitle" Text="能力目录"/>
-                                    <TextBlock x:Name="ToolboxCountText" Text="尚未连接 Node" Classes="caption"/>
+                                    <TextBlock x:Name="ToolboxCountText" Text="{Binding ToolboxCountText}" Classes="caption"/>
                                 </StackPanel>
-                                <TextBox x:Name="ToolboxSearchBox" Grid.Column="1" Width="300" PlaceholderText="搜索能力、说明或提供方…" TextChanged="OnToolboxSearchChanged" VerticalAlignment="Center"/>
+                                <TextBox x:Name="ToolboxSearchBox" Grid.Column="1" Width="300" PlaceholderText="搜索能力、说明或提供方…" VerticalAlignment="Center" Text="{Binding SearchQuery, Mode=TwoWay}" IsEnabled="{Binding IsToolboxSearchEnabled}"/>
                             </Grid>
                         </Border>
 
                         <Grid ColumnDefinitions="2*,3*">
                             <Border Grid.Column="0" Classes="card" Padding="10">
                                 <Grid>
-                                    <Border x:Name="ToolboxEmptyPanel" Background="#F8FAFD" CornerRadius="7" Padding="20">
+                                    <Border x:Name="ToolboxEmptyPanel" Background="#F8FAFD" CornerRadius="7" Padding="20" IsVisible="{Binding IsToolboxEmptyPanelVisible}">
                                         <StackPanel Spacing="5" HorizontalAlignment="Center" VerticalAlignment="Center">
                                             <TextBlock Text="◇" FontSize="24" Foreground="{StaticResource KitXFaint}" HorizontalAlignment="Center"/>
-                                            <TextBlock x:Name="ToolboxEmptyText" Text="连接 Node 后加载能力目录。" Classes="caption" TextAlignment="Center"/>
+                                            <TextBlock x:Name="ToolboxEmptyText" Text="{Binding ToolboxEmptyText}" Classes="caption" TextAlignment="Center"/>
                                         </StackPanel>
                                     </Border>
                                     <ListBox x:Name="ToolboxCapabilityList" Background="Transparent" BorderThickness="0" Padding="0" SelectionChanged="OnCapabilitySelectionChanged">
                                         <ListBox.ItemTemplate>
-                                            <DataTemplate x:DataType="local:CapabilityItem">
+                                            <DataTemplate x:DataType="vm:CapabilityItem">
                                                 <Border Background="Transparent" BorderBrush="{StaticResource KitXStroke}" BorderThickness="1" CornerRadius="8" Padding="12,10">
                                                     <Grid ColumnDefinitions="34,*,Auto">
                                                         <Border Width="28" Height="28" CornerRadius="7" Background="{StaticResource KitXAccentSoft}" VerticalAlignment="Top" HorizontalAlignment="Left">
@@ -473,8 +478,8 @@
                                                             <TextBlock Text="{Binding Summary}" FontSize="11.5" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
                                                             <TextBlock Text="{Binding Meta}" FontSize="10.5" Foreground="{StaticResource KitXFaint}" TextWrapping="Wrap"/>
                                                         </StackPanel>
-                                                        <Border Grid.Column="2" Background="{Binding BadgeBackground}" CornerRadius="5" Padding="7,3" VerticalAlignment="Top">
-                                                            <TextBlock Text="{Binding BadgeText}" Foreground="{Binding BadgeForeground}" FontSize="10.5" FontWeight="SemiBold"/>
+                                                        <Border Grid.Column="2" Background="{Binding BadgeBackground, Converter={StaticResource HexBrush}}" CornerRadius="5" Padding="7,3" VerticalAlignment="Top">
+                                                            <TextBlock Text="{Binding BadgeText}" Foreground="{Binding BadgeForeground, Converter={StaticResource HexBrush}}" FontSize="10.5" FontWeight="SemiBold"/>
                                                         </Border>
                                                     </Grid>
                                                 </Border>
@@ -486,15 +491,15 @@
 
                             <Border Grid.Column="1" Classes="card" Margin="10,0,0,0" Padding="18,16">
                                 <StackPanel Spacing="10">
-                                    <TextBlock x:Name="ToolboxDetailPlaceholderText" Text="从左侧能力目录选择一个能力，查看详情并试调用。" Classes="caption" TextWrapping="Wrap"/>
-                                    <StackPanel x:Name="ToolboxDetailPanel" IsVisible="False" Spacing="10">
+                                    <TextBlock x:Name="ToolboxDetailPlaceholderText" Text="{Binding ToolboxDetailPlaceholderText}" Classes="caption" TextWrapping="Wrap" IsVisible="{Binding IsToolboxDetailPlaceholderVisible}"/>
+                                    <StackPanel x:Name="ToolboxDetailPanel" IsVisible="{Binding IsToolboxDetailPanelVisible}" Spacing="10">
                                         <Grid ColumnDefinitions="*,Auto">
                                             <StackPanel Spacing="3">
-                                                <TextBlock x:Name="ToolboxDetailTitleText" Text="—" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
-                                                <TextBlock x:Name="ToolboxDetailSummaryText" Text="" FontSize="12" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
+                                                <TextBlock x:Name="ToolboxDetailTitleText" Text="{Binding ToolboxDetailTitleText}" FontSize="20" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                <TextBlock x:Name="ToolboxDetailSummaryText" Text="{Binding ToolboxDetailSummaryText}" FontSize="12" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
                                             </StackPanel>
                                             <Border Grid.Column="1" Background="{StaticResource KitXAccentSoft}" CornerRadius="6" Padding="8,4" VerticalAlignment="Top">
-                                                <TextBlock x:Name="ToolboxDetailBadgeText" Text="可用" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource KitXAccentDeep}"/>
+                                                <TextBlock x:Name="ToolboxDetailBadgeText" Text="{Binding ToolboxDetailBadgeText}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding ToolboxDetailBadgeForeground, Converter={StaticResource HexBrush}}"/>
                                             </Border>
                                         </Grid>
 
@@ -502,50 +507,50 @@
                                             <StackPanel Spacing="5">
                                                 <StackPanel Spacing="1">
                                                     <TextBlock Classes="eyebrow" Text="EFFECTS"/>
-                                                    <TextBlock x:Name="ToolboxDetailEffectsText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                    <TextBlock x:Name="ToolboxDetailEffectsText" Text="{Binding ToolboxDetailEffectsText}" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                                 </StackPanel>
                                                 <StackPanel Spacing="1">
                                                     <TextBlock Classes="eyebrow" Text="APPROVAL"/>
-                                                    <TextBlock x:Name="ToolboxDetailApprovalText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                    <TextBlock x:Name="ToolboxDetailApprovalText" Text="{Binding ToolboxDetailApprovalText}" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                                 </StackPanel>
                                                 <StackPanel Spacing="1">
                                                     <TextBlock Classes="eyebrow" Text="PROVIDER / CONTRACT"/>
-                                                    <TextBlock x:Name="ToolboxDetailProviderText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                    <TextBlock x:Name="ToolboxDetailProviderText" Text="{Binding ToolboxDetailProviderText}" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                                 </StackPanel>
                                                 <StackPanel Spacing="1">
                                                     <TextBlock Classes="eyebrow" Text="PERMISSIONS"/>
-                                                    <TextBlock x:Name="ToolboxDetailPermissionsText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                    <TextBlock x:Name="ToolboxDetailPermissionsText" Text="{Binding ToolboxDetailPermissionsText}" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                                 </StackPanel>
                                                 <StackPanel Spacing="1">
                                                     <TextBlock Classes="eyebrow" Text="FLAGS"/>
-                                                    <TextBlock x:Name="ToolboxDetailFlagsText" Text="—" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                    <TextBlock x:Name="ToolboxDetailFlagsText" Text="{Binding ToolboxDetailFlagsText}" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                                 </StackPanel>
                                             </StackPanel>
                                         </Border>
 
-                                        <TextBlock x:Name="ToolboxGateNoticeText" IsVisible="False" Text="" FontSize="12" Foreground="{StaticResource KitXWarning}" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="ToolboxGateNoticeText" IsVisible="{Binding IsToolboxGateNoticeVisible}" Text="{Binding ToolboxGateNoticeText}" FontSize="12" Foreground="{StaticResource KitXWarning}" TextWrapping="Wrap"/>
 
                                         <StackPanel Spacing="4">
                                             <TextBlock Text="JSON 输入（必须是一个简单 JSON object）" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
-                                            <TextBox x:Name="ToolboxInputBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="90" MaxHeight="160" FontSize="12" PlaceholderText="例如 { &quot;includeProcess&quot;: false }" TextChanged="OnToolboxInputChanged"/>
-                                            <TextBlock x:Name="ToolboxValidationText" Text="" FontSize="11.5" Foreground="{StaticResource KitXDanger}" TextWrapping="Wrap"/>
+                                            <TextBox x:Name="ToolboxInputBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="90" MaxHeight="160" FontSize="12" PlaceholderText="例如 { &quot;includeProcess&quot;: false }" Text="{Binding InputText, Mode=TwoWay}"/>
+                                            <TextBlock x:Name="ToolboxValidationText" Text="{Binding InputValidationMessage}" FontSize="11.5" Foreground="{StaticResource KitXDanger}" TextWrapping="Wrap"/>
                                         </StackPanel>
 
                                         <Grid ColumnDefinitions="Auto,*">
-                                            <Button x:Name="ToolboxInvokeButton" Classes="primary" Content="调用能力" Click="OnToolboxInvokeClick"/>
-                                            <TextBlock x:Name="ToolboxBusyText" Grid.Column="1" Text="" FontSize="11.5" Foreground="{StaticResource KitXMuted}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                            <Button x:Name="ToolboxInvokeButton" Classes="primary" Content="调用能力" Click="OnToolboxInvokeClick" IsEnabled="{Binding CanInvokeSelected}"/>
+                                            <TextBlock x:Name="ToolboxBusyText" Grid.Column="1" Text="{Binding ToolboxBusyText}" FontSize="11.5" Foreground="{StaticResource KitXMuted}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
                                         </Grid>
 
-                                        <Border x:Name="ToolboxResultPanel" IsVisible="False" Background="#F8FBFF" BorderBrush="#DDE8F8" BorderThickness="1" CornerRadius="7" Padding="12,10">
+                                        <Border x:Name="ToolboxResultPanel" IsVisible="{Binding IsToolboxResultVisible}" Background="#F8FBFF" BorderBrush="#DDE8F8" BorderThickness="1" CornerRadius="7" Padding="12,10">
                                             <StackPanel Spacing="5">
                                                 <Grid ColumnDefinitions="*,Auto">
-                                                    <TextBlock x:Name="ToolboxResultTitleText" Text="最近一次调用结果（上次尝试）" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                    <TextBlock x:Name="ToolboxResultTitleText" Text="{Binding ToolboxResultTitleText}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                                     <Border Grid.Column="1" Background="{StaticResource KitXAccentSoft}" CornerRadius="5" Padding="7,2">
-                                                        <TextBlock x:Name="ToolboxResultStatusText" Text="—" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource KitXAccentDeep}"/>
+                                                        <TextBlock x:Name="ToolboxResultStatusText" Text="{Binding ToolboxResultStatusText}" FontSize="10.5" FontWeight="SemiBold" Foreground="{Binding ToolboxResultStatusColor, Converter={StaticResource HexBrush}}"/>
                                                     </Border>
                                                 </Grid>
-                                                <TextBlock x:Name="ToolboxResultMetaText" Text="" FontSize="11" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
-                                                <TextBox x:Name="ToolboxResultBodyText" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" FontSize="11.5" MinHeight="64" MaxHeight="180" Background="#FFFFFF" BorderBrush="{StaticResource KitXStroke}" BorderThickness="1" CornerRadius="6" Padding="8,6"/>
+                                                <TextBlock x:Name="ToolboxResultMetaText" Text="{Binding ToolboxResultMetaText}" FontSize="11" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
+                                                <TextBox x:Name="ToolboxResultBodyText" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" FontSize="11.5" MinHeight="64" MaxHeight="180" Background="#FFFFFF" BorderBrush="{StaticResource KitXStroke}" BorderThickness="1" CornerRadius="6" Padding="8,6" Text="{Binding ToolboxResultBodyText}"/>
                                             </StackPanel>
                                         </Border>
                                     </StackPanel>
@@ -562,19 +567,19 @@
                     </StackPanel>
 
                     <!-- ============================== SETTINGS ============================== -->
-                    <StackPanel x:Name="SettingsPage" IsVisible="False" Spacing="16">
+                    <StackPanel x:Name="SettingsPage" IsVisible="{Binding IsSettingsPage}" Spacing="16">
                         <Border Classes="card">
                             <StackPanel Spacing="11">
                                 <TextBlock Classes="sectionTitle" Text="Node 连接"/>
                                 <TextBlock Text="输入本机 kitx-node(.exe) 的路径。--node 优先，其次 KITX_NODE_PATH，也可直接在这里填写；启动后会自动尝试连接一次。" Classes="caption" TextWrapping="Wrap"/>
                                 <Grid ColumnDefinitions="*,Auto,Auto,Auto">
-                                    <TextBox x:Name="SettingsNodePathBox" Grid.Column="0" PlaceholderText="path/to/kitx-node(.exe)" FontSize="12"/>
-                                    <Button x:Name="SettingsConnectButton" Grid.Column="1" Classes="primary" Content="连接 Node" Margin="8,0,0,0" Click="OnConnectClick"/>
-                                    <Button x:Name="SettingsDisconnectButton" Grid.Column="2" Classes="secondary" Content="断开" Margin="8,0,0,0" Click="OnDisconnectClick"/>
-                                    <Button x:Name="SettingsRefreshButton" Grid.Column="3" Classes="secondary" Content="刷新" Margin="8,0,0,0" Click="OnRefreshClick"/>
+                                    <TextBox x:Name="SettingsNodePathBox" Grid.Column="0" PlaceholderText="path/to/kitx-node(.exe)" FontSize="12" Text="{Binding NodePath, Mode=TwoWay}" IsEnabled="{Binding IsNodePathEnabled}"/>
+                                    <Button x:Name="SettingsConnectButton" Grid.Column="1" Classes="primary" Content="{Binding ConnectButtonText}" Margin="8,0,0,0" Click="OnConnectClick" IsEnabled="{Binding CanConnect}"/>
+                                    <Button x:Name="SettingsDisconnectButton" Grid.Column="2" Classes="secondary" Content="{Binding DisconnectButtonText}" Margin="8,0,0,0" Click="OnDisconnectClick" IsEnabled="{Binding CanDisconnect}"/>
+                                    <Button x:Name="SettingsRefreshButton" Grid.Column="3" Classes="secondary" Content="刷新" Margin="8,0,0,0" Click="OnRefreshClick" IsEnabled="{Binding CanRefresh}"/>
                                 </Grid>
                                 <Border Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="12,9">
-                                    <TextBlock x:Name="SettingsConnectionMessageText" Text="尚未连接" Classes="caption" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="SettingsConnectionMessageText" Text="{Binding SettingsConnectionMessageText}" Classes="caption" TextWrapping="Wrap" Foreground="{Binding SettingsConnectionMessageColor, Converter={StaticResource HexBrush}}"/>
                                 </Border>
                             </StackPanel>
                         </Border>
@@ -583,8 +588,8 @@
                             <Border Grid.Column="0" Classes="card" Margin="0,0,8,0">
                                 <StackPanel Spacing="9">
                                     <TextBlock Classes="sectionTitle" Text="身份与安全默认"/>
-                                    <TextBlock x:Name="SettingsIdentityValueText" Text="u-local" FontSize="22" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
-                                    <TextBlock x:Name="SettingsIdentityDetailText" Text="默认 u-local · grants=0 时不授予调用权限" Classes="caption" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="SettingsIdentityValueText" Text="{Binding SettingsIdentityValueText}" FontSize="22" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
+                                    <TextBlock x:Name="SettingsIdentityDetailText" Text="{Binding SettingsIdentityDetailText}" Classes="caption" TextWrapping="Wrap"/>
                                     <TextBlock Text="--dev-test-identity &lt;label&gt; 是显式 DEV/TEST 开关：只用于开发验证，会启动隔离测试身份与 wildcard test Grant，界面顶部会显示警告；默认绝不启用。" Classes="caption" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </Border>

@@ -1,18 +1,15 @@
 using System.Text.Json;
-using Avalonia.Media;
 using KitX.Console.Node;
 using KitX.Dashboard.Core;
 
-namespace KitX.Dashboard.App;
+namespace KitX.Dashboard.Presentation;
 
 /// <summary>
-/// Pure presentation helpers: snapshot -> text/row view data. Keeping these out of the window
-/// lets MainWindow stay a thin event/control renderer around DashboardController's state machine.
+/// Pure presentation helpers: snapshot -> text/row view data. No Avalonia dependency, so these
+/// can be exercised by the headless presentation tests; the window only binds to the results.
 /// </summary>
 public static class DashboardPresentation
 {
-    public static IBrush BrushOf(string hex) => new SolidColorBrush(Color.Parse(hex));
-
     public static IReadOnlyList<ActivityItem> BuildActivity(DashboardStateSnapshot snapshot)
     {
         var rows = new List<ActivityItem>();
@@ -29,8 +26,8 @@ public static class DashboardPresentation
                     Title = item.Capability + "@" + item.Major,
                     Detail = detail,
                     BadgeText = isSuccess ? "成功" : "未通过",
-                    BadgeBackground = BrushOf(isSuccess ? "#E8F7F1" : "#FDECEA"),
-                    BadgeForeground = BrushOf(isSuccess ? "#15805E" : "#B4473D"),
+                    BadgeBackground = isSuccess ? "#E8F7F1" : "#FDECEA",
+                    BadgeForeground = isSuccess ? "#15805E" : "#B4473D",
                 });
             }
         }
@@ -45,8 +42,8 @@ public static class DashboardPresentation
                     ? "在工具箱调用能力后，真实的调用与审计摘要会出现在这里。"
                     : "连接 Node 后显示最近的调用摘要。",
                 BadgeText = "待开始",
-                BadgeBackground = BrushOf("#EEF3FA"),
-                BadgeForeground = BrushOf("#66768C"),
+                BadgeBackground = "#EEF3FA",
+                BadgeForeground = "#66768C",
             });
         }
         return rows;
@@ -118,8 +115,8 @@ public static class DashboardPresentation
                 Summary = summary,
                 Meta = meta,
                 BadgeText = badgeText,
-                BadgeBackground = BrushOf(badgeBackground),
-                BadgeForeground = BrushOf(badgeForeground),
+                BadgeBackground = badgeBackground,
+                BadgeForeground = badgeForeground,
                 SearchText = title + " " + summary + " " + meta,
             });
         }
