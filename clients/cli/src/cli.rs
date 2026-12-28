@@ -39,6 +39,10 @@ pub const USAGE: &str = r#"kitx · KitX M2 命令行（无头 Node / 本地 IPC�
   kitx agent run --goal <text> [选项]            AgentRuntime 最小真实循环（scripted 模型→审批→Kernel 工具）
   kitx draft list|show|create|extract|challenge|confirm [选项]  session MemoryStore 草稿查看/提取与一次性凭证确认
 
+node 通用选项（stdio / --listen）:
+  --account-state <file>       可选：加载 AccountReplica 状态 JSON → 注入 devices.list 只读设备快照源
+                               （缺省不加载、不读 KITX_ACCOUNT_STATE；只读、不回写状态文件）
+
 node --listen 选项:
   --listen <addr>              监听 KSH-1 会话（如 127.0.0.1:56895；127.0.0.1:0 由 OS 分配端口）
   --identity-file <path>       identity bundle（issuerId/issuerRootPublicKey/keyMaterial/certificate）
@@ -3305,6 +3309,7 @@ fn revocation_source_from_flags(
 fn run_node(args: &[String]) -> CliOutcome {
     let mut common = CommonOptions::default();
     let mut listen: Option<String> = None;
+    let mut account_state: Option<PathBuf> = None;
     let mut identity_file: Option<PathBuf> = None;
     let mut peer_policy: Option<String> = None;
     let mut revocations_url: Option<String> = None;
@@ -3329,6 +3334,11 @@ fn run_node(args: &[String]) -> CliOutcome {
             "--stdio" => index += 1,
             "--listen" => match next_value(args, &mut index, flag) {
                 Ok(value) => listen = Some(value),
+                Err(failure) => return render_failure(failure, false),
+            },
+            // 可选：显式 --account-state 才加载 AccountReplica → devices.list 数据源（缺省不读任何状态）。
+            "--account-state" => match next_value(args, &mut index, flag) {
+                Ok(value) => account_state = Some(PathBuf::from(value)),
                 Err(failure) => return render_failure(failure, false),
             },
             "--identity-file" => match next_value(args, &mut index, flag) {
@@ -3502,6 +3512,21 @@ fn run_node(args: &[String]) -> CliOutcome {
         }
     };
     let node = assembled.node;
+    if let Some(path) = &account_state {
+        let replica = match kitx_node::ReplicaAccountResolver::load_replica(path) {
+            Ok(replica) => replica,
+            Err(error) => {
+                return CliOutcome::error(
+                    2,
+                    format!(
+                        "error [invalid_argument]: --account-state: {}\n",
+                        error.message
+                    ),
+                );
+            }
+        };
+        node.set_account_resolver(Arc::new(kitx_node::ReplicaAccountResolver::new(replica)));
+    }
     if let Err(error) = node.start() {
         return CliOutcome::error(70, format!("[kitx-cli] node unavailable: {error}\n"));
     }

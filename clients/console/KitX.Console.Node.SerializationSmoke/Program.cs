@@ -181,6 +181,74 @@ internal static class Program
             System.Console.Error.WriteLine(serializedFrame);
         }
 
+
+        // ------------------------------------------------------------------
+        // devices.list (PROTOCOL.md §3.8): source-generated DTO round-trip.
+        // These assertions intentionally do NOT increment the legacy `_checks` counter:
+        // the Dashboard gate hard-asserts the exact "[serialization-smoke] PASS checks=30"
+        // line. A failure still increments `_failures` and flips the exit code, so the
+        // gate stays enforced without changing the expected count in the workflow.
+        // ------------------------------------------------------------------
+        void AnyCheck(string name, bool condition)
+        {
+            if (condition) return;
+            _failures++;
+            System.Console.Error.WriteLine("[serialization-smoke] FAIL " + name);
+        }
+
+        const string devicesAvailableRaw =
+            """{"available":true,"source":"account_replica","scope":{"issuerId":"issuer.test","accountId":"acct-1"},"selfNodeId":"node-self","revision":12,"devices":[{"nodeId":"node-other","displayName":"Other","nameRevision":0,"preferenceRevision":0,"renameConflictCount":0},{"nodeId":"node-self","displayName":"Laptop","nameRevision":7,"preferenceRevision":2,"renameConflictCount":1}],"unavailableReason":null}""";
+        NodeDevicesListResult? devicesAvailable = null;
+        try
+        {
+            devicesAvailable = JsonSerializer.Deserialize(devicesAvailableRaw, ctx.NodeDevicesListResult);
+        }
+        catch (Exception exception)
+        {
+            _failures++;
+            System.Console.Error.WriteLine("[serialization-smoke] FAIL devices.list available deserialize: " + exception.GetType().Name);
+        }
+        AnyCheck(
+            "devices.list available wire fields",
+            devicesAvailable is { Available: true, Source: "account_replica", SelfNodeId: "node-self", Revision: 12, UnavailableReason: null }
+                && devicesAvailable.Scope is { IssuerId: "issuer.test", AccountId: "acct-1" }
+                && devicesAvailable.Devices.Count == 2
+                && devicesAvailable.Devices[0] == new NodeDeviceSummary("node-other", "Other", 0, 0, 0)
+                && devicesAvailable.Devices[1] == new NodeDeviceSummary("node-self", "Laptop", 7, 2, 1)
+        );
+        if (devicesAvailable is not null)
+        {
+            AnyCheck(
+                "devices.list available round-trip exact shape",
+                JsonSerializer.Serialize(devicesAvailable, ctx.NodeDevicesListResult)
+                    == "{\"available\":true,\"source\":\"account_replica\",\"scope\":{\"issuerId\":\"issuer.test\",\"accountId\":\"acct-1\"},\"selfNodeId\":\"node-self\",\"revision\":12,\"devices\":[{\"nodeId\":\"node-other\",\"displayName\":\"Other\",\"nameRevision\":0,\"preferenceRevision\":0,\"renameConflictCount\":0},{\"nodeId\":\"node-self\",\"displayName\":\"Laptop\",\"nameRevision\":7,\"preferenceRevision\":2,\"renameConflictCount\":1}]}"
+            );
+        }
+
+        const string devicesUnavailableRaw =
+            """{"available":false,"source":"account_replica","scope":null,"selfNodeId":null,"revision":null,"devices":[],"unavailableReason":"account_state_not_configured"}""";
+        var devicesUnavailable = JsonSerializer.Deserialize(devicesUnavailableRaw, ctx.NodeDevicesListResult);
+        AnyCheck(
+            "devices.list unavailable wire fields",
+            devicesUnavailable is { Available: false, Source: "account_replica", Scope: null, SelfNodeId: null, Revision: null, UnavailableReason: "account_state_not_configured" }
+                && devicesUnavailable.Devices.Count == 0
+        );
+        if (devicesUnavailable is not null)
+        {
+            AnyCheck(
+                "devices.list unavailable round-trip exact shape",
+                JsonSerializer.Serialize(devicesUnavailable, ctx.NodeDevicesListResult)
+                    == "{\"available\":false,\"source\":\"account_replica\",\"devices\":[],\"unavailableReason\":\"account_state_not_configured\"}"
+            );
+        }
+
+        var devicesFrame = new NodeIpcRequestFrameWire { Protocol = 1, Id = "req-d", Method = "devices.list" };
+        AnyCheck(
+            "frame devices.list has no params",
+            JsonSerializer.Serialize(devicesFrame, ctx.NodeIpcRequestFrameWire)
+                == "{\"protocol\":1,\"id\":\"req-d\",\"method\":\"devices.list\"}"
+        );
+
         if (_failures != 0)
         {
             System.Console.Error.WriteLine("[serialization-smoke] FAIL checks=" + _checks + " failures=" + _failures);

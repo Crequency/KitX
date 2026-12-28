@@ -384,6 +384,22 @@ public sealed class NodeIpcClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// devices.list — read-only confirmed account device snapshot (camelCase wire shape, PROTOCOL.md
+    /// §3.8). available=false with unavailableReason is a normal ControlResult when no account state
+    /// is configured; available=true with devices=[] is a real empty confirmed snapshot.
+    /// </summary>
+    public async Task<NodeDevicesListResult> ListDevicesAsync(CancellationToken cancellationToken = default)
+    {
+        var frame = await SendRequestAsync(NewRequestId("console-devices"), "devices.list", null, cancellationToken)
+            .ConfigureAwait(false);
+        var result = RequireResult(frame, "devices.list");
+        var parsed = JsonSerializer.Deserialize(result.GetRawText(), NodeIpcJsonContext.Default.NodeDevicesListResult);
+        if (parsed is null)
+            throw new NodeIpcException("protocol.error", "The Node response to devices.list could not be read as NodeDevicesListResult.");
+        return parsed.Devices is null ? parsed with { Devices = Array.Empty<NodeDeviceSummary>() } : parsed;
+    }
+
+    /// <summary>
     /// grants.revoke {grantId} — the only mutating Console local API. Immediate; a revoked grant is
     /// never revived and repeated revocation is idempotent (alreadyRevoked=true, same revokedAt).
     /// Unknown grants produce NodeIpcException with Error.Details.reason == "grant_not_found".

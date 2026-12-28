@@ -91,6 +91,7 @@
 - `id`：调用方生成的关联串，1–128 字符，不可解析；Node 原样带回。
 - `method`：`invoke` / `cancel` / `status` / `capabilities` / `ping` / `shutdown` / `resolve_approval`（已 deprecated，映射见 §3.7）；`approvals.*` / `run.*` 见 §3.7。
 - Console 本地 API（协议 1 additive）：`grants.list` / `grants.revoke` / `audit.list` / `invocations.list`，见 §3.6；`approvals.list` / `approvals.resolve` / `run.start` / `run.status` / `run.cancel` / `run.authorize` / `run.trace` / `workflow.validate` 见 §3.7。
+ 后补的 `devices.list`（只读账户设备）见 §3.8。
 
 ### 3.1 `invoke`
 
@@ -356,6 +357,42 @@ ControlResult.result:
 - 审计：AgentRunHost 另记独立的 grant.issued / grant.revoked 事件（不是 governance allow/deny；当前未提供独立 wire 查询方法）。
 
 审批 TTL 默认 300000 ms（5 分钟），实际 expiresAtMs = min(now+TTL, run deadline)。终态 pending→approved|denied|expired|cancelled 一次且不可变；stdin EOF / shutdown 会把 pending 标 cancelled(node_shutdown) 并唤醒 worker。审批审计保留在 ApprovalRegistry（非 governance AuditRecord 的 allow/deny 判定）。
+
+### 3.8 `devices.list`（协议 1 additive；只读账户设备）
+
+`devices.list` 是本地 stdio 控制面方法（ControlResult / ErrorFrame，不产生 invocationId；Remote listener 不暴露）。
+它只读账户副本的 **confirmed** 设备快照；不是在线发现 / peer 列表，也不提供 pairing / revoke / rename / sync。
+
+Request: {"protocol":1,"id":"d-1","method":"devices.list"}（params 可省、null 或 {}；v1 无分页/无过滤；非 object 的 params → protocol.error）
+
+ControlResult.result（有 AccountResolver）:
+    {"available":true,"source":"account_replica",
+     "scope":{"issuerId":"issuer.test","accountId":"acct-1"},
+     "selfNodeId":"node-a","revision":12,
+     "devices":[
+       {"nodeId":"node-a","displayName":"Laptop","nameRevision":7,
+        "preferenceRevision":2,"renameConflictCount":0}
+     ],
+     "unavailableReason":null}
+
+未配置 account state（Node 没有注入 AccountResolver）时**不是** ErrorFrame，而是成功 ControlResult:
+    {"available":false,"source":"account_replica","scope":null,"selfNodeId":null,
+     "revision":null,"devices":[],"unavailableReason":"account_state_not_configured"}
+
+- 数据源是 Node 注入的可选 AccountResolver：scope/selfNodeId/revision 来自 `get_account()`，devices 来自
+  `get_devices()` 的 confirmed snapshot 投影（snake_case → camelCase）。**不含** pending 的乐观改名/未确认操作；
+  `devices=[]` 且 available=true 表示已加载状态但确认快照里没有设备。v1 不返回 revoked_devices 墓碑、preferences、
+  nameActorNodeId、nameOperationId（只给显示所需字段；preferenceRevision 仍给出）。
+- revision 是同步位置 revision（number）；nameRevision/preferenceRevision 取自 snapshot 修订（snapshot 内是十进制字符串，
+  wire 上是 number）；renameConflictCount 是 snapshot 中 rename_conflicts 的条数（只计数，不回传冲突内容）。
+- devices 按 nodeId 升序（snapshot BTreeMap 迭代顺序）。UI 可用 selfNodeId 与 device.nodeId 比较标记本机。
+- 只读：devices.list 不写 account state、不触发 sync、不改变 AccountReplica 语义。它读的是 Node 启动时加载的
+  confirmed snapshot；Node 运行期间 account state 文件更新不会自动反映（v1 无 reload）。
+- resolver 自身调用失败 → ErrorFrame；「未配置」与「失败」分开：未配置永远是 available:false 的成功结果。
+- 组合根注入：`kitx node --stdio --account-state <file>`（或等价 `kitx-node --account-state <file>`）；
+  缺省不加载、不读 KITX_ACCOUNT_STATE / 不自动扫描用户文件。`--account-state` 读不了/JSON 非法 → 启动前
+  invalid_argument（exit 2）。
+- 信任边界同 §0（本地 stdio 控制面，stdin owner 是 authority；不是联网方法）。
 
 ## 4. 最小会话示例
 
