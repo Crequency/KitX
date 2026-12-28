@@ -425,7 +425,7 @@ jobs:
           Write-Host "Dashboard Presentation.Tests exit=$code"
           if ($code -ne 0) { exit $code }
           $expected = '[dashboard-presentation-tests] PASS checks=451 failures=0'
-          if ($out -ne $expected) { Write-Host "::error title=Dashboard Presentation.Tests mismatch::expected $expected"; exit 1 }
+          if (-not $out.Contains($expected)) { Write-Host "::error title=Dashboard Presentation.Tests mismatch::expected $expected"; exit 1 }
 
       - name: Assert worktree stays clean after Dashboard run
         if: success()
