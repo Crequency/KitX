@@ -18,5 +18,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\console\KitX.Console.Node\KitX.Console.Node.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="KitX.Dashboard.Core.Tests" />
+  </ItemGroup>
 
 </Project>

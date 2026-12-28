@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Globalization;
 using KitX.Console.Node;
 
 namespace KitX.Dashboard.Core;
@@ -21,6 +22,10 @@ public sealed record DashboardStateSnapshot
     public NodeAuditListResult? Audit { get; init; }
     public NodeInvokeResult? LastInvoke { get; init; }
     public string? LastInvokeCapability { get; init; }
+    /// <summary>Id of the latest invocation that was accepted and sent to the Node (0 = none yet).</summary>
+    public long InvokeAttempt { get; init; }
+    /// <summary>Id of the attempt that produced <see cref="LastInvoke"/>; equal to InvokeAttempt while a result is visible.</summary>
+    public long LastInvokeAttempt { get; init; }
     public int ActiveGrantCount { get; init; }
 
     public string? ConnectionMessage { get; init; }
@@ -50,6 +55,16 @@ public sealed class DashboardController : IAsyncDisposable
     private string? _operationMessage;
     private string? _lastInvokeCapability;
     private NodeInvokeResult? _lastInvoke;
+    private long _invokeAttempt;
+    private long _lastInvokeAttempt;
+    private string? _inFlightInvokeRequestId;
+    private NodeConnectionState _state = NodeConnectionState.Disconnected;
+
+    /// <summary>Test hook: number of cancellation scopes created (each must also be disposed).</summary>
+    internal int CreatedScopeCount { get; private set; }
+
+    /// <summary>Test hook: number of cancellation scopes disposed so far.</summary>
+    internal int DisposedScopeCount { get; private set; }
 
     public DashboardController()
         : this((nodePath, devTestIdentity) => new DashboardSession(nodePath, devTestIdentity))
@@ -64,6 +79,11 @@ public sealed class DashboardController : IAsyncDisposable
     /// <summary>Raised on every snapshot-affecting state change. May be raised from a worker thread.</summary>
     public event EventHandler? Changed;
 
+    internal bool HasActiveScope
+    {
+        get { lock (_gate) return _scope is not null; }
+    }
+
     public DashboardStateSnapshot GetSnapshot()
     {
         lock (_gate)
@@ -72,7 +92,7 @@ public sealed class DashboardController : IAsyncDisposable
             var connected = !_closed && !_connecting && session is { IsConnected: true };
             return new DashboardStateSnapshot
             {
-                State = session?.State ?? NodeConnectionState.Disconnected,
+                State = _state,
                 IsConnected = connected,
                 HasSession = session is not null,
                 IsConnecting = _connecting,
@@ -85,6 +105,8 @@ public sealed class DashboardController : IAsyncDisposable
                 Audit = connected ? session!.Audit : null,
                 LastInvoke = _lastInvoke,
                 LastInvokeCapability = _lastInvokeCapability,
+                InvokeAttempt = _invokeAttempt,
+                LastInvokeAttempt = _lastInvokeAttempt,
                 ActiveGrantCount = connected ? session!.ActiveGrantCount : 0,
                 ConnectionMessage = _connectionMessage,
                 OperationMessage = _operationMessage,
@@ -116,26 +138,30 @@ public sealed class DashboardController : IAsyncDisposable
         long generation;
         CancellationToken scopeToken;
         IDashboardNodeSession? oldSession;
+        string? oldCancelRequestId;
         lock (_gate)
         {
             if (_closed)
                 return false;
 
             generation = ++_generation;
-            _scope?.Cancel();
+            CancelAndDisposeScopeLocked();
             _scope = new CancellationTokenSource();
+            CreatedScopeCount++;
             scopeToken = _scope.Token;
 
             oldSession = _session;
+            oldCancelRequestId = _inFlightInvokeRequestId;
             _session = null;
             _connecting = true;
             _refreshing = false;
             _invoking = false;
             _faultHandled = false;
+            _state = NodeConnectionState.Connecting;
             _connectionMessage = null;
             _operationMessage = null;
-            _lastInvoke = null;
-            _lastInvokeCapability = null;
+            _inFlightInvokeRequestId = null;
+            ClearLastInvokeLocked();
         }
 
         NotifyChanged();
@@ -143,6 +169,8 @@ public sealed class DashboardController : IAsyncDisposable
         if (oldSession is not null)
         {
             oldSession.StateChanged -= OnSessionStateChanged;
+            if (oldCancelRequestId is not null)
+                await TryCancelInvokeAsync(oldSession, oldCancelRequestId).ConfigureAwait(false);
             await QuietDisposeAsync(oldSession).ConfigureAwait(false);
         }
 
@@ -161,7 +189,9 @@ public sealed class DashboardController : IAsyncDisposable
                 if (generation == _generation)
                 {
                     _connecting = false;
+                    _state = NodeConnectionState.Disconnected;
                     _connectionMessage = "连接失败：" + DescribeException(exception);
+                    CancelAndDisposeScopeLocked();
                 }
             }
             NotifyChanged();
@@ -199,6 +229,7 @@ public sealed class DashboardController : IAsyncDisposable
                     if (session.IsConnected)
                     {
                         _connecting = false;
+                        _state = NodeConnectionState.Connected;
                         _connectionMessage = null;
                         _operationMessage = null;
                         success = true;
@@ -207,7 +238,9 @@ public sealed class DashboardController : IAsyncDisposable
                     {
                         _connecting = false;
                         _session = null;
+                        _state = NodeConnectionState.Disconnected;
                         _connectionMessage ??= "Node 连接已断开（进程退出或 transport 关闭）。";
+                        CancelAndDisposeScopeLocked();
                         failed = true;
                     }
                 }
@@ -221,10 +254,12 @@ public sealed class DashboardController : IAsyncDisposable
                 {
                     _connecting = false;
                     _session = null;
+                    _state = NodeConnectionState.Disconnected;
                     if (exception is OperationCanceledException)
                         _connectionMessage ??= "连接已取消。";
                     else
                         _connectionMessage = "连接失败：" + DescribeException(exception);
+                    CancelAndDisposeScopeLocked();
                     failed = true;
                 }
             }
@@ -252,22 +287,24 @@ public sealed class DashboardController : IAsyncDisposable
     public async Task DisconnectAsync()
     {
         IDashboardNodeSession? session;
+        string? cancelRequestId;
         var generation = 0L;
         lock (_gate)
         {
             generation = ++_generation;
-            _scope?.Cancel();
-            _scope = null;
+            CancelAndDisposeScopeLocked();
             session = _session;
+            cancelRequestId = _inFlightInvokeRequestId;
             _session = null;
             _connecting = false;
             _refreshing = false;
             _invoking = false;
             _faultHandled = false;
+            _state = NodeConnectionState.Disconnected;
             _connectionMessage = null;
             _operationMessage = null;
-            _lastInvoke = null;
-            _lastInvokeCapability = null;
+            _inFlightInvokeRequestId = null;
+            ClearLastInvokeLocked();
         }
 
         NotifyChanged();
@@ -275,6 +312,8 @@ public sealed class DashboardController : IAsyncDisposable
         if (session is not null)
         {
             session.StateChanged -= OnSessionStateChanged;
+            if (cancelRequestId is not null)
+                await TryCancelInvokeAsync(session, cancelRequestId).ConfigureAwait(false);
             try
             {
                 await session.DisposeAsync().ConfigureAwait(false);
@@ -345,13 +384,14 @@ public sealed class DashboardController : IAsyncDisposable
         catch (Exception exception)
         {
             var changed = false;
+            IDashboardNodeSession? released = null;
             lock (_gate)
             {
                 if (generation == _generation && ReferenceEquals(_session, session))
                 {
                     if (IsTransportFailure(exception))
                     {
-                        changed = MarkSessionLostLocked(generation, session, "Node 连接已断开：" + DescribeException(exception));
+                        changed = MarkSessionLostLocked(generation, session, "Node 连接已断开：" + DescribeException(exception), out released);
                     }
                     else
                     {
@@ -363,6 +403,8 @@ public sealed class DashboardController : IAsyncDisposable
             }
             if (changed)
                 NotifyChanged();
+            if (released is not null)
+                await ReleaseSessionAsync(released).ConfigureAwait(false);
             return false;
         }
 
@@ -383,6 +425,8 @@ public sealed class DashboardController : IAsyncDisposable
         long generation;
         CancellationToken token;
         string capabilityTitle = capability + "@" + major;
+        long attempt = 0;
+        var requestId = string.Empty;
 
         lock (_gate)
         {
@@ -391,11 +435,16 @@ public sealed class DashboardController : IAsyncDisposable
             if (_connecting || _refreshing || _invoking)
             {
                 _operationMessage = "有操作正在进行，请稍候再试。";
+                // The rejected call must not leave an older result looking like its outcome.
+                // If an invoke is actually in flight, its own attempt (capability + result) stays.
+                if (!_invoking)
+                    ClearLastInvokeLocked();
                 goto Rejected;
             }
             if (_session is not { IsConnected: true } current || _scope is null)
             {
                 _operationMessage = "请先连接 Node。";
+                ClearLastInvokeLocked();
                 goto Rejected;
             }
 
@@ -404,6 +453,7 @@ public sealed class DashboardController : IAsyncDisposable
             if (declared is null)
             {
                 _operationMessage = "能力不在当前能力目录中：" + capabilityTitle;
+                ClearLastInvokeLocked();
                 goto Rejected;
             }
             if (!declared.Available)
@@ -411,21 +461,27 @@ public sealed class DashboardController : IAsyncDisposable
                 _operationMessage = "该能力当前不可用：" + (string.IsNullOrWhiteSpace(declared.UnavailableReason)
                     ? "available=false"
                     : declared.UnavailableReason);
+                ClearLastInvokeLocked();
                 goto Rejected;
             }
             if (RequiresApproval(declared))
             {
                 _operationMessage = "该能力声明 approval=required；Dashboard 不提供审批/授权流程，请到 Console 中处理。";
+                ClearLastInvokeLocked();
                 goto Rejected;
             }
 
             session = current;
             generation = _generation;
             token = _scope.Token;
+            attempt = ++_invokeAttempt;
+            requestId = "dashboard-invoke-" + attempt.ToString(CultureInfo.InvariantCulture);
             _invoking = true;
             _operationMessage = null;
             _lastInvoke = null;
+            _lastInvokeAttempt = attempt;
             _lastInvokeCapability = capabilityTitle;
+            _inFlightInvokeRequestId = requestId;
         }
 
         NotifyChanged();
@@ -435,21 +491,23 @@ public sealed class DashboardController : IAsyncDisposable
             NodeInvokeResult result;
             try
             {
-                result = await session.InvokeAsync(new NodeInvokeRequest(capability, major, input), token)
+                result = await session.InvokeAsync(new NodeInvokeRequest(capability, major, input, requestId), token)
                     .ConfigureAwait(false);
             }
             catch (Exception exception)
             {
                 var changed = false;
+                IDashboardNodeSession? released = null;
                 lock (_gate)
                 {
                     if (generation == _generation && ReferenceEquals(_session, session))
                     {
                         if (IsTransportFailure(exception))
-                            changed = MarkSessionLostLocked(generation, session, "Node 连接已断开：" + DescribeException(exception));
+                            changed = MarkSessionLostLocked(generation, session, "Node 连接已断开：" + DescribeException(exception), out released);
                         else
                         {
                             _invoking = false;
+                            _inFlightInvokeRequestId = null;
                             _operationMessage = "调用失败：" + DescribeException(exception);
                             changed = true;
                         }
@@ -457,6 +515,8 @@ public sealed class DashboardController : IAsyncDisposable
                 }
                 if (changed)
                     NotifyChanged();
+                if (released is not null)
+                    await ReleaseSessionAsync(released).ConfigureAwait(false);
                 return false;
             }
 
@@ -464,7 +524,11 @@ public sealed class DashboardController : IAsyncDisposable
             {
                 if (generation != _generation || !ReferenceEquals(_session, session))
                     return false;
+                // Only the accepted attempt identified by this request id may publish a result.
+                if (!_invoking || _lastInvokeAttempt != attempt || !string.Equals(_inFlightInvokeRequestId, requestId, StringComparison.Ordinal))
+                    return false;
                 _lastInvoke = result;
+                _inFlightInvokeRequestId = null;
             }
             NotifyChanged();
 
@@ -484,13 +548,14 @@ public sealed class DashboardController : IAsyncDisposable
             }
             catch (Exception exception)
             {
+                IDashboardNodeSession? released = null;
                 lock (_gate)
                 {
                     if (generation == _generation && ReferenceEquals(_session, session))
                     {
                         if (IsTransportFailure(exception))
                         {
-                            if (MarkSessionLostLocked(generation, session, "Node 连接已断开：" + DescribeException(exception)))
+                            if (MarkSessionLostLocked(generation, session, "Node 连接已断开：" + DescribeException(exception), out released))
                                 completed = true;
                         }
                         else
@@ -501,6 +566,8 @@ public sealed class DashboardController : IAsyncDisposable
                         }
                     }
                 }
+                if (released is not null)
+                    await ReleaseSessionAsync(released).ConfigureAwait(false);
             }
 
             if (completed)
@@ -530,6 +597,7 @@ public sealed class DashboardController : IAsyncDisposable
             return;
 
         var changed = false;
+        IDashboardNodeSession? released = null;
         lock (_gate)
         {
             if (!ReferenceEquals(_session, session))
@@ -544,33 +612,91 @@ public sealed class DashboardController : IAsyncDisposable
             }
             else
             {
-                changed = MarkSessionLostLocked(_generation, session, null);
+                changed = MarkSessionLostLocked(_generation, session, null, out released);
             }
         }
         if (changed)
             NotifyChanged();
+        // Release a faulted session immediately instead of keeping it until the next operation.
+        if (released is not null)
+            _ = ReleaseSessionAsync(released);
     }
 
-    private bool MarkSessionLostLocked(long generation, IDashboardNodeSession session, string? message)
+    private bool MarkSessionLostLocked(long generation, IDashboardNodeSession session, string? message,
+        out IDashboardNodeSession? released)
     {
+        released = null;
         if (generation != _generation || !ReferenceEquals(_session, session) || _faultHandled)
             return false;
 
         _faultHandled = true;
         _generation++;
-        _scope?.Cancel();
+        CancelAndDisposeScopeLocked();
         _connecting = false;
         _refreshing = false;
         _invoking = false;
+        _state = NodeConnectionState.Faulted;
         _connectionMessage = message ?? "Node 连接已断开（进程退出或 transport 关闭）。";
         _operationMessage = null;
+        _inFlightInvokeRequestId = null;
+        ClearLastInvokeLocked();
+        _session = null;
+        released = session;
         return true;
+    }
+
+    private void CancelAndDisposeScopeLocked()
+    {
+        var scope = _scope;
+        if (scope is null)
+            return;
+        _scope = null;
+        try
+        {
+            scope.Cancel();
+        }
+        finally
+        {
+            scope.Dispose();
+            DisposedScopeCount++;
+        }
+    }
+
+    private void ClearLastInvokeLocked()
+    {
+        _lastInvoke = null;
+        _lastInvokeCapability = null;
+        _lastInvokeAttempt = 0;
     }
 
     private bool IsCurrentGeneration(long generation)
     {
         lock (_gate)
             return !_closed && generation == _generation;
+    }
+
+    private async Task ReleaseSessionAsync(IDashboardNodeSession session)
+    {
+        session.StateChanged -= OnSessionStateChanged;
+        await QuietDisposeAsync(session).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Ask the old Node to cancel an in-flight invoke by its correlation id before the session
+    /// is disposed. Best effort only: a slow/unresponsive Node is timed out and the caller still
+    /// disposes the session (which shuts its Node process down).
+    /// </summary>
+    private static async Task TryCancelInvokeAsync(IDashboardNodeSession session, string requestId)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(750));
+            await session.CancelInvokeAsync(requestId, timeout.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Best effort; lifecycle teardown always continues after this call.
+        }
     }
 
     private static async Task QuietDisposeAsync(IDashboardNodeSession session)

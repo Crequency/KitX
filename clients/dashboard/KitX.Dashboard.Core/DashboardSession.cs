@@ -86,6 +86,17 @@ public sealed class DashboardSession : IDashboardNodeSession
         return result;
     }
 
+    /// <summary>
+    /// Send the protocol cancel request for an in-flight invoke. The Node decides the outcome
+    /// (cancelled / already_completed / not_found); this never claims that side effects were undone.
+    /// </summary>
+    public async Task<NodeCancelResult> CancelInvokeAsync(string requestId, CancellationToken cancellationToken = default)
+    {
+        if (!IsConnected)
+            throw new InvalidOperationException("The local Node is not connected.");
+        return await _client.CancelAsync(requestId, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>Convenience used by queue-free callers / earlier smoke tests.</summary>
     public async Task<NodeInvokeResult> InvokeSystemInfoAsync(bool includeProcess = false, CancellationToken cancellationToken = default)
     {

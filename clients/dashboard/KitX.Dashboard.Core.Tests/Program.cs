@@ -22,6 +22,14 @@ internal static class Program
         await Run("approval/unavailable gates never invoke", InvokeGatesAsync);
         await Run("invoke records real result and refreshes activity", InvokeRecordsResultAsync);
         await Run("connect failure message and cleanup", ConnectFailureAsync);
+        await Run("prior result cleared by gate rejection", PriorResultClearedByGateRejectionAsync);
+        await Run("prior result cleared by busy rejection", PriorResultClearedByBusyRejectionAsync);
+        await Run("busy rejection keeps the in-flight attempt", BusyRejectionKeepsInFlightAttemptAsync);
+        await Run("disconnect sends cancel before dispose", DisconnectSendsCancelBeforeDisposeAsync);
+        await Run("new connect sends cancel to old in-flight invoke", NewConnectSendsCancelToOldInvokeAsync);
+        await Run("cancel failure does not block disconnect", CancelFailureDoesNotBlockDisconnectAsync);
+        await Run("fault releases session and reconnect works", FaultReleasesSessionAndReconnectWorksAsync);
+        await Run("cancellation scopes are disposed across lifecycle", ScopesAreDisposedAcrossLifecycleAsync);
 
         System.Console.WriteLine("[dashboard-core-tests] " + (_failures == 0 ? "PASS" : "FAIL")
             + " checks=" + _checks + " failures=" + _failures);
@@ -103,6 +111,7 @@ internal static class Program
         Check(!snapshot.IsConnected && !snapshot.HasSession && !snapshot.IsBusy, "disconnect clears live snapshot");
         Check(snapshot.Capabilities is null && snapshot.Generation > 0, "disconnect clears data");
         Check(session.DisposeCalls == 1, "session disposed once");
+        Check(session.CancelInvokeCalls == 0, "disconnect without in-flight invoke sends no cancel");
         await controller.DisposeAsync();
     }
 
@@ -418,5 +427,327 @@ internal static class Program
         Check(!snapshot.HasSession, "failed connect releases session");
         Check(session.DisposeCalls == 1, "failed connect disposes session once");
         await controller.DisposeAsync();
+    }
+
+    private static async Task PriorResultClearedByGateRejectionAsync()
+    {
+        var capabilities = FakeData.Caps(
+            FakeData.Capability("kitx.system.info"),
+            FakeData.Capability("kitx.approval", approval: "required", effects: "writes"),
+            FakeData.Capability("kitx.unavailable", available: false));
+        var session = ConnectedSession(capabilityCount: 3, capabilities: capabilities.Capabilities.ToArray());
+        var controller = await ConnectAsync(session);
+        var success = FakeData.SuccessInvoke();
+        session.InvokeHandler = (_, _) => Task.FromResult(success);
+
+        Check(await controller.InvokeAsync("kitx.system.info", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "gate-clear: first invoke succeeds");
+        var snapshot = controller.GetSnapshot();
+        Check(ReferenceEquals(snapshot.LastInvoke, success), "gate-clear: prior result visible");
+        Check(snapshot.InvokeAttempt == 1 && snapshot.LastInvokeAttempt == 1, "gate-clear: result bound to attempt 1");
+        var callsBefore = session.InvokeCalls;
+
+        Check(!await controller.InvokeAsync("kitx.approval", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "gate-clear: approval-required rejection returns false");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.LastInvoke is null, "gate-clear: stale success cleared by approval gate rejection");
+        Check(snapshot.LastInvokeCapability is null, "gate-clear: stale capability cleared by approval gate rejection");
+        Check(snapshot.LastInvokeAttempt == 0, "gate-clear: stale attempt binding cleared");
+        Check(snapshot.InvokeAttempt == 1, "gate-clear: rejected gate does not create an accepted attempt");
+        Check(session.InvokeCalls == callsBefore, "gate-clear: gate rejection never reaches Node");
+        Check(snapshot.OperationMessage?.Contains("approval=required") == true, "gate-clear: gate message visible");
+        Check(snapshot.IsConnected && !snapshot.IsBusy, "gate-clear: connection stays idle");
+
+        Check(await controller.InvokeAsync("kitx.system.info", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "gate-clear: second accepted invoke succeeds");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.InvokeAttempt == 2 && snapshot.LastInvokeAttempt == 2,
+            "gate-clear: next accepted attempt gets a new id and binds its own result");
+        Check(ReferenceEquals(snapshot.LastInvoke, success), "gate-clear: new result is visible");
+
+        Check(!await controller.InvokeAsync("kitx.unavailable", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "gate-clear: unavailable rejection returns false");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.LastInvoke is null && snapshot.LastInvokeCapability is null,
+            "gate-clear: stale success cleared by unavailable gate rejection");
+        Check(snapshot.InvokeAttempt == 2, "gate-clear: unavailable rejection is not a new attempt");
+
+        Check(await controller.InvokeAsync("kitx.system.info", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "gate-clear: third accepted invoke succeeds");
+        Check(!await controller.InvokeAsync("does.not.exist", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "gate-clear: unknown capability rejection returns false");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.LastInvoke is null && snapshot.LastInvokeCapability is null,
+            "gate-clear: stale success cleared by unknown capability rejection");
+        Check(snapshot.InvokeAttempt == 3, "gate-clear: unknown rejection is not a new attempt");
+        await controller.DisposeAsync();
+    }
+
+    private static async Task PriorResultClearedByBusyRejectionAsync()
+    {
+        var session = ConnectedSession();
+        var controller = await ConnectAsync(session);
+        session.InvokeHandler = (_, _) => Task.FromResult(FakeData.SuccessInvoke());
+        Check(await controller.InvokeAsync("kitx.system.info", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "busy-clear: prior invoke succeeds");
+        Check(controller.GetSnapshot().LastInvoke is not null, "busy-clear: prior result visible before busy attempt");
+        var attemptBefore = controller.GetSnapshot().InvokeAttempt;
+        var callsBefore = session.InvokeCalls;
+
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.RefreshHandler = _ =>
+        {
+            entered.TrySetResult(true);
+            return gate.Task;
+        };
+        var refresh = controller.RefreshAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        Check(!await controller.InvokeAsync("kitx.system.info", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "busy-clear: invoke refused while a refresh is busy");
+        var snapshot = controller.GetSnapshot();
+        Check(snapshot.IsRefreshing && snapshot.IsBusy, "busy-clear: refresh remains in flight");
+        Check(snapshot.LastInvoke is null, "busy-clear: stale success cleared by busy rejection");
+        Check(snapshot.LastInvokeCapability is null, "busy-clear: stale capability cleared by busy rejection");
+        Check(snapshot.InvokeAttempt == attemptBefore, "busy-clear: refused invoke is not a new attempt");
+        Check(session.InvokeCalls == callsBefore, "busy-clear: busy rejection never reaches Node");
+        Check(snapshot.OperationMessage?.Contains("有操作正在进行") == true, "busy-clear: busy message visible");
+
+        gate.SetResult(true);
+        Check(await refresh.WaitAsync(TimeSpan.FromSeconds(3)), "busy-clear: refresh completes");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.LastInvoke is null && !snapshot.IsBusy && snapshot.OperationMessage is null,
+            "busy-clear: refresh completion does not resurrect the old result");
+        await controller.DisposeAsync();
+    }
+
+    private static async Task BusyRejectionKeepsInFlightAttemptAsync()
+    {
+        var session = ConnectedSession();
+        var controller = await ConnectAsync(session);
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource<NodeInvokeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.InvokeHandler = (_, _) =>
+        {
+            entered.TrySetResult(true);
+            return gate.Task;
+        };
+
+        var first = controller.InvokeAsync("kitx.system.info", 1, Element("{}"));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var snapshot = controller.GetSnapshot();
+        Check(snapshot.IsInvoking && snapshot.LastInvokeCapability == "kitx.system.info@1",
+            "busy-inflight: in-flight attempt capability visible while invoking");
+        var attempt = snapshot.InvokeAttempt;
+        Check(attempt == 1, "busy-inflight: accepted attempt has id 1");
+
+        Check(!await controller.InvokeAsync("kitx.system.info", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "busy-inflight: second invoke refused while first is in flight");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.IsInvoking && snapshot.LastInvokeCapability == "kitx.system.info@1",
+            "busy-inflight: rejected call does not clear the in-flight attempt label");
+        Check(snapshot.InvokeAttempt == attempt, "busy-inflight: rejected call does not change the attempt id");
+        Check(session.InvokeCalls == 1, "busy-inflight: only the first invoke reached Node");
+
+        var success = FakeData.SuccessInvoke();
+        gate.SetResult(success);
+        Check(await first.WaitAsync(TimeSpan.FromSeconds(3)), "busy-inflight: first invoke completes");
+        snapshot = controller.GetSnapshot();
+        Check(ReferenceEquals(snapshot.LastInvoke, success), "busy-inflight: in-flight attempt still publishes its result");
+        Check(snapshot.LastInvokeAttempt == attempt && snapshot.InvokeAttempt == attempt,
+            "busy-inflight: result stays bound to its accepted attempt");
+        Check(!snapshot.IsBusy && snapshot.OperationMessage is null, "busy-inflight: operation finished cleanly");
+        await controller.DisposeAsync();
+    }
+
+    private static async Task DisconnectSendsCancelBeforeDisposeAsync()
+    {
+        var session = ConnectedSession();
+        var controller = await ConnectAsync(session);
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource<NodeInvokeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.InvokeHandler = async (_, token) =>
+        {
+            entered.TrySetResult(true);
+            await gate.Task.WaitAsync(token);
+            return await gate.Task;
+        };
+
+        var invoke = controller.InvokeAsync("kitx.system.info", 1, Element("{}"));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var requestId = session.LastRequest?.RequestId;
+        Check(!string.IsNullOrWhiteSpace(requestId), "cancel-disconnect: controller assigns a request id");
+
+        await controller.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Check(session.CancelInvokeCalls == 1, "cancel-disconnect: one cancel request sent");
+        Check(session.LastCancelRequestId == requestId, "cancel-disconnect: cancel uses the in-flight request id");
+        var cancelIndex = session.Timeline.IndexOf("cancel:" + requestId);
+        var disposeIndex = session.Timeline.IndexOf("dispose");
+        Check(cancelIndex >= 0 && disposeIndex > cancelIndex, "cancel-disconnect: cancel precedes session dispose");
+        Check(!await invoke.WaitAsync(TimeSpan.FromSeconds(3)), "cancel-disconnect: local invoke is cancelled");
+        var snapshot = controller.GetSnapshot();
+        Check(!snapshot.IsConnected && !snapshot.IsBusy && snapshot.LastInvoke is null && snapshot.LastInvokeCapability is null,
+            "cancel-disconnect: state cleared after cancel + dispose");
+        Check(session.DisposeCalls == 1, "cancel-disconnect: session disposed once");
+        await controller.DisposeAsync();
+    }
+
+    private static async Task NewConnectSendsCancelToOldInvokeAsync()
+    {
+        var firstSession = ConnectedSession();
+        var secondSession = ConnectedSession("kitx.second");
+        secondSession.Capabilities = FakeData.Caps(FakeData.Capability("kitx.second"));
+        secondSession.ConnectHandler = _ =>
+        {
+            secondSession.ReadyInfo = FakeData.Ready("node-second");
+            secondSession.MarkConnected();
+            return Task.CompletedTask;
+        };
+        var made = 0;
+        var controller = new DashboardController((_, _) => ++made == 1 ? firstSession : secondSession);
+        Check(await controller.ConnectAsync("first-node").WaitAsync(TimeSpan.FromSeconds(3)),
+            "connect-cancel: first connect succeeds");
+
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource<NodeInvokeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        firstSession.InvokeHandler = async (_, token) =>
+        {
+            entered.TrySetResult(true);
+            await gate.Task.WaitAsync(token);
+            return await gate.Task;
+        };
+        var oldInvoke = controller.InvokeAsync("kitx.system.info", 1, Element("{}"));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var requestId = firstSession.LastRequest?.RequestId;
+
+        Check(await controller.ConnectAsync("second-node").WaitAsync(TimeSpan.FromSeconds(3)),
+            "connect-cancel: new connect supersedes old in-flight invoke");
+        Check(firstSession.CancelInvokeCalls == 1 && firstSession.LastCancelRequestId == requestId,
+            "connect-cancel: old in-flight invoke got a cancel request");
+        var cancelIndex = firstSession.Timeline.IndexOf("cancel:" + requestId);
+        var disposeIndex = firstSession.Timeline.IndexOf("dispose");
+        Check(cancelIndex >= 0 && disposeIndex > cancelIndex, "connect-cancel: cancel precedes old session dispose");
+        Check(firstSession.DisposeCalls == 1, "connect-cancel: old session disposed once");
+        Check(!await oldInvoke.WaitAsync(TimeSpan.FromSeconds(3)), "connect-cancel: old invoke is fenced");
+        var snapshot = controller.GetSnapshot();
+        Check(snapshot.IsConnected && snapshot.ReadyInfo?.InstanceId == "node-second",
+            "connect-cancel: new connection is unaffected");
+        Check(snapshot.LastInvoke is null, "connect-cancel: old attempt cannot write a result into the new generation");
+        await controller.DisposeAsync();
+    }
+
+    private static async Task CancelFailureDoesNotBlockDisconnectAsync()
+    {
+        var session = ConnectedSession();
+        var controller = await ConnectAsync(session);
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource<NodeInvokeResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.InvokeHandler = async (_, token) =>
+        {
+            entered.TrySetResult(true);
+            await gate.Task.WaitAsync(token);
+            return await gate.Task;
+        };
+        session.CancelInvokeHandler = (_, _) => throw new NodeIpcException("transport.closed", "the fake Node is already gone");
+
+        var invoke = controller.InvokeAsync("kitx.system.info", 1, Element("{}"));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await controller.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Check(session.CancelInvokeCalls == 1, "cancel-failure: cancel was attempted");
+        Check(session.DisposeCalls == 1, "cancel-failure: disconnect still disposes the session");
+        Check(!controller.GetSnapshot().IsConnected && !controller.GetSnapshot().HasSession,
+            "cancel-failure: disconnect completes despite the cancel error");
+        Check(!await invoke.WaitAsync(TimeSpan.FromSeconds(3)), "cancel-failure: in-flight invoke ends cancelled");
+        await controller.DisposeAsync();
+    }
+
+    private static async Task FaultReleasesSessionAndReconnectWorksAsync()
+    {
+        var firstSession = ConnectedSession();
+        var secondSession = ConnectedSession("kitx.second");
+        secondSession.Capabilities = FakeData.Caps(FakeData.Capability("kitx.second"));
+        secondSession.ConnectHandler = _ =>
+        {
+            secondSession.ReadyInfo = FakeData.Ready("node-second");
+            secondSession.MarkConnected();
+            return Task.CompletedTask;
+        };
+        var made = 0;
+        var controller = new DashboardController((_, _) => ++made == 1 ? firstSession : secondSession);
+        Check(await controller.ConnectAsync("fake-node").WaitAsync(TimeSpan.FromSeconds(3)),
+            "fault-release: connect succeeds");
+        firstSession.InvokeHandler = (_, _) => Task.FromResult(FakeData.SuccessInvoke());
+        Check(await controller.InvokeAsync("kitx.system.info", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "fault-release: prior invoke succeeds");
+        Check(controller.GetSnapshot().LastInvoke is not null, "fault-release: prior result visible before fault");
+        var generationBefore = controller.GetSnapshot().Generation;
+
+        firstSession.RaiseFault();
+        var snapshot = controller.GetSnapshot();
+        Check(!snapshot.IsConnected, "fault-release: fault marks disconnected immediately");
+        Check(snapshot.State == NodeConnectionState.Faulted, "fault-release: snapshot stays Faulted after release");
+        Check(snapshot.ConnectionMessage?.Contains("断开") == true, "fault-release: visible disconnected message");
+        Check(!snapshot.HasSession, "fault-release: faulted session released before the next operation");
+        Check(firstSession.DisposeCalls == 1, "fault-release: faulted session disposed immediately");
+        Check(snapshot.LastInvoke is null && snapshot.LastInvokeCapability is null,
+            "fault-release: stale invoke result cleared by fault");
+        Check(snapshot.Generation > generationBefore, "fault-release: fault advances generation");
+        Check(!controller.HasActiveScope, "fault-release: fault disposed its cancellation scope");
+        Check(!snapshot.IsBusy && snapshot.OperationMessage is null, "fault-release: busy state cleared after fault");
+
+        firstSession.RaiseFault();
+        Check(firstSession.DisposeCalls == 1, "fault-release: duplicate fault after release is ignored");
+
+        Check(await controller.ConnectAsync("fake-node-2").WaitAsync(TimeSpan.FromSeconds(3)),
+            "fault-release: reconnect succeeds after fault");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.IsConnected && snapshot.ReadyInfo?.InstanceId == "node-second",
+            "fault-release: reconnected snapshot is fresh");
+        Check(snapshot.State == NodeConnectionState.Connected, "fault-release: state is Connected after reconnect");
+        Check(snapshot.LastInvoke is null, "fault-release: reconnect starts with no stale result");
+        Check(controller.HasActiveScope, "fault-release: reconnect creates a fresh scope");
+        secondSession.InvokeHandler = (_, _) => Task.FromResult(FakeData.SuccessInvoke());
+        Check(await controller.InvokeAsync("kitx.second", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "fault-release: invoke works on the reconnected session");
+        Check(controller.GetSnapshot().LastInvokeCapability == "kitx.second@1",
+            "fault-release: reconnected invoke result is recorded");
+        await controller.DisposeAsync();
+        Check(!controller.HasActiveScope, "fault-release: dispose releases the final scope");
+    }
+
+    private static async Task ScopesAreDisposedAcrossLifecycleAsync()
+    {
+        var first = ConnectedSession();
+        var second = ConnectedSession("kitx.second");
+        second.ConnectHandler = _ =>
+        {
+            second.ReadyInfo = FakeData.Ready("node-second");
+            second.MarkConnected();
+            return Task.CompletedTask;
+        };
+        var made = 0;
+        var controller = new DashboardController((_, _) => ++made == 1 ? first : second);
+        Check(await controller.ConnectAsync("fake-node").WaitAsync(TimeSpan.FromSeconds(3)), "scope: connect 1");
+        Check(controller.CreatedScopeCount == 1 && controller.DisposedScopeCount == 0 && controller.HasActiveScope,
+            "scope: one live scope after connect");
+        Check(await controller.ConnectAsync("fake-node-2").WaitAsync(TimeSpan.FromSeconds(3)), "scope: connect supersedes old session");
+        Check(controller.CreatedScopeCount == 2 && controller.DisposedScopeCount == 1 && controller.HasActiveScope,
+            "scope: connect supersede disposed the old scope");
+        await controller.DisconnectAsync();
+        Check(controller.DisposedScopeCount == 2 && !controller.HasActiveScope,
+            "scope: disconnect disposed the current scope");
+        await controller.DisposeAsync();
+        Check(controller.DisposedScopeCount == 2, "scope: dispose after disconnect does not double-dispose");
+
+        var failing = new FakeDashboardSession();
+        failing.ConnectHandler = _ => throw new NodeIpcException("transport.unreachable", "missing fake node");
+        var failedController = new DashboardController((_, _) => failing);
+        Check(!await failedController.ConnectAsync("missing-node").WaitAsync(TimeSpan.FromSeconds(3)),
+            "scope: failed connect returns false");
+        Check(failedController.CreatedScopeCount == 1 && failedController.DisposedScopeCount == 1
+            && !failedController.HasActiveScope, "scope: failed connect disposed its scope");
+        await failedController.DisposeAsync();
+        Check(failedController.DisposedScopeCount == 1, "scope: failed controller dispose does not double-dispose");
     }
 }

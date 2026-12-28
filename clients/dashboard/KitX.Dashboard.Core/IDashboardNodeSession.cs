@@ -24,4 +24,9 @@ public interface IDashboardNodeSession : IAsyncDisposable
     Task ConnectAsync(CancellationToken cancellationToken = default);
     Task RefreshOverviewAsync(CancellationToken cancellationToken = default);
     Task<NodeInvokeResult> InvokeAsync(NodeInvokeRequest request, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Ask Node to cancel an in-flight invoke by its console-side request id. This is the protocol
+    /// 'cancel' request (cooperative, best effort); it does not wait for the invocation to settle.
+    /// </summary>
+    Task<NodeCancelResult> CancelInvokeAsync(string requestId, CancellationToken cancellationToken = default);
 }
