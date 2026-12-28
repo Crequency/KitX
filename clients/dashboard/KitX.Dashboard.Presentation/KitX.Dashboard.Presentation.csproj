@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    KitX Dashboard - BCL-only presentation layer (view model + pure formatters).
+    No Avalonia dependency so the derived state can be unit-tested headlessly.
+    The App window binds to DashboardViewModel with Avalonia compiled bindings.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>KitX.Dashboard.Presentation</RootNamespace>
+    <AssemblyName>KitX.Dashboard.Presentation</AssemblyName>
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\KitX.Dashboard.Core\KitX.Dashboard.Core.csproj" />
+    <ProjectReference Include="..\..\console\KitX.Console.Node\KitX.Console.Node.csproj" />
+  </ItemGroup>
+
+</Project>

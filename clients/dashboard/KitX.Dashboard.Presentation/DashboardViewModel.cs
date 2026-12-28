@@ -1,0 +1,746 @@
+using System.ComponentModel;
+using System.Text.Json;
+using KitX.Console.Node;
+using KitX.Dashboard.Core;
+
+namespace KitX.Dashboard.Presentation;
+
+/// <summary>
+/// BCL-only view model / presenter for the new Dashboard window. It derives every visible text,
+/// flag, list and command-availability value from an immutable <see cref="DashboardStateSnapshot"/>,
+/// and owns the window-local presentation state (page, search text, selected capability, JSON
+/// input and its validation). The controller remains the only owner of connection/session/attempt/
+/// cancel/fault semantics: this class only reads snapshots and forwards explicit UI actions to it.
+/// </summary>
+public sealed class DashboardViewModel : INotifyPropertyChanged
+{
+    private static readonly JsonElement EmptyObjectInput = JsonDocument.Parse("{}").RootElement.Clone();
+
+    private readonly DashboardController? _controller;
+    private readonly string? _devTestIdentity;
+    private DashboardStateSnapshot _snapshot = new();
+    private IReadOnlyList<ActivityItem> _activityItems;
+    private IReadOnlyList<CapabilityItem> _allCapabilityItems = Array.Empty<CapabilityItem>();
+    private IReadOnlyList<CapabilityItem> _filteredCapabilities = Array.Empty<CapabilityItem>();
+    private string _searchQuery = string.Empty;
+    private string? _selectedCapabilityKey;
+    private string? _inputCapabilityKey;
+    private string _inputText = string.Empty;
+    private string _inputValidationMessage = string.Empty;
+    private string _currentPage = "home";
+    private string _nodePath = string.Empty;
+
+    public DashboardViewModel(DashboardController? controller = null, string? devTestIdentity = null, string? nodePath = null)
+    {
+        _controller = controller;
+        _devTestIdentity = devTestIdentity;
+        _nodePath = nodePath ?? string.Empty;
+        _activityItems = DashboardPresentation.BuildActivity(_snapshot);
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void OnPropertyChanged(string? propertyName) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+
+    // ------------------------------------------------------------------ snapshot-derived primitives
+
+    private bool Connected => _snapshot.IsConnected;
+    private bool IsConnecting => _snapshot.IsConnecting;
+    private bool IsFaulted => !Connected && !IsConnecting && _snapshot.State == NodeConnectionState.Faulted;
+    private string? ConnectionMessage => _snapshot.ConnectionMessage;
+    private string? OperationMessage => _snapshot.OperationMessage;
+    private NodeReadyInfo? Ready => _snapshot.ReadyInfo;
+    private NodePrincipalInfo? Principal => Ready?.Principal;
+    private int? CapabilityCount => Connected ? (_snapshot.Capabilities?.Capabilities.Count ?? Ready?.CapabilityCount) : null;
+    private long? GrantTotal => Connected
+        ? (_snapshot.Grants?.Total ?? (Ready?.GrantCount is int readyGrants ? readyGrants : null))
+        : null;
+    private int ActiveGrants => Connected ? _snapshot.ActiveGrantCount : 0;
+    private string StatusDotColor => Connected ? "#199269" : IsConnecting ? "#D5912D" : IsFaulted ? "#B4473D" : "#9BA9BC";
+
+    private string? DevLabel => _devTestIdentity ?? _snapshot.DevTestIdentity;
+    private bool DevIdentityActive => !string.IsNullOrWhiteSpace(DevLabel) || Ready?.IsolatedTestIdentity == true;
+
+    private bool IsQueryEmpty => _searchQuery.Trim().Length == 0;
+    private CapabilityItem? SelectedItem => _selectedCapabilityKey is null
+        ? null
+        : _filteredCapabilities.FirstOrDefault(item => item.Key == _selectedCapabilityKey);
+    private NodeCapabilityInfo? SelectedCapabilityInfo => Connected && _selectedCapabilityKey is not null
+        ? FindCapability(_snapshot, _selectedCapabilityKey)
+        : null;
+    private bool HasSelectionDetail => SelectedItem is not null && SelectedCapabilityInfo is not null;
+
+    /// <summary>
+    /// The result card is only shown for the capability currently selected, and only when the
+    /// snapshot still carries the result of the latest accepted attempt (attempt fencing guard).
+    /// </summary>
+    private NodeInvokeResult? SelectedResult => HasSelectionDetail
+        && _snapshot.LastInvoke is { } result
+        && string.Equals(_snapshot.LastInvokeCapability, _selectedCapabilityKey, StringComparison.Ordinal)
+        && _snapshot.LastInvokeAttempt == _snapshot.InvokeAttempt
+            ? result
+            : null;
+
+    // ------------------------------------------------------------------ window / sidebar / settings
+
+    public string NodePath
+    {
+        get => _nodePath;
+        set
+        {
+            var next = value ?? string.Empty;
+            if (string.Equals(next, _nodePath, StringComparison.Ordinal))
+                return;
+            _nodePath = next;
+            OnPropertyChanged(nameof(NodePath));
+        }
+    }
+
+    public bool IsDevTestBannerVisible => DevIdentityActive;
+
+    public string DevTestBannerText => DevIdentityActive
+        ? "DEV / TEST · 隔离测试身份 " + (DevLabel ?? Ready?.Principal?.Id ?? "unknown") + " · 仅开发验证"
+        : "DEV / TEST · 仅开发验证";
+
+    public string ConnectionStatusText => IsConnecting ? "正在连接" : Connected ? "Node 在线" : IsFaulted ? "Node 已掉线" : "Node 未连接";
+
+    public string ConnectionStatusDotColor => StatusDotColor;
+
+    public string ConnectionStatusBadgeBackground => Connected ? "#E9F7F2" : IsConnecting ? "#FFF4DE" : IsFaulted ? "#FDECEA" : "#F1F5FA";
+
+    public string SidebarNodeText => IsConnecting ? "正在连接 Node…" : Connected ? "Node 已连接" : IsFaulted ? "Node 已掉线" : "Node 未连接";
+
+    public string SidebarNodeSubText => Connected
+        ? (Principal?.Id ?? "—") + " · " + (CapabilityCount?.ToString() ?? "—") + " 项能力"
+        : IsConnecting ? "等待 Node ready…" : ConnectionMessage ?? "在设置中连接本机 Node";
+
+    public string SidebarNodeDotColor => StatusDotColor;
+
+    public bool CanRefresh => Connected && !_snapshot.IsBusy;
+
+    public bool CanDisconnect => _snapshot.HasSession || IsConnecting;
+
+    public bool CanConnect => !IsConnecting;
+
+    public bool IsNodePathEnabled => !IsConnecting;
+
+    public string ConnectButtonText => IsConnecting ? "连接中…" : Connected ? "重新连接" : "连接 Node";
+
+    public string DisconnectButtonText => IsConnecting ? "取消连接" : "断开";
+
+    private string? SettingsMessage
+    {
+        get
+        {
+            var message = ConnectionMessage ?? OperationMessage;
+            if (message is not null)
+                return message;
+            return IsConnecting ? "正在连接 Node…"
+                : Connected && Ready is not null ? "已连接 · " + Ready.InstanceId + " · protocol " + Ready.Protocol
+                : "尚未连接";
+        }
+    }
+
+    public string SettingsConnectionMessageText => SettingsMessage ?? "尚未连接";
+
+    public string SettingsConnectionMessageColor => ConnectionMessage is not null || OperationMessage is not null ? "#B4473D" : "#66768C";
+
+    public string SettingsIdentityValueText => Connected && Principal is not null
+        ? Principal.Id
+        : DevIdentityActive ? "DEV/TEST" : "u-local";
+
+    public string SettingsIdentityDetailText => Connected && Ready is not null && Principal is not null
+        ? Principal.Kind + (Ready.IsolatedTestIdentity ? " · 隔离测试身份" : " · 本机默认身份")
+        : DevIdentityActive
+            ? "显式 DEV/TEST 开关（未连接）：仅开发验证，非生产身份"
+            : "默认 u-local · grants=0 时不授予调用权限";
+
+    // ------------------------------------------------------------------ pages
+
+    public bool IsHomePage => _currentPage == "home";
+    public bool IsDevicesPage => _currentPage == "devices";
+    public bool IsToolboxPage => _currentPage == "toolbox";
+    public bool IsSettingsPage => _currentPage == "settings";
+
+    public string PageTitle => _currentPage switch
+    {
+        "devices" => "设备",
+        "toolbox" => "工具箱",
+        "settings" => "设置",
+        _ => "首页",
+    };
+
+    public string PageSubtitle => _currentPage switch
+    {
+        "devices" => "本机 Node 与设备身份",
+        "toolbox" => "选择能力、编辑 JSON 输入并调用真实 Node",
+        "settings" => "连接、身份与这一片的边界",
+        _ => "你的设备、能力与活动，一屏掌握",
+    };
+
+    // ------------------------------------------------------------------ home
+
+    public string HeroStatusBadgeText => IsConnecting
+        ? "正在连接本机 Node…"
+        : Connected ? "本机 Node 在线 · " + (Principal?.Id ?? "—") : IsFaulted ? "Node 已掉线" : "等待连接本机 Node";
+
+    public string HeroSubtitleText => Connected
+        ? (CapabilityCount?.ToString() ?? "—") + " 项能力已经就绪。让设备与工具在你的工作台里各就各位。"
+        : IsConnecting ? "正在等待本机 Node 的 ready 帧…"
+        : ConnectionMessage ?? "连接本机 Node，Dashboard 会在这里展示真实的状态、能力与活动。";
+
+    public string HomeNodeStateText => IsConnecting ? "连接中" : Connected ? "已连接" : IsFaulted ? "已掉线" : "未连接";
+
+    public string HomeNodeDetailText => Connected && Ready is not null
+        ? OperationMessage ?? "protocol " + Ready.Protocol + " · Node " + Ready.NodeVersion
+        : IsConnecting ? "等待 Node ready…" : ConnectionMessage ?? "在设置中连接本机 Node";
+
+    public string HomeNodeDotColor => StatusDotColor;
+
+    public string HomeIdentityText => Connected ? Principal?.Id ?? "—" : "—";
+
+    public string HomeIdentityDetailText => Connected
+        ? (Principal?.Kind ?? "principal") + (Ready?.IsolatedTestIdentity == true ? " · 隔离测试身份" : " · 本机默认身份")
+        : "尚未连接";
+
+    public string HomeCapabilityCountText => Connected ? CapabilityCount?.ToString() ?? "—" : "—";
+
+    public string HomeCapabilityDetailText => Connected ? "capabilities.list 返回" : "capabilities.list";
+
+    public string HomeGrantCountText => Connected ? GrantTotal?.ToString() ?? "—" : "—";
+
+    public string HomeGrantDetailText => Connected
+        ? "生效 " + ActiveGrants + " / 总 " + (GrantTotal?.ToString() ?? "—")
+        : "grants.list";
+
+    public bool IsHomeInvokeResultVisible => _snapshot.LastInvoke is not null || _snapshot.IsInvoking;
+
+    public string HomeInvokeResultTitle => _snapshot.LastInvoke is not null
+        ? DashboardPresentation.FormatLastInvokeTitle(_snapshot.LastInvokeCapability)
+        : _snapshot.IsInvoking
+            ? "正在调用 · " + (_snapshot.LastInvokeCapability ?? "能力")
+            : "最近一次调用结果（上次尝试）";
+
+    public string HomeInvokeResultText => _snapshot.LastInvoke is { } lastInvoke
+        ? DashboardPresentation.FormatInvokeText(lastInvoke)
+        : _snapshot.IsInvoking
+            ? "正在调用 " + (_snapshot.LastInvokeCapability ?? "能力") + "…"
+            : string.Empty;
+
+    public string HomeDeviceStateText => Connected ? "在线" : IsFaulted ? "已掉线" : "未连接";
+
+    public string HomeDeviceStateColor => Connected ? "#15805E" : IsFaulted ? "#B4473D" : "#66768C";
+
+    public string HomeInstanceIdText => Connected && Ready is not null ? Ready.InstanceId : "—";
+
+    public string HomeDeviceProtocolText => Connected && Ready is not null
+        ? Ready.NodeVersion + " · p" + Ready.Protocol
+        : "—";
+
+    public string HomeDevicePrincipalText => Connected ? Principal?.Id ?? "—" : "—";
+
+    public IReadOnlyList<ActivityItem> ActivityItems => _activityItems;
+
+    public string ActivitySummaryText => Connected
+        ? "invocations " + (_snapshot.Invocations?.Total ?? 0) + " · audit " + (_snapshot.Audit?.Total ?? 0)
+        : "等待连接";
+
+    // ------------------------------------------------------------------ devices
+
+    public string DevicesTitleText => Connected ? "本机设备 · " + (Principal?.Id ?? "—") : "等待连接";
+
+    public string DevicesSubtitleText => Connected && Ready is not null
+        ? Ready.InstanceId + " · " + Ready.NodeVersion
+        : "连接 Node 后，这里显示真实设备身份与就绪信息。";
+
+    public string DevicesStateText => Connected ? "已连接" : IsConnecting ? "连接中" : IsFaulted ? "已掉线" : "未连接";
+
+    public string DevicesStateColor => Connected ? "#15805E" : IsFaulted ? "#B4473D" : "#66768C";
+
+    public string DevicesInstanceIdText => Connected && Ready is not null ? Ready.InstanceId : "—";
+
+    public string DevicesNodeVersionText => Connected && Ready is not null ? Ready.NodeVersion : "—";
+
+    public string DevicesStandardVersionText => Connected && Ready is not null ? Ready.StandardVersion : "—";
+
+    public string DevicesProtocolText => Connected && Ready is not null ? Ready.Protocol.ToString() : "—";
+
+    public string DevicesPrincipalText => Connected ? Principal?.Id ?? "—" : "—";
+
+    public string DevicesPrincipalKindText => Connected ? Principal?.Kind ?? "—" : "—";
+
+    public string DevicesAccountText => Connected && Principal is not null
+        ? (Principal.AccountId ?? "未报告") + " / " + (Principal.DeviceId ?? "未报告")
+        : "—";
+
+    public string DevicesIdentityText => Connected && Ready is not null
+        ? (Ready.IsolatedTestIdentity ? "隔离测试身份（DEV/TEST）" : "u-local 本机默认身份")
+        : "—";
+
+    public string DevicesCountsText => Connected
+        ? (CapabilityCount?.ToString() ?? "—") + " 项能力 · " + (GrantTotal?.ToString() ?? "—")
+          + " 个 grant（生效 " + ActiveGrants + "）"
+        : "—";
+
+    // ------------------------------------------------------------------ toolbox catalogue
+
+    public string SearchQuery
+    {
+        get => _searchQuery;
+        set
+        {
+            var next = value ?? string.Empty;
+            if (string.Equals(next, _searchQuery, StringComparison.Ordinal))
+                return;
+            _searchQuery = next;
+            if (Connected)
+                RefreshCapabilitiesFromSnapshot();
+            OnPropertyChanged(string.Empty);
+        }
+    }
+
+    public bool IsToolboxSearchEnabled => Connected;
+
+    public IReadOnlyList<CapabilityItem> FilteredCapabilities => _filteredCapabilities;
+
+    public CapabilityItem? SelectedCapabilityItem => SelectedItem;
+
+    public string? SelectedCapabilityKey => _selectedCapabilityKey;
+
+    public string ToolboxCountText
+    {
+        get
+        {
+            if (!Connected)
+                return IsConnecting ? "正在连接 Node…" : "尚未连接 Node";
+            return IsQueryEmpty
+                ? "共 " + _allCapabilityItems.Count + " 项能力"
+                : "共 " + _allCapabilityItems.Count + " 项能力 · 匹配 " + _filteredCapabilities.Count;
+        }
+    }
+
+    public bool IsToolboxEmptyPanelVisible => !Connected || _filteredCapabilities.Count == 0;
+
+    public string ToolboxEmptyText
+    {
+        get
+        {
+            if (!Connected)
+                return IsConnecting ? "正在读取能力目录…" : "连接 Node 后加载能力目录。";
+            if (IsQueryEmpty)
+                return _allCapabilityItems.Count == 0 ? "Node 没有返回能力。" : string.Empty;
+            return _filteredCapabilities.Count == 0 ? "没有匹配的能力，试试清空搜索。" : string.Empty;
+        }
+    }
+
+    public bool IsToolboxDetailPlaceholderVisible => !HasSelectionDetail;
+
+    public string ToolboxDetailPlaceholderText => !Connected
+        ? "连接 Node 后从左侧选择能力，查看详情并试调用。"
+        : HasSelectionDetail ? string.Empty : "从左侧选择一个能力，查看详情并试调用。";
+
+    public bool IsToolboxDetailPanelVisible => HasSelectionDetail;
+
+    public string ToolboxDetailTitleText => SelectedItem?.Title ?? string.Empty;
+
+    public string ToolboxDetailSummaryText => SelectedItem?.Summary ?? string.Empty;
+
+    public string ToolboxDetailBadgeText => SelectedItem?.BadgeText ?? string.Empty;
+
+    public string ToolboxDetailBadgeForeground => SelectedItem?.BadgeForeground ?? "#2454A6";
+
+    public string ToolboxDetailEffectsText
+    {
+        get
+        {
+            var capability = SelectedCapabilityInfo;
+            if (capability is null)
+                return string.Empty;
+            return string.IsNullOrWhiteSpace(capability.Effects) ? "未返回" : capability.Effects!;
+        }
+    }
+
+    public string ToolboxDetailApprovalText
+    {
+        get
+        {
+            var capability = SelectedCapabilityInfo;
+            if (capability is null)
+                return string.Empty;
+            return (string.IsNullOrWhiteSpace(capability.Approval) ? "未返回" : capability.Approval!)
+                + (DashboardController.RequiresApproval(capability) ? " · Dashboard 不执行审批流" : string.Empty);
+        }
+    }
+
+    public string ToolboxDetailProviderText
+    {
+        get
+        {
+            var capability = SelectedCapabilityInfo;
+            if (capability is null)
+                return string.Empty;
+            return (string.IsNullOrWhiteSpace(capability.ProviderId) ? "未返回" : capability.ProviderId!)
+                + (string.IsNullOrWhiteSpace(capability.ProviderVersion) ? string.Empty : " · version " + capability.ProviderVersion)
+                + (string.IsNullOrWhiteSpace(capability.ContractDigest) ? string.Empty : " · digest " + capability.ContractDigest);
+        }
+    }
+
+    public string ToolboxDetailPermissionsText
+    {
+        get
+        {
+            var capability = SelectedCapabilityInfo;
+            if (capability is null)
+                return string.Empty;
+            return capability.Permissions.Count == 0
+                ? "无（permissions=[]）"
+                : string.Join("\n", capability.Permissions.Select(permission =>
+                    "• " + permission.Scope + (string.IsNullOrWhiteSpace(permission.Resource) ? string.Empty : " → " + permission.Resource)));
+        }
+    }
+
+    public string ToolboxDetailFlagsText
+    {
+        get
+        {
+            var capability = SelectedCapabilityInfo;
+            if (capability is null)
+                return string.Empty;
+            var flags = new List<string> { "available=" + (capability.Available ? "true" : "false") };
+            if (capability.TestOnly) flags.Add("testOnly=true");
+            if (capability.Deprecated) flags.Add("deprecated=true");
+            if (capability.Experimental) flags.Add("experimental=true");
+            if (!string.IsNullOrWhiteSpace(capability.UnavailableReason)) flags.Add("unavailableReason=" + capability.UnavailableReason);
+            return string.Join(" · ", flags);
+        }
+    }
+
+    private string? GateNotice
+    {
+        get
+        {
+            var capability = SelectedCapabilityInfo;
+            if (capability is null)
+                return null;
+            string? notice = null;
+            if (!capability.Available)
+                notice = "该能力当前不可用：" + (string.IsNullOrWhiteSpace(capability.UnavailableReason) ? "available=false" : capability.UnavailableReason);
+            else if (DashboardController.RequiresApproval(capability))
+                notice = "该能力声明 approval=required；Dashboard 不提供审批/授权流程，请到 Console 中处理。";
+            if (notice is null && OperationMessage is not null)
+                notice = OperationMessage;
+            return notice;
+        }
+    }
+
+    public string ToolboxGateNoticeText => HasSelectionDetail ? GateNotice ?? string.Empty : string.Empty;
+
+    public bool IsToolboxGateNoticeVisible => HasSelectionDetail && !string.IsNullOrWhiteSpace(GateNotice);
+
+    public bool CanInvokeSelected => HasSelectionDetail
+        && SelectedCapabilityInfo is { Available: true } capability
+        && !DashboardController.RequiresApproval(capability)
+        && !_snapshot.IsBusy;
+
+    public string ToolboxBusyText => !HasSelectionDetail ? string.Empty
+        : _snapshot.IsInvoking ? "正在调用能力…"
+        : _snapshot.IsRefreshing ? "正在刷新概览…"
+        : _snapshot.IsConnecting ? "正在连接 Node…" : string.Empty;
+
+    public bool IsToolboxResultVisible => SelectedResult is not null;
+
+    public string ToolboxResultTitleText => SelectedResult is not null
+        ? DashboardPresentation.FormatLastInvokeTitle(_snapshot.LastInvokeCapability)
+        : string.Empty;
+
+    public string ToolboxResultStatusText => SelectedResult?.Status ?? string.Empty;
+
+    public string ToolboxResultStatusColor => SelectedResult is { IsSuccess: false } ? "#B4473D" : "#15805E";
+
+    public string ToolboxResultMetaText => SelectedResult is { } result ? DashboardPresentation.FormatResultMeta(result) : string.Empty;
+
+    public string ToolboxResultBodyText => SelectedResult is { } result ? DashboardPresentation.FormatResultBody(result) : string.Empty;
+
+    // ------------------------------------------------------------------ toolbox JSON input
+
+    public string InputText
+    {
+        get => _inputText;
+        set
+        {
+            var next = value ?? string.Empty;
+            if (string.Equals(next, _inputText, StringComparison.Ordinal))
+                return;
+            _inputText = next;
+            if (_selectedCapabilityKey is not null)
+                ValidateInputText();
+            OnPropertyChanged(nameof(InputText));
+        }
+    }
+
+    public string InputValidationMessage => _inputValidationMessage;
+
+    /// <summary>
+    /// Validate the editor text against the same rules as before: a simple JSON object root.
+    /// On success the parsed root is cloned and returned; the validation text is cleared.
+    /// </summary>
+    public bool TryParseInput(out JsonElement input)
+    {
+        input = default;
+        var text = _inputText ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            SetValidationMessage("请输入 JSON object，例如 {}。");
+            return false;
+        }
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                SetValidationMessage("JSON 输入必须是一个 object（{ ... }）。");
+                return false;
+            }
+            input = document.RootElement.Clone();
+            SetValidationMessage(string.Empty);
+            return true;
+        }
+        catch (JsonException exception)
+        {
+            SetValidationMessage("JSON 解析失败：" + exception.Message);
+            return false;
+        }
+    }
+
+    private void ValidateInputText() => TryParseInput(out _);
+
+    private void SetValidationMessage(string message)
+    {
+        if (string.Equals(_inputValidationMessage, message, StringComparison.Ordinal))
+            return;
+        _inputValidationMessage = message;
+        OnPropertyChanged(nameof(InputValidationMessage));
+    }
+
+    public static string DefaultInputFor(NodeCapabilityInfo capability) =>
+        capability.Capability == "kitx.system.info" && capability.Major == 1
+            ? "{\n  \"includeProcess\": false\n}"
+            : "{}";
+
+    // ------------------------------------------------------------------ state transitions / presentation actions
+
+    /// <summary>Replace the snapshot and recompute every derived value. The only state input from Core.</summary>
+    public void Apply(DashboardStateSnapshot snapshot)
+    {
+        _snapshot = snapshot;
+        _activityItems = DashboardPresentation.BuildActivity(snapshot);
+        if (Connected)
+            RefreshCapabilitiesFromSnapshot();
+        else
+            ResetToolboxForDisconnected();
+        OnPropertyChanged(string.Empty);
+    }
+
+    private void RefreshCapabilitiesFromSnapshot()
+    {
+        _allCapabilityItems = DashboardPresentation.BuildCapabilities(_snapshot.Capabilities);
+        if (_selectedCapabilityKey is not null && !_allCapabilityItems.Any(item => item.Key == _selectedCapabilityKey))
+            _selectedCapabilityKey = null;
+        if (_selectedCapabilityKey is null && _allCapabilityItems.Count > 0)
+        {
+            var preferred = _allCapabilityItems.FirstOrDefault(item => item.Key == "kitx.system.info@1")
+                            ?? _allCapabilityItems.FirstOrDefault(item => item.BadgeText == "可用")
+                            ?? _allCapabilityItems[0];
+            _selectedCapabilityKey = preferred.Key;
+        }
+
+        ApplyCapabilityFilter();
+        EnsureInputForSelection();
+    }
+
+    private void ApplyCapabilityFilter()
+    {
+        var query = _searchQuery.Trim();
+        _filteredCapabilities = query.Length == 0
+            ? _allCapabilityItems.ToList()
+            : _allCapabilityItems.Where(item => item.SearchText.Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        if (_selectedCapabilityKey is not null && _filteredCapabilities.All(item => item.Key != _selectedCapabilityKey))
+        {
+            _selectedCapabilityKey = null;
+            _inputCapabilityKey = null;
+        }
+    }
+
+    private void ResetToolboxForDisconnected()
+    {
+        _allCapabilityItems = Array.Empty<CapabilityItem>();
+        _filteredCapabilities = Array.Empty<CapabilityItem>();
+        _selectedCapabilityKey = null;
+        _inputCapabilityKey = null;
+        _inputText = string.Empty;
+        _inputValidationMessage = string.Empty;
+    }
+
+    private void EnsureInputForSelection()
+    {
+        if (_selectedCapabilityKey is null || _inputCapabilityKey == _selectedCapabilityKey)
+            return;
+        var capability = FindCapability(_snapshot, _selectedCapabilityKey);
+        if (capability is null)
+            return;
+
+        _inputCapabilityKey = _selectedCapabilityKey;
+        _inputText = DefaultInputFor(capability);
+        _inputValidationMessage = string.Empty;
+    }
+
+    /// <summary>Select the capability whose Key (capability@major) was chosen in the Toolbox list.</summary>
+    public void SelectCapability(string? key)
+    {
+        if (string.Equals(key, _selectedCapabilityKey, StringComparison.Ordinal))
+            return;
+        _selectedCapabilityKey = key;
+        if (key is null)
+            _inputCapabilityKey = null;
+        EnsureInputForSelection();
+        OnPropertyChanged(string.Empty);
+    }
+
+    public void ShowPage(string page)
+    {
+        _currentPage = page;
+        OnPropertyChanged(string.Empty);
+    }
+
+    // ------------------------------------------------------------------ controller actions (thin forwarding)
+
+    public async Task ConnectAsync()
+    {
+        if (_controller is null)
+            return;
+        var ok = await _controller.ConnectAsync(NodePath ?? string.Empty, _devTestIdentity);
+        var snapshot = _controller.GetSnapshot();
+        if (ok)
+        {
+            var ready = snapshot.ReadyInfo;
+            System.Console.WriteLine("[dashboard] connected instanceId=" + (ready?.InstanceId ?? "—")
+                + " principal=" + (ready?.Principal?.Id ?? "—")
+                + " capabilities=" + (snapshot.Capabilities?.Capabilities.Count.ToString() ?? "—")
+                + " grants=" + (snapshot.Grants?.Total.ToString() ?? "—")
+                + " isolated=" + (ready?.IsolatedTestIdentity == true ? "true" : "false"));
+        }
+        else if (snapshot.ConnectionMessage is not null)
+        {
+            System.Console.WriteLine("[dashboard] connect failed: " + snapshot.ConnectionMessage);
+        }
+        Apply(snapshot);
+    }
+
+    public async Task DisconnectAsync()
+    {
+        if (_controller is null)
+            return;
+        await _controller.DisconnectAsync();
+        System.Console.WriteLine("[dashboard] disconnected");
+        Apply(_controller.GetSnapshot());
+    }
+
+    public async Task RefreshAsync()
+    {
+        if (_controller is null)
+            return;
+        var ok = await _controller.RefreshAsync();
+        var snapshot = _controller.GetSnapshot();
+        if (ok)
+        {
+            System.Console.WriteLine("[dashboard] refreshed capabilities=" + (snapshot.Capabilities?.Capabilities.Count.ToString() ?? "—")
+                + " grants=" + (snapshot.Grants?.Total.ToString() ?? "—")
+                + " invocations=" + (snapshot.Invocations?.Total.ToString() ?? "—")
+                + " audit=" + (snapshot.Audit?.Total.ToString() ?? "—"));
+        }
+        else if (snapshot.OperationMessage is not null)
+        {
+            System.Console.WriteLine("[dashboard] refresh: " + snapshot.OperationMessage);
+        }
+        Apply(snapshot);
+    }
+
+    public async Task InvokeSystemInfoAsync()
+    {
+        if (_controller is null)
+            return;
+        await _controller.InvokeAsync("kitx.system.info", 1, EmptyObjectInput);
+        var snapshot = _controller.GetSnapshot();
+        if (snapshot.LastInvoke is { } result)
+        {
+            System.Console.WriteLine("[dashboard] system.info status=" + result.Status
+                + " error=" + (result.Error?.Code ?? "—")
+                + " invocationId=" + result.InvocationId);
+        }
+        else if (snapshot.OperationMessage is not null)
+        {
+            System.Console.WriteLine("[dashboard] system.info blocked: " + snapshot.OperationMessage);
+        }
+        Apply(snapshot);
+    }
+
+    /// <summary>Local UI verification only: select kitx.system.info in the Toolbox list,
+    /// use its prefilled JSON example, and invoke through the same gate path as the button.</summary>
+    public async Task ShowToolboxInfoAutomaticallyAsync()
+    {
+        ShowPage("toolbox");
+        if (_controller is not null)
+            Apply(_controller.GetSnapshot());
+        var item = _allCapabilityItems.FirstOrDefault(row => row.Key == "kitx.system.info@1");
+        if (item is null)
+        {
+            System.Console.WriteLine("[dashboard] auto-toolbox-info failed: kitx.system.info@1 not in list");
+            return;
+        }
+
+        SelectCapability(item.Key);
+        System.Console.WriteLine("[dashboard] auto-toolbox-info selected=" + (_selectedCapabilityKey ?? "—")
+            + " prefill=" + (InputText ?? string.Empty).Replace("\n", " "));
+        await InvokeSelectedAsync();
+    }
+
+    public async Task InvokeSelectedAsync()
+    {
+        if (_controller is null)
+            return;
+        var snapshot = _controller.GetSnapshot();
+        if (!snapshot.IsConnected || _selectedCapabilityKey is null)
+            return;
+
+        var capability = FindCapability(snapshot, _selectedCapabilityKey);
+        if (capability is null || !capability.Available || DashboardController.RequiresApproval(capability))
+        {
+            Apply(snapshot);
+            return;
+        }
+        if (!TryParseInput(out var input))
+            return;
+
+        await _controller.InvokeAsync(capability.Capability, capability.Major, input);
+        var after = _controller.GetSnapshot();
+        if (after.LastInvoke is { } result && after.LastInvokeCapability == _selectedCapabilityKey)
+        {
+            System.Console.WriteLine("[dashboard] invoke " + after.LastInvokeCapability
+                + " status=" + result.Status
+                + " error=" + (result.Error?.Code ?? "—")
+                + " invocationId=" + result.InvocationId);
+        }
+        else if (after.OperationMessage is not null)
+        {
+            System.Console.WriteLine("[dashboard] invoke blocked: " + after.OperationMessage);
+        }
+        Apply(after);
+    }
+
+    private static NodeCapabilityInfo? FindCapability(DashboardStateSnapshot snapshot, string key) =>
+        snapshot.Capabilities?.Capabilities.FirstOrDefault(capability => KeyOf(capability) == key);
+
+    private static string KeyOf(NodeCapabilityInfo capability) => capability.Capability + "@" + capability.Major;
+}
