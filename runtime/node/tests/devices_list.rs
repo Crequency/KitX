@@ -10,7 +10,8 @@ use kitx_account::{
 };
 use kitx_kernel::Kernel;
 use kitx_node::protocol::{parse_request, Request};
-use kitx_node::{Node, NodeConfig, ReplicaAccountResolver};
+use kitx_node::wire::WireError;
+use kitx_node::{AccountResolver, Node, NodeConfig, ReplicaAccountResolver};
 use kitx_standard::json::{parse_json, to_json_string, JsonValue};
 
 fn scope() -> AccountScope {
@@ -279,5 +280,82 @@ fn devices_list_dispatches_as_stdio_control_result_and_rejects_bad_params() {
             .and_then(|result| result.lookup("shuttingDown"))
             .and_then(JsonValue::as_bool),
         Some(true)
+    );
+}
+
+struct FailingResolver;
+
+impl AccountResolver for FailingResolver {
+    fn get_account(&self) -> Result<JsonValue, WireError> {
+        Err(WireError::from_code(
+            "internal",
+            "synthetic account resolver failure",
+        ))
+    }
+
+    fn get_devices(&self) -> Result<JsonValue, WireError> {
+        Err(WireError::from_code(
+            "internal",
+            "synthetic account resolver failure",
+        ))
+    }
+
+    fn submit_operation(&self, _envelope: &JsonValue) -> Result<JsonValue, WireError> {
+        Err(WireError::from_code(
+            "internal",
+            "synthetic account resolver failure",
+        ))
+    }
+
+    fn get_changes(&self, _after_revision: Option<u64>) -> Result<JsonValue, WireError> {
+        Err(WireError::from_code(
+            "internal",
+            "synthetic account resolver failure",
+        ))
+    }
+}
+
+#[test]
+fn devices_list_resolver_failure_is_an_error_frame_not_unavailable() {
+    let node = Node::builder(Arc::new(Kernel::new("node-devices-error")))
+        .account_resolver(Arc::new(FailingResolver))
+        .build();
+    let error = node
+        .devices_list()
+        .expect_err("resolver failure must not be reported as unavailable");
+    assert_eq!(error.code, "internal");
+
+    node.start().expect("start node");
+    let requests = concat!(
+        r#"{"protocol":1,"id":"d-err","method":"devices.list"}"#,
+        "\n",
+        r#"{"protocol":1,"id":"s-1","method":"shutdown"}"#,
+        "\n",
+    );
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    kitx_node::server::serve_stdio_io(
+        node,
+        Cursor::new(requests.as_bytes().to_vec()),
+        BufferWriter(Arc::clone(&buffer)),
+    )
+    .expect("serve stdio");
+    let text = String::from_utf8(buffer.lock().expect("buffer lock").clone()).expect("utf8");
+    let frames: Vec<JsonValue> = text
+        .lines()
+        .map(|line| parse_json(line).expect("frame json"))
+        .collect();
+    assert_eq!(frames.len(), 3, "ready + error + shutdown");
+    let frame = &frames[1];
+    assert_eq!(
+        frame.lookup("id").and_then(JsonValue::as_str),
+        Some("d-err")
+    );
+    assert!(frame.lookup("result").is_none());
+    assert_eq!(
+        frame
+            .lookup("error")
+            .and_then(|error| error.lookup("code"))
+            .and_then(JsonValue::as_str),
+        Some("internal")
     );
 }

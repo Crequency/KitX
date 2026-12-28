@@ -183,17 +183,33 @@ internal static class Program
 
 
         // ------------------------------------------------------------------
-        // devices.list (PROTOCOL.md §3.8): source-generated DTO round-trip.
-        // These assertions intentionally do NOT increment the legacy `_checks` counter:
-        // the Dashboard gate hard-asserts the exact "[serialization-smoke] PASS checks=30"
-        // line. A failure still increments `_failures` and flips the exit code, so the
-        // gate stays enforced without changing the expected count in the workflow.
+        // devices.list (PROTOCOL.md §3.8): source-generated DTO round-trip + malformed
+        // response hardening. Counted like every other smoke check (the Dashboard
+        // workflow hard-asserts the exact PASS line in dashboard-windows.yml).
         // ------------------------------------------------------------------
-        void AnyCheck(string name, bool condition)
+        void Check(string name, bool condition)
         {
+            _checks++;
             if (condition) return;
             _failures++;
             System.Console.Error.WriteLine("[serialization-smoke] FAIL " + name);
+        }
+
+        bool ThrowsProtocolError(Action action)
+        {
+            try
+            {
+                action();
+                return false;
+            }
+            catch (NodeIpcException exception)
+            {
+                return exception.Code == "protocol.error" && exception.Error is null;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         const string devicesAvailableRaw =
@@ -201,14 +217,14 @@ internal static class Program
         NodeDevicesListResult? devicesAvailable = null;
         try
         {
-            devicesAvailable = JsonSerializer.Deserialize(devicesAvailableRaw, ctx.NodeDevicesListResult);
+            devicesAvailable = NodeIpcClient.ParseDevicesListResult(Object(devicesAvailableRaw));
         }
         catch (Exception exception)
         {
             _failures++;
             System.Console.Error.WriteLine("[serialization-smoke] FAIL devices.list available deserialize: " + exception.GetType().Name);
         }
-        AnyCheck(
+        Check(
             "devices.list available wire fields",
             devicesAvailable is { Available: true, Source: "account_replica", SelfNodeId: "node-self", Revision: 12, UnavailableReason: null }
                 && devicesAvailable.Scope is { IssuerId: "issuer.test", AccountId: "acct-1" }
@@ -218,7 +234,7 @@ internal static class Program
         );
         if (devicesAvailable is not null)
         {
-            AnyCheck(
+            Check(
                 "devices.list available round-trip exact shape",
                 JsonSerializer.Serialize(devicesAvailable, ctx.NodeDevicesListResult)
                     == "{\"available\":true,\"source\":\"account_replica\",\"scope\":{\"issuerId\":\"issuer.test\",\"accountId\":\"acct-1\"},\"selfNodeId\":\"node-self\",\"revision\":12,\"devices\":[{\"nodeId\":\"node-other\",\"displayName\":\"Other\",\"nameRevision\":0,\"preferenceRevision\":0,\"renameConflictCount\":0},{\"nodeId\":\"node-self\",\"displayName\":\"Laptop\",\"nameRevision\":7,\"preferenceRevision\":2,\"renameConflictCount\":1}]}"
@@ -227,15 +243,15 @@ internal static class Program
 
         const string devicesUnavailableRaw =
             """{"available":false,"source":"account_replica","scope":null,"selfNodeId":null,"revision":null,"devices":[],"unavailableReason":"account_state_not_configured"}""";
-        var devicesUnavailable = JsonSerializer.Deserialize(devicesUnavailableRaw, ctx.NodeDevicesListResult);
-        AnyCheck(
+        var devicesUnavailable = NodeIpcClient.ParseDevicesListResult(Object(devicesUnavailableRaw));
+        Check(
             "devices.list unavailable wire fields",
             devicesUnavailable is { Available: false, Source: "account_replica", Scope: null, SelfNodeId: null, Revision: null, UnavailableReason: "account_state_not_configured" }
                 && devicesUnavailable.Devices.Count == 0
         );
         if (devicesUnavailable is not null)
         {
-            AnyCheck(
+            Check(
                 "devices.list unavailable round-trip exact shape",
                 JsonSerializer.Serialize(devicesUnavailable, ctx.NodeDevicesListResult)
                     == "{\"available\":false,\"source\":\"account_replica\",\"devices\":[],\"unavailableReason\":\"account_state_not_configured\"}"
@@ -243,10 +259,29 @@ internal static class Program
         }
 
         var devicesFrame = new NodeIpcRequestFrameWire { Protocol = 1, Id = "req-d", Method = "devices.list" };
-        AnyCheck(
+        Check(
             "frame devices.list has no params",
             JsonSerializer.Serialize(devicesFrame, ctx.NodeIpcRequestFrameWire)
                 == "{\"protocol\":1,\"id\":\"req-d\",\"method\":\"devices.list\"}"
+        );
+
+        Check(
+            "devices.list devices=null is protocol.error",
+            ThrowsProtocolError(() =>
+                NodeIpcClient.ParseDevicesListResult(Object("""{"available":true,"source":"account_replica","devices":null}"""))
+            )
+        );
+        Check(
+            "devices.list devices missing is protocol.error",
+            ThrowsProtocolError(() =>
+                NodeIpcClient.ParseDevicesListResult(Object("""{"available":true,"source":"account_replica"}"""))
+            )
+        );
+        Check(
+            "devices.list malformed devices shape is protocol.error",
+            ThrowsProtocolError(() =>
+                NodeIpcClient.ParseDevicesListResult(Object("""{"available":true,"source":"account_replica","devices":"nope"}"""))
+            )
         );
 
         if (_failures != 0)

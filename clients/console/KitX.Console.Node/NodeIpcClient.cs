@@ -392,11 +392,37 @@ public sealed class NodeIpcClient : IAsyncDisposable
     {
         var frame = await SendRequestAsync(NewRequestId("console-devices"), "devices.list", null, cancellationToken)
             .ConfigureAwait(false);
-        var result = RequireResult(frame, "devices.list");
-        var parsed = JsonSerializer.Deserialize(result.GetRawText(), NodeIpcJsonContext.Default.NodeDevicesListResult);
+        return ParseDevicesListResult(RequireResult(frame, "devices.list"));
+    }
+
+    /// <summary>
+    /// Parse the devices.list ControlResult object through the source-generated context. A
+    /// malformed payload (bad JSON shape, missing/null devices array) is a protocol.error
+    /// NodeIpcException — never silently treated as an empty device list — and keeps the
+    /// original JsonException as InnerException. Internal so SerializationSmoke can exercise
+    /// the real parsing path without a Node.
+    /// </summary>
+    internal static NodeDevicesListResult ParseDevicesListResult(JsonElement result)
+    {
+        NodeDevicesListResult? parsed;
+        try
+        {
+            parsed = JsonSerializer.Deserialize(result.GetRawText(), NodeIpcJsonContext.Default.NodeDevicesListResult);
+        }
+        catch (JsonException exception)
+        {
+            throw new NodeIpcException(
+                "protocol.error",
+                "The Node response to devices.list is not a valid NodeDevicesListResult.",
+                null,
+                exception
+            );
+        }
         if (parsed is null)
             throw new NodeIpcException("protocol.error", "The Node response to devices.list could not be read as NodeDevicesListResult.");
-        return parsed.Devices is null ? parsed with { Devices = Array.Empty<NodeDeviceSummary>() } : parsed;
+        if (parsed.Devices is null)
+            throw new NodeIpcException("protocol.error", "The Node response to devices.list is missing a devices array.");
+        return parsed;
     }
 
     /// <summary>

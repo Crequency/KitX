@@ -7,7 +7,7 @@ name: Dashboard · New slice
 # runs node-free Core.Tests (197 checks) and Presentation.Tests (451 checks), Smoke modes
 # u-local 18/0 + dev-test 16/0, --controller-smoke u-local 17/0 + dev-test 16/0,
 # --fault-smoke 32/0 per identity, --cancel-smoke 7/0 per identity, SerializationSmoke
-# (30 exact raw checks), then verifies the NativeAOT win-x64 publish and its --version CLI.
+# (38 exact raw checks), then verifies the NativeAOT win-x64 publish and its --version CLI.
 # Required-check context (this job's name): Windows · Dashboard new slice gate
 # Docs: engineering/ci/README.md.
 
@@ -250,7 +250,7 @@ jobs:
           Write-Host "Node Serialization Smoke build exit=$code"
           exit $code
 
-      - name: Node Serialization Smoke (expect 30 checks failures=0 PASS)
+      - name: Node Serialization Smoke (expect 38 checks failures=0 PASS)
         run: |
           $ErrorActionPreference = 'Continue'
           $root = $env:GITHUB_WORKSPACE
@@ -262,7 +262,7 @@ jobs:
           Write-Host $out
           Write-Host "Node Serialization Smoke exit=$code"
           if ($code -ne 0) { exit $code }
-          $expected = '[serialization-smoke] PASS checks=30 failures=0'
+          $expected = '[serialization-smoke] PASS checks=38 failures=0'
           if ($out -ne $expected) { Write-Host "::error title=Node Serialization Smoke mismatch::expected $expected"; exit 1 }
 
       - name: Restore Dashboard Core.Tests (temporary nuget.org source)
