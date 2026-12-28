@@ -64,6 +64,7 @@ public partial class MainWindow : Window
     private async void OnWindowClosed(object? sender, EventArgs e)
     {
         _closed = true;
+        _controller.Changed -= OnControllerChanged;
         try { await _controller.DisposeAsync(); }
         catch (Exception exception)
         {
@@ -363,13 +364,13 @@ public partial class MainWindow : Window
         if (snapshot.LastInvoke is { } lastInvoke)
         {
             HomeInvokeResultCard.IsVisible = true;
-            HomeInvokeResultTitleText.Text = "最近一次调用 · " + (snapshot.LastInvokeCapability ?? "—");
+            HomeInvokeResultTitleText.Text = DashboardPresentation.FormatLastInvokeTitle(snapshot.LastInvokeCapability);
             HomeInvokeResultText.Text = DashboardPresentation.FormatInvokeText(lastInvoke);
         }
         else if (snapshot.IsInvoking)
         {
             HomeInvokeResultCard.IsVisible = true;
-            HomeInvokeResultTitleText.Text = "最近一次调用 · " + (snapshot.LastInvokeCapability ?? "—");
+            HomeInvokeResultTitleText.Text = "正在调用 · " + (snapshot.LastInvokeCapability ?? "能力");
             HomeInvokeResultText.Text = "正在调用 " + (snapshot.LastInvokeCapability ?? "能力") + "…";
         }
         else
@@ -655,7 +656,7 @@ public partial class MainWindow : Window
         if (snapshot.LastInvoke is { } result && snapshot.LastInvokeCapability == _selectedCapabilityKey)
         {
             ToolboxResultPanel.IsVisible = true;
-            ToolboxResultTitleText.Text = "最近一次调用 · " + snapshot.LastInvokeCapability;
+            ToolboxResultTitleText.Text = DashboardPresentation.FormatLastInvokeTitle(snapshot.LastInvokeCapability);
             ToolboxResultStatusText.Text = result.Status;
             ToolboxResultStatusText.Foreground = BrushOf(result.IsSuccess ? "#15805E" : "#B4473D");
             ToolboxResultMetaText.Text = DashboardPresentation.FormatResultMeta(result);

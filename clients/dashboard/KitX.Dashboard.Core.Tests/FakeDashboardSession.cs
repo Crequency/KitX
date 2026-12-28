@@ -21,17 +21,22 @@ internal sealed class FakeDashboardSession : IDashboardNodeSession
     public int RefreshCalls;
     public int InvokeCalls;
     public int DisposeCalls;
+    public int CancelInvokeCalls;
+    public string? LastCancelRequestId;
+    public readonly List<string> Timeline = new();
     public NodeInvokeRequest? LastRequest;
 
     public Func<CancellationToken, Task> ConnectHandler { get; set; } = _ => Task.CompletedTask;
     public Func<CancellationToken, Task> RefreshHandler { get; set; } = _ => Task.CompletedTask;
     public Func<NodeInvokeRequest, CancellationToken, Task<NodeInvokeResult>> InvokeHandler { get; set; } =
         (_, _) => Task.FromResult(FakeData.FailedInvoke("not-configured"));
+    public Func<string, CancellationToken, Task>? CancelInvokeHandler { get; set; }
     public Func<ValueTask>? DisposeHandler { get; set; }
 
     public async Task ConnectAsync(CancellationToken cancellationToken = default)
     {
         Interlocked.Increment(ref ConnectCalls);
+        Timeline.Add("connect");
         await ConnectHandler(cancellationToken);
     }
 
@@ -45,12 +50,24 @@ internal sealed class FakeDashboardSession : IDashboardNodeSession
     {
         Interlocked.Increment(ref InvokeCalls);
         LastRequest = request;
+        Timeline.Add("invoke:" + (request.RequestId ?? "—"));
         return await InvokeHandler(request, cancellationToken);
+    }
+
+    public async Task<NodeCancelResult> CancelInvokeAsync(string requestId, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref CancelInvokeCalls);
+        LastCancelRequestId = requestId;
+        Timeline.Add("cancel:" + requestId);
+        if (CancelInvokeHandler is not null)
+            await CancelInvokeHandler(requestId, cancellationToken);
+        return new NodeCancelResult(requestId, false, null, "fake");
     }
 
     public ValueTask DisposeAsync()
     {
         Interlocked.Increment(ref DisposeCalls);
+        Timeline.Add("dispose");
         return DisposeHandler?.Invoke() ?? default;
     }
 

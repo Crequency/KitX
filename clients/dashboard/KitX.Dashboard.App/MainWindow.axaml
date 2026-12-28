@@ -296,7 +296,7 @@
                         <Border x:Name="HomeInvokeResultCard" Classes="card" IsVisible="False" Padding="16,14" Background="#F8FBFF">
                             <StackPanel Spacing="5">
                                 <Grid ColumnDefinitions="*,Auto">
-                                    <TextBlock x:Name="HomeInvokeResultTitleText" Text="最近一次调用" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="HomeInvokeResultTitleText" Text="最近一次调用结果（上次尝试）" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                     <Border Grid.Column="1" Background="{StaticResource KitXAccentSoft}" CornerRadius="5" Padding="7,2">
                                         <TextBlock Text="INVOKE RESULT" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource KitXAccentDeep}"/>
                                     </Border>
@@ -539,7 +539,7 @@
                                         <Border x:Name="ToolboxResultPanel" IsVisible="False" Background="#F8FBFF" BorderBrush="#DDE8F8" BorderThickness="1" CornerRadius="7" Padding="12,10">
                                             <StackPanel Spacing="5">
                                                 <Grid ColumnDefinitions="*,Auto">
-                                                    <TextBlock x:Name="ToolboxResultTitleText" Text="最近一次调用" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                    <TextBlock x:Name="ToolboxResultTitleText" Text="最近一次调用结果（上次尝试）" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
                                                     <Border Grid.Column="1" Background="{StaticResource KitXAccentSoft}" CornerRadius="5" Padding="7,2">
                                                         <TextBlock x:Name="ToolboxResultStatusText" Text="—" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource KitXAccentDeep}"/>
                                                     </Border>
