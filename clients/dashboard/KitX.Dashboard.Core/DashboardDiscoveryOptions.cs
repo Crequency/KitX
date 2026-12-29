@@ -22,10 +22,12 @@ public sealed record DashboardDiscoveryOptions
     public string? TlsCa { get; init; }
     public bool TlsWebpkiRoots { get; init; }
 
-    public bool IsEmpty => Listen is null && !Discover && DiscoverBind is null
-        && DiscoverPeers.Count == 0 && DiscoverGroup is null && DiscoverIntervalMs is null
-        && DiscoverTtlMs is null && IdentityFile is null && RevocationsUrl is null
-        && RevocationsToken is null && TlsCa is null && !TlsWebpkiRoots;
+    public bool IsEmpty => string.IsNullOrWhiteSpace(Listen) && !Discover && string.IsNullOrWhiteSpace(DiscoverBind)
+        && (DiscoverPeers.Count == 0 || DiscoverPeers.All(string.IsNullOrWhiteSpace))
+        && string.IsNullOrWhiteSpace(DiscoverGroup) && DiscoverIntervalMs is null
+        && DiscoverTtlMs is null && string.IsNullOrWhiteSpace(IdentityFile)
+        && string.IsNullOrWhiteSpace(RevocationsUrl) && string.IsNullOrWhiteSpace(RevocationsToken)
+        && string.IsNullOrWhiteSpace(TlsCa) && !TlsWebpkiRoots;
 
     /// <summary>
     /// Node arguments for the existing CLI flags, in the same spelling Node accepts. Returned as a
@@ -65,6 +67,8 @@ public sealed record DashboardDiscoveryOptions
         if (string.IsNullOrWhiteSpace(value))
             return;
         args.Add(flag);
-        args.Add(value.Trim());
+        // Preserve the exact value: tokens and paths are whitespace-sensitive and must reach
+        // Node unchanged. Only whitespace-only values are skipped (IsNullOrWhiteSpace).
+        args.Add(value);
     }
 }

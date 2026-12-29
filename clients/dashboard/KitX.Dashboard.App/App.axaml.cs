@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using KitX.Dashboard.Core;
 
 namespace KitX.Dashboard.App;
 

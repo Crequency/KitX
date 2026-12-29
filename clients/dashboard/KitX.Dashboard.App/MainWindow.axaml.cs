@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     private bool _syncingCapabilitySelection;
     private IReadOnlyList<CapabilityItem>? _syncedCapabilities;
     private CapabilityItem? _syncedSelection;
+    private DispatcherTimer? _freshnessTimer;
 
     public MainWindow() : this(DashboardCli.Current ?? DashboardCli.Default)
     {
@@ -52,6 +53,12 @@ public partial class MainWindow : Window
 
     private async void OnWindowOpened(object? sender, EventArgs e)
     {
+        // Lightweight local clock tick: only re-evaluates discovery freshness in the view model.
+        // It performs no Node I/O, does not touch controller busy flags and never blocks the UI.
+        _freshnessTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        _freshnessTimer.Tick += OnFreshnessTimerTick;
+        _freshnessTimer.Start();
+
         if (_cli.AutoCloseMs > 0)
             DispatcherTimer.RunOnce(Close, TimeSpan.FromMilliseconds(_cli.AutoCloseMs));
 
@@ -68,6 +75,12 @@ public partial class MainWindow : Window
     private async void OnWindowClosed(object? sender, EventArgs e)
     {
         _closed = true;
+        if (_freshnessTimer is not null)
+        {
+            _freshnessTimer.Stop();
+            _freshnessTimer.Tick -= OnFreshnessTimerTick;
+            _freshnessTimer = null;
+        }
         _controller.Changed -= OnControllerChanged;
         _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         try { await _controller.DisposeAsync(); }
@@ -78,6 +91,13 @@ public partial class MainWindow : Window
     }
 
     // ------------------------------------------------------------------ controller / view model notifications
+
+    private void OnFreshnessTimerTick(object? sender, EventArgs e)
+    {
+        if (_closed || !_uiReady)
+            return;
+        _viewModel.Tick();
+    }
 
     private void OnControllerChanged(object? sender, EventArgs e)
     {

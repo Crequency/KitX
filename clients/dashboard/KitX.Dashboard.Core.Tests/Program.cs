@@ -1,5 +1,6 @@
 using System.Text.Json;
 using KitX.Console.Node;
+using KitX.Dashboard.Core;
 
 namespace KitX.Dashboard.Core.Tests;
 
@@ -35,6 +36,9 @@ internal static class Program
         await Run("discovery.list states are distinct and published on connect/refresh/invoke", DiscoveryStatesAsync);
         await Run("discovery snapshot is independent, fenced and cleared with the session", DiscoveryAtomicityAndFencingAsync);
         await Run("discovery options forward existing Node flags", DiscoveryOptionsAsync);
+        await Run("snapshot reads isolate unexpected failures and preserve cancellation", SnapshotReadBoundaryAsync);
+        await Run("Dashboard CLI parser validates discovery flags and keeps raw values", DashboardCliParseAsync);
+        await Run("controller and session preserve raw paths, labels and argv", RawValuePassthroughAsync);
 
         System.Console.WriteLine("[dashboard-core-tests] " + (_failures == 0 ? "PASS" : "FAIL")
             + " checks=" + _checks + " failures=" + _failures);
@@ -1126,6 +1130,292 @@ internal static class Program
             "discovery-options: discover switch is a bare flag, prerequisites left to Node");
         Check(new DashboardDiscoveryOptions { Listen = "  ", DiscoverPeers = new[] { "", " " } }.BuildNodeArguments().Count == 0,
             "discovery-options: whitespace values are not forwarded");
+        Check(new DashboardDiscoveryOptions
+        {
+            Listen = " ", DiscoverBind = "\t", DiscoverPeers = new[] { " ", "" }, DiscoverGroup = "\r\n",
+            IdentityFile = " ", RevocationsUrl = "", RevocationsToken = "  ", TlsCa = "\t",
+        }.IsEmpty, "discovery-options: whitespace-only values count as empty (IsNullOrWhiteSpace)");
+
+        // Values are forwarded verbatim: tokens/paths/addresses are sensitive to whitespace and must
+        // never be normalized with Trim before reaching Node. Only whitespace-only values are dropped.
+        var raw = new DashboardDiscoveryOptions
+        {
+            Listen = " 127.0.0.1:56895 ",
+            Discover = true,
+            DiscoverBind = " 127.0.0.1:0 ",
+            DiscoverPeers = new[] { " 127.0.0.1:24041 ", " 127.0.0.1:24042 ", "  " },
+            DiscoverGroup = " 239.0.0.1:24040 ",
+            DiscoverIntervalMs = 100,
+            DiscoverTtlMs = 5000,
+            IdentityFile = " identity with spaces.json ",
+            RevocationsUrl = " https://example.test/base ",
+            RevocationsToken = "  token with spaces  ",
+            TlsCa = " ca with spaces.pem ",
+            TlsWebpkiRoots = true,
+        };
+        var rawArgs = raw.BuildNodeArguments();
+        var rawExpected = new[]
+        {
+            "--listen", " 127.0.0.1:56895 ", "--identity-file", " identity with spaces.json ",
+            "--revocations-url", " https://example.test/base ", "--revocations-token", "  token with spaces  ",
+            "--tls-ca", " ca with spaces.pem ", "--tls-webpki-roots", "--discover",
+            "--discover-bind", " 127.0.0.1:0 ",
+            "--discover-peer", " 127.0.0.1:24041 ", "--discover-peer", " 127.0.0.1:24042 ",
+            "--discover-group", " 239.0.0.1:24040 ",
+            "--discover-interval-ms", "100", "--discover-ttl-ms", "5000",
+        };
+        Check(rawArgs.SequenceEqual(rawExpected),
+            "discovery-options: raw token/path/address values are forwarded verbatim (no Trim, whitespace peers skipped)");
+        Check(rawArgs.Count == rawExpected.Length && rawArgs[7] == "  token with spaces  "
+            && rawArgs[3] == " identity with spaces.json ",
+            "discovery-options: token and identity path keep leading/trailing whitespace exactly");
         return Task.CompletedTask;
+    }
+
+    private static void ThrowsArgumentException(Action action, string messageFragment, string name)
+    {
+        try
+        {
+            action();
+            Check(false, name + " (no exception thrown)");
+        }
+        catch (ArgumentException exception)
+        {
+            Check(exception.Message.Contains(messageFragment, StringComparison.Ordinal), name + " (message)");
+        }
+        catch (Exception exception)
+        {
+            Check(false, name + " (wrong exception type " + exception.GetType().Name + ")");
+        }
+    }
+
+    private static async Task SnapshotReadBoundaryAsync()
+    {
+        var session = ConnectedSession();
+        var controller = await ConnectAsync(session);
+
+        // An unexpected non-NodeIpcException from devices.list becomes Devices.Error, not a failed refresh.
+        session.ListDevicesHandler = _ => throw new InvalidOperationException("boom-devices");
+        Check(await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "snapshot-boundary: unexpected devices exception still completes refresh");
+        var snapshot = controller.GetSnapshot();
+        Check(snapshot.IsConnected && snapshot.OperationMessage is null && session.DisposeCalls == 0,
+            "snapshot-boundary: devices exception keeps the connection and does not fail the operation");
+        Check(snapshot.Devices is { IsError: true } && snapshot.Devices!.ErrorCode == "unexpected_error",
+            "snapshot-boundary: devices exception becomes Devices.Error with unexpected_error code");
+        Check(snapshot.Devices?.ErrorMessage?.Contains("InvalidOperationException", StringComparison.Ordinal) == true
+            && snapshot.Devices?.ErrorMessage?.Contains("boom-devices", StringComparison.Ordinal) == true,
+            "snapshot-boundary: devices unexpected error keeps exception type and message");
+        Check(snapshot.Discovery is { IsUnavailable: true },
+            "snapshot-boundary: devices exception does not stop discovery.list read in the same refresh");
+
+        // The same isolation for discovery.list, while a good devices snapshot is still published.
+        session.ListDevicesHandler = _ => Task.FromResult(FakeData.DevicesAvailable(
+            new NodeDeviceSummary("node-ok", "Good Device", 0, 0, 0)));
+        session.ListDiscoveryHandler = _ => throw new TimeoutException("slow-discovery");
+        Check(await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "snapshot-boundary: unexpected discovery exception still completes refresh");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.IsConnected && snapshot.OperationMessage is null && session.DisposeCalls == 0,
+            "snapshot-boundary: discovery exception keeps the connection and does not fail the operation");
+        Check(snapshot.Discovery is { IsError: true } && snapshot.Discovery!.ErrorCode == "unexpected_error"
+            && snapshot.Discovery.ErrorMessage?.Contains("TimeoutException", StringComparison.Ordinal) == true
+            && snapshot.Discovery.ErrorMessage?.Contains("slow-discovery", StringComparison.Ordinal) == true,
+            "snapshot-boundary: discovery exception becomes Discovery.Error with exception type/message");
+        Check(snapshot.Devices is { IsAvailable: true } && snapshot.Devices.Devices.Count == 1
+            && snapshot.Devices.Devices[0].NodeId == "node-ok",
+            "snapshot-boundary: same-refresh devices snapshot is published beside the discovery error");
+
+        // Cancellation of the read token must still propagate (never turned into a snapshot Error).
+        using (var cts = new CancellationTokenSource())
+        {
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancellingSession = new FakeDashboardSession
+            {
+                ListDevicesHandler = async token =>
+                {
+                    entered.TrySetResult(true);
+                    await Task.Delay(Timeout.Infinite, token);
+                    return FakeData.DevicesUnavailable();
+                },
+            };
+            var read = DashboardController.ReadDevicesAsync(cancellingSession, cts.Token);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            cts.Cancel();
+            var canceled = false;
+            try { await read.WaitAsync(TimeSpan.FromSeconds(3)); }
+            catch (OperationCanceledException) { canceled = true; }
+            Check(canceled, "snapshot-boundary: canceled read token propagates OperationCanceledException");
+        }
+        using (var cts = new CancellationTokenSource())
+        {
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancellingSession = new FakeDashboardSession
+            {
+                ListDiscoveryHandler = async token =>
+                {
+                    entered.TrySetResult(true);
+                    await Task.Delay(Timeout.Infinite, token);
+                    return FakeData.DiscoveryUnavailable();
+                },
+            };
+            var read = DashboardController.ReadDiscoveryAsync(cancellingSession, cts.Token);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            cts.Cancel();
+            var canceled = false;
+            try { await read.WaitAsync(TimeSpan.FromSeconds(3)); }
+            catch (OperationCanceledException) { canceled = true; }
+            Check(canceled, "snapshot-boundary: canceled discovery read propagates OperationCanceledException");
+        }
+        await controller.DisposeAsync();
+    }
+
+    private static Task DashboardCliParseAsync()
+    {
+        var defaults = DashboardCli.Parse(Array.Empty<string>());
+        Check(!defaults.Discover && defaults.Listen is null && defaults.DiscoverBind is null && defaults.DiscoverGroup is null
+            && defaults.DiscoverPeers.Count == 0 && defaults.DiscoverIntervalMs is null && defaults.DiscoverTtlMs is null
+            && defaults.IdentityFile is null && defaults.RevocationsUrl is null && defaults.RevocationsToken is null
+            && defaults.TlsCa is null && !defaults.TlsWebpkiRoots,
+            "cli-parse: every discovery/listen flag defaults off/null");
+        Check(defaults.BuildDiscoveryOptions() is { IsEmpty: true }
+            && defaults.BuildDiscoveryOptions().BuildNodeArguments().Count == 0,
+            "cli-parse: default options are empty and forward no Node arguments");
+
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--discover" }),
+            "--discover requires --listen", "cli-parse: --discover without --listen is rejected");
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--discover", "--listen", "   " }),
+            "--discover requires --listen", "cli-parse: --discover with whitespace-only --listen is rejected");
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--listen", "127.0.0.1:0", "--discover-interval-ms", "0" }),
+            "positive integer", "cli-parse: --discover-interval-ms 0 is rejected");
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--listen", "127.0.0.1:0", "--discover-interval-ms", "-5" }),
+            "positive integer", "cli-parse: --discover-interval-ms negative is rejected");
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--listen", "127.0.0.1:0", "--discover-interval-ms", "abc" }),
+            "positive integer", "cli-parse: --discover-interval-ms non-numeric is rejected");
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--listen", "127.0.0.1:0", "--discover-interval-ms" }),
+            "requires a value", "cli-parse: --discover-interval-ms without value is rejected");
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--listen", "127.0.0.1:0", "--discover-ttl-ms", "0" }),
+            "positive integer", "cli-parse: --discover-ttl-ms 0 is rejected");
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--listen", "127.0.0.1:0", "--discover-ttl-ms", "-1" }),
+            "positive integer", "cli-parse: --discover-ttl-ms negative is rejected");
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--listen", "127.0.0.1:0", "--discover-ttl-ms", "abc" }),
+            "positive integer", "cli-parse: --discover-ttl-ms non-numeric is rejected");
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--listen", "127.0.0.1:0", "--discover-ttl-ms" }),
+            "requires a value", "cli-parse: --discover-ttl-ms without value is rejected");
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--discover-peer" }),
+            "requires a value", "cli-parse: --discover-peer without value is rejected");
+
+        var parsed = DashboardCli.Parse(new[]
+        {
+            "--listen", " 127.0.0.1:0 ", "--discover", "--discover-bind", " 127.0.0.1:0 ",
+            "--discover-peer", " 127.0.0.1:24041 ",
+            "--discover-peer", " 127.0.0.1:24042 ",
+            "--discover-group", " 239.0.0.1:24040 ",
+            "--discover-interval-ms", "100", "--discover-ttl-ms", "5000",
+            "--identity-file", " identity with spaces.json ",
+            "--revocations-url", " https://example.test/base ",
+            "--revocations-token", "  token with spaces  ",
+            "--tls-ca", " ca with spaces.pem ", "--tls-webpki-roots",
+        });
+        Check(parsed.Discover && parsed.Listen == " 127.0.0.1:0 " && parsed.DiscoverBind == " 127.0.0.1:0 "
+            && parsed.DiscoverGroup == " 239.0.0.1:24040 " && parsed.DiscoverIntervalMs == 100 && parsed.DiscoverTtlMs == 5000
+            && parsed.IdentityFile == " identity with spaces.json " && parsed.RevocationsUrl == " https://example.test/base "
+            && parsed.RevocationsToken == "  token with spaces  " && parsed.TlsCa == " ca with spaces.pem "
+            && parsed.TlsWebpkiRoots,
+            "cli-parse: explicit flags parsed with raw token/path/address values (no Trim)");
+        Check(parsed.DiscoverPeers.SequenceEqual(new[] { " 127.0.0.1:24041 ", " 127.0.0.1:24042 " }),
+            "cli-parse: repeatable --discover-peer keeps every occurrence and raw value in order");
+        var parsedArgs = parsed.BuildDiscoveryOptions().BuildNodeArguments();
+        var expectedArgs = new[]
+        {
+            "--listen", " 127.0.0.1:0 ", "--identity-file", " identity with spaces.json ",
+            "--revocations-url", " https://example.test/base ", "--revocations-token", "  token with spaces  ",
+            "--tls-ca", " ca with spaces.pem ", "--tls-webpki-roots", "--discover",
+            "--discover-bind", " 127.0.0.1:0 ",
+            "--discover-peer", " 127.0.0.1:24041 ", "--discover-peer", " 127.0.0.1:24042 ",
+            "--discover-group", " 239.0.0.1:24040 ",
+            "--discover-interval-ms", "100", "--discover-ttl-ms", "5000",
+        };
+        Check(parsedArgs.SequenceEqual(expectedArgs),
+            "cli-parse: BuildDiscoveryOptions forwards the parsed raw values and repeated peers as argv items");
+        var reversed = DashboardCli.Parse(new[] { "--discover", "--listen", "127.0.0.1:0" });
+        Check(reversed.Discover && reversed.Listen == "127.0.0.1:0" && reversed.DiscoverPeers.Count == 0
+            && reversed.DiscoverIntervalMs is null && reversed.DiscoverTtlMs is null && reversed.TlsWebpkiRoots == false,
+            "cli-parse: --discover with --listen is accepted in either order and other flags stay default");
+        ThrowsArgumentException(() => DashboardCli.Parse(new[] { "--revocations-token", "--listen" }),
+            "requires a value", "cli-parse: a following --flag is not swallowed as a flag value");
+
+        Check(DashboardCli.UsageText.Contains("--revocations-token", StringComparison.Ordinal)
+            && DashboardCli.UsageText.Contains("command line", StringComparison.Ordinal)
+            && DashboardCli.UsageText.Contains("sensitive environments", StringComparison.Ordinal)
+            && DashboardCli.UsageText.Contains("prefer", StringComparison.Ordinal),
+            "cli-parse: --help warns that --revocations-token is visible in process command lines");
+        return Task.CompletedTask;
+    }
+
+    private static async Task RawValuePassthroughAsync()
+    {
+        // Controller validates whitespace but never trims a non-blank node path or dev/test label.
+        string? seenPath = null;
+        string? seenDev = null;
+        var session = ConnectedSession();
+        var controller = new DashboardController((path, dev) =>
+        {
+            seenPath = path;
+            seenDev = dev;
+            return session;
+        });
+        Check(await controller.ConnectAsync("  fake node path.exe  ", " dev label ").WaitAsync(TimeSpan.FromSeconds(3)),
+            "raw-passthrough: connect with whitespace-bearing path/label succeeds");
+        Check(seenPath == "  fake node path.exe  " && seenDev == " dev label ",
+            "raw-passthrough: controller hands raw node path and dev label to the session factory");
+        await controller.DisposeAsync();
+
+        var factoryCalls = 0;
+        var blankController = new DashboardController((_, _) => { factoryCalls++; return ConnectedSession(); });
+        Check(!await blankController.ConnectAsync("   ").WaitAsync(TimeSpan.FromSeconds(3))
+            && factoryCalls == 0,
+            "raw-passthrough: whitespace-only node path is rejected by IsNullOrWhiteSpace before any session");
+        Check(blankController.GetSnapshot().ConnectionMessage?.Contains("请先填写", StringComparison.Ordinal) == true,
+            "raw-passthrough: whitespace node path still shows the existing message");
+        await blankController.DisposeAsync();
+
+        // DashboardSession keeps raw label/account path/NodePath and forwards discovery raw values.
+        var options = new DashboardDiscoveryOptions
+        {
+            Listen = " 127.0.0.1:56895 ",
+            Discover = true,
+            DiscoverPeers = new[] { " 127.0.0.1:24041 " },
+            RevocationsToken = "  token with spaces  ",
+        };
+        var rawSession = new DashboardSession(" node with spaces.exe ", " label with spaces ", "  state with spaces.json  ", options);
+        Check(rawSession.NodePath == " node with spaces.exe ",
+            "raw-passthrough: DashboardSession keeps NodePath raw (no Trim)");
+        Check(rawSession.DevTestIdentity == " label with spaces "
+            && rawSession.AccountStatePath == "  state with spaces.json  ",
+            "raw-passthrough: DashboardSession keeps dev label and account-state path raw (no Trim)");
+        var expectedArgs = new[]
+        {
+            "--stdio", "--identity", " label with spaces ",
+            "--account-state", "  state with spaces.json  ",
+            "--listen", " 127.0.0.1:56895 ", "--revocations-token", "  token with spaces  ",
+            "--discover", "--discover-peer", " 127.0.0.1:24041 ",
+        };
+        Check(rawSession.NodeArguments.SequenceEqual(expectedArgs),
+            "raw-passthrough: DashboardSession passes raw whitespace-bearing values as separate argv items");
+        await rawSession.DisposeAsync();
+
+        var plainSession = new DashboardSession("node.exe");
+        Check(plainSession.NodeArguments.SequenceEqual(new[] { "--stdio" })
+            && plainSession.DevTestIdentity is null && plainSession.AccountStatePath is null && plainSession.DiscoveryOptions is null,
+            "raw-passthrough: default DashboardSession stays plain --stdio (no discovery/identity flags)");
+        await plainSession.DisposeAsync();
+        var blankSession = new DashboardSession("node.exe", "   ", "  ");
+        Check(blankSession.DevTestIdentity is null && blankSession.AccountStatePath is null
+            && blankSession.NodeArguments.SequenceEqual(new[] { "--stdio" }),
+            "raw-passthrough: whitespace-only label/account path become null and add no argv");
+        await blankSession.DisposeAsync();
+        ThrowsArgumentException(() => new DashboardSession("   "), "required",
+            "raw-passthrough: whitespace-only node path still rejected by DashboardSession");
     }
 }

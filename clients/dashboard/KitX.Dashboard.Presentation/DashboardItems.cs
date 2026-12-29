@@ -45,7 +45,13 @@ public sealed class DeviceItem
     public string DiscoveryFreshText { get; init; } = "";
     public string DiscoveryDialableText { get; init; } = "";
     public string DiscoveryAnnouncedText { get; init; } = "";
-    /// <summary>True only when the Node reported fresh &amp;&amp; dialable; dialable alone is not a dial candidate.</summary>
+    /// <summary>
+    /// True only when Node reported fresh=true and the local elapsed time since this snapshot was
+    /// applied has not yet reached expiresAtUnixMs. Effective fresh degrades to false once the
+    /// snapshot is older than the peer's remaining TTL (no stale peer stays a dial candidate).
+    /// </summary>
+    public bool IsEffectivelyFresh { get; init; }
+    /// <summary>True only when effective fresh &amp;&amp; dialable; dialable alone is not a dial candidate.</summary>
     public bool IsDialableCandidate { get; init; }
     public string AccountPresenceText { get; init; } = "";
 }
