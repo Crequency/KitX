@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using KitX.Console.Node;
 using KitX.Dashboard.Core;
@@ -118,6 +119,47 @@ public static class DashboardPresentation
                 BadgeBackground = badgeBackground,
                 BadgeForeground = badgeForeground,
                 SearchText = title + " " + summary + " " + meta,
+            });
+        }
+        return rows;
+    }
+
+    /// <summary>
+    /// Build account-device rows from a devices.list snapshot. Rows only exist for available=true;
+    /// unavailable (no Account state configured) and Error never masquerade as an empty list.
+    /// The self row is matched by exact selfNodeId; displayName falls back to nodeId when blank.
+    /// </summary>
+    public static IReadOnlyList<DeviceItem> BuildDevices(DashboardDevicesSnapshot? devices)
+    {
+        if (devices is null || !devices.IsAvailable)
+            return Array.Empty<DeviceItem>();
+
+        var rows = new List<DeviceItem>(devices.Devices.Count);
+        foreach (var device in devices.Devices)
+        {
+            var isSelf = !string.IsNullOrEmpty(devices.SelfNodeId)
+                && string.Equals(device.NodeId, devices.SelfNodeId, StringComparison.Ordinal);
+            var displayName = string.IsNullOrWhiteSpace(device.DisplayName)
+                ? (string.IsNullOrWhiteSpace(device.NodeId) ? "—" : device.NodeId)
+                : device.DisplayName;
+            rows.Add(new DeviceItem
+            {
+                Index = (rows.Count + 1).ToString("00", CultureInfo.InvariantCulture),
+                DisplayName = displayName,
+                NodeId = device.NodeId,
+                IsSelf = isSelf,
+                BadgeText = isSelf ? "本机" : "",
+                BadgeBackground = isSelf ? "#E8F7F1" : "#00000000",
+                BadgeForeground = isSelf ? "#15805E" : "#00000000",
+                NodeIdText = "nodeId " + device.NodeId,
+                RevisionsText = "nameRevision " + device.NameRevision.ToString(CultureInfo.InvariantCulture)
+                    + " · preferenceRevision " + device.PreferenceRevision.ToString(CultureInfo.InvariantCulture)
+                    + " · renameConflictCount " + device.RenameConflictCount.ToString(CultureInfo.InvariantCulture),
+                HasRenameConflicts = device.RenameConflictCount > 0,
+                RenameConflictBadgeText = device.RenameConflictCount > 0
+                    ? "改名冲突 " + device.RenameConflictCount.ToString(CultureInfo.InvariantCulture)
+                    : "",
+                SearchText = displayName + " " + device.NodeId,
             });
         }
         return rows;

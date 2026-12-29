@@ -30,6 +30,8 @@ internal static class Program
         await Run("cancel failure does not block disconnect", CancelFailureDoesNotBlockDisconnectAsync);
         await Run("fault releases session and reconnect works", FaultReleasesSessionAndReconnectWorksAsync);
         await Run("cancellation scopes are disposed across lifecycle", ScopesAreDisposedAcrossLifecycleAsync);
+        await Run("devices.list states are distinct and published on connect/refresh/invoke", DevicesStatesAsync);
+        await Run("devices snapshot is not half-overwritten and is fenced/cleared with the session", DevicesAtomicityAndFencingAsync);
 
         System.Console.WriteLine("[dashboard-core-tests] " + (_failures == 0 ? "PASS" : "FAIL")
             + " checks=" + _checks + " failures=" + _failures);
@@ -749,5 +751,156 @@ internal static class Program
             && !failedController.HasActiveScope, "scope: failed connect disposed its scope");
         await failedController.DisposeAsync();
         Check(failedController.DisposedScopeCount == 1, "scope: failed controller dispose does not double-dispose");
+    }
+
+    private static async Task DevicesStatesAsync()
+    {
+        var session = ConnectedSession();
+        var two = FakeData.DevicesAvailable(
+            new NodeDeviceSummary("node-other", "Other Device", 0, 0, 0),
+            new NodeDeviceSummary("node-test", "Laptop", 7, 2, 1));
+        var empty = FakeData.DevicesAvailable();
+        var unavailable = FakeData.DevicesUnavailable();
+        session.ListDevicesHandler = _ => Task.FromResult(two);
+
+        var controller = await ConnectAsync(session);
+        var snapshot = controller.GetSnapshot();
+        Check(session.ListDevicesCalls == 1, "devices: connect performs one devices.list call");
+        Check(snapshot.Devices is { IsAvailable: true } && snapshot.Devices.Devices.Count == 2,
+            "devices: connect snapshot available with two devices");
+        Check(snapshot.Devices?.SelfNodeId == "node-test" && snapshot.Devices?.Revision == 12,
+            "devices: selfNodeId/revision kept");
+        Check(snapshot.Devices?.IssuerId == "issuer.test" && snapshot.Devices?.AccountId == "acct-1",
+            "devices: scope kept");
+        Check(snapshot.Devices?.Devices[1].NameRevision == 7 && snapshot.Devices?.Devices[1].PreferenceRevision == 2
+            && snapshot.Devices?.Devices[1].RenameConflictCount == 1, "devices: revision fields preserved");
+
+        session.ListDevicesHandler = _ => Task.FromResult(empty);
+        Check(await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "devices: refresh succeeds for empty available snapshot");
+        snapshot = controller.GetSnapshot();
+        Check(session.ListDevicesCalls == 2, "devices: refresh calls devices.list once");
+        Check(snapshot.Devices is { IsAvailable: true } && snapshot.Devices.Devices.Count == 0,
+            "devices: available empty stays available empty");
+
+        session.ListDevicesHandler = _ => Task.FromResult(unavailable);
+        Check(await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "devices: refresh succeeds for unavailable result");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.Devices is { IsUnavailable: true } && !snapshot.Devices!.IsError,
+            "devices: available=false is unavailable, not error");
+        Check(snapshot.Devices?.UnavailableReason == "account_state_not_configured" && snapshot.Devices.Devices.Count == 0,
+            "devices: unavailable reason kept, not an empty device list");
+        Check(snapshot.Devices?.IsAvailable == false, "devices: unavailable is not available");
+
+        session.ListDevicesHandler = _ => throw new NodeIpcException("protocol.error", "bad devices payload");
+        Check(await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "devices: non-transport device error still completes refresh");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.Devices is { IsError: true }, "devices: call error is an explicit error state");
+        Check(snapshot.Devices?.ErrorCode == "protocol.error" && snapshot.Devices?.ErrorMessage == "bad devices payload",
+            "devices: error code/message preserved");
+        Check(!snapshot.Devices!.IsAvailable && !snapshot.Devices.IsUnavailable,
+            "devices: error is neither available nor unavailable");
+        Check(snapshot.IsConnected, "devices: protocol error does not mark the Node disconnected");
+        Check(snapshot.OperationMessage is null, "devices: protocol error is not a refresh failure message");
+
+        // A successful invoke triggers the normal overview refresh, which also re-reads devices.list.
+        session.InvokeHandler = (_, _) => Task.FromResult(FakeData.SuccessInvoke());
+        session.ListDevicesHandler = _ => Task.FromResult(two);
+        Check(await controller.InvokeAsync("kitx.system.info", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "devices: invoke succeeds");
+        snapshot = controller.GetSnapshot();
+        Check(session.ListDevicesCalls == 5, "devices: post-invoke overview refresh also reads devices.list");
+        Check(snapshot.Devices is { IsAvailable: true } && snapshot.Devices.Devices.Count == 2,
+            "devices: post-invoke snapshot merges the fresh device list");
+
+        // Transport failure from devices.list follows the existing fault semantics.
+        session.ListDevicesHandler = _ => throw new NodeIpcException("transport.closed", "stdin closed");
+        Check(!await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)), "devices: transport failure fails refresh");
+        snapshot = controller.GetSnapshot();
+        Check(!snapshot.IsConnected && snapshot.State == NodeConnectionState.Faulted,
+            "devices: transport failure marks session lost");
+        Check(snapshot.Devices is null, "devices: transport failure clears device snapshot");
+        Check(session.DisposeCalls == 1, "devices: transport failure disposes session once");
+        await controller.DisposeAsync();
+    }
+
+    private static async Task DevicesAtomicityAndFencingAsync()
+    {
+        // A failed overview refresh must leave the previous devices snapshot intact.
+        var session = ConnectedSession();
+        var first = FakeData.DevicesAvailable(new NodeDeviceSummary("node-test", "Laptop", 1, 0, 0));
+        session.ListDevicesHandler = _ => Task.FromResult(first);
+        var controller = await ConnectAsync(session);
+        var initialDevices = controller.GetSnapshot().Devices;
+        Check(initialDevices is { IsAvailable: true } && initialDevices.Devices.Count == 1,
+            "devices-atomic: initial device snapshot visible");
+
+        session.ListDevicesHandler = _ => Task.FromResult(FakeData.DevicesAvailable(
+            new NodeDeviceSummary("node-test", "Renamed", 2, 0, 0),
+            new NodeDeviceSummary("node-other", "Other", 0, 0, 0)));
+        session.RefreshHandler = _ => throw new NodeIpcException("protocol.error", "grants failed");
+        Check(!await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "devices-atomic: overview failure rejects refresh");
+        var snapshot = controller.GetSnapshot();
+        Check(ReferenceEquals(snapshot.Devices, initialDevices),
+            "devices-atomic: overview failure leaves prior devices snapshot untouched");
+        Check(session.ListDevicesCalls == 1, "devices-atomic: overview failure never reads devices");
+        Check(snapshot.OperationMessage?.Contains("刷新失败") == true, "devices-atomic: overview failure stays visible");
+
+        session.RefreshHandler = _ => Task.CompletedTask;
+        Check(await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "devices-atomic: next refresh succeeds");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.Devices is { IsAvailable: true } && snapshot.Devices.Devices.Count == 2
+            && snapshot.Devices.Devices[0].DisplayName == "Renamed", "devices-atomic: successful refresh replaces devices");
+
+        // Fault clears the device state together with the rest of the session snapshot.
+        session.RaiseFault();
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.Devices is null && !snapshot.IsConnected, "devices-atomic: fault clears devices with the session");
+        await controller.DisposeAsync();
+
+        // An old refresh that is still awaiting devices.list must not overwrite the new connection.
+        var oldSession = ConnectedSession();
+        var secondSession = ConnectedSession("kitx.second");
+        secondSession.Capabilities = FakeData.Caps(FakeData.Capability("kitx.second"));
+        secondSession.ConnectHandler = _ =>
+        {
+            secondSession.ReadyInfo = FakeData.Ready("node-second");
+            secondSession.MarkConnected();
+            return Task.CompletedTask;
+        };
+        var oldDevices = FakeData.DevicesAvailable(new NodeDeviceSummary("node-old", "Old Laptop", 0, 0, 0));
+        var newDevices = FakeData.DevicesAvailable(new NodeDeviceSummary("node-new", "New Laptop", 3, 1, 0));
+        oldSession.ListDevicesHandler = _ => Task.FromResult(oldDevices);
+        secondSession.ListDevicesHandler = _ => Task.FromResult(newDevices);
+        var made = 0;
+        var fenced = new DashboardController((_, _) => ++made == 1 ? oldSession : secondSession);
+        Check(await fenced.ConnectAsync("old-node").WaitAsync(TimeSpan.FromSeconds(3)), "devices-fence: first connect succeeds");
+        Check(fenced.GetSnapshot().Devices?.Devices[0].NodeId == "node-old", "devices-fence: old devices visible first");
+
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        oldSession.ListDevicesHandler = async _ =>
+        {
+            entered.TrySetResult(true);
+            await gate.Task;
+            return oldDevices;
+        };
+        var staleRefresh = fenced.RefreshAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Check(await fenced.ConnectAsync("new-node").WaitAsync(TimeSpan.FromSeconds(3)),
+            "devices-fence: new connect supersedes the pending devices read");
+        Check(fenced.GetSnapshot().Devices?.Devices[0].NodeId == "node-new", "devices-fence: new connection shows its own devices");
+        gate.SetResult(true);
+        Check(!await staleRefresh.WaitAsync(TimeSpan.FromSeconds(3)), "devices-fence: stale refresh resolves false");
+        var after = fenced.GetSnapshot();
+        Check(after.IsConnected && after.Devices?.Devices[0].NodeId == "node-new",
+            "devices-fence: late old devices cannot overwrite the new connection");
+        await fenced.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Check(fenced.GetSnapshot().Devices is null, "devices-fence: disconnect clears the device snapshot");
+        await fenced.DisposeAsync();
     }
 }

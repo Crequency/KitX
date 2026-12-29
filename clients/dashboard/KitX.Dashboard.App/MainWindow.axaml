@@ -435,11 +435,87 @@
                             </Border>
                         </Grid>
 
+                        <Border Classes="card" Padding="20,16">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <StackPanel Spacing="2">
+                                        <TextBlock Classes="eyebrow" Text="ACCOUNT DEVICES · devices.list"/>
+                                        <TextBlock Text="账户设备" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
+                                    </StackPanel>
+                                    <Border Grid.Column="1" Background="#F1F5FA" CornerRadius="6" Padding="9,4" VerticalAlignment="Center">
+                                        <TextBlock x:Name="DevicesListBadgeText" Text="{Binding DevicesListBadgeText}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding DevicesListBadgeColor, Converter={StaticResource HexBrush}}"/>
+                                    </Border>
+                                </Grid>
+
+                                <TextBlock x:Name="DevicesListSummaryText" Text="{Binding DevicesListSummaryText}" Classes="caption" TextWrapping="Wrap"/>
+
+                                <Border IsVisible="{Binding IsDevicesHintVisible}" Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="14,12">
+                                    <TextBlock x:Name="DevicesHintText" Text="{Binding DevicesHintText}" Classes="caption" TextWrapping="Wrap"/>
+                                </Border>
+
+                                <Border IsVisible="{Binding IsDevicesUnavailableVisible}" Background="#FFF9EE" BorderBrush="#F0DFC0" BorderThickness="1" CornerRadius="7" Padding="14,12">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock x:Name="DevicesUnavailableTitleText" Text="{Binding DevicesUnavailableTitleText}" FontSize="14" FontWeight="SemiBold" Foreground="#8A5A16"/>
+                                        <TextBlock x:Name="DevicesUnavailableReasonText" Text="{Binding DevicesUnavailableReasonText}" FontSize="12" Foreground="#8A5A16" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="DevicesUnavailableText" Text="{Binding DevicesUnavailableText}" Classes="caption" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="DevicesUnavailableHintText" Text="{Binding DevicesUnavailableHintText}" Classes="caption" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border IsVisible="{Binding IsDevicesEmptyVisible}" Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="14,12">
+                                    <TextBlock x:Name="DevicesEmptyText" Text="{Binding DevicesEmptyText}" Classes="caption" TextWrapping="Wrap"/>
+                                </Border>
+
+                                <Border IsVisible="{Binding IsDevicesErrorVisible}" Background="#FDECEA" BorderBrush="#F2C7C1" BorderThickness="1" CornerRadius="7" Padding="14,12">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock x:Name="DevicesErrorTitleText" Text="{Binding DevicesErrorTitleText}" FontSize="14" FontWeight="SemiBold" Foreground="#B4473D"/>
+                                        <TextBlock x:Name="DevicesErrorText" Text="{Binding DevicesErrorText}" Classes="caption" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Grid ColumnDefinitions="*,Auto" IsVisible="{Binding IsDevicesToolbarVisible}">
+                                    <TextBlock x:Name="DevicesCountText" Text="{Binding DevicesCountText}" Classes="caption" VerticalAlignment="Center"/>
+                                    <TextBox x:Name="DevicesSearchBox" Grid.Column="1" Width="260" PlaceholderText="筛选设备（名称 / nodeId）…" VerticalAlignment="Center" Text="{Binding DeviceSearchQuery, Mode=TwoWay}" IsEnabled="{Binding IsDeviceSearchEnabled}"/>
+                                </Grid>
+
+                                <Border IsVisible="{Binding IsDevicesFilterEmptyVisible}" Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="14,12">
+                                    <TextBlock x:Name="DevicesFilterEmptyText" Text="{Binding DevicesFilterEmptyText}" Classes="caption" TextWrapping="Wrap"/>
+                                </Border>
+
+                                <ItemsControl x:Name="DevicesList" ItemsSource="{Binding DeviceItems}" IsVisible="{Binding IsDevicesListVisible}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="vm:DeviceItem">
+                                            <Border Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="12,10" Margin="0,0,0,6">
+                                                <Grid ColumnDefinitions="36,*,Auto">
+                                                    <Border Width="28" Height="28" CornerRadius="7" Background="{StaticResource KitXAccentSoft}" VerticalAlignment="Top" HorizontalAlignment="Left">
+                                                        <TextBlock Text="{Binding Index}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource KitXAccentDeep}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                    </Border>
+                                                    <StackPanel Grid.Column="1" Spacing="3" Margin="2,0,10,0">
+                                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                                            <TextBlock Text="{Binding DisplayName}" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                            <Border IsVisible="{Binding IsSelf}" Background="{Binding BadgeBackground, Converter={StaticResource HexBrush}}" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
+                                                                <TextBlock Text="{Binding BadgeText}" Foreground="{Binding BadgeForeground, Converter={StaticResource HexBrush}}" FontSize="10.5" FontWeight="SemiBold"/>
+                                                            </Border>
+                                                        </StackPanel>
+                                                        <TextBlock Text="{Binding NodeIdText}" FontSize="11.5" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
+                                                        <TextBlock Text="{Binding RevisionsText}" FontSize="11" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
+                                                    </StackPanel>
+                                                    <Border Grid.Column="2" IsVisible="{Binding HasRenameConflicts}" Background="#FFF1DD" CornerRadius="5" Padding="7,3" VerticalAlignment="Top">
+                                                        <TextBlock Text="{Binding RenameConflictBadgeText}" Foreground="#A35B17" FontSize="10.5" FontWeight="SemiBold"/>
+                                                    </Border>
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+
                         <Border Classes="card" Background="#F7FAFF" BorderBrush="#DDE8F8">
                             <StackPanel Spacing="5">
                                 <TextBlock Classes="eyebrow" Text="COMING NEXT · 占位"/>
                                 <TextBlock Text="设备配对、局域网发现与跨设备同步" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
-                                <TextBlock Text="这一片只展示本机 Node 回到设备首页的真实信息，不伪造远端设备或同步状态。" Classes="caption" TextWrapping="Wrap"/>
+                                <TextBlock Text="上面的清单只是 devices.list 返回的已确认账户设备快照（不是在线状态）。在线发现、配对、改名、吊销与跨设备同步仍未实现；不伪造在线状态，也不显示未返回的端点。" Classes="caption" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -580,6 +656,13 @@
                                 </Grid>
                                 <Border Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="12,9">
                                     <TextBlock x:Name="SettingsConnectionMessageText" Text="{Binding SettingsConnectionMessageText}" Classes="caption" TextWrapping="Wrap" Foreground="{Binding SettingsConnectionMessageColor, Converter={StaticResource HexBrush}}"/>
+                                </Border>
+                                <Border Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="12,9">
+                                    <StackPanel Spacing="3">
+                                        <TextBlock Classes="eyebrow" Text="ACCOUNT STATE · --account-state"/>
+                                        <TextBlock x:Name="SettingsAccountStateText" Text="{Binding SettingsAccountStateText}" FontSize="12" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="SettingsAccountStateHintText" Text="{Binding SettingsAccountStateHintText}" Classes="caption" TextWrapping="Wrap"/>
+                                    </StackPanel>
                                 </Border>
                             </StackPanel>
                         </Border>

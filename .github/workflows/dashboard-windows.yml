@@ -4,7 +4,7 @@ name: Dashboard · New slice
 # clients/desktop Dashboard and from Console. Headless only; no desktop UI automation.
 # Builds the real kitx-node binary (kitx-cli's "kitx-node" bin, Rust 1.101.0), builds
 # Dashboard App/Smoke/Core.Tests/Presentation.Tests on .NET 10 (warnings as errors),
-# runs node-free Core.Tests (197 checks) and Presentation.Tests (451 checks), Smoke modes
+# runs node-free Core.Tests (239 checks) and Presentation.Tests (565 checks), Smoke modes
 # u-local 18/0 + dev-test 16/0, --controller-smoke u-local 17/0 + dev-test 16/0,
 # --fault-smoke 32/0 per identity, --cancel-smoke 7/0 per identity, SerializationSmoke
 # (38 exact raw checks), then verifies the NativeAOT win-x64 publish and its --version CLI.
@@ -289,7 +289,7 @@ jobs:
           Write-Host "Dashboard Core.Tests build exit=$code"
           exit $code
 
-      - name: Dashboard Core.Tests — node-free state machine (expect checks=197 failures=0)
+      - name: Dashboard Core.Tests — node-free state machine (expect checks=239 failures=0)
         run: |
           $ErrorActionPreference = 'Continue'
           $root = $env:GITHUB_WORKSPACE
@@ -301,7 +301,7 @@ jobs:
           Write-Host $out
           Write-Host "Dashboard Core.Tests exit=$code"
           if ($code -ne 0) { exit $code }
-          $expected = '[dashboard-core-tests] PASS checks=197 failures=0'
+          $expected = '[dashboard-core-tests] PASS checks=239 failures=0'
           if ($out -ne $expected) { Write-Host "::error title=Dashboard Core.Tests mismatch::expected $expected"; exit 1 }
 
       - name: Dashboard Controller Smoke — u-local (expect checks=17 failures=0)
@@ -412,7 +412,7 @@ jobs:
           Write-Host "Dashboard Presentation.Tests build exit=$code"
           exit $code
 
-      - name: Dashboard Presentation.Tests — node-free view model (expect checks=451 failures=0)
+      - name: Dashboard Presentation.Tests — node-free view model (expect checks=565 failures=0)
         run: |
           $ErrorActionPreference = 'Continue'
           $root = $env:GITHUB_WORKSPACE
@@ -424,8 +424,22 @@ jobs:
           Write-Host $out
           Write-Host "Dashboard Presentation.Tests exit=$code"
           if ($code -ne 0) { exit $code }
-          $expected = '[dashboard-presentation-tests] PASS checks=451 failures=0'
+          $expected = '[dashboard-presentation-tests] PASS checks=565 failures=0'
           if (-not $out.Contains($expected)) { Write-Host "::error title=Dashboard Presentation.Tests mismatch::expected $expected"; exit 1 }
+
+      - name: Dashboard Devices Smoke — real Node + synthetic account state (expect checks=30 failures=0)
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = $env:GITHUB_WORKSPACE
+          $node = Join-Path $root 'target\debug\kitx-node.exe'
+          $smokeExe = Join-Path $root 'clients\dashboard\KitX.Dashboard.Smoke\bin\Release\net10.0\KitX.Dashboard.Smoke.exe'
+          $log = Join-Path $root 'artifacts\dashboard-windows\logs\24-devices-smoke.log'
+          if (-not (Test-Path -LiteralPath $smokeExe -PathType Leaf)) { Write-Host "::error title=Dashboard Devices Smoke output missing::expected $smokeExe"; exit 1 }
+          $out = (& $smokeExe --node $node --devices-smoke 2>&1 | Tee-Object -FilePath $log | Out-String)
+          $code = $LASTEXITCODE
+          Write-Host "Dashboard Devices Smoke exit=$code"
+          if ($code -ne 0) { exit $code }
+          if (-not $out.Contains('[dashboard-devices-smoke] PASS checks=30 failures=0 mode=u-local')) { Write-Host '::error title=Dashboard Devices Smoke mismatch::expected [dashboard-devices-smoke] PASS checks=30 failures=0 mode=u-local'; exit 1 }
 
       - name: Assert worktree stays clean after Dashboard run
         if: success()

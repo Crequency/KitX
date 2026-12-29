@@ -1,4 +1,4 @@
-# KitX Dashboard（新桌面产品层 · 第三片：呈现层 ViewModel）
+# KitX Dashboard（新桌面产品层 · 第四片：设备页接入只读 devices.list）
 
 > 2026-12-29 · **新 Dashboard** 是 KitX 的**用户产品层**：首页、设备、工具箱、设置。
 > 它不是 Console 换皮，也不引用旧 clients/desktop 的 KitX.Core / Workflow / Standard。
@@ -6,6 +6,7 @@
 > 第二片把首片的只读概览推进为**可用的工具工作台**，并加固连接/异步状态层。
 > P2 收尾补上 invocation attempt 清理、协议 cancel 请求、真实 Node 断线/重连 e2e 与生命周期清理。
 > 第三片把 MainWindow 的状态派生/文案/筛选/选中/命令状态抽成 BCL-only 的 Presenter/ViewModel。
+> 第四片把设备页接上已合入的只读 `devices.list`：真实账户设备清单、本机徽标与可用性/空/错误状态，并以 `--account-state <file>` 显式透传 Account state。
 
 ## 与 Console 的分工
 
@@ -26,9 +27,9 @@ Standard、Avalonia 11、FluentAvalonia、Material.Icons 或 Material.Avalonia �
 | KitX.Dashboard.App/ | Avalonia 12.2.2 桌面应用（net10.0，NativeAOT）；左侧导航 AppShell + 四页；MainWindow 只负责 UI 渲染/事件 |
 | KitX.Dashboard.Core/ | BCL-only：IDashboardNodeSession、DashboardSession（Node I/O）、DashboardController（状态机/并发/取消/代际 fencing）、DashboardStateSnapshot |
 | KitX.Dashboard.Presentation/ | BCL-only：DashboardViewModel（INotifyPropertyChanged；派生文案/状态/筛选/选中/校验/命令可用性）、DashboardPresentation 纯格式化与行模型（hex 颜色） |
-| KitX.Dashboard.Core.Tests/ | 无头、无外部包的状态机/并发测试：20 场景 197 checks（FakeDashboardSession + Task gate） |
-| KitX.Dashboard.Presentation.Tests/ | 无头呈现层测试：状态/文案、busy、命令可用性、过滤、选中/输入校验、result attempt、controller 集成（451 checks） |
-| KitX.Dashboard.Smoke/ | 真正 Node 的 headless selftest；原 18/16 checks 不变，独立模式 --controller-smoke / --fault-smoke / --cancel-smoke |
+| KitX.Dashboard.Core.Tests/ | 无头、无外部包的状态机/并发测试：22 场景 239 checks（FakeDashboardSession + Task gate；含 devices.list 状态/原子性/fencing） |
+| KitX.Dashboard.Presentation.Tests/ | 无头呈现层测试：状态/文案、busy、命令可用性、过滤、选中/输入校验、result attempt、controller 集成、设备清单/四态（565 checks） |
+| KitX.Dashboard.Smoke/ | 真正 Node 的 headless selftest；原 18/16 checks 不变，独立模式 --controller-smoke / --fault-smoke / --cancel-smoke / --devices-smoke（30 checks，合成 account state） |
 | KitX.Console.Node.SerializationSmoke/ | Console.Node 的 source-gen wire-shape smoke（38 checks） |
 
 依赖方向：App -> Core -> ..\..\console\KitX.Console.Node（另在 App / Smoke 直接
@@ -43,7 +44,8 @@ ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用�
 - 首页：真实 Node 状态、instanceId、principal、能力数、Grant 数；最近活动来自
   invocations.list / audit 摘要；“查看本机信息”显示真实结果/错误。
 - 设备：真实 ready 信息（instanceId、Node/standard version、protocol、principal、
-  account/deviceId、identity、能力/grant）；**占位 COMING NEXT**：设备配对、发现、同步。
+  account/deviceId、identity、能力/grant）；第四片起下方显示只读 `devices.list` 的已确认账户设备
+  （见下）；**占位 COMING NEXT**：在线发现、设备配对、跨设备同步（仍无在线状态/端点）。
 - 设置：Node 路径 + 连接/断开/刷新；默认身份与安全边界。
 
 ### 第二片新增：状态层加固
@@ -96,7 +98,24 @@ ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用�
 - 窗口 code-behind 只保留：构造 controller/ViewModel、`DataContext`、`Opened`/`Closed` 生命周期、`Changed` → `Dispatcher.UIThread` → `Apply(snapshot)`、导航/按钮点击转发、ListBox selection 同步（带抑制标记避免回灌）。
 - ViewModel 的动作方法（Connect / Disconnect / Refresh / InvokeSystemInfo / InvokeSelected / ShowToolboxInfoAutomatically）只调用 `DashboardController` 并 `Apply(controller.GetSnapshot())`；未改 `DashboardController` 的 generation/session/attempt/cancel/fault 语义。
 - 新增 `KitX.Dashboard.Presentation.Tests`（无头、无外部包）：**PASS checks=451 failures=0**，覆盖状态/文案、busy/命令可用性、过滤与选中保留、默认 JSON 与校验、result 选中 capability + attempt fence、分页标题、DEV/TEST banner 来源、纯格式化，以及与真实 controller + fake session 的集成。
-- CI 既有 `KitX.Dashboard.Core.Tests` 仍为 **197/0**，未改 `.github/workflows`；新测试为独立项目（运行命令见下）。
+- CI 既有 `KitX.Dashboard.Core.Tests` 在第三片时为 **197/0**，该片未改 `.github/workflows`；第四片接入设备列表后扩到 239/0 并同步更新 CI expected。
+
+### 第四片新增：设备页接入只读 `devices.list`（不改 Console/Node 治理）
+
+- **Core 数据形状**：新增 `DashboardDevicesSnapshot`（`Status: Available | Unavailable | Error`）：
+  - `Available` = `available=true`，`Devices` 为空也仍是可用空快照（真无设备）；
+  - `Unavailable` = `available=false`（如 `unavailableReason=account_state_not_configured`），是正常结果，不是错误；
+  - `Error` = `devices.list` 调用/协议失败，带 `ErrorCode/ErrorMessage`，**绝不伪装成空列表**。
+- **Session**：`IDashboardNodeSession` / `DashboardSession` 新增 `ListDevicesAsync(ct)` → `NodeIpcClient.ListDevicesAsync()`（复用 Console.Node DTO，未改 Console.Node / runtime）。`DashboardSession` 构造可选 `accountStatePath`，仅把它原样追加为 Node 的 `--account-state <file>`；不读 `KITX_ACCOUNT_STATE`、不改变默认参数。
+- **Controller/Refresh**：`DashboardStateSnapshot.Devices` 由 controller 的 `_devices` 提供；Connect、Refresh、Invoke 后的 overview 刷新都会调用 `ListDevicesAsync` 并在 generation + session 校验通过后写入。非 transport 的设备错误记为 `Devices.Error`（连接保持）；transport 失败仍走既有 `MarkSessionLostLocked` / Faulted 语义。断开、重连、掉线清空设备快照；旧 refresh 的迟到设备结果被 generation fence 丢弃；overview 刷新失败时旧设备快照保持不变（不会半覆盖）。generation / session / attempt / cancel / fault 语义未变。
+- **ViewModel/UI**：设备页在原有 ready 身份细节卡下方新增“账户设备”卡（沿用 8px 卡片 / #3873D9 视觉语言）：
+  - 行：`displayName`（空白时用 `nodeId` 兜底）、`nodeId`、`nameRevision` / `preferenceRevision` / `renameConflictCount`；`renameConflictCount > 0` 显示“改名冲突 N”徽标；`selfNodeId == device.nodeId` 的行显示“本机”徽标；
+  - 摘要显示 `revision` / `source` / `scope (issuerId/accountId)` / `selfNodeId` 与已确认设备台数；支持按 displayName/nodeId 筛选（刷新后保留，直至清空）；
+  - 四态：`available` 非空列表、`available=true + devices=[]` 的“已加载但为空”（不是错误）、`unavailable` 的“Account state 未配置（不是错误）”+ 配置方式（`kitx node --stdio --account-state <file>` / `kitx-node --stdio --account-state <file>`）、`Error` 的“读取设备列表失败：code: message”（非空列表，不代表无设备）；连接前/未读取有独立提示，不展示旧数据；
+  - 设置页显示当前 `--account-state` 选择；在线发现、配对、改名、吊销、同步仍为 **COMING NEXT** 占位；不伪造在线状态，不显示未返回的端点。
+- **CLI**：`KitX.Dashboard.App --account-state <file>` 是可选项（按当前 `--node` / `--dev-test-identity` 风格）；只透传给 Node，默认不传、不读环境变量、不自动扫描文件。`MainWindow` 用该值构造 `DashboardSession`。
+- **测试**：Core.Tests 新增 2 场景（239 checks）：available 多设备 / 本机字段、empty、unavailable、error、transport 失败、overview 失败不改旧设备、旧 refresh fence、disconnect/fault 清空；Presentation.Tests 新增 3 场景（565 checks）：设备行/回退/本机徽标/筛选、四态文案、VM+controller 集成（含 toolbox 不回归）。Smoke 新增 `--devices-smoke`（30 checks）：真实 Node 默认 unavailable、合成 account state → available 三设备 → VM 本机徽标/回退/筛选、空 state → available empty。
+- **仍未做（边界）**：在线 discovery、pairing、rename/revoke、sync、偏好编辑；Node 只读取启动时加载的 confirmed snapshot，运行期改文件不会自动 reload。Dashboard 没有设备操作按钮（只读清单）。
 
 ## 状态机/并发模型（可单测）
 
@@ -118,7 +137,7 @@ ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用�
   Faulted session 释放后仍能显示“Node 已掉线”；Connect/Disconnect 重置状态。
   Changed 事件可能在 worker thread 发出，Avalonia 端用 Dispatcher.UIThread post 渲染；
   窗口 Closed 先 `_controller.Changed -= OnControllerChanged` 再 DisposeAsync。
-- 测试见 `KitX.Dashboard.Core.Tests`：20 场景、197 checks，覆盖 busy 单飞、prior-result→gate/
+- 测试见 `KitX.Dashboard.Core.Tests`：22 场景、239 checks，覆盖 busy 单飞、prior-result→gate/
   busy 清理、busy 拒绝保留 in-flight attempt、断开/新 Connect 发送 cancel（先 cancel 后
   dispose；cancel 抛错不阻断）、断开取消、新连接 fence 旧 refresh/旧 connect、Faulted 释放
   session + 重连、approval/unavailable gate、invoke 真实记录与 overview refresh、connect
@@ -173,8 +192,15 @@ dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke
 dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --cancel-smoke
 dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --dev-test-identity dashboard-p2-cancel --cancel-smoke
 
+# 新增：真实 Node + 合成 account state 的 devices.list 冒烟（30/0 u-local，30/0 dev-test）
+# 合成 state 只写到 %TEMP% 并在结束时删除；不读用户文件/不写仓库
+dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --devices-smoke
+dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --dev-test-identity dashboard-devices --devices-smoke
+
 # 启动 Dashboard（--node 优先，其次 KITX_NODE_PATH，也可在设置页填）
+# 可选 --account-state <file> 原样透传给 Node；不传时 Node 不加载 Account state（devices.list 返回 unavailable）
 dotnet run --project clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -- --node target/debug/kitx-node.exe
+dotnet run --project clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -- --node target/debug/kitx-node.exe --account-state <file>
 ```
 
 ### 命令行（App）
@@ -183,6 +209,7 @@ dotnet run --project clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csp
 |---|---|
 | --node <path> | Node 可执行路径；否则读 KITX_NODE_PATH；否则在设置页填 |
 | --dev-test-identity <label> | **仅 DEV/TEST** 的显式 opt-in；默认不传 → u-local（顶部 DEV/TEST 警示） |
+| --account-state <file> | 可选：作为 `--account-state <file>` 原样透传给 Node，使 `devices.list` 读取已确认的 AccountReplica 快照；默认不传、不读 `KITX_ACCOUNT_STATE`、不自动扫描文件。Node 在 `--account-state` 不可读/JSON 非法时启动前 `invalid_argument` 退出 |
 | --auto-close-ms <ms> | 仅本地 UI 验证：N ms 后关闭窗口（1..600000） |
 | --auto-invoke-info | 仅本地 UI 验证：自动连接后走 home 的“查看本机信息”路径 invoke system.info 一次 |
 | --auto-toolbox-info | 仅本地 UI 验证：在真实 Toolbox 列表选中 system.info → 预填 JSON → 走通用 Invoke handler |
@@ -235,7 +262,12 @@ NativeAOT publish（含 TreatWarningsAsErrors）0 warnings / 0 errors；
 - 新 --cancel-smoke（真实 Node）：u-local **PASS checks=7 failures=0**；dev-test **PASS checks=7 failures=0**。
   验证 completed invoke 的 cancel 回答 `cancelled=false reason=already_completed`，
   unknown requestId 回答 `not_found`（不伪造 in-flight cancel 成功）。
-- Core.Tests：**PASS checks=197 failures=0**（20 场景，见上）。
+- 新 --devices-smoke（真实 Node + 合成 AccountReplica JSON，写到 %TEMP% 后删除）：
+  u-local **PASS checks=30 failures=0**；dev-test **PASS checks=30 failures=0**。
+  验证默认启动（无 --account-state）→ available=false / account_state_not_configured（正常结果，不是错误）；
+  显式 account-state → available=true、3 台设备、scope/selfNodeId/revision/nameRevision/preferenceRevision/renameConflictCount
+  与 ViewModel 的“本机”徽标、displayName→nodeId 兜底、筛选；空 state → available=true + devices=[] 的 empty 状态。
+- Core.Tests：**PASS checks=239 failures=0**（22 场景，见上）。
 - 窗口自动验证（--auto-*）不使用键鼠模拟；--auto-toolbox-info 走与按钮相同的
   SelectedItem/TextChanged/TryParse JSON/InvokeSelectedToolboxAsync 代码路径。
 
@@ -259,3 +291,15 @@ NativeAOT publish（含 TreatWarningsAsErrors）0 warnings / 0 errors；
 - NativeAOT publish：exit 0，**0 warnings / 0 errors**；native exe `--version` exit 0。
 - Native 自动窗口路径（无键鼠模拟）：`--auto-invoke-info` u-local exit 0（permission.denied）；`--auto-toolbox-info` dev-test exit 0（succeeded）；`--auto-toolbox-info` u-local exit 0（permission.denied）；三者日志均确认 selected=kitx.system.info@1 与 JSON prefill。
 - 未改 DashboardController 语义、`.github/workflows`、Console/Node 生产 API、`.cheese`；主 worktree 未动；验证日志仅保存在 `.meta` 私有目录（未入库）。
+
+## 验证记录（2026-12-29 · 第四片：设备页 devices.list）
+
+- worktree `dashboard-devices-ui`（base `dev=main` `2cecd703`，branch `feat/dashboard-devices-list-ui`），未动主 worktree。
+- App Release win-x64 build：exit 0，**0 warnings / 0 errors**；Smoke / Core.Tests / Presentation.Tests Release build 均 exit 0（`-p:TreatWarningsAsErrors=true`）。
+- Core.Tests：**PASS checks=239 failures=0**（22 场景）；Presentation.Tests：**PASS checks=565 failures=0**。
+- 原 Smoke：u-local **18/0**、dev-test **16/0**；controller-smoke：u-local **17/0**、dev-test **16/0**；fault-smoke：**32/32**（两种身份）；cancel-smoke：**7/7**（两种身份）——计数未变。
+- 新 `--devices-smoke`（真实 kitx-node + `%TEMP%` 合成 account state）：u-local **PASS checks=30 failures=0**；dev-test **PASS checks=30 failures=0**。默认无 `--account-state` → `available:false / account_state_not_configured`（不是错误）；显式透传合成 state → `available:true`（revision 12、selfNodeId `node-dashboard-self`、3 台设备、nameRevision/preferenceRevision/renameConflictCount），ViewModel 本机徽标 / displayName→nodeId 兜底 / 筛选；空 state → `available:true, devices=[]`。
+- NativeAOT publish：exit 0，**0 warnings / 0 errors**；`publish/KitX.Dashboard.App.exe --version` exit 0；`--help` 含 `--account-state`。
+- Native 自动关闭窗口路径（`--auto-close-ms 6000`，无键鼠模拟）：`--account-state <合成 state>` → exit 0，日志 `devices=3`；不传 `--account-state` → exit 0，日志 `devices=unavailable(account_state_not_configured)`。这验证了 CLI → MainWindow → DashboardSession → Node → 快照 的真实透传。
+- 未对真实桌面窗口做人工视觉走查（不截图/不模拟键鼠）；AXAML compiled bindings 在 App 构建中通过；设备页文案/行/四态由无头测试 + 真实 Node 冒烟覆盖。
+- 未改 Console.Node/runtime、`.cheese`、Console.App；未动主 worktree。日志仅保存在 `.meta/crequency/kitx/records/dashboard-devices/`（私有，不入库）。

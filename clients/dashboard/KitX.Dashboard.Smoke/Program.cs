@@ -3,13 +3,14 @@ using System.Text.Json;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using KitX.Dashboard.Core;
+using KitX.Dashboard.Presentation;
 using KitX.Console.Node;
 
 namespace KitX.Dashboard.Smoke;
 
 internal static class Program
 {
-    private const string Usage = "Usage: KitX.Dashboard.Smoke --node <kitx-node(.exe)> [--dev-test-identity <label>] [--controller-smoke] [--fault-smoke] [--cancel-smoke]" + " (or set KITX_NODE_PATH)";
+    private const string Usage = "Usage: KitX.Dashboard.Smoke --node <kitx-node(.exe)> [--dev-test-identity <label>] [--controller-smoke] [--fault-smoke] [--cancel-smoke] [--devices-smoke]" + " (or set KITX_NODE_PATH)";
 
     private static async Task<int> Main(string[] args)
     {
@@ -18,6 +19,7 @@ internal static class Program
         var controllerSmoke = false;
         var faultSmoke = false;
         var cancelSmoke = false;
+        var devicesSmoke = false;
 
         for (var index = 0; index < args.Length; index++)
         {
@@ -43,6 +45,9 @@ internal static class Program
                     break;
                 case "--cancel-smoke":
                     cancelSmoke = true;
+                    break;
+                case "--devices-smoke":
+                    devicesSmoke = true;
                     break;
                 default:
                     System.Console.Error.WriteLine("[dashboard-smoke] unknown argument: " + args[index]);
@@ -74,6 +79,9 @@ internal static class Program
 
         if (cancelSmoke)
             return await RunCancelSmokeAsync(nodePath.Trim(), string.IsNullOrWhiteSpace(devLabel) ? null : devLabel.Trim());
+
+        if (devicesSmoke)
+            return await RunDevicesSmokeAsync(nodePath.Trim(), string.IsNullOrWhiteSpace(devLabel) ? null : devLabel.Trim());
 
         return await RunAsync(nodePath.Trim(), string.IsNullOrWhiteSpace(devLabel) ? null : devLabel.Trim());
     }
@@ -447,6 +455,218 @@ internal static class Program
         {
             System.Console.Error.WriteLine("[dashboard-fault-smoke] EXCEPTION: " + exception);
             return 1;
+        }
+    }
+
+    private const string PopulatedAccountStateJson = """
+{
+  "schema": "kitx.account-state/1",
+  "scope": { "issuerId": "issuer.kitx.test", "accountId": "acct-dashboard" },
+  "nodeId": "node-dashboard-self",
+  "revision": 12,
+  "cursor": "cursor-dashboard-smoke",
+  "snapshot": {
+    "version": 1,
+    "devices": [
+      {
+        "node_id": "node-dashboard-blank",
+        "display_name": "",
+        "name_revision": "0",
+        "name_actor_node_id": "node-dashboard-blank",
+        "name_operation_id": null,
+        "preference_revision": "0",
+        "rename_conflicts": [],
+        "preferences": []
+      },
+      {
+        "node_id": "node-dashboard-other",
+        "display_name": "Other Device",
+        "name_revision": "0",
+        "name_actor_node_id": "node-dashboard-other",
+        "name_operation_id": null,
+        "preference_revision": "0",
+        "rename_conflicts": [],
+        "preferences": []
+      },
+      {
+        "node_id": "node-dashboard-self",
+        "display_name": "Dashboard Laptop",
+        "name_revision": "7",
+        "name_actor_node_id": "node-dashboard-self",
+        "name_operation_id": null,
+        "preference_revision": "2",
+        "rename_conflicts": [
+          { "display_name": "Old Name", "revision": "5", "actor_node_id": "node-dashboard-other", "operation_id": null }
+        ],
+        "preferences": []
+      }
+    ],
+    "account_preference_revision": "0",
+    "account_preferences": [],
+    "favorites": [],
+    "grants": [],
+    "revoked_devices": []
+  },
+  "localSequence": 0,
+  "nextLogSeq": 0,
+  "pending": [],
+  "records": []
+}
+""";
+
+    private const string EmptyAccountStateJson = """
+{
+  "schema": "kitx.account-state/1",
+  "scope": { "issuerId": "issuer.kitx.test", "accountId": "acct-dashboard-empty" },
+  "nodeId": "node-dashboard-self",
+  "revision": 3,
+  "cursor": null,
+  "snapshot": {
+    "version": 1,
+    "devices": [],
+    "account_preference_revision": "0",
+    "account_preferences": [],
+    "favorites": [],
+    "grants": [],
+    "revoked_devices": []
+  },
+  "localSequence": 0,
+  "nextLogSeq": 0,
+  "pending": [],
+  "records": []
+}
+""";
+
+    /// <summary>
+    /// Real-Node devices.list smoke (opt-in): default start is available=false (unavailable, not an
+    /// error); a synthetic AccountReplica JSON passed through DashboardSession's explicit
+    /// account-state path yields available=true with multiple devices; an empty synthetic state
+    /// yields available=true with zero devices. Synthetic files live in %TEMP% and are deleted.
+    /// </summary>
+    private static async Task<int> RunDevicesSmokeAsync(string nodePath, string? devTestIdentity)
+    {
+        var checks = 0;
+        var failures = 0;
+        void Check(bool condition, string name)
+        {
+            checks++;
+            if (condition) System.Console.WriteLine("[dashboard-devices-smoke] ok " + name);
+            else
+            {
+                failures++;
+                System.Console.Error.WriteLine("[dashboard-devices-smoke] FAIL " + name);
+            }
+        }
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "kitx-dashboard-devices-smoke-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+            var populatedState = Path.Combine(tempDir, "account-state-populated.json");
+            var emptyState = Path.Combine(tempDir, "account-state-empty.json");
+            File.WriteAllText(populatedState, PopulatedAccountStateJson);
+            File.WriteAllText(emptyState, EmptyAccountStateJson);
+
+            // 1) Default start: no --account-state -> available=false is a normal ControlResult.
+            await using (var controller = new DashboardController())
+            {
+                Check(await controller.ConnectAsync(nodePath, devTestIdentity), "default connect (no account-state)");
+                var snapshot = controller.GetSnapshot();
+                Check(snapshot.Devices is { IsUnavailable: true }, "no account-state: Devices is Unavailable");
+                Check(snapshot.Devices?.UnavailableReason == "account_state_not_configured",
+                    "no account-state: unavailableReason=account_state_not_configured");
+                Check(snapshot.Devices?.IsError == false && snapshot.Devices?.Devices.Count == 0,
+                    "no account-state: not an error and no fabricated devices");
+                Check(snapshot.IsConnected, "no account-state: Node remains connected");
+                var vm = new DashboardViewModel(controller);
+                vm.Apply(snapshot);
+                Check(vm.IsDevicesUnavailableVisible && !vm.IsDevicesErrorVisible && !vm.IsDevicesEmptyVisible,
+                    "no account-state: view model shows unavailable, not error/empty");
+                Check(vm.DevicesUnavailableHintText.Contains("--account-state <file>", StringComparison.Ordinal),
+                    "no account-state: view model hint documents --account-state <file>");
+                await controller.DisconnectAsync();
+            }
+
+            // 2) Explicit account-state with three confirmed devices.
+            await using (var controller = new DashboardController((path, dev) => new DashboardSession(path, dev, populatedState)))
+            {
+                Check(await controller.ConnectAsync(nodePath, devTestIdentity), "account-state connect");
+                var snapshot = controller.GetSnapshot();
+                var devices = snapshot.Devices;
+                Check(devices is { IsAvailable: true }, "account-state: available=true");
+                Check(devices?.Devices.Count == 3, "account-state: three confirmed devices");
+                Check(devices?.IssuerId == "issuer.kitx.test" && devices?.AccountId == "acct-dashboard",
+                    "account-state: scope issuer/account preserved");
+                Check(devices?.SelfNodeId == "node-dashboard-self", "account-state: selfNodeId preserved");
+                Check(devices?.Revision == 12, "account-state: revision 12 preserved");
+                var self = devices?.Devices.FirstOrDefault(d => d.NodeId == "node-dashboard-self");
+                Check(self is { DisplayName: "Dashboard Laptop", NameRevision: 7, PreferenceRevision: 2, RenameConflictCount: 1 },
+                    "account-state: self device displayName/revisions/conflict count preserved");
+                Check(devices?.Devices.Any(d => d.NodeId == "node-dashboard-other" && d.DisplayName == "Other Device") == true,
+                    "account-state: second device present");
+                Check(devices?.Devices.Any(d => d.NodeId == "node-dashboard-blank" && d.DisplayName == "") == true,
+                    "account-state: blank displayName device present");
+
+                var vm = new DashboardViewModel(controller, accountStatePath: populatedState);
+                vm.Apply(snapshot);
+                Check(vm.DeviceItems.Count == 3, "view model: three device rows");
+                var selfRow = vm.DeviceItems.FirstOrDefault(i => i.IsSelf);
+                Check(selfRow?.BadgeText == "本机" && selfRow?.NodeId == "node-dashboard-self",
+                    "view model: self row carries the 本机 badge");
+                var blankRow = vm.DeviceItems.FirstOrDefault(i => i.NodeId == "node-dashboard-blank");
+                Check(blankRow?.DisplayName == "node-dashboard-blank",
+                    "view model: blank displayName falls back to nodeId");
+                Check(vm.DeviceItems.Count(i => i.IsSelf) == 1, "view model: exactly one self row");
+                Check(vm.DevicesListSummaryText.Contains("revision 12", StringComparison.Ordinal)
+                    && vm.DevicesListSummaryText.Contains("selfNodeId node-dashboard-self", StringComparison.Ordinal),
+                    "view model: summary carries revision and selfNodeId");
+                Check(vm.IsDevicesListVisible && !vm.IsDevicesEmptyVisible && !vm.IsDevicesUnavailableVisible && !vm.IsDevicesErrorVisible,
+                    "view model: available list state selected");
+                Check(vm.IsDeviceSearchEnabled, "view model: device filter enabled with rows");
+                vm.DeviceSearchQuery = "dashboard laptop";
+                Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].IsSelf, "view model: device filter matches self");
+                vm.DeviceSearchQuery = string.Empty;
+
+                Check(await controller.RefreshAsync(), "account-state: explicit refresh succeeds");
+                Check(controller.GetSnapshot().Devices is { IsAvailable: true, Devices.Count: 3 },
+                    "account-state: refresh keeps the three devices");
+                await controller.DisconnectAsync();
+            }
+
+            // 3) Explicit account-state with an empty confirmed snapshot.
+            await using (var controller = new DashboardController((path, dev) => new DashboardSession(path, dev, emptyState)))
+            {
+                Check(await controller.ConnectAsync(nodePath, devTestIdentity), "empty account-state connect");
+                var snapshot = controller.GetSnapshot();
+                Check(snapshot.Devices is { IsAvailable: true } && snapshot.Devices.Devices.Count == 0,
+                    "empty account-state: available=true with zero devices");
+                Check(snapshot.Devices?.IsError == false && snapshot.Devices?.IsUnavailable == false,
+                    "empty account-state: distinct from unavailable and error");
+                var vm = new DashboardViewModel(controller, accountStatePath: emptyState);
+                vm.Apply(snapshot);
+                Check(vm.IsDevicesEmptyVisible && !vm.IsDevicesUnavailableVisible && !vm.IsDevicesErrorVisible && !vm.IsDevicesListVisible,
+                    "empty account-state: view model shows the empty state only");
+                await controller.DisconnectAsync();
+            }
+
+            if (failures != 0)
+            {
+                System.Console.Error.WriteLine("[dashboard-devices-smoke] FAIL checks=" + checks + " failures=" + failures);
+                return 1;
+            }
+            System.Console.WriteLine("[dashboard-devices-smoke] PASS checks=" + checks + " failures=0 mode="
+                + (devTestIdentity is null ? "u-local" : "dev-test"));
+            return 0;
+        }
+        catch (Exception exception)
+        {
+            System.Console.Error.WriteLine("[dashboard-devices-smoke] EXCEPTION: " + exception);
+            return 1;
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); }
+            catch { /* best-effort cleanup of synthetic temp state */ }
         }
     }
 

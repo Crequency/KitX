@@ -31,8 +31,10 @@ public partial class MainWindow : Window
     public MainWindow(DashboardCli cli)
     {
         _cli = cli;
-        _controller = new DashboardController();
-        _viewModel = new DashboardViewModel(_controller, cli.DevTestIdentity, cli.ResolveNodePath());
+        var accountStatePath = cli.AccountStatePath;
+        _controller = new DashboardController((nodePath, devTestIdentity) =>
+            new DashboardSession(nodePath, devTestIdentity, accountStatePath));
+        _viewModel = new DashboardViewModel(_controller, cli.DevTestIdentity, cli.ResolveNodePath(), accountStatePath);
         InitializeComponent();
         DataContext = _viewModel;
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
