@@ -18,7 +18,8 @@ pub use announce::{
     MAX_ANNOUNCE_ENDPOINTS,
 };
 pub use runner::{
-    spawn_discovery_runner, DiscoveryNotice, DiscoveryRunner, DiscoveryRunnerConfig, PeerSnapshot,
+    spawn_discovery_runner, DiscoveryNotice, DiscoveryRunner, DiscoveryRunnerConfig, DiscoveryView,
+    PeerSnapshot,
 };
 pub use socket::{DiscoverySocket, UdpDiscoverySocket};
 pub use table::{DiscoveryTable, PeerRecord};

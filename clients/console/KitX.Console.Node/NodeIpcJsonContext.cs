@@ -34,6 +34,9 @@ namespace KitX.Console.Node;
 [JsonSerializable(typeof(NodeDevicesListResult))]
 [JsonSerializable(typeof(NodeAccountScope))]
 [JsonSerializable(typeof(NodeDeviceSummary))]
+[JsonSerializable(typeof(NodeDiscoveryListResult))]
+[JsonSerializable(typeof(NodeDiscoveryPeer))]
+[JsonSerializable(typeof(NodeDiscoveryAccount))]
 [JsonSerializable(typeof(string))]
 internal partial class NodeIpcJsonContext : JsonSerializerContext
 {

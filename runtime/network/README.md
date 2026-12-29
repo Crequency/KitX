@@ -165,9 +165,13 @@ runner.mark_session_verified(&session.info().peer, now_ms)?;  // 握手成功后
 ```
 
 `DiscoveryRunner` 查询/更新 API：`snapshot() -> Vec<PeerSnapshot>`、`peer(&NodeId) -> Option<PeerSnapshot>`、
-`table_ttl_ms()`、`mark_session_verified(&PeerIdentity, now) -> Result<()>`（**循环不会自动调用**）、
+`table_ttl_ms()`、`local_node_id()`、`view() -> DiscoveryView`、`mark_session_verified(&PeerIdentity, now) -> Result<()>`（**循环不会自动调用**）、
 `mark_revoked(NodeId) -> bool`。`DiscoveryRunnerConfig.advertised_endpoints` 允许为空 = **被动模式**
 （只收公告/验签/tick，不发 Announce；客户端测试进程用它发现服务器）。
+
+`DiscoveryView`（`DiscoveryRunner::view()` 返回，Clone + Send + Sync）是发现表的**只读句柄**：只暴露
+`snapshot()` / `peer()` / `local_node_id()` / `table_ttl_ms()`，没有 stop / mark_* 写操作；与 runner 共享同一张表，
+runner stop/drop 后仍可读取最后快照。CLI 把 `runner.view()` 注入 Node 的 `discovery.list`，同时继续持有 runner 负责停止。
 `PeerSnapshot.expires_at_unix_ms = last_announced_unix_ms + table_ttl_ms`，`is_fresh(now)` / `is_dialable()`。
 
 CLI 用法（自发现，需同时 `--listen`）：

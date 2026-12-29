@@ -426,6 +426,55 @@ public sealed class NodeIpcClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// discovery.list — read-only network discovery snapshot (camelCase wire shape, PROTOCOL.md
+    /// §3.9), local stdio control-plane only. available=false with
+    /// unavailableReason="discovery_not_enabled" is a normal ControlResult when the Node was not
+    /// started with --discover; available=true with peers=[] is a running discovery table with no
+    /// fresh signed announce. Peers are clues, not account-confirmed devices.
+    /// </summary>
+    public async Task<NodeDiscoveryListResult> ListDiscoveryAsync(CancellationToken cancellationToken = default)
+    {
+        var frame = await SendRequestAsync(NewRequestId("console-discovery"), "discovery.list", null, cancellationToken)
+            .ConfigureAwait(false);
+        return ParseDiscoveryListResult(RequireResult(frame, "discovery.list"));
+    }
+
+    /// <summary>
+    /// Parse the discovery.list ControlResult through the source-generated context. A malformed
+    /// payload (missing/null peers array, null endpoints, wrong JSON shape) is a protocol.error
+    /// NodeIpcException — never treated as an empty discovery table — and keeps the original
+    /// JsonException as InnerException. Internal so SerializationSmoke can exercise the real
+    /// parsing path without a Node.
+    /// </summary>
+    internal static NodeDiscoveryListResult ParseDiscoveryListResult(JsonElement result)
+    {
+        NodeDiscoveryListResult? parsed;
+        try
+        {
+            parsed = JsonSerializer.Deserialize(result.GetRawText(), NodeIpcJsonContext.Default.NodeDiscoveryListResult);
+        }
+        catch (JsonException exception)
+        {
+            throw new NodeIpcException(
+                "protocol.error",
+                "The Node response to discovery.list is not a valid NodeDiscoveryListResult.",
+                null,
+                exception
+            );
+        }
+        if (parsed is null)
+            throw new NodeIpcException("protocol.error", "The Node response to discovery.list could not be read as NodeDiscoveryListResult.");
+        if (parsed.Peers is null)
+            throw new NodeIpcException("protocol.error", "The Node response to discovery.list is missing a peers array.");
+        foreach (var peer in parsed.Peers)
+        {
+            if (peer is null || peer.Endpoints is null)
+                throw new NodeIpcException("protocol.error", "The Node response to discovery.list contains a peer without an endpoints array.");
+        }
+        return parsed;
+    }
+
+    /// <summary>
     /// grants.revoke {grantId} — the only mutating Console local API. Immediate; a revoked grant is
     /// never revived and repeated revocation is idempotent (alreadyRevoked=true, same revokedAt).
     /// Unknown grants produce NodeIpcException with Error.Details.reason == "grant_not_found".

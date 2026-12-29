@@ -61,6 +61,7 @@ node --listen 选项:
 node --discover 选项（自发现；需同时 --listen）:
   --discover                   启用 UDP 自发现：后台线程周期发签名 Announce、收/验签/tick；
                                每事件一行 stderr："[discovery] peer <nodeId> discovered endpoints=<tcp> ..."
+                               stdio `discovery.list` 返回只读发现表快照（未启用时 available:false）
   --discover-bind <addr>       UDP 绑定地址（缺省跟随 --listen 的 IP + 端口 0：loopback 监听→127.0.0.1:0，
                                否则→0.0.0.0:0 并在 stderr 打 warning；双进程演示请显式指定不同端口）
   --discover-peer <addr>       引导 peer 的 UDP 地址（可重复，如 127.0.0.1:24041）
@@ -3735,6 +3736,9 @@ fn run_node(args: &[String]) -> CliOutcome {
                         Box::new(|notice| eprintln!("{}", notice.to_line())),
                     ) {
                         Ok(runner) => {
+                            // 只读视图注入同一个 Node：`discovery.list` 读 DiscoveryRunner::snapshot()；
+                            // runner 仍由本函数持有，serve_stdio 返回后按原顺序 stop。
+                            node.set_discovery_source(std::sync::Arc::new(runner.view()));
                             discovery_runner = Some(runner);
                         }
                         Err(error) => {

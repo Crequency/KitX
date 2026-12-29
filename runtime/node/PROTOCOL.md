@@ -91,7 +91,7 @@
 - `id`：调用方生成的关联串，1–128 字符，不可解析；Node 原样带回。
 - `method`：`invoke` / `cancel` / `status` / `capabilities` / `ping` / `shutdown` / `resolve_approval`（已 deprecated，映射见 §3.7）；`approvals.*` / `run.*` 见 §3.7。
 - Console 本地 API（协议 1 additive）：`grants.list` / `grants.revoke` / `audit.list` / `invocations.list`，见 §3.6；`approvals.list` / `approvals.resolve` / `run.start` / `run.status` / `run.cancel` / `run.authorize` / `run.trace` / `workflow.validate` 见 §3.7。
- 后补的 `devices.list`（只读账户设备）见 §3.8。
+ 后补的 `devices.list`（只读账户设备）见 §3.8，`discovery.list`（只读发现表快照）见 §3.9。
 
 ### 3.1 `invoke`
 
@@ -392,6 +392,46 @@ ControlResult.result（有 AccountResolver）:
 - 组合根注入：`kitx node --stdio --account-state <file>`（或等价 `kitx-node --account-state <file>`）；
   缺省不加载、不读 KITX_ACCOUNT_STATE / 不自动扫描用户文件。`--account-state` 读不了/JSON 非法 → 启动前
   invalid_argument（exit 2）。
+- 信任边界同 §0（本地 stdio 控制面，stdin owner 是 authority；不是联网方法）。
+
+### 3.9 `discovery.list`（协议 1 additive；只读发现表快照）
+
+`discovery.list` 是本地 stdio 控制面方法（ControlResult / ErrorFrame，不产生 invocationId；Remote listener 不暴露）。
+它只读注入的 `DiscoveryRunner::snapshot()` 内存发现表快照；**不是**账户已确认设备列表，也**不是**在线状态。
+不提供 pairing / trust 升级 / revoke / 同步写操作，也不返回 event push（v1 不分页、无过滤）。
+
+Request: {"protocol":1,"id":"dl-1","method":"discovery.list"}（params 可省、null 或 {}；非 object 的 params → protocol.error）
+
+ControlResult.result（Node 经 `kitx node --listen ... --discover ...` 启动，runner 的只读视图已注入）:
+    {"available":true,"source":"network_discovery",
+     "selfNodeId":"<43 字符 base64url>","nowUnixMs":1766990000000,"tableTtlMs":7000,
+     "peers":[
+       {"nodeId":"<43 字符 base64url>","endpoints":["192.168.1.20:24040"],
+        "trust":"discovered","seq":12,"lastAnnouncedUnixMs":1766989999000,
+        "expiresAtUnixMs":1766990006000,"certificateExpiresAtUnixMs":null,
+        "account":null,"fresh":true,"dialable":true}
+     ],"unavailableReason":null}
+
+未启用 discovery（默认 Node / 未传 `--discover` / 纯 `--stdio`）时**不是** ErrorFrame，而是成功 ControlResult:
+    {"available":false,"source":"network_discovery","selfNodeId":null,"nowUnixMs":1766990000000,
+     "tableTtlMs":null,"peers":[],"unavailableReason":"discovery_not_enabled"}
+
+- 数据源是组合根注入的可选 `DiscoverySource`：`kitx node --listen <addr> --discover ...` 启动 `DiscoveryRunner` 后，
+  把 `runner.view()`（只读 `DiscoveryView`）注入同一个 Node；runner 仍由 CLI 持有，`serve_stdio` 返回后按原顺序 stop。
+  Node 自身不持有 identity / crypto / clock，不会自行启动 discovery；不传 `--discover` 不 bind UDP、不起线程。
+- `selfNodeId` 是发现身份（本地 identity 证书视图的 NodeId）；未启用为 null。`nowUnixMs` 是 Node 生成响应时的本机时间；
+  `tableTtlMs` 是当前 runner 的发现表 TTL（未启用 null）。`peers` 按 nodeId 升序（发现表 BTreeMap 顺序）；未启用为 []。
+- `lastAnnouncedUnixMs` 来自公告里的 **sender timestamp**，不是接收方本机观测时间；`expiresAtUnixMs = lastAnnouncedUnixMs + tableTtlMs`。
+  `fresh` 由 Node 按本次响应的 `nowUnixMs` 计算：`expiresAtUnixMs > nowUnixMs`；快照可能短暂包含已过期记录，
+  v1 **不隐藏**，只标 `fresh:false`。`certificateExpiresAtUnixMs` / `account`（`{issuerId,accountId}`）通常为 null，
+  只在 `mark_session_verified` 后才有值。
+- `trust` 取值 `discovered|verified|shared|blocked|revoked`；收到合法签名公告只产生 `discovered`。
+  `dialable = trust ∈ {discovered,verified,shared} && endpoints 非空`，只是拨号候选：不是已连接、不是已验证身份、
+  不是账户已确认或已配对。`discovered` 不能当 verified / online。
+- 不返回 `lastSource`（UDP 源地址）、证书、签名、私钥或本地 UDP bind 地址。
+- 只读：不调用 `mark_session_verified` / `mark_revoked` / `tick` / `stop`，不改变账户副本或 devices.list 语义；
+  `devices.list` 仍只讲 account confirmed snapshot，不含 online/discovered 字段（UI 后续按 nodeId 合并）。
+- 组合根 live 测试：`clients/cli/tests/discovery_list_cli.rs`；Node 投影/dispatch 测试：`runtime/node/tests/discovery_list.rs`。
 - 信任边界同 §0（本地 stdio 控制面，stdin owner 是 authority；不是联网方法）。
 
 ## 4. 最小会话示例

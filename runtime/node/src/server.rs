@@ -240,6 +240,10 @@ where
                 Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
                 Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
             },
+            Request::DiscoveryList => match node.discovery_list() {
+                Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
+                Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),
+            },
             Request::GrantsRevoke { grant_id } => match node.grants_revoke(&grant_id) {
                 Ok(result) => write_frame(&writer, &wire::control_result(&envelope.id, result)),
                 Err(error) => write_frame(&writer, &wire::error_frame(Some(&envelope.id), &error)),

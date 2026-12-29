@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use kitx_kernel::{CallControl, ControlWait, Kernel};
-use kitx_standard::json::JsonValue;
+use kitx_standard::json::{JsonValue, Number};
 
 use crate::convert;
 use crate::package::PackageHost;
@@ -130,6 +130,7 @@ pub struct NodeBuilder {
     kernel: Arc<Kernel>,
     config: NodeConfig,
     account_resolver: Option<Arc<dyn crate::account::AccountResolver>>,
+    discovery_source: Option<Arc<dyn crate::discovery::DiscoverySource>>,
 }
 
 impl NodeBuilder {
@@ -144,10 +145,20 @@ impl NodeBuilder {
         self
     }
 
+    /// 注入可选的只读发现快照源（`discovery.list` 的数据源）。
+    /// 不注入时 `discovery.list` 回 available:false + unavailableReason:discovery_not_enabled。
+    pub fn discovery_source(mut self, source: Arc<dyn crate::discovery::DiscoverySource>) -> Self {
+        self.discovery_source = Some(source);
+        self
+    }
+
     pub fn build(self) -> Node {
         let node = Node::from_arc(self.kernel, self.config);
         if let Some(resolver) = self.account_resolver {
             node.set_account_resolver(resolver);
+        }
+        if let Some(source) = self.discovery_source {
+            node.set_discovery_source(source);
         }
         node
     }
@@ -257,6 +268,9 @@ struct NodeCore {
     /// 组合根注入的可选 AccountResolver（`devices.list` 的只读设备快照来源）。
     /// 未注入时 devices.list 回 available:false + unavailableReason（不是 ErrorFrame）。
     account_resolver: Mutex<Option<Arc<dyn crate::account::AccountResolver>>>,
+    /// 组合根注入的可选只读发现快照源（`discovery.list` 的数据源）。
+    /// 未注入时 discovery.list 回 available:false + unavailableReason:discovery_not_enabled。
+    discovery_source: Mutex<Option<Arc<dyn crate::discovery::DiscoverySource>>>,
 }
 
 /// 可克隆的 Node 句柄；克隆共享同一实例。
@@ -271,6 +285,7 @@ impl Node {
             kernel,
             config: NodeConfig::default(),
             account_resolver: None,
+            discovery_source: None,
         }
     }
 
@@ -294,6 +309,7 @@ impl Node {
                 console_runs: Mutex::new(None),
                 workflow_runs: Mutex::new(None),
                 account_resolver: Mutex::new(None),
+                discovery_source: Mutex::new(None),
             }),
         }
     }
@@ -959,6 +975,55 @@ impl Node {
         ]))
     }
 
+    /// 注入可选的只读发现快照源（`discovery.list` 的数据源；由 CLI 组合根在
+    /// `--discover` 启动 runner 后注入 `runner.view()`）。不注入时 discovery.list 仍回 Ok：
+    /// available:false + unavailableReason:discovery_not_enabled。
+    pub fn set_discovery_source(&self, source: Arc<dyn crate::discovery::DiscoverySource>) {
+        *self
+            .core
+            .discovery_source
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(source);
+    }
+
+    fn discovery_source(&self) -> Option<Arc<dyn crate::discovery::DiscoverySource>> {
+        self.core
+            .discovery_source
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// `discovery.list`：只读的发现表快照（不触发 tick / 握手 / 信任写入）。
+    ///
+    /// - 未注入发现源（未传 `--discover` 或纯 stdio）：返回 available:false +
+    ///   unavailableReason:"discovery_not_enabled"（ControlResult，不是 ErrorFrame）。
+    /// - 已注入：返回 `DiscoveryRunner::snapshot()` 的投影；`fresh` 用本次响应的 `nowUnixMs`
+    ///   判定（`expiresAtUnixMs > nowUnixMs`）；`lastAnnouncedUnixMs` 是公告里的发送方时间，
+    ///   不是本机观测时间；`dialable` 只是拨号候选（trust ∈ discovered/verified/shared 且有
+    ///   endpoints），既不是已连接，也不是账户已确认/已配对。
+    pub fn discovery_list(&self) -> Result<JsonValue, WireError> {
+        let now_unix_ms = ulid::now_unix_ms() as i64;
+        let Some(source) = self.discovery_source() else {
+            return Ok(discovery_list_unavailable(now_unix_ms));
+        };
+        let mut peers = source.snapshot();
+        peers.sort_by_key(|peer| peer.node_id);
+        let peers = peers
+            .iter()
+            .map(|peer| discovery_peer_to_json(peer, now_unix_ms))
+            .collect::<Vec<_>>();
+        Ok(wire::object(vec![
+            ("available", wire::boolean(true)),
+            ("source", wire::string("network_discovery")),
+            ("selfNodeId", wire::string(&source.self_node_id())),
+            ("nowUnixMs", wire::number(now_unix_ms)),
+            ("tableTtlMs", wire::number(source.table_ttl_ms())),
+            ("peers", JsonValue::Array(peers)),
+            ("unavailableReason", JsonValue::Null),
+        ]))
+    }
+
     fn governance_authorizer(&self) -> Result<Arc<kitx_governance::Authorizer>, WireError> {
         self.core
             .governance
@@ -1504,6 +1569,57 @@ fn devices_list_unavailable(reason: &str) -> JsonValue {
         ("revision", JsonValue::Null),
         ("devices", JsonValue::Array(Vec::new())),
         ("unavailableReason", wire::string(reason)),
+    ])
+}
+
+/// `discovery.list` 的「未启用 discovery」结果：成功 ControlResult，不是 ErrorFrame。
+fn discovery_list_unavailable(now_unix_ms: i64) -> JsonValue {
+    wire::object(vec![
+        ("available", wire::boolean(false)),
+        ("source", wire::string("network_discovery")),
+        ("selfNodeId", JsonValue::Null),
+        ("nowUnixMs", wire::number(now_unix_ms)),
+        ("tableTtlMs", JsonValue::Null),
+        ("peers", JsonValue::Array(Vec::new())),
+        ("unavailableReason", wire::string("discovery_not_enabled")),
+    ])
+}
+
+/// `PeerSnapshot` → discovery.list peer（camelCase）。不返回 lastSource / 证书 / 签名 / 本地 bind 地址。
+fn discovery_peer_to_json(
+    peer: &kitx_network::discovery::PeerSnapshot,
+    now_unix_ms: i64,
+) -> JsonValue {
+    let endpoints = peer
+        .endpoints
+        .iter()
+        .map(|endpoint| wire::string(&endpoint.to_string()))
+        .collect::<Vec<_>>();
+    let account = match &peer.account {
+        Some(key) => wire::object(vec![
+            ("issuerId", wire::string(&key.issuer_id)),
+            ("accountId", wire::string(&key.account_id)),
+        ]),
+        None => JsonValue::Null,
+    };
+    let certificate_expires_at = match peer.certificate_expires_at_unix_ms {
+        Some(value) => wire::number(value),
+        None => JsonValue::Null,
+    };
+    wire::object(vec![
+        ("nodeId", wire::string(&peer.node_id.to_text())),
+        ("endpoints", JsonValue::Array(endpoints)),
+        ("trust", wire::string(peer.trust.as_str())),
+        ("seq", JsonValue::Number(Number::new(peer.seq.to_string()))),
+        (
+            "lastAnnouncedUnixMs",
+            wire::number(peer.last_announced_unix_ms),
+        ),
+        ("expiresAtUnixMs", wire::number(peer.expires_at_unix_ms)),
+        ("certificateExpiresAtUnixMs", certificate_expires_at),
+        ("account", account),
+        ("fresh", wire::boolean(peer.is_fresh(now_unix_ms))),
+        ("dialable", wire::boolean(peer.is_dialable())),
     ])
 }
 
