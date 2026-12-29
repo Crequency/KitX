@@ -1,4 +1,4 @@
-# KitX Dashboard（新桌面产品层 · 第四片：设备页接入只读 devices.list）
+# KitX Dashboard（新桌面产品层 · 第五片：设备页接入只读 discovery.list 并与账户设备合并）
 
 > 2026-12-29 · **新 Dashboard** 是 KitX 的**用户产品层**：首页、设备、工具箱、设置。
 > 它不是 Console 换皮，也不引用旧 clients/desktop 的 KitX.Core / Workflow / Standard。
@@ -7,6 +7,7 @@
 > P2 收尾补上 invocation attempt 清理、协议 cancel 请求、真实 Node 断线/重连 e2e 与生命周期清理。
 > 第三片把 MainWindow 的状态派生/文案/筛选/选中/命令状态抽成 BCL-only 的 Presenter/ViewModel。
 > 第四片把设备页接上已合入的只读 `devices.list`：真实账户设备清单、本机徽标与可用性/空/错误状态，并以 `--account-state <file>` 显式透传 Account state。
+> 第五片把只读 `discovery.list` 接入设备页：按 nodeId 合并账户已确认设备与发现对端（discovered 只是未验证线索，不是在线/已配对），并把 `--listen` / `--discover` 等 Node 既有 flags 最小透传给 Dashboard 启动的 Node（默认关闭）。
 
 ## 与 Console 的分工
 
@@ -27,15 +28,15 @@ Standard、Avalonia 11、FluentAvalonia、Material.Icons 或 Material.Avalonia �
 | KitX.Dashboard.App/ | Avalonia 12.2.2 桌面应用（net10.0，NativeAOT）；左侧导航 AppShell + 四页；MainWindow 只负责 UI 渲染/事件 |
 | KitX.Dashboard.Core/ | BCL-only：IDashboardNodeSession、DashboardSession（Node I/O）、DashboardController（状态机/并发/取消/代际 fencing）、DashboardStateSnapshot |
 | KitX.Dashboard.Presentation/ | BCL-only：DashboardViewModel（INotifyPropertyChanged；派生文案/状态/筛选/选中/校验/命令可用性）、DashboardPresentation 纯格式化与行模型（hex 颜色） |
-| KitX.Dashboard.Core.Tests/ | 无头、无外部包的状态机/并发测试：22 场景 239 checks（FakeDashboardSession + Task gate；含 devices.list 状态/原子性/fencing） |
-| KitX.Dashboard.Presentation.Tests/ | 无头呈现层测试：状态/文案、busy、命令可用性、过滤、选中/输入校验、result attempt、controller 集成、设备清单/四态（565 checks） |
-| KitX.Dashboard.Smoke/ | 真正 Node 的 headless selftest；原 18/16 checks 不变，独立模式 --controller-smoke / --fault-smoke / --cancel-smoke / --devices-smoke（30 checks，合成 account state） |
+| KitX.Dashboard.Core.Tests/ | 无头、无外部包的状态机/并发测试：25 场景 292 checks（FakeDashboardSession + Task gate；含 devices.list / discovery.list 状态、原子性与 fencing、discovery 选项） |
+| KitX.Dashboard.Presentation.Tests/ | 无头呈现层测试：状态/文案、busy、命令可用性、过滤、选中/输入校验、result attempt、controller 集成、设备合并清单/四态/发现三态（736 checks） |
+| KitX.Dashboard.Smoke/ | 真正 Node 的 headless selftest；原 18/16 checks 不变，独立模式 --controller-smoke / --fault-smoke / --cancel-smoke / --devices-smoke（30 checks，合成 account state）/ --discovery-smoke（41 checks，两个真实 Node loopback UDP） |
 | KitX.Console.Node.SerializationSmoke/ | Console.Node 的 source-gen wire-shape smoke（53 checks） |
 
 依赖方向：App -> Core -> ..\..\console\KitX.Console.Node（另在 App / Smoke 直接
 ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用旧 Dashboard 工程。
 
-## 当前能力（首片 + 第二片）
+## 当前能力（首片 + 第二片；第五片见设备页 discovery 小节）
 
 ### 首片已有：AppShell 与真实只读概览
 
@@ -45,7 +46,7 @@ ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用�
   invocations.list / audit 摘要；“查看本机信息”显示真实结果/错误。
 - 设备：真实 ready 信息（instanceId、Node/standard version、protocol、principal、
   account/deviceId、identity、能力/grant）；第四片起下方显示只读 `devices.list` 的已确认账户设备
-  （见下）；**占位 COMING NEXT**：在线发现、设备配对、跨设备同步（仍无在线状态/端点）。
+  （见下）；第五片起还只读显示 `discovery.list` 的发现对端并按 nodeId 合并（仍无在线状态）；**占位 COMING NEXT**：设备配对、改名、吊销、跨设备同步。
 - 设置：Node 路径 + 连接/断开/刷新；默认身份与安全边界。
 
 ### 第二片新增：状态层加固
@@ -117,6 +118,24 @@ ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用�
 - **测试**：Core.Tests 新增 2 场景（239 checks）：available 多设备 / 本机字段、empty、unavailable、error、transport 失败、overview 失败不改旧设备、旧 refresh fence、disconnect/fault 清空；Presentation.Tests 新增 3 场景（565 checks）：设备行/回退/本机徽标/筛选、四态文案、VM+controller 集成（含 toolbox 不回归）。Smoke 新增 `--devices-smoke`（30 checks）：真实 Node 默认 unavailable、合成 account state → available 三设备 → VM 本机徽标/回退/筛选、空 state → available empty。
 - **仍未做（边界）**：在线 discovery、pairing、rename/revoke、sync、偏好编辑；Node 只读取启动时加载的 confirmed snapshot，运行期改文件不会自动 reload。Dashboard 没有设备操作按钮（只读清单）。
 
+### 第五片新增：设备页接入只读 `discovery.list`，按 nodeId 与账户设备合并
+
+- **Core 数据形状**：新增 `DashboardDiscoverySnapshot`（Status: Available | Unavailable | Error）：
+  - `Available` = `available=true`；`Peers=[]` 仍是可用空发现表（已启用但尚未发现）；
+  - `Unavailable` = `available=false`（正常 `unavailableReason=discovery_not_enabled`），不是错误，不阻塞 devices.list；
+  - `Error` = `discovery.list` 调用/协议失败，带 `ErrorCode/ErrorMessage`，绝不伪装成空或未启用。
+- **Session/Controller**：`IDashboardNodeSession` / `DashboardSession` 新增 `ListDiscoveryAsync(ct)` → `NodeIpcClient.ListDiscoveryAsync()`（复用 Console.Node DTO，未改 Console.Node/runtime）。Connect、Refresh、Invoke 后 overview 刷新都会读取；non-transport error → Discovery.Error，transport failure 仍 Faulted；generation/session fence、断开/重连/掉线清空、overview 失败不覆盖旧快照。devices 与 discovery 独立归一化、互不覆盖。
+- **Session 构造**：新增可选 `DashboardDiscoveryOptions`（`--listen`、`--discover`、`--discover-bind`、`--discover-peer`（可重复）、`--discover-group`、`--discover-interval-ms`、`--discover-ttl-ms`、`--identity-file`、`--revocations-url`、`--revocations-token`、`--tls-ca`、`--tls-webpki-roots`），仅在显式给出时按 Node 现有 flag 拼为 `--stdio` 后的 argv；默认 null/false（不加任何 discovery flag，Node 行为不变）。
+- **ViewModel/UI**：
+  - 设备清单改为合并视图：account devices（devices.list）与 discovery peers 按 `nodeId` 精确合并，行不重复；account 行保留 displayName / 本机徽标 / nameRevision / preferenceRevision / renameConflictCount / 改名冲突；无 account 的 peer 以 nodeId 展示（非本机、非账户设备）；
+  - peer 行显示 endpoints、trust（`discovered` → 「已发现（未验证）」，不写成已验证）、fresh、dialable、lastAnnouncedUnixMs（标注为最近发现 / 公告 sender 时间戳，非在线/已配对；不显示 lastSource / signature / certificate / 本地 bind）；`IsDialableCandidate = fresh && dialable`（stale + dialable=true 仍不是候选）；
+  - 新增「在线发现（只读快照）」卡：Available 有 peer 时并入上方清单（不另列重复行）、Available 空显示「尚未发现」(available=true, peers=[])、Unavailable 显示「在线发现未启用（不是错误）」与 `--listen <addr> --discover` 配置提示、Error 显示读取失败；账户设备四态与空态保持；
+  - 身份不一致（devices selfNodeId ≠ discovery selfNodeId）显示提示，本机徽标仍只来自 devices.list；筛选同时覆盖 displayName/nodeId/端点/trust 等合并文本；
+  - Discovery Unavailable 不阻塞账户设备列表；旧 snapshot/未加载/断开有独立 hint，不展示旧数据。
+- **CLI**：`KitX.Dashboard.App` 新增上述与 Node 同名的可选 flags，默认全部不传；`--discover` 缺 `--listen` 时在解析阶段按 Node 既有前置报错；`MainWindow` 把 `DashboardCli.BuildDiscoveryOptions()` 传给 `DashboardSession`。真实 LAN 身份仍按 Node 既有要求（`--identity-file` + `--revocations-url`，非 loopback 必须 identity）；Dashboard 不自动读取、不自动启用 discovery。
+- **测试**：Core.Tests 新增 3 场景（292 checks）；Presentation.Tests 新增 3 场景（736 checks）；新增 `--discovery-smoke`（41 checks）：真实 Node 默认 `discovery_not_enabled` → 两个真实 `kitx-node` 经 DashboardSession 透传 `--listen 127.0.0.1:0 --discover --discover-bind/--discover-peer` 互相发现 → discovery.list available、trust discovered、fresh&&dialable、端点/sender 时间、ViewModel peer-only 行、Refresh 重读、disconnect 清空。
+- **仍未做（边界）**：pairing / trust 升级（verified/shared 写入）/ revoke / rename / sync；Dashboard 不显示分享/连接按钮；无定时轮询（Refresh 获取新快照）。
+
 ## 状态机/并发模型（可单测）
 
 - `DashboardController.ConnectAsync` 创建新 generation / scope；此前 session 的
@@ -137,7 +156,7 @@ ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用�
   Faulted session 释放后仍能显示“Node 已掉线”；Connect/Disconnect 重置状态。
   Changed 事件可能在 worker thread 发出，Avalonia 端用 Dispatcher.UIThread post 渲染；
   窗口 Closed 先 `_controller.Changed -= OnControllerChanged` 再 DisposeAsync。
-- 测试见 `KitX.Dashboard.Core.Tests`：22 场景、239 checks，覆盖 busy 单飞、prior-result→gate/
+- 测试见 `KitX.Dashboard.Core.Tests`：25 场景、292 checks，覆盖 busy 单飞、prior-result→gate/
   busy 清理、busy 拒绝保留 in-flight attempt、断开/新 Connect 发送 cancel（先 cancel 后
   dispose；cancel 抛错不阻断）、断开取消、新连接 fence 旧 refresh/旧 connect、Faulted 释放
   session + 重连、approval/unavailable gate、invoke 真实记录与 overview refresh、connect
@@ -197,10 +216,18 @@ dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke
 dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --devices-smoke
 dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --dev-test-identity dashboard-devices --devices-smoke
 
+# 新增：两个真实 kitx-node 进程 + loopback UDP 的 discovery.list 冒烟（41/0 u-local，41/0 dev-test）
+# 通过 DashboardSession 透传 --listen 127.0.0.1:0 --discover --discover-bind/--discover-peer；UDP 端口运行时选空闲端口
+dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --discovery-smoke
+dotnet run --project clients/dashboard/KitX.Dashboard.Smoke/KitX.Dashboard.Smoke.csproj --no-build -- --node target/debug/kitx-node.exe --dev-test-identity dashboard-discovery --discovery-smoke
+
 # 启动 Dashboard（--node 优先，其次 KITX_NODE_PATH，也可在设置页填）
 # 可选 --account-state <file> 原样透传给 Node；不传时 Node 不加载 Account state（devices.list 返回 unavailable）
 dotnet run --project clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -- --node target/debug/kitx-node.exe
 dotnet run --project clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -- --node target/debug/kitx-node.exe --account-state <file>
+
+# 可选 discovery：默认关闭；以下 flags 与 Node 同名并原样透传（真实 LAN 身份还需 --identity-file + --revocations-url）
+dotnet run --project clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -- --node target/debug/kitx-node.exe --listen 127.0.0.1:0 --discover --discover-bind 127.0.0.1:0 --discover-peer 127.0.0.1:24041 --discover-interval-ms 500 --discover-ttl-ms 5000
 ```
 
 ### 命令行（App）
@@ -210,6 +237,10 @@ dotnet run --project clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csp
 | --node <path> | Node 可执行路径；否则读 KITX_NODE_PATH；否则在设置页填 |
 | --dev-test-identity <label> | **仅 DEV/TEST** 的显式 opt-in；默认不传 → u-local（顶部 DEV/TEST 警示） |
 | --account-state <file> | 可选：作为 `--account-state <file>` 原样透传给 Node，使 `devices.list` 读取已确认的 AccountReplica 快照；默认不传、不读 `KITX_ACCOUNT_STATE`、不自动扫描文件。Node 在 `--account-state` 不可读/JSON 非法时启动前 `invalid_argument` 退出 |
+| --listen <addr> | 可选：原样透传 Node `--listen <addr>`（discovery 的前置；不传则完全不启动 listener） |
+| --discover | 可选：原样透传 Node `--discover`；缺 `--listen` 时 Dashboard 解析阶段报错（同 Node 既有前置）；默认关闭 |
+| --discover-bind <addr> / --discover-peer <addr>（可重复）/ --discover-group <ip:port> / --discover-interval-ms <ms> / --discover-ttl-ms <ms> | 可选：原样透传 Node 既有 discovery flags；不传则由 Node 使用自身默认（interval 1000、ttl 7000 等） |
+| --identity-file <file> / --revocations-url <url> / --revocations-token <token> / --tls-ca <pem> / --tls-webpki-roots | 可选：原样透传 Node 既有 listener/身份 flags；Node 要求 `--identity-file` 与 `--revocations-url` 同用，非 loopback `--listen` 必须有 `--identity-file` |
 | --auto-close-ms <ms> | 仅本地 UI 验证：N ms 后关闭窗口（1..600000） |
 | --auto-invoke-info | 仅本地 UI 验证：自动连接后走 home 的“查看本机信息”路径 invoke system.info 一次 |
 | --auto-toolbox-info | 仅本地 UI 验证：在真实 Toolbox 列表选中 system.info → 预填 JSON → 走通用 Invoke handler |
@@ -303,3 +334,14 @@ NativeAOT publish（含 TreatWarningsAsErrors）0 warnings / 0 errors；
 - Native 自动关闭窗口路径（`--auto-close-ms 6000`，无键鼠模拟）：`--account-state <合成 state>` → exit 0，日志 `devices=3`；不传 `--account-state` → exit 0，日志 `devices=unavailable(account_state_not_configured)`。这验证了 CLI → MainWindow → DashboardSession → Node → 快照 的真实透传。
 - 未对真实桌面窗口做人工视觉走查（不截图/不模拟键鼠）；AXAML compiled bindings 在 App 构建中通过；设备页文案/行/四态由无头测试 + 真实 Node 冒烟覆盖。
 - 未改 Console.Node/runtime、`.cheese`、Console.App；未动主 worktree。日志仅保存在 `.meta/crequency/kitx/records/dashboard-devices/`（私有，不入库）。
+
+## 验证记录（2026-12-29 · 第五片：设备页 discovery.list）
+
+- worktree `dashboard-discovery-ui`（base `dev=main` `1772b1ca`，branch `feat/dashboard-discovery-ui`），未动主 worktree。
+- App Release win-x64 build：exit 0，**0 warnings / 0 errors**；Smoke / Core.Tests / Presentation.Tests Release build 均 exit 0（`-p:TreatWarningsAsErrors=true`）。
+- Core.Tests：**PASS checks=292 failures=0**（25 场景）；Presentation.Tests：**PASS checks=736 failures=0**。
+- 原 Smoke 全部计数不变：u-local 18/0、dev-test 16/0；controller 17/0 与 16/0；fault 32/32；cancel 7/7；devices 30/30（u-local 与 dev-test）。
+- 新 `--discovery-smoke`（两个真实 `kitx-node` + loopback UDP，DashboardSession 显式透传 `--listen 127.0.0.1:0 --discover --discover-bind/--discover-peer`）：u-local **PASS checks=41 failures=0**；dev-test **PASS checks=41 failures=0**。覆盖默认 `discovery_not_enabled`（非错误）→ 两进程互相发现（trust discovered、fresh&&dialable、endpoint=127.0.0.1 listener、account/certificate null、lastAnnounced sender 时间）→ ViewModel peer-only 合并行、非本机、dialable 候选、trust 文案 → RefreshAsync 重读 → disconnect 清空。
+- NativeAOT publish：exit 0，**0 warnings / 0 errors**；`publish/KitX.Dashboard.App.exe --version` exit 0，`--help` 含 `--listen` / `--discover` / `--identity-file` / `--revocations-url`；`--discover` 缺 `--listen` 时输出解析错误。
+- Native 自动关闭窗口路径（`--auto-close-ms 5000`，无键鼠模拟）：默认 → exit 0，日志 `discovery=unavailable(discovery_not_enabled)`；`--listen 127.0.0.1:0 --discover --discover-interval-ms 200` → exit 0，日志 `discovery=peers=0`（CLI → MainWindow → DashboardSession → Node → discovery.list 真实透传）。
+- 未改 Node/CLI 生产语义（`runtime/**` / `clients/cli/**` 0 diff）、Console.App、`.cheese`；未动主 worktree。日志/记录仅在 `.meta`（私有，不入库）。

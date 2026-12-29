@@ -1,6 +1,9 @@
+using KitX.Dashboard.Core;
+
 namespace KitX.Dashboard.App;
 
-/// <summary>Command line for the first Dashboard slice. Default identity is always u-local.</summary>
+/// <summary>Command line for the Dashboard. Default identity is always u-local; discovery stays off.
+/// Explicit --listen/--discover/identity flags are forwarded verbatim to Node's existing CLI flags.</summary>
 public sealed record DashboardCli
 {
     public static DashboardCli Default { get; } = new();
@@ -10,6 +13,22 @@ public sealed record DashboardCli
     public string? DevTestIdentity { get; init; }
     /// <summary>Optional explicit account state JSON file, forwarded verbatim to Node as --account-state.</summary>
     public string? AccountStatePath { get; init; }
+
+    // Optional discovery/listen pass-through. Every value is null/false by default so Node starts
+    // exactly as before (no UDP bind, no discovery thread; discovery.list returns unavailable).
+    public string? Listen { get; init; }
+    public bool Discover { get; init; }
+    public string? DiscoverBind { get; init; }
+    public IReadOnlyList<string> DiscoverPeers { get; init; } = Array.Empty<string>();
+    public string? DiscoverGroup { get; init; }
+    public long? DiscoverIntervalMs { get; init; }
+    public long? DiscoverTtlMs { get; init; }
+    public string? IdentityFile { get; init; }
+    public string? RevocationsUrl { get; init; }
+    public string? RevocationsToken { get; init; }
+    public string? TlsCa { get; init; }
+    public bool TlsWebpkiRoots { get; init; }
+
     public bool ShowHelp { get; init; }
     public bool ShowVersion { get; init; }
     public int AutoCloseMs { get; init; }
@@ -24,11 +43,40 @@ public sealed record DashboardCli
         return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
     }
 
+    /// <summary>The explicit Node discovery/listen options; empty means Node's defaults (discovery off).</summary>
+    public DashboardDiscoveryOptions BuildDiscoveryOptions() => new()
+    {
+        Listen = Listen,
+        Discover = Discover,
+        DiscoverBind = DiscoverBind,
+        DiscoverPeers = DiscoverPeers,
+        DiscoverGroup = DiscoverGroup,
+        DiscoverIntervalMs = DiscoverIntervalMs,
+        DiscoverTtlMs = DiscoverTtlMs,
+        IdentityFile = IdentityFile,
+        RevocationsUrl = RevocationsUrl,
+        RevocationsToken = RevocationsToken,
+        TlsCa = TlsCa,
+        TlsWebpkiRoots = TlsWebpkiRoots,
+    };
+
     public static DashboardCli Parse(string[] args)
     {
         string? nodePath = null;
         string? devLabel = null;
         string? accountStatePath = null;
+        string? listen = null;
+        var discover = false;
+        string? discoverBind = null;
+        var discoverPeers = new List<string>();
+        string? discoverGroup = null;
+        long? discoverIntervalMs = null;
+        long? discoverTtlMs = null;
+        string? identityFile = null;
+        string? revocationsUrl = null;
+        string? revocationsToken = null;
+        string? tlsCa = null;
+        var tlsWebpkiRoots = false;
         var help = false;
         var version = false;
         var autoCloseMs = 0;
@@ -55,6 +103,42 @@ public sealed record DashboardCli
                 case "--account-state":
                     accountStatePath = NextValue(args, ref index, "--account-state");
                     break;
+                case "--listen":
+                    listen = NextValue(args, ref index, "--listen");
+                    break;
+                case "--discover":
+                    discover = true;
+                    break;
+                case "--discover-bind":
+                    discoverBind = NextValue(args, ref index, "--discover-bind");
+                    break;
+                case "--discover-peer":
+                    discoverPeers.Add(NextValue(args, ref index, "--discover-peer"));
+                    break;
+                case "--discover-group":
+                    discoverGroup = NextValue(args, ref index, "--discover-group");
+                    break;
+                case "--discover-interval-ms":
+                    discoverIntervalMs = ParsePositiveLong(NextValue(args, ref index, "--discover-interval-ms"), "--discover-interval-ms");
+                    break;
+                case "--discover-ttl-ms":
+                    discoverTtlMs = ParsePositiveLong(NextValue(args, ref index, "--discover-ttl-ms"), "--discover-ttl-ms");
+                    break;
+                case "--identity-file":
+                    identityFile = NextValue(args, ref index, "--identity-file");
+                    break;
+                case "--revocations-url":
+                    revocationsUrl = NextValue(args, ref index, "--revocations-url");
+                    break;
+                case "--revocations-token":
+                    revocationsToken = NextValue(args, ref index, "--revocations-token");
+                    break;
+                case "--tls-ca":
+                    tlsCa = NextValue(args, ref index, "--tls-ca");
+                    break;
+                case "--tls-webpki-roots":
+                    tlsWebpkiRoots = true;
+                    break;
                 case "--auto-close-ms":
                     var rawMs = NextValue(args, ref index, "--auto-close-ms");
                     if (!int.TryParse(rawMs, out autoCloseMs) || autoCloseMs < 1 || autoCloseMs > 600000)
@@ -77,17 +161,40 @@ public sealed record DashboardCli
         if (accountStatePath is not null && string.IsNullOrWhiteSpace(accountStatePath))
             throw new ArgumentException("--account-state requires a non-empty file path.");
 
+        // Same prerequisite as Node's existing run_node: discovery needs a listener to announce.
+        if (discover && string.IsNullOrWhiteSpace(listen))
+            throw new ArgumentException("--discover requires --listen <addr> (Node's existing --discover rule).");
+
         return new DashboardCli
         {
             NodePath = nodePath,
             DevTestIdentity = devLabel,
             AccountStatePath = accountStatePath,
+            Listen = listen,
+            Discover = discover,
+            DiscoverBind = discoverBind,
+            DiscoverPeers = discoverPeers,
+            DiscoverGroup = discoverGroup,
+            DiscoverIntervalMs = discoverIntervalMs,
+            DiscoverTtlMs = discoverTtlMs,
+            IdentityFile = identityFile,
+            RevocationsUrl = revocationsUrl,
+            RevocationsToken = revocationsToken,
+            TlsCa = tlsCa,
+            TlsWebpkiRoots = tlsWebpkiRoots,
             ShowHelp = help,
             ShowVersion = version,
             AutoCloseMs = autoCloseMs,
             AutoInvokeInfo = autoInvokeInfo,
             AutoToolboxInfo = autoToolboxInfo,
         };
+    }
+
+    private static long ParsePositiveLong(string raw, string flag)
+    {
+        if (!long.TryParse(raw, out var value) || value <= 0)
+            throw new ArgumentException(flag + " requires a positive integer.");
+        return value;
     }
 
     private static string NextValue(string[] args, ref int index, string flag)
@@ -110,12 +217,27 @@ public sealed record DashboardCli
         "  --account-state <file>       Optional: forward explicitly to Node as --account-state <file> so" + Environment.NewLine +
         "                               devices.list reads a confirmed AccountReplica snapshot. Not set by" + Environment.NewLine +
         "                               default; KITX_ACCOUNT_STATE is never read automatically." + Environment.NewLine +
+        "" + Environment.NewLine +
+        "Discovery (all optional and off by default; forwarded verbatim to the existing Node flags):" + Environment.NewLine +
+        "  --listen <addr>              Forward --listen <addr> so Node starts its KSH-1 listener." + Environment.NewLine +
+        "  --discover                   Forward --discover (requires --listen; starts UDP announce/discovery)." + Environment.NewLine +
+        "  --discover-bind <addr>       Forward --discover-bind <addr> (UDP bind address)." + Environment.NewLine +
+        "  --discover-peer <addr>       Forward --discover-peer <addr> (repeatable bootstrap peer)." + Environment.NewLine +
+        "  --discover-group <ip:port>   Forward --discover-group <ip:port>." + Environment.NewLine +
+        "  --discover-interval-ms <ms>  Forward --discover-interval-ms <ms> (positive integer)." + Environment.NewLine +
+        "  --discover-ttl-ms <ms>       Forward --discover-ttl-ms <ms> (positive integer)." + Environment.NewLine +
+        "  --identity-file <path>       Forward --identity-file <path> (Node requires --revocations-url with it)." + Environment.NewLine +
+        "  --revocations-url <url>      Forward --revocations-url <url>." + Environment.NewLine +
+        "  --revocations-token <token>  Forward --revocations-token <token>." + Environment.NewLine +
+        "  --tls-ca <pem>               Forward --tls-ca <pem>." + Environment.NewLine +
+        "  --tls-webpki-roots           Forward --tls-webpki-roots." + Environment.NewLine +
+        "" + Environment.NewLine +
         "  --auto-close-ms <ms>         LOCAL UI VERIFICATION ONLY: close the window after N ms." + Environment.NewLine +
         "  --auto-invoke-info           LOCAL UI VERIFICATION ONLY: after auto-connect, call kitx.system.info@1 once." + Environment.NewLine +
         "  --auto-toolbox-info          LOCAL UI VERIFICATION ONLY: select kitx.system.info in Toolbox and invoke its prefilled JSON." + Environment.NewLine +
         "  --help, -h                   Show this help." + Environment.NewLine +
         "  --version                    Show version." + Environment.NewLine +
         "" + Environment.NewLine +
-        "The dashboard reads only local Node status/capabilities/grants/invocations/audit summaries and devices.list." + Environment.NewLine +
-        "No legacy clients/desktop code or legacy workflow engines are referenced.";
+        "The dashboard reads only local Node status/capabilities/grants/invocations/audit summaries, devices.list and discovery.list." + Environment.NewLine +
+        "Discovery stays off unless you pass the existing Node flags above yourself; no legacy code is referenced.";
 }

@@ -293,6 +293,8 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
 
     private DashboardDevicesSnapshot? DevicesSnapshot => Connected ? _snapshot.Devices : null;
 
+    private DashboardDiscoverySnapshot? DiscoverySnapshot => Connected ? _snapshot.Discovery : null;
+
     public string AccountStatePath => _accountStatePath;
 
     public string SettingsAccountStateText => string.IsNullOrWhiteSpace(_accountStatePath)
@@ -320,16 +322,18 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         }
     }
 
-    public bool IsDevicesToolbarVisible => DevicesSnapshot is { IsAvailable: true } && _allDeviceItems.Count > 0;
+    // The list is merged (devices.list + discovery.list). Rows exist when either snapshot is
+    // Available, so discovery Unavailable/Error never hides account rows and discovery-only peers
+    // still show when account state is Unavailable. Nothing is fabricated for unavailable/error.
+    public bool IsDevicesToolbarVisible => _allDeviceItems.Count > 0;
 
     public bool IsDeviceSearchEnabled => IsDevicesToolbarVisible;
 
-    public bool IsDevicesListVisible => DevicesSnapshot is { IsAvailable: true } && _filteredDeviceItems.Count > 0;
+    public bool IsDevicesListVisible => _filteredDeviceItems.Count > 0;
 
     public bool IsDevicesEmptyVisible => DevicesSnapshot is { IsAvailable: true } && _allDeviceItems.Count == 0;
 
-    public bool IsDevicesFilterEmptyVisible => DevicesSnapshot is { IsAvailable: true }
-        && _allDeviceItems.Count > 0 && _filteredDeviceItems.Count == 0;
+    public bool IsDevicesFilterEmptyVisible => _allDeviceItems.Count > 0 && _filteredDeviceItems.Count == 0;
 
     public bool IsDevicesUnavailableVisible => DevicesSnapshot is { IsUnavailable: true };
 
@@ -383,13 +387,34 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     {
         get
         {
-            if (DevicesSnapshot is not { IsAvailable: true })
+            var discovery = DiscoverySnapshot;
+            var hasDiscovery = discovery is { IsAvailable: true };
+            if (DevicesSnapshot is not { IsAvailable: true } && !hasDiscovery)
                 return string.Empty;
-            if (_allDeviceItems.Count == 0)
+            string baseText;
+            if (hasDiscovery)
+            {
+                string accountPart;
+                if (DevicesSnapshot is { IsAvailable: true } devices)
+                    accountPart = "账户已确认 " + devices.Devices.Count + " 台";
+                else if (DevicesSnapshot is { IsUnavailable: true })
+                    accountPart = "账户未配置";
+                else if (DevicesSnapshot is { IsError: true })
+                    accountPart = "账户设备读取失败";
+                else
+                    accountPart = "账户设备未读取";
+                baseText = "共 " + _allDeviceItems.Count + " 行（" + accountPart + " · 已发现对端 "
+                    + discovery!.Peers.Count + " 个，按 nodeId 合并）";
+            }
+            else if (_allDeviceItems.Count == 0)
+            {
                 return "共 0 台已确认设备";
-            return IsDeviceQueryEmpty
-                ? "共 " + _allDeviceItems.Count + " 台已确认设备"
-                : "共 " + _allDeviceItems.Count + " 台已确认设备 · 匹配 " + _filteredDeviceItems.Count;
+            }
+            else
+            {
+                baseText = "共 " + _allDeviceItems.Count + " 台已确认设备";
+            }
+            return IsDeviceQueryEmpty ? baseText : baseText + " · 匹配 " + _filteredDeviceItems.Count;
         }
     }
 
@@ -430,6 +455,110 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
                 + "。这不是空设备列表，也不代表账户没有设备；请检查 Node 连接/协议版本后重试刷新。";
         }
     }
+
+    // ------------------------------------------------------------------ devices · discovery snapshot (discovery.list)
+
+    public bool IsDiscoveryHintVisible => DiscoverySnapshot is null
+        || (!DiscoverySnapshot.IsAvailable && !DiscoverySnapshot.IsUnavailable && !DiscoverySnapshot.IsError);
+
+    public string DiscoveryHintText => IsConnecting
+        ? "正在连接 Node，连接完成后读取 discovery.list…"
+        : Connected
+            ? "当前快照还没有 discovery.list 结果，点击刷新重新读取。"
+            : "连接 Node 后，这里显示 discovery.list 的只读发现表快照。";
+
+    public string DiscoveryBadgeText => DiscoverySnapshot switch
+    {
+        null => IsConnecting ? "等待连接" : Connected ? "未读取" : "未连接",
+        { IsAvailable: true } => "已启用",
+        { IsUnavailable: true } => "未启用",
+        _ => "读取失败",
+    };
+
+    public string DiscoveryBadgeColor => DiscoverySnapshot switch
+    {
+        { IsAvailable: true } => "#15805E",
+        { IsUnavailable: true } => "#A35B17",
+        { IsError: true } => "#B4473D",
+        _ => "#66768C",
+    };
+
+    public string DiscoverySummaryText
+    {
+        get
+        {
+            var discovery = DiscoverySnapshot;
+            if (discovery is null)
+                return IsConnecting ? "正在等待 Node 连接…" : Connected ? "尚未读取 discovery.list。" : "discovery.list · 等待连接";
+            if (discovery.IsAvailable)
+                return "source " + (discovery.Source ?? "—")
+                    + " · selfNodeId " + (discovery.SelfNodeId ?? "—")
+                    + " · nowUnixMs " + discovery.NowUnixMs.ToString(CultureInfo.InvariantCulture)
+                    + " · tableTtlMs " + (discovery.TableTtlMs?.ToString(CultureInfo.InvariantCulture) ?? "—")
+                    + " · peers " + discovery.Peers.Count.ToString(CultureInfo.InvariantCulture);
+            if (discovery.IsUnavailable)
+                return "available=false · unavailableReason=" + (discovery.UnavailableReason ?? "—")
+                    + " · source " + (discovery.Source ?? "—");
+            return "discovery.list 调用失败 · " + (discovery.ErrorCode ?? "unknown") + ": " + (discovery.ErrorMessage ?? "未返回错误说明");
+        }
+    }
+
+    public bool IsDiscoveryUnavailableVisible => DiscoverySnapshot is { IsUnavailable: true };
+
+    public string DiscoveryUnavailableTitleText => "在线发现未启用（不是错误）";
+
+    public string DiscoveryUnavailableReasonText
+    {
+        get
+        {
+            var discovery = DiscoverySnapshot;
+            return discovery is { IsUnavailable: true }
+                ? "available=false · unavailableReason=" + (discovery.UnavailableReason ?? "—")
+                : string.Empty;
+        }
+    }
+
+    public string DiscoveryUnavailableText =>
+        "Node 没有注入 discovery source：discovery.list 正常返回 available=false。这不是调用失败，也不是「尚未发现」的已启用空发现表；不会阻塞上面的账户设备清单。";
+
+    public string DiscoveryUnavailableHintText =>
+        "启用方式：启动 Node 时显式传入 --listen <addr> --discover（可加 --discover-peer <udp> 等）；Dashboard 对应的 CLI 参数会原样透传给 Node。非 loopback 或真实身份还需 --identity-file <file> 与 --revocations-url <url>；默认不启用。";
+
+    public bool IsDiscoveryEmptyVisible => DiscoverySnapshot is { IsAvailable: true } && DiscoverySnapshot.Peers.Count == 0;
+
+    public string DiscoveryEmptyText =>
+        "尚未发现：在线发现已启用（available=true, peers=[]），当前发现表里还没有签名公告。";
+
+    public bool IsDiscoveryErrorVisible => DiscoverySnapshot is { IsError: true };
+
+    public string DiscoveryErrorTitleText => "读取发现快照失败";
+
+    public string DiscoveryErrorText
+    {
+        get
+        {
+            var discovery = DiscoverySnapshot;
+            if (discovery is not { IsError: true })
+                return string.Empty;
+            return "discovery.list 调用失败：" + (discovery.ErrorCode ?? "unknown") + ": " + (discovery.ErrorMessage ?? "未返回错误说明")
+                + "。这不是空发现表，也不代表在线发现未启用；请检查 Node 连接/协议版本后重试刷新。";
+        }
+    }
+
+    public string DiscoveryNoteText =>
+        "discovery.list 只读显示最近收到的签名公告线索：trust=discovered 是已发现（未验证），不等于已验证身份、已配对或账户已确认，也不是在线状态。只有 fresh && dialable 才是可拨号候选，仍不代表已连接。";
+
+    public bool IsDiscoveryIdentityMismatchVisible => DevicesSnapshot is { IsAvailable: true } devices
+        && DiscoverySnapshot is { IsAvailable: true } discovery
+        && !string.IsNullOrEmpty(devices.SelfNodeId)
+        && !string.IsNullOrEmpty(discovery.SelfNodeId)
+        && !string.Equals(devices.SelfNodeId, discovery.SelfNodeId, StringComparison.Ordinal);
+
+    public string DiscoveryIdentityMismatchText => IsDiscoveryIdentityMismatchVisible
+        ? "身份不一致：devices.list selfNodeId " + (DevicesSnapshot?.SelfNodeId ?? "—")
+            + " ≠ discovery.list selfNodeId " + (DiscoverySnapshot?.SelfNodeId ?? "—")
+            + "。本机徽标仍只来自 devices.list；不会把发现对端标为本机。"
+        : string.Empty;
 
     // ------------------------------------------------------------------ toolbox catalogue
 
@@ -683,7 +812,9 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     {
         _snapshot = snapshot;
         _activityItems = DashboardPresentation.BuildActivity(snapshot);
-        _allDeviceItems = DashboardPresentation.BuildDevices(snapshot.IsConnected ? snapshot.Devices : null);
+        _allDeviceItems = DashboardPresentation.BuildDevices(
+            snapshot.IsConnected ? snapshot.Devices : null,
+            snapshot.IsConnected ? snapshot.Discovery : null);
         ApplyDeviceFilter();
         if (Connected)
             RefreshCapabilitiesFromSnapshot();
@@ -788,7 +919,8 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
                 + " capabilities=" + (snapshot.Capabilities?.Capabilities.Count.ToString() ?? "—")
                 + " grants=" + (snapshot.Grants?.Total.ToString() ?? "—")
                 + " isolated=" + (ready?.IsolatedTestIdentity == true ? "true" : "false")
-                + " devices=" + DescribeDevicesForLog(snapshot.Devices));
+                + " devices=" + DescribeDevicesForLog(snapshot.Devices)
+                + " discovery=" + DescribeDiscoveryForLog(snapshot.Discovery));
         }
         else if (snapshot.ConnectionMessage is not null)
         {
@@ -818,7 +950,8 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
                 + " grants=" + (snapshot.Grants?.Total.ToString() ?? "—")
                 + " invocations=" + (snapshot.Invocations?.Total.ToString() ?? "—")
                 + " audit=" + (snapshot.Audit?.Total.ToString() ?? "—")
-                + " devices=" + DescribeDevicesForLog(snapshot.Devices));
+                + " devices=" + DescribeDevicesForLog(snapshot.Devices)
+                + " discovery=" + DescribeDiscoveryForLog(snapshot.Discovery));
         }
         else if (snapshot.OperationMessage is not null)
         {
@@ -908,6 +1041,17 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         if (devices.IsUnavailable)
             return "unavailable(" + (devices.UnavailableReason ?? "—") + ")";
         return "error(" + (devices.ErrorCode ?? "unknown") + ")";
+    }
+
+    private static string DescribeDiscoveryForLog(DashboardDiscoverySnapshot? discovery)
+    {
+        if (discovery is null)
+            return "none";
+        if (discovery.IsAvailable)
+            return "peers=" + discovery.Peers.Count.ToString(CultureInfo.InvariantCulture);
+        if (discovery.IsUnavailable)
+            return "unavailable(" + (discovery.UnavailableReason ?? "—") + ")";
+        return "error(" + (discovery.ErrorCode ?? "unknown") + ")";
     }
 
     private static NodeCapabilityInfo? FindCapability(DashboardStateSnapshot snapshot, string key) =>

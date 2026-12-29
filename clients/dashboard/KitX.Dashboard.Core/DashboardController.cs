@@ -26,6 +26,13 @@ public sealed record DashboardStateSnapshot
     /// configured) and Error (call failed) are three distinct states; see <see cref="DashboardDevicesSnapshot"/>.
     /// </summary>
     public DashboardDevicesSnapshot? Devices { get; init; }
+    /// <summary>
+    /// Latest discovery.list state of this connection. Null when disconnected or when no read has
+    /// completed yet. Available with zero peers, Unavailable (discovery_not_enabled) and Error
+    /// are three distinct states; see <see cref="DashboardDiscoverySnapshot"/>. Peers are signed
+    /// announces only: not account devices, not verified, not paired and never an online presence.
+    /// </summary>
+    public DashboardDiscoverySnapshot? Discovery { get; init; }
     public NodeInvokeResult? LastInvoke { get; init; }
     public string? LastInvokeCapability { get; init; }
     /// <summary>Id of the latest invocation that was accepted and sent to the Node (0 = none yet).</summary>
@@ -65,6 +72,7 @@ public sealed class DashboardController : IAsyncDisposable
     private long _lastInvokeAttempt;
     private string? _inFlightInvokeRequestId;
     private DashboardDevicesSnapshot? _devices;
+    private DashboardDiscoverySnapshot? _discovery;
     private NodeConnectionState _state = NodeConnectionState.Disconnected;
 
     /// <summary>Test hook: number of cancellation scopes created (each must also be disposed).</summary>
@@ -111,6 +119,7 @@ public sealed class DashboardController : IAsyncDisposable
                 Invocations = connected ? session!.Invocations : null,
                 Audit = connected ? session!.Audit : null,
                 Devices = connected ? _devices : null,
+                Discovery = connected ? _discovery : null,
                 LastInvoke = _lastInvoke,
                 LastInvokeCapability = _lastInvokeCapability,
                 InvokeAttempt = _invokeAttempt,
@@ -170,6 +179,7 @@ public sealed class DashboardController : IAsyncDisposable
             _operationMessage = null;
             _inFlightInvokeRequestId = null;
             _devices = null;
+            _discovery = null;
             ClearLastInvokeLocked();
         }
 
@@ -231,6 +241,7 @@ public sealed class DashboardController : IAsyncDisposable
             await session.ConnectAsync(scopeToken).ConfigureAwait(false);
             await session.RefreshOverviewAsync(scopeToken).ConfigureAwait(false);
             var devices = await ReadDevicesAsync(session, scopeToken).ConfigureAwait(false);
+            var discovery = await ReadDiscoveryAsync(session, scopeToken).ConfigureAwait(false);
 
             lock (_gate)
             {
@@ -243,6 +254,7 @@ public sealed class DashboardController : IAsyncDisposable
                         _connectionMessage = null;
                         _operationMessage = null;
                         _devices = devices;
+                        _discovery = discovery;
                         success = true;
                     }
                     else
@@ -316,6 +328,7 @@ public sealed class DashboardController : IAsyncDisposable
             _operationMessage = null;
             _inFlightInvokeRequestId = null;
             _devices = null;
+            _discovery = null;
             ClearLastInvokeLocked();
         }
 
@@ -379,12 +392,14 @@ public sealed class DashboardController : IAsyncDisposable
         {
             await session.RefreshOverviewAsync(token).ConfigureAwait(false);
             var devices = await ReadDevicesAsync(session, token).ConfigureAwait(false);
+            var discovery = await ReadDiscoveryAsync(session, token).ConfigureAwait(false);
             var completed = false;
             lock (_gate)
             {
                 if (generation == _generation && ReferenceEquals(_session, session))
                 {
                     _devices = devices;
+                    _discovery = discovery;
                     _refreshing = false;
                     _connectionMessage = null;
                     _operationMessage = null;
@@ -550,11 +565,13 @@ public sealed class DashboardController : IAsyncDisposable
             {
                 await session.RefreshOverviewAsync(token).ConfigureAwait(false);
                 var devices = await ReadDevicesAsync(session, token).ConfigureAwait(false);
+                var discovery = await ReadDiscoveryAsync(session, token).ConfigureAwait(false);
                 lock (_gate)
                 {
                     if (generation == _generation && ReferenceEquals(_session, session))
                     {
                         _devices = devices;
+                        _discovery = discovery;
                         _invoking = false;
                         _connectionMessage = null;
                         _operationMessage = null;
@@ -656,6 +673,7 @@ public sealed class DashboardController : IAsyncDisposable
         _operationMessage = null;
         _inFlightInvokeRequestId = null;
         _devices = null;
+        _discovery = null;
         ClearLastInvokeLocked();
         _session = null;
         released = session;
@@ -714,6 +732,25 @@ public sealed class DashboardController : IAsyncDisposable
         catch (NodeIpcException exception) when (!IsTransportFailure(exception))
         {
             return DashboardDevicesSnapshot.FromError(exception.Code, exception.Message);
+        }
+    }
+
+    /// <summary>
+    /// Read discovery.list and normalize the result for the snapshot. available=false and an empty
+    /// available=true table stay distinct. A non-transport Node error (for example protocol.error)
+    /// becomes an explicit Discovery error state instead of an empty table; transport failures still
+    /// propagate so the caller applies the existing disconnect semantics.
+    /// </summary>
+    private static async Task<DashboardDiscoverySnapshot> ReadDiscoveryAsync(IDashboardNodeSession session, CancellationToken token)
+    {
+        try
+        {
+            var result = await session.ListDiscoveryAsync(token).ConfigureAwait(false);
+            return DashboardDiscoverySnapshot.FromResult(result);
+        }
+        catch (NodeIpcException exception) when (!IsTransportFailure(exception))
+        {
+            return DashboardDiscoverySnapshot.FromError(exception.Code, exception.Message);
         }
     }
 

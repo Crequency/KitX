@@ -25,6 +25,8 @@ public interface IDashboardNodeSession : IAsyncDisposable
     Task RefreshOverviewAsync(CancellationToken cancellationToken = default);
     /// <summary>Read-only devices.list call (confirmed account device snapshot). Does not publish a snapshot.</summary>
     Task<NodeDevicesListResult> ListDevicesAsync(CancellationToken cancellationToken = default);
+    /// <summary>Read-only discovery.list call (signed-announce clue snapshot; not account devices, not online).</summary>
+    Task<NodeDiscoveryListResult> ListDiscoveryAsync(CancellationToken cancellationToken = default);
     Task<NodeInvokeResult> InvokeAsync(NodeInvokeRequest request, CancellationToken cancellationToken = default);
     /// <summary>
     /// Ask Node to cancel an in-flight invoke by its console-side request id. This is the protocol

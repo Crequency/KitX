@@ -68,6 +68,35 @@ internal static class TestData
     public static DashboardDevicesSnapshot DevicesError(string code = "protocol.error", string message = "devices.list failed") =>
         DashboardDevicesSnapshot.FromError(code, message);
 
+    public const long DiscoveryNowUnixMs = 1_766_990_000_000;
+
+    public static NodeDiscoveryPeer Peer(string nodeId, string trust = "discovered", bool fresh = true,
+        bool dialable = true, string[]? endpoints = null, ulong seq = 12,
+        long lastAnnouncedUnixMs = 1_766_989_999_000, long expiresAtUnixMs = 1_766_990_006_000,
+        long? certificateExpiresAtUnixMs = null, NodeDiscoveryAccount? account = null) =>
+        new(nodeId, endpoints ?? new[] { "127.0.0.1:24040" }, trust, seq, lastAnnouncedUnixMs,
+            expiresAtUnixMs, certificateExpiresAtUnixMs, account, fresh, dialable);
+
+    public static NodeDiscoveryListResult DiscoveryResult(string selfNodeId = "self-discovery-node",
+        params NodeDiscoveryPeer[] peers) =>
+        new(true, "network_discovery", selfNodeId, DiscoveryNowUnixMs, 7000, peers, null);
+
+    public static DashboardDiscoverySnapshot DiscoveryAvailable(string selfNodeId = "self-discovery-node",
+        params NodeDiscoveryPeer[] peers) =>
+        DashboardDiscoverySnapshot.FromResult(DiscoveryResult(selfNodeId, peers));
+
+    public static DashboardDiscoverySnapshot DiscoveryEmpty(string selfNodeId = "self-discovery-node") =>
+        DiscoveryAvailable(selfNodeId);
+
+    public static NodeDiscoveryListResult DiscoveryUnavailableResult(string reason = "discovery_not_enabled") =>
+        new(false, "network_discovery", null, DiscoveryNowUnixMs, null, Array.Empty<NodeDiscoveryPeer>(), reason);
+
+    public static DashboardDiscoverySnapshot DiscoveryUnavailable(string reason = "discovery_not_enabled") =>
+        DashboardDiscoverySnapshot.FromResult(DiscoveryUnavailableResult(reason));
+
+    public static DashboardDiscoverySnapshot DiscoveryError(string code = "protocol.error", string message = "discovery.list failed") =>
+        DashboardDiscoverySnapshot.FromError(code, message);
+
     public static NodeInvocationsListResult Invocations(params NodeInvocationSummary[] items) =>
         new(true, "memory", "1h", 100, items, items.Length, 50, 0, false);
 

@@ -11,7 +11,8 @@ public sealed class DashboardSession : IDashboardNodeSession
 {
     private readonly NodeIpcClient _client;
 
-    public DashboardSession(string nodePath, string? devTestIdentity = null, string? accountStatePath = null)
+    public DashboardSession(string nodePath, string? devTestIdentity = null, string? accountStatePath = null,
+        DashboardDiscoveryOptions? discoveryOptions = null)
     {
         if (string.IsNullOrWhiteSpace(nodePath))
             throw new ArgumentException("Node executable path is required.", nameof(nodePath));
@@ -19,6 +20,7 @@ public sealed class DashboardSession : IDashboardNodeSession
         NodePath = nodePath.Trim();
         DevTestIdentity = string.IsNullOrWhiteSpace(devTestIdentity) ? null : devTestIdentity.Trim();
         AccountStatePath = string.IsNullOrWhiteSpace(accountStatePath) ? null : accountStatePath.Trim();
+        DiscoveryOptions = discoveryOptions is { IsEmpty: false } ? discoveryOptions : null;
 
         var extraArguments = new List<string>();
         if (DevTestIdentity is not null)
@@ -31,6 +33,8 @@ public sealed class DashboardSession : IDashboardNodeSession
             extraArguments.Add("--account-state");
             extraArguments.Add(AccountStatePath);
         }
+        if (DiscoveryOptions is not null)
+            extraArguments.AddRange(DiscoveryOptions.BuildNodeArguments());
         var options = extraArguments.Count == 0
             ? NodeIpcOptions.ForKitxNode(NodePath)
             : NodeIpcOptions.ForKitxNode(NodePath, extraArguments);
@@ -48,6 +52,12 @@ public sealed class DashboardSession : IDashboardNodeSession
     /// Node's own --account-state flag; null keeps Node's default (no account state, no env lookup).
     /// </summary>
     public string? AccountStatePath { get; }
+
+    /// <summary>
+    /// Optional explicit discovery/listen flags chosen on the Dashboard CLI. Null keeps Node's default
+    /// (no --listen/--discover: discovery.list returns available=false, unavailableReason=discovery_not_enabled).
+    /// </summary>
+    public DashboardDiscoveryOptions? DiscoveryOptions { get; }
 
     public event EventHandler<NodeConnectionStateChangedEventArgs>? StateChanged;
 
@@ -97,6 +107,18 @@ public sealed class DashboardSession : IDashboardNodeSession
         if (!IsConnected)
             throw new InvalidOperationException("The local Node is not connected.");
         return await _client.ListDevicesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Read-only discovery.list call. Returns the Node result as-is (available=false with
+    /// unavailableReason=discovery_not_enabled is a normal result; available=true with peers=[] is a
+    /// real empty discovery table). Protocol/transport failures throw and are classified by the caller.
+    /// </summary>
+    public async Task<NodeDiscoveryListResult> ListDiscoveryAsync(CancellationToken cancellationToken = default)
+    {
+        if (!IsConnected)
+            throw new InvalidOperationException("The local Node is not connected.");
+        return await _client.ListDiscoveryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
