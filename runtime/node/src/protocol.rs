@@ -150,6 +150,8 @@ pub enum Request {
     Ping,
     Shutdown,
     GrantsList,
+    /// devices.list：只读账户 confirmed 设备快照（params 可省 / null / {}；无分页）。
+    DevicesList,
     GrantsRevoke {
         grant_id: String,
     },
@@ -311,6 +313,7 @@ pub fn parse_request(line: &str) -> Result<Envelope, Rejection> {
             let _ = optional_params_object(&id, params, "grants.list")?;
             Request::GrantsList
         }
+        "devices.list" => parse_devices_list(&id, params)?,
         "grants.revoke" => parse_grants_revoke(&id, params)?,
         "audit.list" => Request::AuditList(parse_audit_list(&id, params)?),
         "invocations.list" => Request::InvocationsList(parse_invocations_list(&id, params)?),
@@ -689,6 +692,18 @@ fn parse_limit_offset(
 fn parse_audit_list(id: &str, params: Option<&JsonValue>) -> Result<AuditListWire, Rejection> {
     let (limit, offset) = parse_limit_offset(id, params, "audit.list")?;
     Ok(AuditListWire { limit, offset })
+}
+
+/// devices.list：params 可省、null 或对象（v1 无分页/无过滤；未知字段忽略）。
+fn parse_devices_list(id: &str, params: Option<&JsonValue>) -> Result<Request, Rejection> {
+    match params {
+        None | Some(JsonValue::Null) => Ok(Request::DevicesList),
+        Some(value) if value.is_object() => Ok(Request::DevicesList),
+        Some(_) => Err(protocol_error(
+            id,
+            "method devices.list params must be a JSON object when present",
+        )),
+    }
 }
 
 fn parse_grants_revoke(id: &str, params: Option<&JsonValue>) -> Result<Request, Rejection> {

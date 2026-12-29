@@ -129,6 +129,7 @@ impl NodeConfig {
 pub struct NodeBuilder {
     kernel: Arc<Kernel>,
     config: NodeConfig,
+    account_resolver: Option<Arc<dyn crate::account::AccountResolver>>,
 }
 
 impl NodeBuilder {
@@ -137,8 +138,18 @@ impl NodeBuilder {
         self
     }
 
+    /// 注入可选的 AccountResolver（`devices.list` 的只读数据源；不改变 AccountReplica 语义）。
+    pub fn account_resolver(mut self, resolver: Arc<dyn crate::account::AccountResolver>) -> Self {
+        self.account_resolver = Some(resolver);
+        self
+    }
+
     pub fn build(self) -> Node {
-        Node::from_arc(self.kernel, self.config)
+        let node = Node::from_arc(self.kernel, self.config);
+        if let Some(resolver) = self.account_resolver {
+            node.set_account_resolver(resolver);
+        }
+        node
     }
 }
 
@@ -243,6 +254,9 @@ struct NodeCore {
     console_runs: Mutex<Option<ConsoleRunRuntime>>,
     /// workflow run 控制面（与 AgentRunHost 并存；共用 approval registry）。未注入时 workflow.* 回 unsupported。
     workflow_runs: Mutex<Option<Arc<crate::workflow_run::WorkflowRunHost>>>,
+    /// 组合根注入的可选 AccountResolver（`devices.list` 的只读设备快照来源）。
+    /// 未注入时 devices.list 回 available:false + unavailableReason（不是 ErrorFrame）。
+    account_resolver: Mutex<Option<Arc<dyn crate::account::AccountResolver>>>,
 }
 
 /// 可克隆的 Node 句柄；克隆共享同一实例。
@@ -256,6 +270,7 @@ impl Node {
         NodeBuilder {
             kernel,
             config: NodeConfig::default(),
+            account_resolver: None,
         }
     }
 
@@ -278,6 +293,7 @@ impl Node {
                 recent_invocations: Mutex::new(VecDeque::new()),
                 console_runs: Mutex::new(None),
                 workflow_runs: Mutex::new(None),
+                account_resolver: Mutex::new(None),
             }),
         }
     }
@@ -872,6 +888,77 @@ impl Node {
         *slot = Some(authorizer);
     }
 
+    /// 注入可选的 AccountResolver（`devices.list` 的只读数据源）。
+    /// 不注入时 devices.list 仍回 Ok：available:false + unavailableReason:account_state_not_configured。
+    pub fn set_account_resolver(&self, resolver: Arc<dyn crate::account::AccountResolver>) {
+        *self
+            .core
+            .account_resolver
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(resolver);
+    }
+
+    fn account_resolver(&self) -> Option<Arc<dyn crate::account::AccountResolver>> {
+        self.core
+            .account_resolver
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// `devices.list`：只读的账户 confirmed 设备快照（不写 account state）。
+    ///
+    /// - 未注入 AccountResolver（未配置 account state）：返回 available:false +
+    ///   unavailableReason:"account_state_not_configured"（ControlResult，不是 ErrorFrame）。
+    /// - 已注入：scope/selfNodeId/revision 来自 AccountResolver::get_account，
+    ///   devices 来自 AccountResolver::get_devices（confirmed snapshot；不含 pending 的乐观改名）。
+    /// - resolver 自身失败：原样返回 Err → ErrorFrame（不伪装成未配置，也不伪造空列表）。
+    pub fn devices_list(&self) -> Result<JsonValue, WireError> {
+        let Some(resolver) = self.account_resolver() else {
+            return Ok(devices_list_unavailable("account_state_not_configured"));
+        };
+        let account = resolver.get_account()?;
+        let listed = resolver.get_devices()?;
+        let scope = match account.lookup("scope") {
+            Some(scope) => wire::object(vec![
+                (
+                    "issuerId",
+                    string_or_null(scope.lookup("issuerId").and_then(JsonValue::as_str)),
+                ),
+                (
+                    "accountId",
+                    string_or_null(scope.lookup("accountId").and_then(JsonValue::as_str)),
+                ),
+            ]),
+            None => JsonValue::Null,
+        };
+        let devices = listed
+            .lookup("devices")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.iter().map(device_summary_to_json).collect::<Vec<_>>())
+            .unwrap_or_default();
+        Ok(wire::object(vec![
+            ("available", wire::boolean(true)),
+            ("source", wire::string("account_replica")),
+            ("scope", scope),
+            (
+                "selfNodeId",
+                string_or_null(account.lookup("nodeId").and_then(JsonValue::as_str)),
+            ),
+            (
+                "revision",
+                match account.lookup("revision").and_then(JsonValue::as_integer) {
+                    Some(value) => {
+                        JsonValue::Number(kitx_standard::json::Number::new(value.to_string()))
+                    }
+                    None => JsonValue::Null,
+                },
+            ),
+            ("devices", JsonValue::Array(devices)),
+            ("unavailableReason", JsonValue::Null),
+        ]))
+    }
+
     fn governance_authorizer(&self) -> Result<Arc<kitx_governance::Authorizer>, WireError> {
         self.core
             .governance
@@ -1398,6 +1485,74 @@ fn recent_invocation_to_json(entry: &RecentInvocation) -> JsonValue {
         pairs.push(("errorCode", wire::string(error_code)));
     }
     wire::object(pairs)
+}
+
+fn string_or_null(value: Option<&str>) -> JsonValue {
+    match value {
+        Some(text) => wire::string(text),
+        None => JsonValue::Null,
+    }
+}
+
+/// `devices.list` 的「未配置 account state」结果：成功 ControlResult，不是 ErrorFrame。
+fn devices_list_unavailable(reason: &str) -> JsonValue {
+    wire::object(vec![
+        ("available", wire::boolean(false)),
+        ("source", wire::string("account_replica")),
+        ("scope", JsonValue::Null),
+        ("selfNodeId", JsonValue::Null),
+        ("revision", JsonValue::Null),
+        ("devices", JsonValue::Array(Vec::new())),
+        ("unavailableReason", wire::string(reason)),
+    ])
+}
+
+/// snapshot 的 revision 字段在 account_snapshot_to_json 里编码为十进制字符串；
+/// 协议输出用 JSON number，并兼容已经是 number 的输入。
+fn snapshot_revision(value: Option<&JsonValue>) -> JsonValue {
+    let parsed = match value {
+        Some(JsonValue::String(text)) => text.parse::<u64>().ok(),
+        Some(JsonValue::Number(number)) => number.raw.parse::<u64>().ok(),
+        _ => None,
+    };
+    match parsed {
+        Some(revision) => JsonValue::Number(kitx_standard::json::Number::new(revision.to_string())),
+        None => wire::number(0),
+    }
+}
+
+/// snapshot device（snake_case）→ devices.list 摘要项（camelCase）。
+/// 只投影显示所需字段：不回传 preferences / nameActorNodeId / nameOperationId。
+fn device_summary_to_json(device: &JsonValue) -> JsonValue {
+    let node_id = device
+        .lookup("node_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let display_name = device
+        .lookup("display_name")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let rename_conflict_count = device
+        .lookup("rename_conflicts")
+        .and_then(JsonValue::as_array)
+        .map(|conflicts| conflicts.len())
+        .unwrap_or(0);
+    wire::object(vec![
+        ("nodeId", wire::string(node_id)),
+        ("displayName", wire::string(display_name)),
+        (
+            "nameRevision",
+            snapshot_revision(device.lookup("name_revision")),
+        ),
+        (
+            "preferenceRevision",
+            snapshot_revision(device.lookup("preference_revision")),
+        ),
+        (
+            "renameConflictCount",
+            wire::number(rename_conflict_count as i64),
+        ),
+    ])
 }
 
 fn approval_error_to_wire(error: crate::approvals::ApprovalError) -> WireError {

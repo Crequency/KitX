@@ -181,6 +181,109 @@ internal static class Program
             System.Console.Error.WriteLine(serializedFrame);
         }
 
+
+        // ------------------------------------------------------------------
+        // devices.list (PROTOCOL.md §3.8): source-generated DTO round-trip + malformed
+        // response hardening. Counted like every other smoke check (the Dashboard
+        // workflow hard-asserts the exact PASS line in dashboard-windows.yml).
+        // ------------------------------------------------------------------
+        void Check(string name, bool condition)
+        {
+            _checks++;
+            if (condition) return;
+            _failures++;
+            System.Console.Error.WriteLine("[serialization-smoke] FAIL " + name);
+        }
+
+        bool ThrowsProtocolError(Action action)
+        {
+            try
+            {
+                action();
+                return false;
+            }
+            catch (NodeIpcException exception)
+            {
+                return exception.Code == "protocol.error" && exception.Error is null;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        const string devicesAvailableRaw =
+            """{"available":true,"source":"account_replica","scope":{"issuerId":"issuer.test","accountId":"acct-1"},"selfNodeId":"node-self","revision":12,"devices":[{"nodeId":"node-other","displayName":"Other","nameRevision":0,"preferenceRevision":0,"renameConflictCount":0},{"nodeId":"node-self","displayName":"Laptop","nameRevision":7,"preferenceRevision":2,"renameConflictCount":1}],"unavailableReason":null}""";
+        NodeDevicesListResult? devicesAvailable = null;
+        try
+        {
+            devicesAvailable = NodeIpcClient.ParseDevicesListResult(Object(devicesAvailableRaw));
+        }
+        catch (Exception exception)
+        {
+            _failures++;
+            System.Console.Error.WriteLine("[serialization-smoke] FAIL devices.list available deserialize: " + exception.GetType().Name);
+        }
+        Check(
+            "devices.list available wire fields",
+            devicesAvailable is { Available: true, Source: "account_replica", SelfNodeId: "node-self", Revision: 12, UnavailableReason: null }
+                && devicesAvailable.Scope is { IssuerId: "issuer.test", AccountId: "acct-1" }
+                && devicesAvailable.Devices.Count == 2
+                && devicesAvailable.Devices[0] == new NodeDeviceSummary("node-other", "Other", 0, 0, 0)
+                && devicesAvailable.Devices[1] == new NodeDeviceSummary("node-self", "Laptop", 7, 2, 1)
+        );
+        if (devicesAvailable is not null)
+        {
+            Check(
+                "devices.list available round-trip exact shape",
+                JsonSerializer.Serialize(devicesAvailable, ctx.NodeDevicesListResult)
+                    == "{\"available\":true,\"source\":\"account_replica\",\"scope\":{\"issuerId\":\"issuer.test\",\"accountId\":\"acct-1\"},\"selfNodeId\":\"node-self\",\"revision\":12,\"devices\":[{\"nodeId\":\"node-other\",\"displayName\":\"Other\",\"nameRevision\":0,\"preferenceRevision\":0,\"renameConflictCount\":0},{\"nodeId\":\"node-self\",\"displayName\":\"Laptop\",\"nameRevision\":7,\"preferenceRevision\":2,\"renameConflictCount\":1}]}"
+            );
+        }
+
+        const string devicesUnavailableRaw =
+            """{"available":false,"source":"account_replica","scope":null,"selfNodeId":null,"revision":null,"devices":[],"unavailableReason":"account_state_not_configured"}""";
+        var devicesUnavailable = NodeIpcClient.ParseDevicesListResult(Object(devicesUnavailableRaw));
+        Check(
+            "devices.list unavailable wire fields",
+            devicesUnavailable is { Available: false, Source: "account_replica", Scope: null, SelfNodeId: null, Revision: null, UnavailableReason: "account_state_not_configured" }
+                && devicesUnavailable.Devices.Count == 0
+        );
+        if (devicesUnavailable is not null)
+        {
+            Check(
+                "devices.list unavailable round-trip exact shape",
+                JsonSerializer.Serialize(devicesUnavailable, ctx.NodeDevicesListResult)
+                    == "{\"available\":false,\"source\":\"account_replica\",\"devices\":[],\"unavailableReason\":\"account_state_not_configured\"}"
+            );
+        }
+
+        var devicesFrame = new NodeIpcRequestFrameWire { Protocol = 1, Id = "req-d", Method = "devices.list" };
+        Check(
+            "frame devices.list has no params",
+            JsonSerializer.Serialize(devicesFrame, ctx.NodeIpcRequestFrameWire)
+                == "{\"protocol\":1,\"id\":\"req-d\",\"method\":\"devices.list\"}"
+        );
+
+        Check(
+            "devices.list devices=null is protocol.error",
+            ThrowsProtocolError(() =>
+                NodeIpcClient.ParseDevicesListResult(Object("""{"available":true,"source":"account_replica","devices":null}"""))
+            )
+        );
+        Check(
+            "devices.list devices missing is protocol.error",
+            ThrowsProtocolError(() =>
+                NodeIpcClient.ParseDevicesListResult(Object("""{"available":true,"source":"account_replica"}"""))
+            )
+        );
+        Check(
+            "devices.list malformed devices shape is protocol.error",
+            ThrowsProtocolError(() =>
+                NodeIpcClient.ParseDevicesListResult(Object("""{"available":true,"source":"account_replica","devices":"nope"}"""))
+            )
+        );
+
         if (_failures != 0)
         {
             System.Console.Error.WriteLine("[serialization-smoke] FAIL checks=" + _checks + " failures=" + _failures);

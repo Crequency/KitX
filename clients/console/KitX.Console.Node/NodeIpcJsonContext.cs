@@ -31,6 +31,9 @@ namespace KitX.Console.Node;
 [JsonSerializable(typeof(WorkflowValidateParamsWire))]
 [JsonSerializable(typeof(WorkflowRunStartParamsWire))]
 [JsonSerializable(typeof(WorkflowTraceParamsWire))]
+[JsonSerializable(typeof(NodeDevicesListResult))]
+[JsonSerializable(typeof(NodeAccountScope))]
+[JsonSerializable(typeof(NodeDeviceSummary))]
 [JsonSerializable(typeof(string))]
 internal partial class NodeIpcJsonContext : JsonSerializerContext
 {

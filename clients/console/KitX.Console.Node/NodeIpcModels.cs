@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace KitX.Console.Node;
 
@@ -548,4 +549,39 @@ public sealed record NodeWorkflowTraceResult(
     JsonElement? Redaction,
     long? AfterSeq,
     NodeWorkflowTraceRedaction? RedactionInfo
+);
+
+// ---------------------------------------------------------------------------
+// devices.list (protocol 1 additive; PROTOCOL.md §3.8)
+// Read-only confirmed AccountReplica device snapshot; not an online/discovery peer list.
+// ---------------------------------------------------------------------------
+
+/// <summary>Account scope returned by devices.list (issuerId/accountId).</summary>
+public sealed record NodeAccountScope(
+    [property: JsonPropertyName("issuerId")] string IssuerId,
+    [property: JsonPropertyName("accountId")] string AccountId
+);
+
+/// <summary>One confirmed account device summary. Preferences are deliberately not exposed.</summary>
+public sealed record NodeDeviceSummary(
+    [property: JsonPropertyName("nodeId")] string NodeId,
+    [property: JsonPropertyName("displayName")] string DisplayName,
+    [property: JsonPropertyName("nameRevision")] long NameRevision,
+    [property: JsonPropertyName("preferenceRevision")] long PreferenceRevision,
+    [property: JsonPropertyName("renameConflictCount")] int RenameConflictCount
+);
+
+/// <summary>
+/// devices.list result: confirmed account devices from the injected AccountResolver.
+/// available=false with unavailableReason is a normal result (not an error frame);
+/// available=true with devices=[] is a real empty confirmed snapshot.
+/// </summary>
+public sealed record NodeDevicesListResult(
+    [property: JsonPropertyName("available")] bool Available,
+    [property: JsonPropertyName("source")] string? Source,
+    [property: JsonPropertyName("scope")] NodeAccountScope? Scope,
+    [property: JsonPropertyName("selfNodeId")] string? SelfNodeId,
+    [property: JsonPropertyName("revision")] long? Revision,
+    [property: JsonPropertyName("devices")] IReadOnlyList<NodeDeviceSummary> Devices,
+    [property: JsonPropertyName("unavailableReason")] string? UnavailableReason
 );

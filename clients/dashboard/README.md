@@ -29,7 +29,7 @@ Standard、Avalonia 11、FluentAvalonia、Material.Icons 或 Material.Avalonia �
 | KitX.Dashboard.Core.Tests/ | 无头、无外部包的状态机/并发测试：20 场景 197 checks（FakeDashboardSession + Task gate） |
 | KitX.Dashboard.Presentation.Tests/ | 无头呈现层测试：状态/文案、busy、命令可用性、过滤、选中/输入校验、result attempt、controller 集成（451 checks） |
 | KitX.Dashboard.Smoke/ | 真正 Node 的 headless selftest；原 18/16 checks 不变，独立模式 --controller-smoke / --fault-smoke / --cancel-smoke |
-| KitX.Console.Node.SerializationSmoke/ | Console.Node 的 source-gen wire-shape smoke（30 checks） |
+| KitX.Console.Node.SerializationSmoke/ | Console.Node 的 source-gen wire-shape smoke（38 checks） |
 
 依赖方向：App -> Core -> ..\..\console\KitX.Console.Node（另在 App / Smoke 直接
 ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用旧 Dashboard 工程。
@@ -192,7 +192,7 @@ dotnet run --project clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csp
 
 App csproj：PublishAot=true、IsAotCompatible=true、AvaloniaUseCompiledBindingsByDefault=true；
 MainWindow x:CompileBindings=True，所有 DataTemplate 有 x:DataType；资源 AvaloniaResource 打包。
-共享 Console.Node 的 JSON 已 source-generated（NodeIpcJsonContext + 17 wire types，19 个调用点
+共享 Console.Node 的 JSON 已 source-generated（NodeIpcJsonContext + 20 wire types，19 个调用点
 均 JsonTypeInfo）；App 无 JsonSerializerIsReflectionEnabledByDefault / 无 NoWarn IL2026;IL3050。
 
 ```powershell
@@ -217,7 +217,7 @@ dotnet publish clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -c
 
 **AOT / JSON 状态**：Console.Node source-gen 已完成并清零原 14 条 IL2026/IL3050；最终
 NativeAOT publish（含 TreatWarningsAsErrors）0 warnings / 0 errors；
-无反射 fallback。SerializationSmoke exact-shape 30 checks PASS。
+无反射 fallback。SerializationSmoke exact-shape 38 checks PASS。
 
 ## 无头 Smoke / 测试
 

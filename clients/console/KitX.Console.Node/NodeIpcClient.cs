@@ -384,6 +384,48 @@ public sealed class NodeIpcClient : IAsyncDisposable
     }
 
     /// <summary>
+    /// devices.list — read-only confirmed account device snapshot (camelCase wire shape, PROTOCOL.md
+    /// §3.8). available=false with unavailableReason is a normal ControlResult when no account state
+    /// is configured; available=true with devices=[] is a real empty confirmed snapshot.
+    /// </summary>
+    public async Task<NodeDevicesListResult> ListDevicesAsync(CancellationToken cancellationToken = default)
+    {
+        var frame = await SendRequestAsync(NewRequestId("console-devices"), "devices.list", null, cancellationToken)
+            .ConfigureAwait(false);
+        return ParseDevicesListResult(RequireResult(frame, "devices.list"));
+    }
+
+    /// <summary>
+    /// Parse the devices.list ControlResult object through the source-generated context. A
+    /// malformed payload (bad JSON shape, missing/null devices array) is a protocol.error
+    /// NodeIpcException — never silently treated as an empty device list — and keeps the
+    /// original JsonException as InnerException. Internal so SerializationSmoke can exercise
+    /// the real parsing path without a Node.
+    /// </summary>
+    internal static NodeDevicesListResult ParseDevicesListResult(JsonElement result)
+    {
+        NodeDevicesListResult? parsed;
+        try
+        {
+            parsed = JsonSerializer.Deserialize(result.GetRawText(), NodeIpcJsonContext.Default.NodeDevicesListResult);
+        }
+        catch (JsonException exception)
+        {
+            throw new NodeIpcException(
+                "protocol.error",
+                "The Node response to devices.list is not a valid NodeDevicesListResult.",
+                null,
+                exception
+            );
+        }
+        if (parsed is null)
+            throw new NodeIpcException("protocol.error", "The Node response to devices.list could not be read as NodeDevicesListResult.");
+        if (parsed.Devices is null)
+            throw new NodeIpcException("protocol.error", "The Node response to devices.list is missing a devices array.");
+        return parsed;
+    }
+
+    /// <summary>
     /// grants.revoke {grantId} — the only mutating Console local API. Immediate; a revoked grant is
     /// never revived and repeated revocation is idempotent (alreadyRevoked=true, same revokedAt).
     /// Unknown grants produce NodeIpcException with Error.Details.reason == "grant_not_found".
