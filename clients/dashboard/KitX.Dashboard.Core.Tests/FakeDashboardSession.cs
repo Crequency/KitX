@@ -19,6 +19,7 @@ internal sealed class FakeDashboardSession : IDashboardNodeSession
 
     public int ConnectCalls;
     public int RefreshCalls;
+    public int ListDevicesCalls;
     public int InvokeCalls;
     public int DisposeCalls;
     public int CancelInvokeCalls;
@@ -28,6 +29,8 @@ internal sealed class FakeDashboardSession : IDashboardNodeSession
 
     public Func<CancellationToken, Task> ConnectHandler { get; set; } = _ => Task.CompletedTask;
     public Func<CancellationToken, Task> RefreshHandler { get; set; } = _ => Task.CompletedTask;
+    public Func<CancellationToken, Task<NodeDevicesListResult>> ListDevicesHandler { get; set; } =
+        _ => Task.FromResult(FakeData.DevicesUnavailable());
     public Func<NodeInvokeRequest, CancellationToken, Task<NodeInvokeResult>> InvokeHandler { get; set; } =
         (_, _) => Task.FromResult(FakeData.FailedInvoke("not-configured"));
     public Func<string, CancellationToken, Task>? CancelInvokeHandler { get; set; }
@@ -44,6 +47,12 @@ internal sealed class FakeDashboardSession : IDashboardNodeSession
     {
         Interlocked.Increment(ref RefreshCalls);
         await RefreshHandler(cancellationToken);
+    }
+
+    public async Task<NodeDevicesListResult> ListDevicesAsync(CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref ListDevicesCalls);
+        return await ListDevicesHandler(cancellationToken);
     }
 
     public async Task<NodeInvokeResult> InvokeAsync(NodeInvokeRequest request, CancellationToken cancellationToken = default)
@@ -111,6 +120,12 @@ internal static class FakeData
         new("1.0.0-test", "0.1.0-test", "node-test", capabilities);
 
     public static NodeGrantsResult NoGrants() => new(Array.Empty<NodeGrant>(), 0, 0);
+
+    public static NodeDevicesListResult DevicesUnavailable(string reason = "account_state_not_configured") =>
+        new(false, "account_replica", null, null, null, Array.Empty<NodeDeviceSummary>(), reason);
+
+    public static NodeDevicesListResult DevicesAvailable(params NodeDeviceSummary[] devices) =>
+        new(true, "account_replica", new NodeAccountScope("issuer.test", "acct-1"), "node-test", 12, devices, null);
 
     public static NodeInvokeResult FailedInvoke(string code = "permission.denied")
     {

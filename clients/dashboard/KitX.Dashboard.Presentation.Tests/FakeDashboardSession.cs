@@ -20,12 +20,15 @@ internal sealed class FakeDashboardSession : IDashboardNodeSession
 
     public int ConnectCalls;
     public int RefreshCalls;
+    public int ListDevicesCalls;
     public int InvokeCalls;
     public int DisposeCalls;
     public NodeInvokeRequest? LastRequest;
 
     public Func<CancellationToken, Task> ConnectHandler { get; set; } = _ => Task.CompletedTask;
     public Func<CancellationToken, Task> RefreshHandler { get; set; } = _ => Task.CompletedTask;
+    public Func<CancellationToken, Task<NodeDevicesListResult>> ListDevicesHandler { get; set; } =
+        _ => Task.FromResult(TestData.DevicesUnavailableResult());
     public Func<NodeInvokeRequest, CancellationToken, Task<NodeInvokeResult>> InvokeHandler { get; set; } =
         (_, _) => Task.FromResult(TestData.FailedInvoke("not-configured"));
 
@@ -39,6 +42,12 @@ internal sealed class FakeDashboardSession : IDashboardNodeSession
     {
         Interlocked.Increment(ref RefreshCalls);
         await RefreshHandler(cancellationToken);
+    }
+
+    public async Task<NodeDevicesListResult> ListDevicesAsync(CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref ListDevicesCalls);
+        return await ListDevicesHandler(cancellationToken);
     }
 
     public async Task<NodeInvokeResult> InvokeAsync(NodeInvokeRequest request, CancellationToken cancellationToken = default)

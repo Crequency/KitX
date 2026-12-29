@@ -25,6 +25,9 @@ internal static class Program
         await Run("page navigation and titles", PageNavigationAsync);
         await Run("dev/test banner sources", DevBannerSourcesAsync);
         await Run("view model + controller integration", ControllerIntegrationAsync);
+        await Run("device rows: available multi-device, self badge, fallback and filter", DevicesRowsAsync);
+        await Run("device states: empty vs unavailable vs error vs not loaded", DevicesStatesAsync);
+        await Run("devices view model + controller integration (toolbox unaffected)", DevicesControllerIntegrationAsync);
 
         System.Console.WriteLine("[dashboard-presentation-tests] " + (_failures == 0 ? "PASS" : "FAIL")
             + " checks=" + _checks + " failures=" + _failures);
@@ -72,7 +75,8 @@ internal static class Program
         NodeGrantsResult? grants = null, NodeInvocationsListResult? invocations = null, NodeAuditListResult? audit = null,
         NodeInvokeResult? lastInvoke = null, string? lastInvokeCapability = null, long invokeAttempt = 0,
         long lastInvokeAttempt = 0, int activeGrantCount = 0, string? connectionMessage = null,
-        string? operationMessage = null, string? devTestIdentity = null, bool? hasSession = null)
+        string? operationMessage = null, string? devTestIdentity = null, bool? hasSession = null,
+        DashboardDevicesSnapshot? devices = null)
     {
         var resolvedCaps = capabilities ?? (connected ? TestData.Caps(TestData.InfoCap(), TestData.ImageCap()) : null);
         var resolvedReady = ready ?? (connected ? TestData.Ready(capabilityCount: resolvedCaps?.Capabilities.Count ?? 0) : null);
@@ -89,6 +93,7 @@ internal static class Program
             Grants = grants ?? (connected ? TestData.NoGrants() : null),
             Invocations = invocations ?? (connected ? TestData.Invocations() : null),
             Audit = audit ?? (connected ? TestData.Audit() : null),
+            Devices = devices,
             LastInvoke = lastInvoke,
             LastInvokeCapability = lastInvokeCapability,
             InvokeAttempt = invokeAttempt,
@@ -883,5 +888,243 @@ internal static class Program
         Eq("integration auto-toolbox invoked", "kitx.system.info", session.LastRequest?.Capability ?? "null");
         Check(vm.IsToolboxResultVisible, "integration auto-toolbox result visible");
         Eq("integration auto-toolbox attempt", "3", controller.GetSnapshot().InvokeAttempt.ToString());
+    }
+
+    private static Task DevicesRowsAsync()
+    {
+        var vm = new DashboardViewModel();
+        vm.Apply(Snapshot(devices: TestData.DevicesAvailable(
+            TestData.Device("node-other", "Other Device"),
+            TestData.Device("node-self", "Laptop", 7, 2, 1),
+            TestData.Device("node-blank", "   "))));
+
+        Check(vm.IsDevicesListVisible, "devices rows: list visible for available non-empty snapshot");
+        Check(!vm.IsDevicesEmptyVisible && !vm.IsDevicesUnavailableVisible && !vm.IsDevicesErrorVisible && !vm.IsDevicesHintVisible,
+            "devices rows: other state panels hidden");
+        Eq("devices rows: badge", "已加载", vm.DevicesListBadgeText);
+        Eq("devices rows: badge colour", "#15805E", vm.DevicesListBadgeColor);
+        Eq("devices rows: summary",
+            "revision 12 · source account_replica · scope issuer.test / acct-1 · selfNodeId node-self",
+            vm.DevicesListSummaryText);
+        Eq("devices rows: count", "共 3 台已确认设备", vm.DevicesCountText);
+        Eq("devices rows: empty text unused", "Account state 已加载，但确认快照中没有设备（available=true, devices=[]）。这不是错误。",
+            vm.DevicesEmptyText);
+        Check(vm.IsDevicesToolbarVisible && vm.IsDeviceSearchEnabled, "devices rows: filter enabled when devices exist");
+
+        Check(vm.DeviceItems.Count == 3, "devices rows: one row per device, order kept");
+        var first = vm.DeviceItems[0];
+        Eq("devices rows: first index", "01", first.Index);
+        Eq("devices rows: first display name", "Other Device", first.DisplayName);
+        Eq("devices rows: first node id", "node-other", first.NodeId);
+        Eq("devices rows: first node id text", "nodeId node-other", first.NodeIdText);
+        Check(!first.IsSelf, "devices rows: other device is not self");
+        Eq("devices rows: other badge empty", "", first.BadgeText);
+        Eq("devices rows: first revisions", "nameRevision 0 · preferenceRevision 0 · renameConflictCount 0", first.RevisionsText);
+        Check(!first.HasRenameConflicts && first.RenameConflictBadgeText.Length == 0, "devices rows: no conflict badge for zero conflicts");
+
+        var self = vm.DeviceItems[1];
+        Eq("devices rows: self index", "02", self.Index);
+        Eq("devices rows: self display name", "Laptop", self.DisplayName);
+        Check(self.IsSelf, "devices rows: self matched by selfNodeId");
+        Eq("devices rows: self badge", "本机", self.BadgeText);
+        Eq("devices rows: self badge bg", "#E8F7F1", self.BadgeBackground);
+        Eq("devices rows: self badge fg", "#15805E", self.BadgeForeground);
+        Eq("devices rows: self revisions", "nameRevision 7 · preferenceRevision 2 · renameConflictCount 1", self.RevisionsText);
+        Check(self.HasRenameConflicts, "devices rows: self has rename conflicts");
+        Eq("devices rows: self conflict badge", "改名冲突 1", self.RenameConflictBadgeText);
+
+        var fallback = vm.DeviceItems[2];
+        Eq("devices rows: blank displayName falls back to nodeId", "node-blank", fallback.DisplayName);
+        Check(!fallback.IsSelf, "devices rows: fallback device is not self");
+        Eq("devices rows: fallback index", "03", fallback.Index);
+
+        vm.DeviceSearchQuery = "other";
+        Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].NodeId == "node-other", "devices filter: matches display name case-insensitively");
+        Check(vm.IsDevicesListVisible && !vm.IsDevicesFilterEmptyVisible, "devices filter: list stays visible with one match");
+        Eq("devices filter: count with match", "共 3 台已确认设备 · 匹配 1", vm.DevicesCountText);
+        vm.DeviceSearchQuery = "NODE-SELF";
+        Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].IsSelf, "devices filter: matches nodeId");
+        vm.DeviceSearchQuery = "zzz-no-device";
+        Check(vm.DeviceItems.Count == 0, "devices filter: no match yields no rows");
+        Check(!vm.IsDevicesListVisible && vm.IsDevicesFilterEmptyVisible, "devices filter: filter-empty panel visible on no match");
+        Check(vm.IsDevicesToolbarVisible, "devices filter: toolbar/search remains visible so the filter can be cleared");
+        Eq("devices filter: empty text", "没有匹配的设备，试试清空筛选。", vm.DevicesFilterEmptyText);
+        Eq("devices filter: count with no match", "共 3 台已确认设备 · 匹配 0", vm.DevicesCountText);
+        vm.DeviceSearchQuery = "   ";
+        Check(vm.DeviceItems.Count == 3, "devices filter: whitespace treated as empty query");
+        Eq("devices filter: count after clear", "共 3 台已确认设备", vm.DevicesCountText);
+
+        // Pure row derivation: only available=true produces rows.
+        Check(DashboardPresentation.BuildDevices(null).Count == 0, "build devices: null yields no rows");
+        Check(DashboardPresentation.BuildDevices(TestData.DevicesEmpty()).Count == 0, "build devices: available empty yields no rows");
+        Check(DashboardPresentation.BuildDevices(TestData.DevicesUnavailable()).Count == 0, "build devices: unavailable yields no rows");
+        Check(DashboardPresentation.BuildDevices(TestData.DevicesError()).Count == 0, "build devices: error yields no rows");
+        var rows = DashboardPresentation.BuildDevices(TestData.DevicesAvailable(TestData.Device("n1", "")));
+        Check(rows.Count == 1 && rows[0].DisplayName == "n1", "build devices: blank displayName falls back to nodeId");
+        return Task.CompletedTask;
+    }
+
+    private static Task DevicesStatesAsync()
+    {
+        // available=true with devices=[] is a real empty confirmed snapshot, not unavailable/error.
+        var vm = new DashboardViewModel();
+        vm.Apply(Snapshot(devices: TestData.DevicesEmpty()));
+        Check(vm.IsDevicesEmptyVisible, "devices empty: empty panel visible");
+        Check(!vm.IsDevicesListVisible && !vm.IsDevicesUnavailableVisible && !vm.IsDevicesErrorVisible && !vm.IsDevicesHintVisible,
+            "devices empty: other panels hidden");
+        Eq("devices empty: badge", "已加载", vm.DevicesListBadgeText);
+        Eq("devices empty: summary",
+            "revision 12 · source account_replica · scope issuer.test / acct-1 · selfNodeId node-self",
+            vm.DevicesListSummaryText);
+        Eq("devices empty: count", "共 0 台已确认设备", vm.DevicesCountText);
+        Check(vm.DeviceItems.Count == 0, "devices empty: no device rows");
+        Check(!vm.IsDevicesToolbarVisible && !vm.IsDeviceSearchEnabled, "devices empty: filter disabled with zero devices");
+
+        // available=false means Account state is not configured: a normal result, not an error.
+        vm.Apply(Snapshot(devices: TestData.DevicesUnavailable()));
+        Check(vm.IsDevicesUnavailableVisible, "devices unavailable: unavailable panel visible");
+        Check(!vm.IsDevicesEmptyVisible && !vm.IsDevicesErrorVisible && !vm.IsDevicesListVisible && !vm.IsDevicesHintVisible,
+            "devices unavailable: empty/error/list panels hidden");
+        Eq("devices unavailable: badge", "未配置账户", vm.DevicesListBadgeText);
+        Eq("devices unavailable: badge colour", "#A35B17", vm.DevicesListBadgeColor);
+        Eq("devices unavailable: summary",
+            "available=false · unavailableReason=account_state_not_configured · source account_replica",
+            vm.DevicesListSummaryText);
+        Eq("devices unavailable: title", "Account state 未配置（不是错误）", vm.DevicesUnavailableTitleText);
+        Eq("devices unavailable: reason", "available=false · unavailableReason=account_state_not_configured", vm.DevicesUnavailableReasonText);
+        Has("devices unavailable: copy says not an error", "不是调用失败", vm.DevicesUnavailableText);
+        Has("devices unavailable: copy says not empty", "不是空设备列表", vm.DevicesUnavailableText);
+        Has("devices unavailable: hint names dashboard flag", "--account-state <file>", vm.DevicesUnavailableHintText);
+        Has("devices unavailable: hint names kitx node form", "kitx node --stdio --account-state <file>", vm.DevicesUnavailableHintText);
+        Has("devices unavailable: hint names kitx-node form", "kitx-node --stdio --account-state <file>", vm.DevicesUnavailableHintText);
+        Has("devices unavailable: hint says no env lookup", "不会自动读 KITX_ACCOUNT_STATE", vm.DevicesUnavailableHintText);
+        Eq("devices unavailable: count empty", "", vm.DevicesCountText);
+        Check(vm.DeviceItems.Count == 0, "devices unavailable: no device rows fabricated");
+        Check(!vm.IsDeviceSearchEnabled, "devices unavailable: filter disabled");
+
+        // A devices.list call error must not masquerade as an empty snapshot.
+        vm.Apply(Snapshot(devices: TestData.DevicesError("protocol.error", "bad devices payload")));
+        Check(vm.IsDevicesErrorVisible, "devices error: error panel visible");
+        Check(!vm.IsDevicesEmptyVisible && !vm.IsDevicesListVisible && !vm.IsDevicesUnavailableVisible && !vm.IsDevicesHintVisible,
+            "devices error: empty/list/unavailable panels hidden");
+        Eq("devices error: badge", "读取失败", vm.DevicesListBadgeText);
+        Eq("devices error: badge colour", "#B4473D", vm.DevicesListBadgeColor);
+        Eq("devices error: summary", "devices.list 调用失败 · protocol.error: bad devices payload", vm.DevicesListSummaryText);
+        Eq("devices error: title", "读取设备列表失败", vm.DevicesErrorTitleText);
+        Eq("devices error: text",
+            "devices.list 调用失败：protocol.error: bad devices payload。这不是空设备列表，也不代表账户没有设备；请检查 Node 连接/协议版本后重试刷新。",
+            vm.DevicesErrorText);
+        Eq("devices error: count empty", "", vm.DevicesCountText);
+        Check(vm.DeviceItems.Count == 0, "devices error: no device rows fabricated");
+
+        // Connected snapshot without a devices result yet.
+        vm.Apply(Snapshot());
+        Check(vm.IsDevicesHintVisible, "devices hint: connected without devices shows hint");
+        Eq("devices hint: badge", "未读取", vm.DevicesListBadgeText);
+        Eq("devices hint: summary", "尚未读取 devices.list。", vm.DevicesListSummaryText);
+        Eq("devices hint: text", "当前快照还没有 devices.list 结果，点击刷新重新读取。", vm.DevicesHintText);
+
+        // Disconnected snapshot ignores any stale devices payload.
+        vm.Apply(Snapshot(connected: false, devices: TestData.DevicesAvailable(TestData.Device("node-self", "Laptop"))));
+        Check(vm.IsDevicesHintVisible, "devices hint: disconnected shows hint");
+        Check(!vm.IsDevicesListVisible && vm.DeviceItems.Count == 0, "devices hint: disconnected ignores stale devices");
+        Eq("devices hint: disconnected badge", "未连接", vm.DevicesListBadgeText);
+        Eq("devices hint: disconnected summary", "devices.list · 等待连接", vm.DevicesListSummaryText);
+        Eq("devices hint: disconnected text", "连接 Node 后，这里显示 devices.list 返回的已确认账户设备。", vm.DevicesHintText);
+
+        vm.Apply(Snapshot(connected: false, connecting: true, hasSession: false));
+        Eq("devices hint: connecting badge", "等待连接", vm.DevicesListBadgeText);
+        Eq("devices hint: connecting summary", "正在等待 Node 连接…", vm.DevicesListSummaryText);
+        Eq("devices hint: connecting text", "正在连接 Node，连接完成后读取 devices.list…", vm.DevicesHintText);
+
+        // Account state CLI selection shown in Settings; default never implies env lookup.
+        var withState = new DashboardViewModel(accountStatePath: "C:/temp/account-state.json");
+        Eq("settings account state path", "C:/temp/account-state.json", withState.SettingsAccountStateText);
+        Has("settings account state hint flag", "--account-state <file>", withState.SettingsAccountStateHintText);
+        var withoutState = new DashboardViewModel();
+        Has("settings account state default", "未指定", withoutState.SettingsAccountStateText);
+        Has("settings account state default mentions unavailable", "account_state_not_configured", withoutState.SettingsAccountStateText);
+        Has("settings account state no env", "不读取 KITX_ACCOUNT_STATE", withoutState.SettingsAccountStateHintText);
+        return Task.CompletedTask;
+    }
+
+    private static async Task DevicesControllerIntegrationAsync()
+    {
+        var session = new FakeDashboardSession
+        {
+            Capabilities = TestData.Caps(TestData.InfoCap(), TestData.ImageCap()),
+            Grants = TestData.NoGrants(),
+            Invocations = TestData.Invocations(),
+            Audit = TestData.Audit(),
+        };
+        session.ConnectHandler = _ =>
+        {
+            session.ReadyInfo = TestData.Ready(capabilityCount: 2);
+            session.MarkConnected();
+            return Task.CompletedTask;
+        };
+        session.InvokeHandler = (request, _) => Task.FromResult(
+            request.Capability == "kitx.system.info" ? TestData.SuccessInvoke() : TestData.FailedInvoke());
+        session.ListDevicesHandler = _ => Task.FromResult(TestData.DevicesResult(
+            TestData.Device("node-other", "Other Device"),
+            TestData.Device("node-self", "Laptop", 7, 2, 1)));
+
+        var controller = new DashboardController((_, _) => session);
+        await using var controllerScope = controller;
+        var vm = new DashboardViewModel(controller, nodePath: "fake-node");
+        vm.Apply(controller.GetSnapshot());
+        await vm.ConnectAsync();
+
+        Check(vm.IsDevicesListVisible && vm.DeviceItems.Count == 2, "devices integration: connect fills the device list");
+        Check(vm.DeviceItems[1].IsSelf && vm.DeviceItems[1].BadgeText == "本机", "devices integration: self badge from selfNodeId");
+        Check(session.ListDevicesCalls == 1, "devices integration: one devices.list call on connect");
+        Check(vm.SelectedCapabilityKey == "kitx.system.info@1" && vm.CanInvokeSelected,
+            "devices integration: toolbox still auto-selects the preferred capability");
+
+        await vm.InvokeSelectedAsync();
+        var snap = controller.GetSnapshot();
+        Check(snap.LastInvoke is not null && snap.InvokeAttempt == 1, "devices integration: invoke still works alongside devices");
+        Check(session.ListDevicesCalls == 2, "devices integration: post-invoke refresh re-reads devices.list");
+
+        // Refresh -> available empty.
+        session.ListDevicesHandler = _ => Task.FromResult(TestData.DevicesResult());
+        await vm.RefreshAsync();
+        Check(vm.IsDevicesEmptyVisible && vm.DeviceItems.Count == 0, "devices integration: refresh shows available empty state");
+        Check(vm.SelectedCapabilityKey == "kitx.system.info@1" && vm.CanInvokeSelected, "devices integration: refresh keeps toolbox selection");
+
+        // Refresh -> unavailable (not error).
+        session.ListDevicesHandler = _ => Task.FromResult(new NodeDevicesListResult(false, "account_replica", null, null, null,
+            Array.Empty<NodeDeviceSummary>(), "account_state_not_configured"));
+        await vm.RefreshAsync();
+        Check(vm.IsDevicesUnavailableVisible && !vm.IsDevicesErrorVisible && !vm.IsDevicesEmptyVisible,
+            "devices integration: refresh shows the unavailable state, not empty/error");
+        Check(controller.GetSnapshot().IsConnected, "devices integration: unavailable does not disconnect");
+
+        // Refresh -> explicit error (still connected, toolbox intact).
+        session.ListDevicesHandler = _ => throw new NodeIpcException("protocol.error", "devices.list payload rejected");
+        await vm.RefreshAsync();
+        Check(vm.IsDevicesErrorVisible && !vm.IsDevicesEmptyVisible && !vm.IsDevicesUnavailableVisible,
+            "devices integration: call error shows the error state, not empty");
+        Has("devices integration: error text carries code", "protocol.error", vm.DevicesErrorText);
+        Check(controller.GetSnapshot().IsConnected, "devices integration: protocol error keeps the connection");
+        Check(vm.SelectedCapabilityKey == "kitx.system.info@1" && vm.CanInvokeSelected,
+            "devices integration: toolbox remains usable after device error");
+        await vm.InvokeSelectedAsync();
+        Check(controller.GetSnapshot().LastInvokeAttempt == 2, "devices integration: invoke after device error still works");
+
+        // Device filter survives unrelated snapshot updates until cleared.
+        session.ListDevicesHandler = _ => Task.FromResult(TestData.DevicesResult(
+            TestData.Device("node-other", "Other Device"), TestData.Device("node-self", "Laptop")));
+        await vm.RefreshAsync();
+        vm.DeviceSearchQuery = "laptop";
+        Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].IsSelf, "devices integration: filter selects the self row");
+        await vm.RefreshAsync();
+        Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].IsSelf, "devices integration: filter survives refresh");
+        vm.DeviceSearchQuery = "";
+        Check(vm.DeviceItems.Count == 2, "devices integration: clearing the filter restores all rows");
+
+        await vm.DisconnectAsync();
+        Check(vm.IsDevicesHintVisible && vm.DeviceItems.Count == 0, "devices integration: disconnect clears device rows");
+        Check(vm.SelectedCapabilityKey is null, "devices integration: disconnect still resets the toolbox");
     }
 }

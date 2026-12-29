@@ -20,6 +20,12 @@ public sealed record DashboardStateSnapshot
     public NodeGrantsResult? Grants { get; init; }
     public NodeInvocationsListResult? Invocations { get; init; }
     public NodeAuditListResult? Audit { get; init; }
+    /// <summary>
+    /// Latest devices.list state of this connection. Null when disconnected or when no read has
+    /// completed yet. Available with zero devices, Unavailable (for example no Account state
+    /// configured) and Error (call failed) are three distinct states; see <see cref="DashboardDevicesSnapshot"/>.
+    /// </summary>
+    public DashboardDevicesSnapshot? Devices { get; init; }
     public NodeInvokeResult? LastInvoke { get; init; }
     public string? LastInvokeCapability { get; init; }
     /// <summary>Id of the latest invocation that was accepted and sent to the Node (0 = none yet).</summary>
@@ -58,6 +64,7 @@ public sealed class DashboardController : IAsyncDisposable
     private long _invokeAttempt;
     private long _lastInvokeAttempt;
     private string? _inFlightInvokeRequestId;
+    private DashboardDevicesSnapshot? _devices;
     private NodeConnectionState _state = NodeConnectionState.Disconnected;
 
     /// <summary>Test hook: number of cancellation scopes created (each must also be disposed).</summary>
@@ -103,6 +110,7 @@ public sealed class DashboardController : IAsyncDisposable
                 Grants = connected ? session!.Grants : null,
                 Invocations = connected ? session!.Invocations : null,
                 Audit = connected ? session!.Audit : null,
+                Devices = connected ? _devices : null,
                 LastInvoke = _lastInvoke,
                 LastInvokeCapability = _lastInvokeCapability,
                 InvokeAttempt = _invokeAttempt,
@@ -161,6 +169,7 @@ public sealed class DashboardController : IAsyncDisposable
             _connectionMessage = null;
             _operationMessage = null;
             _inFlightInvokeRequestId = null;
+            _devices = null;
             ClearLastInvokeLocked();
         }
 
@@ -221,6 +230,7 @@ public sealed class DashboardController : IAsyncDisposable
         {
             await session.ConnectAsync(scopeToken).ConfigureAwait(false);
             await session.RefreshOverviewAsync(scopeToken).ConfigureAwait(false);
+            var devices = await ReadDevicesAsync(session, scopeToken).ConfigureAwait(false);
 
             lock (_gate)
             {
@@ -232,6 +242,7 @@ public sealed class DashboardController : IAsyncDisposable
                         _state = NodeConnectionState.Connected;
                         _connectionMessage = null;
                         _operationMessage = null;
+                        _devices = devices;
                         success = true;
                     }
                     else
@@ -304,6 +315,7 @@ public sealed class DashboardController : IAsyncDisposable
             _connectionMessage = null;
             _operationMessage = null;
             _inFlightInvokeRequestId = null;
+            _devices = null;
             ClearLastInvokeLocked();
         }
 
@@ -366,11 +378,13 @@ public sealed class DashboardController : IAsyncDisposable
         try
         {
             await session.RefreshOverviewAsync(token).ConfigureAwait(false);
+            var devices = await ReadDevicesAsync(session, token).ConfigureAwait(false);
             var completed = false;
             lock (_gate)
             {
                 if (generation == _generation && ReferenceEquals(_session, session))
                 {
+                    _devices = devices;
                     _refreshing = false;
                     _connectionMessage = null;
                     _operationMessage = null;
@@ -535,10 +549,12 @@ public sealed class DashboardController : IAsyncDisposable
             try
             {
                 await session.RefreshOverviewAsync(token).ConfigureAwait(false);
+                var devices = await ReadDevicesAsync(session, token).ConfigureAwait(false);
                 lock (_gate)
                 {
                     if (generation == _generation && ReferenceEquals(_session, session))
                     {
+                        _devices = devices;
                         _invoking = false;
                         _connectionMessage = null;
                         _operationMessage = null;
@@ -639,6 +655,7 @@ public sealed class DashboardController : IAsyncDisposable
         _connectionMessage = message ?? "Node 连接已断开（进程退出或 transport 关闭）。";
         _operationMessage = null;
         _inFlightInvokeRequestId = null;
+        _devices = null;
         ClearLastInvokeLocked();
         _session = null;
         released = session;
@@ -679,6 +696,25 @@ public sealed class DashboardController : IAsyncDisposable
     {
         session.StateChanged -= OnSessionStateChanged;
         await QuietDisposeAsync(session).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Read devices.list and normalize the result for the snapshot. available=false and an empty
+    /// available=true list stay distinct. A non-transport Node error (for example protocol.error)
+    /// becomes an explicit Devices error state instead of an empty list; transport failures still
+    /// propagate so the caller applies the existing disconnect semantics.
+    /// </summary>
+    private static async Task<DashboardDevicesSnapshot> ReadDevicesAsync(IDashboardNodeSession session, CancellationToken token)
+    {
+        try
+        {
+            var result = await session.ListDevicesAsync(token).ConfigureAwait(false);
+            return DashboardDevicesSnapshot.FromResult(result);
+        }
+        catch (NodeIpcException exception) when (!IsTransportFailure(exception))
+        {
+            return DashboardDevicesSnapshot.FromError(exception.Code, exception.Message);
+        }
     }
 
     /// <summary>

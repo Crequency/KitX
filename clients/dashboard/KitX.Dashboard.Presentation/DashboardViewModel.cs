@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Text.Json;
 using KitX.Console.Node;
 using KitX.Dashboard.Core;
@@ -20,6 +21,9 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     private readonly string? _devTestIdentity;
     private DashboardStateSnapshot _snapshot = new();
     private IReadOnlyList<ActivityItem> _activityItems;
+    private IReadOnlyList<DeviceItem> _allDeviceItems = Array.Empty<DeviceItem>();
+    private IReadOnlyList<DeviceItem> _filteredDeviceItems = Array.Empty<DeviceItem>();
+    private string _deviceSearchQuery = string.Empty;
     private IReadOnlyList<CapabilityItem> _allCapabilityItems = Array.Empty<CapabilityItem>();
     private IReadOnlyList<CapabilityItem> _filteredCapabilities = Array.Empty<CapabilityItem>();
     private string _searchQuery = string.Empty;
@@ -29,12 +33,14 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     private string _inputValidationMessage = string.Empty;
     private string _currentPage = "home";
     private string _nodePath = string.Empty;
+    private readonly string _accountStatePath;
 
-    public DashboardViewModel(DashboardController? controller = null, string? devTestIdentity = null, string? nodePath = null)
+    public DashboardViewModel(DashboardController? controller = null, string? devTestIdentity = null, string? nodePath = null, string? accountStatePath = null)
     {
         _controller = controller;
         _devTestIdentity = devTestIdentity;
         _nodePath = nodePath ?? string.Empty;
+        _accountStatePath = string.IsNullOrWhiteSpace(accountStatePath) ? string.Empty : accountStatePath.Trim();
         _activityItems = DashboardPresentation.BuildActivity(_snapshot);
     }
 
@@ -282,6 +288,148 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
         ? (CapabilityCount?.ToString() ?? "—") + " 项能力 · " + (GrantTotal?.ToString() ?? "—")
           + " 个 grant（生效 " + ActiveGrants + "）"
         : "—";
+
+    // ------------------------------------------------------------------ devices · account device list (devices.list)
+
+    private DashboardDevicesSnapshot? DevicesSnapshot => Connected ? _snapshot.Devices : null;
+
+    public string AccountStatePath => _accountStatePath;
+
+    public string SettingsAccountStateText => string.IsNullOrWhiteSpace(_accountStatePath)
+        ? "未指定（Node 未加载 Account state；devices.list 返回 available=false · account_state_not_configured）"
+        : _accountStatePath;
+
+    public string SettingsAccountStateHintText =>
+        "--account-state <file> 原样透传给 Node；未指定时保持默认，不读取 KITX_ACCOUNT_STATE，也不自动扫描文件。";
+
+    public IReadOnlyList<DeviceItem> DeviceItems => _filteredDeviceItems;
+
+    private bool IsDeviceQueryEmpty => _deviceSearchQuery.Trim().Length == 0;
+
+    public string DeviceSearchQuery
+    {
+        get => _deviceSearchQuery;
+        set
+        {
+            var next = value ?? string.Empty;
+            if (string.Equals(next, _deviceSearchQuery, StringComparison.Ordinal))
+                return;
+            _deviceSearchQuery = next;
+            ApplyDeviceFilter();
+            OnPropertyChanged(string.Empty);
+        }
+    }
+
+    public bool IsDevicesToolbarVisible => DevicesSnapshot is { IsAvailable: true } && _allDeviceItems.Count > 0;
+
+    public bool IsDeviceSearchEnabled => IsDevicesToolbarVisible;
+
+    public bool IsDevicesListVisible => DevicesSnapshot is { IsAvailable: true } && _filteredDeviceItems.Count > 0;
+
+    public bool IsDevicesEmptyVisible => DevicesSnapshot is { IsAvailable: true } && _allDeviceItems.Count == 0;
+
+    public bool IsDevicesFilterEmptyVisible => DevicesSnapshot is { IsAvailable: true }
+        && _allDeviceItems.Count > 0 && _filteredDeviceItems.Count == 0;
+
+    public bool IsDevicesUnavailableVisible => DevicesSnapshot is { IsUnavailable: true };
+
+    public bool IsDevicesErrorVisible => DevicesSnapshot is { IsError: true };
+
+    public bool IsDevicesHintVisible => DevicesSnapshot is null
+        || (!DevicesSnapshot.IsAvailable && !DevicesSnapshot.IsUnavailable && !DevicesSnapshot.IsError);
+
+    public string DevicesHintText => IsConnecting
+        ? "正在连接 Node，连接完成后读取 devices.list…"
+        : Connected
+            ? "当前快照还没有 devices.list 结果，点击刷新重新读取。"
+            : "连接 Node 后，这里显示 devices.list 返回的已确认账户设备。";
+
+    public string DevicesListBadgeText => DevicesSnapshot switch
+    {
+        null => IsConnecting ? "等待连接" : Connected ? "未读取" : "未连接",
+        { IsAvailable: true } => "已加载",
+        { IsUnavailable: true } => "未配置账户",
+        _ => "读取失败",
+    };
+
+    public string DevicesListBadgeColor => DevicesSnapshot switch
+    {
+        { IsAvailable: true } => "#15805E",
+        { IsUnavailable: true } => "#A35B17",
+        { IsError: true } => "#B4473D",
+        _ => "#66768C",
+    };
+
+    public string DevicesListSummaryText
+    {
+        get
+        {
+            var devices = DevicesSnapshot;
+            if (devices is null)
+                return IsConnecting ? "正在等待 Node 连接…" : Connected ? "尚未读取 devices.list。" : "devices.list · 等待连接";
+            if (devices.IsAvailable)
+                return "revision " + (devices.Revision?.ToString(CultureInfo.InvariantCulture) ?? "—")
+                    + " · source " + (devices.Source ?? "—")
+                    + " · scope " + (devices.IssuerId ?? "—") + " / " + (devices.AccountId ?? "—")
+                    + " · selfNodeId " + (devices.SelfNodeId ?? "—");
+            if (devices.IsUnavailable)
+                return "available=false · unavailableReason=" + (devices.UnavailableReason ?? "—")
+                    + " · source " + (devices.Source ?? "—");
+            return "devices.list 调用失败 · " + (devices.ErrorCode ?? "unknown") + ": " + (devices.ErrorMessage ?? "未返回错误说明");
+        }
+    }
+
+    public string DevicesCountText
+    {
+        get
+        {
+            if (DevicesSnapshot is not { IsAvailable: true })
+                return string.Empty;
+            if (_allDeviceItems.Count == 0)
+                return "共 0 台已确认设备";
+            return IsDeviceQueryEmpty
+                ? "共 " + _allDeviceItems.Count + " 台已确认设备"
+                : "共 " + _allDeviceItems.Count + " 台已确认设备 · 匹配 " + _filteredDeviceItems.Count;
+        }
+    }
+
+    public string DevicesEmptyText =>
+        "Account state 已加载，但确认快照中没有设备（available=true, devices=[]）。这不是错误。";
+
+    public string DevicesFilterEmptyText => "没有匹配的设备，试试清空筛选。";
+
+    public string DevicesUnavailableTitleText => "Account state 未配置（不是错误）";
+
+    public string DevicesUnavailableReasonText
+    {
+        get
+        {
+            var devices = DevicesSnapshot;
+            return devices is { IsUnavailable: true }
+                ? "available=false · unavailableReason=" + (devices.UnavailableReason ?? "—")
+                : string.Empty;
+        }
+    }
+
+    public string DevicesUnavailableText =>
+        "Node 没有注入 AccountResolver：devices.list 正常返回 available=false。这不是调用失败，也不是空设备列表。";
+
+    public string DevicesUnavailableHintText =>
+        "配置方式：Node 启动时显式传入 --account-state <file>（如 kitx node --stdio --account-state <file> 或 kitx-node --stdio --account-state <file>），再重新连接或刷新；Dashboard 的 --account-state <file> 会原样透传。Node 只读取启动时加载的 confirmed snapshot，不会自动读 KITX_ACCOUNT_STATE。";
+
+    public string DevicesErrorTitleText => "读取设备列表失败";
+
+    public string DevicesErrorText
+    {
+        get
+        {
+            var devices = DevicesSnapshot;
+            if (devices is not { IsError: true })
+                return string.Empty;
+            return "devices.list 调用失败：" + (devices.ErrorCode ?? "unknown") + ": " + (devices.ErrorMessage ?? "未返回错误说明")
+                + "。这不是空设备列表，也不代表账户没有设备；请检查 Node 连接/协议版本后重试刷新。";
+        }
+    }
 
     // ------------------------------------------------------------------ toolbox catalogue
 
@@ -535,11 +683,21 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     {
         _snapshot = snapshot;
         _activityItems = DashboardPresentation.BuildActivity(snapshot);
+        _allDeviceItems = DashboardPresentation.BuildDevices(snapshot.IsConnected ? snapshot.Devices : null);
+        ApplyDeviceFilter();
         if (Connected)
             RefreshCapabilitiesFromSnapshot();
         else
             ResetToolboxForDisconnected();
         OnPropertyChanged(string.Empty);
+    }
+
+    private void ApplyDeviceFilter()
+    {
+        var query = _deviceSearchQuery.Trim();
+        _filteredDeviceItems = query.Length == 0
+            ? _allDeviceItems.ToList()
+            : _allDeviceItems.Where(item => item.SearchText.Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
     }
 
     private void RefreshCapabilitiesFromSnapshot()
@@ -629,7 +787,8 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
                 + " principal=" + (ready?.Principal?.Id ?? "—")
                 + " capabilities=" + (snapshot.Capabilities?.Capabilities.Count.ToString() ?? "—")
                 + " grants=" + (snapshot.Grants?.Total.ToString() ?? "—")
-                + " isolated=" + (ready?.IsolatedTestIdentity == true ? "true" : "false"));
+                + " isolated=" + (ready?.IsolatedTestIdentity == true ? "true" : "false")
+                + " devices=" + DescribeDevicesForLog(snapshot.Devices));
         }
         else if (snapshot.ConnectionMessage is not null)
         {
@@ -658,7 +817,8 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
             System.Console.WriteLine("[dashboard] refreshed capabilities=" + (snapshot.Capabilities?.Capabilities.Count.ToString() ?? "—")
                 + " grants=" + (snapshot.Grants?.Total.ToString() ?? "—")
                 + " invocations=" + (snapshot.Invocations?.Total.ToString() ?? "—")
-                + " audit=" + (snapshot.Audit?.Total.ToString() ?? "—"));
+                + " audit=" + (snapshot.Audit?.Total.ToString() ?? "—")
+                + " devices=" + DescribeDevicesForLog(snapshot.Devices));
         }
         else if (snapshot.OperationMessage is not null)
         {
@@ -737,6 +897,17 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
             System.Console.WriteLine("[dashboard] invoke blocked: " + after.OperationMessage);
         }
         Apply(after);
+    }
+
+    private static string DescribeDevicesForLog(DashboardDevicesSnapshot? devices)
+    {
+        if (devices is null)
+            return "none";
+        if (devices.IsAvailable)
+            return devices.Devices.Count.ToString(CultureInfo.InvariantCulture);
+        if (devices.IsUnavailable)
+            return "unavailable(" + (devices.UnavailableReason ?? "—") + ")";
+        return "error(" + (devices.ErrorCode ?? "unknown") + ")";
     }
 
     private static NodeCapabilityInfo? FindCapability(DashboardStateSnapshot snapshot, string key) =>

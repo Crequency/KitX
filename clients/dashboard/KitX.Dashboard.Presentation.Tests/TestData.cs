@@ -1,5 +1,6 @@
 using System.Text.Json;
 using KitX.Console.Node;
+using KitX.Dashboard.Core;
 
 namespace KitX.Dashboard.Presentation.Tests;
 
@@ -45,6 +46,27 @@ internal static class TestData
         new("0.1.0-test", "1.0.0-test", "node-test", capabilities);
 
     public static NodeGrantsResult NoGrants() => new(Array.Empty<NodeGrant>(), 0, 0);
+
+    public static NodeDeviceSummary Device(string nodeId, string displayName = "", long nameRevision = 0,
+        long preferenceRevision = 0, int renameConflictCount = 0) =>
+        new(nodeId, displayName, nameRevision, preferenceRevision, renameConflictCount);
+
+    public static NodeDevicesListResult DevicesResult(params NodeDeviceSummary[] devices) =>
+        new(true, "account_replica", new NodeAccountScope("issuer.test", "acct-1"), "node-self", 12, devices, null);
+
+    public static DashboardDevicesSnapshot DevicesAvailable(params NodeDeviceSummary[] devices) =>
+        DashboardDevicesSnapshot.FromResult(DevicesResult(devices));
+
+    public static DashboardDevicesSnapshot DevicesEmpty() => DevicesAvailable();
+
+    public static NodeDevicesListResult DevicesUnavailableResult(string reason = "account_state_not_configured") =>
+        new(false, "account_replica", null, null, null, Array.Empty<NodeDeviceSummary>(), reason);
+
+    public static DashboardDevicesSnapshot DevicesUnavailable(string reason = "account_state_not_configured") =>
+        DashboardDevicesSnapshot.FromResult(DevicesUnavailableResult(reason));
+
+    public static DashboardDevicesSnapshot DevicesError(string code = "protocol.error", string message = "devices.list failed") =>
+        DashboardDevicesSnapshot.FromError(code, message);
 
     public static NodeInvocationsListResult Invocations(params NodeInvocationSummary[] items) =>
         new(true, "memory", "1h", 100, items, items.Length, 50, 0, false);

@@ -11,17 +11,29 @@ public sealed class DashboardSession : IDashboardNodeSession
 {
     private readonly NodeIpcClient _client;
 
-    public DashboardSession(string nodePath, string? devTestIdentity = null)
+    public DashboardSession(string nodePath, string? devTestIdentity = null, string? accountStatePath = null)
     {
         if (string.IsNullOrWhiteSpace(nodePath))
             throw new ArgumentException("Node executable path is required.", nameof(nodePath));
 
         NodePath = nodePath.Trim();
         DevTestIdentity = string.IsNullOrWhiteSpace(devTestIdentity) ? null : devTestIdentity.Trim();
+        AccountStatePath = string.IsNullOrWhiteSpace(accountStatePath) ? null : accountStatePath.Trim();
 
-        var options = DevTestIdentity is null
+        var extraArguments = new List<string>();
+        if (DevTestIdentity is not null)
+        {
+            extraArguments.Add("--identity");
+            extraArguments.Add(DevTestIdentity);
+        }
+        if (AccountStatePath is not null)
+        {
+            extraArguments.Add("--account-state");
+            extraArguments.Add(AccountStatePath);
+        }
+        var options = extraArguments.Count == 0
             ? NodeIpcOptions.ForKitxNode(NodePath)
-            : NodeIpcOptions.ForKitxNodeWithIsolatedTestIdentity(NodePath, DevTestIdentity);
+            : NodeIpcOptions.ForKitxNode(NodePath, extraArguments);
         _client = new NodeIpcClient(options);
         _client.StateChanged += OnClientStateChanged;
     }
@@ -30,6 +42,12 @@ public sealed class DashboardSession : IDashboardNodeSession
 
     /// <summary>Only set by an explicit developer/test CLI opt-in. Null means default u-local.</summary>
     public string? DevTestIdentity { get; }
+
+    /// <summary>
+    /// Optional account state file explicitly chosen on the Dashboard CLI. It is forwarded verbatim as
+    /// Node's own --account-state flag; null keeps Node's default (no account state, no env lookup).
+    /// </summary>
+    public string? AccountStatePath { get; }
 
     public event EventHandler<NodeConnectionStateChangedEventArgs>? StateChanged;
 
@@ -67,6 +85,18 @@ public sealed class DashboardSession : IDashboardNodeSession
         Grants = grants;
         Invocations = invocations;
         Audit = audit;
+    }
+
+    /// <summary>
+    /// Read-only devices.list call. Returns the Node result as-is (available=false with an
+    /// unavailableReason is a normal result; available=true with devices=[] is a real empty snapshot).
+    /// Protocol/transport failures throw <see cref="NodeIpcException"/> and are classified by the caller.
+    /// </summary>
+    public async Task<NodeDevicesListResult> ListDevicesAsync(CancellationToken cancellationToken = default)
+    {
+        if (!IsConnected)
+            throw new InvalidOperationException("The local Node is not connected.");
+        return await _client.ListDevicesAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
