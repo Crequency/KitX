@@ -2,6 +2,13 @@
 
 2026-12-17 · 责任人 `m0-ci-engineering`（M0 D + M0 `6）· 入口：[engineering/README.md](../README.md)
 
+## 2026-12-29 补：Dart toolchain 3.14.5 upgrade（仅 M1）
+
+- `.github/workflows/m1-standard.yml`：`dart-lang/setup-dart@v1.9.0`（commit SHA pin 不变）的 `sdk: '3.13.5'` → **`3.14.5`**，step 名与 `dart --version` 断言同步。Dart archive 的 `3.14.5/VERSION` 已核对存在（date 2026-12-22，revision `5c0d316d3a95d591473122071ac829c1b04b2d23`）。
+- `sdk/dart/pubspec.yaml` 的 `environment.sdk` 保持 `'>=3.0.0 <4.0.0'`（**未改**；3.14.5 在范围内，零第三方依赖，`pubspec.lock` 未变）。本轮只 pin CI 工具链，不把包 MSRV 提到 3.14.5。
+- Dart 3.14 breaking changes（`dart:isolate` 实验同步/事件循环 API 回收、`dart:typed_data` SIMD `toString()` 与 `min`/`max` 语义、`@JS` 注解检查、dart2wasm `dart.library.isolate`）均未命中 `sdk/dart`：仅使用 `Uint8List`/`Uint32List`/`ByteData`，无 SIMD / isolate / JS interop；无代码改动。
+- 本地 Dart 仍为 3.13.5，未本地安装 3.14.5；静态核对后由 GitHub Actions M1（windows-latest 真实安装 3.14.5、AOT 编译与三语言 conformance）验证。未触碰 M2–M4、Dashboard、.NET 10 与 Cheese。
+
 ## 2026-12-27 补：Rust toolchain 1.101.0 upgrade
 
 - `rust-toolchain.toml` 1.99.0 → **1.101.0**；M1/M2/M3/M4 四个 workflow 的 setup step、`rustup toolchain install` 与 `rustc` 断言同步到 1.101.0。M0 workflow 走 Cheese，不直接安装 Rust（本轮不碰 `.cheese/` 或 M0 pipeline；其 `.cheese/workspace.json` 仍固定 1.99.0）。
@@ -82,7 +89,7 @@
 ## M1 Standard CI（`.github/workflows/m1-standard.yml`）
 
 - **触发**：push / PR base `dev=main`、`workflow_dispatch`；`windows-latest`、`timeout-minutes: 60`、`permissions: contents: read`、`concurrency: m1-standard-<ref>`；`cancel-in-progress` 只在 `pull_request` 为 true（旧 PR run 取消；push 不取消）。2026-12-27 同步 CI 优化见文首。
-- **工具链**：Rust `1.101.0`（`rustup toolchain install 1.101.0 --profile minimal`；根 `rust-toolchain.toml` 固定）；.NET SDK 10（`actions/setup-dotnet@v6.1.0`，commit SHA pin，`dotnet-version: '10.0.x'`）；Dart `3.13.5`（`dart-lang/setup-dart@v1.9.0`，commit SHA pin，`sdk: '3.13.5'`）。2026-12-17 查 `releases-index.json` 显示 .NET latest SDK `10.0.405`；Dart archive 的 3.13.5 VERSION 存在（date 2026-09-29）。
+- **工具链**：Rust `1.101.0`（`rustup toolchain install 1.101.0 --profile minimal`；根 `rust-toolchain.toml` 固定）；.NET SDK 10（`actions/setup-dotnet@v6.1.0`，commit SHA pin，`dotnet-version: '10.0.x'`）；Dart `3.14.5`（`dart-lang/setup-dart@v1.9.0`，commit SHA pin，`sdk: '3.14.5'`；2026-12-29 由 3.13.5 升级）。2026-12-17 查 `releases-index.json` 显示 .NET latest SDK `10.0.405`；Dart archive 的 3.14.5 VERSION 存在（date 2026-12-22）。
 - **`engineering/ci/m1-dotnet/global.json` 的作用**：KitX 根没有 global.json；多 SDK 并存时 `dotnet --version` 会选 runner 最新（11.x，M0 首跑已见）。该文件 `{ "version": "10.0.100", "rollForward": "latestFeature", "allowPrerelease": false }` 让 .NET muxer 选中已装的 10.0.x；因此 “Record toolchain versions” 与 `dotnet build` 两步的 `working-directory` 均为 `engineering/ci/m1-dotnet`（build 传入 `$env:GITHUB_WORKSPACE/sdk/dotnet/...csproj` 绝对路径）。若版本断言不是 `^10\.` 则提前 exit 1。
 - **构建命令**（除注明外 cwd 为 repo root）：
   - `cargo build --manifest-path sdk/rust/Cargo.toml --lib --bins -j 4 --release`
