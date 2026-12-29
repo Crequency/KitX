@@ -284,6 +284,98 @@ internal static class Program
             )
         );
 
+
+        // ------------------------------------------------------------------
+        // discovery.list (PROTOCOL.md §3.9): read-only discovery snapshot DTO
+        // round-trip + malformed response hardening. Null wire fields stay explicit.
+        // ------------------------------------------------------------------
+        const string discoveryAvailableRaw =
+            """{"available":true,"source":"network_discovery","selfNodeId":"node-discovery-self","nowUnixMs":1766990000000,"tableTtlMs":7000,"peers":[{"nodeId":"node-discovery-peer-a","endpoints":["127.0.0.1:24040","[::1]:24041"],"trust":"discovered","seq":12,"lastAnnouncedUnixMs":1766989999000,"expiresAtUnixMs":1766990006000,"certificateExpiresAtUnixMs":null,"account":null,"fresh":true,"dialable":true},{"nodeId":"node-discovery-peer-b","endpoints":["127.0.0.1:24042"],"trust":"verified","seq":9007199254740993,"lastAnnouncedUnixMs":1766989900000,"expiresAtUnixMs":1766989907000,"certificateExpiresAtUnixMs":1766990100000,"account":{"issuerId":"issuer.test","accountId":"acct-1"},"fresh":false,"dialable":true}],"unavailableReason":null}""";
+        NodeDiscoveryListResult? discoveryAvailable = null;
+        try
+        {
+            discoveryAvailable = NodeIpcClient.ParseDiscoveryListResult(Object(discoveryAvailableRaw));
+        }
+        catch (Exception exception)
+        {
+            _failures++;
+            System.Console.Error.WriteLine("[serialization-smoke] FAIL discovery.list available deserialize: " + exception.GetType().Name);
+        }
+        Check(
+            "discovery.list available wire fields",
+            discoveryAvailable is { Available: true, Source: "network_discovery", SelfNodeId: "node-discovery-self", NowUnixMs: 1766990000000, TableTtlMs: 7000, UnavailableReason: null }
+                && discoveryAvailable.Peers.Count == 2
+                && discoveryAvailable.Peers[0] is { NodeId: "node-discovery-peer-a", Trust: "discovered", Seq: 12, LastAnnouncedUnixMs: 1766989999000, ExpiresAtUnixMs: 1766990006000, CertificateExpiresAtUnixMs: null, Account: null, Fresh: true, Dialable: true }
+                && discoveryAvailable.Peers[0].Endpoints.Count == 2 && discoveryAvailable.Peers[0].Endpoints[0] == "127.0.0.1:24040" && discoveryAvailable.Peers[0].Endpoints[1] == "[::1]:24041"
+                && discoveryAvailable.Peers[1] is { NodeId: "node-discovery-peer-b", Trust: "verified", Seq: 9007199254740993, LastAnnouncedUnixMs: 1766989900000, ExpiresAtUnixMs: 1766989907000, CertificateExpiresAtUnixMs: 1766990100000, Account: { IssuerId: "issuer.test", AccountId: "acct-1" }, Fresh: false, Dialable: true }
+                && discoveryAvailable.Peers[1].Endpoints.Count == 1 && discoveryAvailable.Peers[1].Endpoints[0] == "127.0.0.1:24042"
+        );
+        if (discoveryAvailable is not null)
+        {
+            Check(
+                "discovery.list available round-trip exact shape (explicit nulls, large seq)",
+                JsonSerializer.Serialize(discoveryAvailable, ctx.NodeDiscoveryListResult) == discoveryAvailableRaw
+            );
+        }
+
+        const string discoveryUnavailableRaw =
+            """{"available":false,"source":"network_discovery","selfNodeId":null,"nowUnixMs":1766990000000,"tableTtlMs":null,"peers":[],"unavailableReason":"discovery_not_enabled"}""";
+        var discoveryUnavailable = NodeIpcClient.ParseDiscoveryListResult(Object(discoveryUnavailableRaw));
+        Check(
+            "discovery.list unavailable wire fields",
+            discoveryUnavailable is { Available: false, Source: "network_discovery", SelfNodeId: null, NowUnixMs: 1766990000000, TableTtlMs: null, UnavailableReason: "discovery_not_enabled" }
+                && discoveryUnavailable.Peers.Count == 0
+        );
+        Check(
+            "discovery.list unavailable round-trip exact shape",
+            JsonSerializer.Serialize(discoveryUnavailable, ctx.NodeDiscoveryListResult) == discoveryUnavailableRaw
+        );
+
+        var discoveryFrame = new NodeIpcRequestFrameWire { Protocol = 1, Id = "req-dl", Method = "discovery.list" };
+        Check(
+            "frame discovery.list has no params",
+            JsonSerializer.Serialize(discoveryFrame, ctx.NodeIpcRequestFrameWire)
+                == "{\"protocol\":1,\"id\":\"req-dl\",\"method\":\"discovery.list\"}"
+        );
+
+        Check(
+            "discovery.list peers=null is protocol.error",
+            ThrowsProtocolError(() =>
+                NodeIpcClient.ParseDiscoveryListResult(Object("""{"available":true,"source":"network_discovery","peers":null}"""))
+            )
+        );
+        Check(
+            "discovery.list peers missing is protocol.error",
+            ThrowsProtocolError(() =>
+                NodeIpcClient.ParseDiscoveryListResult(Object("""{"available":true,"source":"network_discovery"}"""))
+            )
+        );
+        Check(
+            "discovery.list malformed peers shape is protocol.error",
+            ThrowsProtocolError(() =>
+                NodeIpcClient.ParseDiscoveryListResult(Object("""{"available":true,"source":"network_discovery","peers":"nope"}"""))
+            )
+        );
+        Check(
+            "discovery.list peer endpoints=null is protocol.error",
+            ThrowsProtocolError(() =>
+                NodeIpcClient.ParseDiscoveryListResult(Object("""{"available":true,"source":"network_discovery","peers":[{"nodeId":"n","endpoints":null}]}"""))
+            )
+        );
+        Check(
+            "discovery.list peer missing endpoints is protocol.error",
+            ThrowsProtocolError(() =>
+                NodeIpcClient.ParseDiscoveryListResult(Object("""{"available":true,"source":"network_discovery","peers":[{"nodeId":"n"}]}"""))
+            )
+        );
+        foreach (var trust in new[] { "discovered", "verified", "shared", "blocked", "revoked" })
+        {
+            var trustPeer = NodeIpcClient.ParseDiscoveryListResult(Object(
+                "{\"available\":true,\"source\":\"network_discovery\",\"selfNodeId\":\"s\",\"nowUnixMs\":1,\"tableTtlMs\":2,\"peers\":[{\"nodeId\":\"p\",\"endpoints\":[],\"trust\":\"" + trust + "\",\"seq\":0,\"lastAnnouncedUnixMs\":1,\"expiresAtUnixMs\":2,\"certificateExpiresAtUnixMs\":null,\"account\":null,\"fresh\":false,\"dialable\":false}],\"unavailableReason\":null}"
+            ));
+            Check("discovery.list trust " + trust + " wire value", trustPeer.Peers.Count == 1 && trustPeer.Peers[0].Trust == trust && !trustPeer.Peers[0].Dialable);
+        }
+
         if (_failures != 0)
         {
             System.Console.Error.WriteLine("[serialization-smoke] FAIL checks=" + _checks + " failures=" + _failures);

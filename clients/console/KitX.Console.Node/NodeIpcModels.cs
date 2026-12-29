@@ -585,3 +585,50 @@ public sealed record NodeDevicesListResult(
     [property: JsonPropertyName("devices")] IReadOnlyList<NodeDeviceSummary> Devices,
     [property: JsonPropertyName("unavailableReason")] string? UnavailableReason
 );
+
+// ---------------------------------------------------------------------------
+// discovery.list (protocol 1 additive; PROTOCOL.md §3.9)
+// Read-only network discovery snapshot. A peer is a signed-announce clue, not an
+// account-confirmed device, not paired/verified trust and never "online" presence.
+// ---------------------------------------------------------------------------
+
+/// <summary>Account key recorded on a discovery peer after a verified handshake; normally null.</summary>
+public sealed record NodeDiscoveryAccount(
+    [property: JsonPropertyName("issuerId")] string IssuerId,
+    [property: JsonPropertyName("accountId")] string AccountId
+);
+
+/// <summary>One discovery table entry projected by the Node (fresh/dialable computed by the Node).</summary>
+public sealed record NodeDiscoveryPeer(
+    [property: JsonPropertyName("nodeId")] string NodeId,
+    [property: JsonPropertyName("endpoints")] IReadOnlyList<string> Endpoints,
+    [property: JsonPropertyName("trust")] string Trust,
+    [property: JsonPropertyName("seq")] ulong Seq,
+    [property: JsonPropertyName("lastAnnouncedUnixMs")] long LastAnnouncedUnixMs,
+    [property: JsonPropertyName("expiresAtUnixMs")] long ExpiresAtUnixMs,
+    [property: JsonPropertyName("certificateExpiresAtUnixMs")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? CertificateExpiresAtUnixMs,
+    [property: JsonPropertyName("account")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] NodeDiscoveryAccount? Account,
+    [property: JsonPropertyName("fresh")] bool Fresh,
+    [property: JsonPropertyName("dialable")] bool Dialable
+);
+
+/// <summary>
+/// discovery.list result. available=false with unavailableReason="discovery_not_enabled" is a
+/// normal ControlResult when the Node was not started with --discover; available=true with
+/// peers=[] means discovery is running but no signed announce is currently in the table.
+/// </summary>
+public sealed record NodeDiscoveryListResult(
+    [property: JsonPropertyName("available")] bool Available,
+    [property: JsonPropertyName("source")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Source,
+    [property: JsonPropertyName("selfNodeId")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? SelfNodeId,
+    [property: JsonPropertyName("nowUnixMs")] long NowUnixMs,
+    [property: JsonPropertyName("tableTtlMs")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? TableTtlMs,
+    [property: JsonPropertyName("peers")] IReadOnlyList<NodeDiscoveryPeer> Peers,
+    [property: JsonPropertyName("unavailableReason")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? UnavailableReason
+);

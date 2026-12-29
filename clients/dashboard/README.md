@@ -30,7 +30,7 @@ Standard、Avalonia 11、FluentAvalonia、Material.Icons 或 Material.Avalonia �
 | KitX.Dashboard.Core.Tests/ | 无头、无外部包的状态机/并发测试：22 场景 239 checks（FakeDashboardSession + Task gate；含 devices.list 状态/原子性/fencing） |
 | KitX.Dashboard.Presentation.Tests/ | 无头呈现层测试：状态/文案、busy、命令可用性、过滤、选中/输入校验、result attempt、controller 集成、设备清单/四态（565 checks） |
 | KitX.Dashboard.Smoke/ | 真正 Node 的 headless selftest；原 18/16 checks 不变，独立模式 --controller-smoke / --fault-smoke / --cancel-smoke / --devices-smoke（30 checks，合成 account state） |
-| KitX.Console.Node.SerializationSmoke/ | Console.Node 的 source-gen wire-shape smoke（38 checks） |
+| KitX.Console.Node.SerializationSmoke/ | Console.Node 的 source-gen wire-shape smoke（53 checks） |
 
 依赖方向：App -> Core -> ..\..\console\KitX.Console.Node（另在 App / Smoke 直接
 ProjectReference Node 以使用 DTO）。没有复制 NodeIpcClient；不引用旧 Dashboard 工程。
@@ -244,7 +244,7 @@ dotnet publish clients/dashboard/KitX.Dashboard.App/KitX.Dashboard.App.csproj -c
 
 **AOT / JSON 状态**：Console.Node source-gen 已完成并清零原 14 条 IL2026/IL3050；最终
 NativeAOT publish（含 TreatWarningsAsErrors）0 warnings / 0 errors；
-无反射 fallback。SerializationSmoke exact-shape 38 checks PASS。
+无反射 fallback。SerializationSmoke exact-shape 53 checks PASS。
 
 ## 无头 Smoke / 测试
 

@@ -19,6 +19,7 @@ pub mod approvals;
 pub mod confirmation;
 pub mod console_api;
 pub mod convert;
+pub mod discovery;
 pub mod lap;
 pub mod listener;
 pub mod node;
@@ -33,6 +34,7 @@ pub mod workflow;
 pub mod workflow_run;
 
 pub use account::{AccountResolver, ReplicaAccountResolver};
+pub use discovery::DiscoverySource;
 pub use lap::{LapStore, LAP_STATE_FILE, LAP_STATUS_SCHEMA};
 pub use listener::{ListenerConfig, ListenerError, ListenerReport, ListenerSnapshot, NodeListener};
 pub use node::{

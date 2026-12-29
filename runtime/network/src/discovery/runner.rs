@@ -256,23 +256,29 @@ impl DiscoveryRunner {
         self.table_ttl_ms
     }
 
+    /// 本机发现身份 NodeId（来自本地 identity 的证书视图）。
+    pub fn local_node_id(&self) -> NodeId {
+        lock_service(&self.service).local_node_id()
+    }
+
+    /// 发现表的只读、可克隆句柄：只暴露 snapshot/local_node_id/table_ttl_ms，
+    /// 不暴露 stop/mark_* 等写操作。组合根可把它注入只读消费者（如 Node 的 `discovery.list`），
+    /// 同时继续由自己持有 runner 并负责停止。
+    pub fn view(&self) -> DiscoveryView {
+        DiscoveryView {
+            service: Arc::clone(&self.service),
+            table_ttl_ms: self.table_ttl_ms,
+        }
+    }
+
     /// 发现表当前快照（按 NodeId 升序）。空表示尚无发现。
     pub fn snapshot(&self) -> Vec<PeerSnapshot> {
-        let service = lock_service(&self.service);
-        service
-            .table()
-            .records()
-            .map(|record| PeerSnapshot::from_record(record, self.table_ttl_ms))
-            .collect()
+        self.view().snapshot()
     }
 
     /// 按 NodeId 取一个发现条目（含 endpoints / trust / expiry）。
     pub fn peer(&self, node_id: &NodeId) -> Option<PeerSnapshot> {
-        let service = lock_service(&self.service);
-        service
-            .table()
-            .get(node_id)
-            .map(|record| PeerSnapshot::from_record(record, self.table_ttl_ms))
+        self.view().peer(node_id)
     }
 
     /// 握手成功后由拨号方显式调用：把对端从 Discovered 提升为 Verified（并记录账户/证书到期）。
@@ -290,6 +296,44 @@ impl DiscoveryRunner {
 impl Drop for DiscoveryRunner {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// 发现表的只读句柄（`DiscoveryRunner::view()`）。clone 共享同一个发现表，
+/// 不拥有线程生命周期；runner 被 stop/drop 后句柄仍可读取最后快照（不再更新）。
+#[derive(Clone)]
+pub struct DiscoveryView {
+    service: Arc<Mutex<DiscoveryService>>,
+    table_ttl_ms: i64,
+}
+
+impl DiscoveryView {
+    pub fn table_ttl_ms(&self) -> i64 {
+        self.table_ttl_ms
+    }
+
+    /// 本机发现身份 NodeId（来自 DiscoveryService 的本地证书视图）。
+    pub fn local_node_id(&self) -> NodeId {
+        lock_service(&self.service).local_node_id()
+    }
+
+    /// 发现表当前快照（按 NodeId 升序，与 `DiscoveryRunner::snapshot()` 同口径）。
+    pub fn snapshot(&self) -> Vec<PeerSnapshot> {
+        let service = lock_service(&self.service);
+        service
+            .table()
+            .records()
+            .map(|record| PeerSnapshot::from_record(record, self.table_ttl_ms))
+            .collect()
+    }
+
+    /// 按 NodeId 取一个发现条目（含 endpoints / trust / expiry）。
+    pub fn peer(&self, node_id: &NodeId) -> Option<PeerSnapshot> {
+        let service = lock_service(&self.service);
+        service
+            .table()
+            .get(node_id)
+            .map(|record| PeerSnapshot::from_record(record, self.table_ttl_ms))
     }
 }
 
@@ -738,5 +782,64 @@ mod tests {
 
         runner_a.stop();
         runner_b.stop();
+    }
+
+    #[test]
+    fn view_shares_runner_snapshot_identity_and_ttl() {
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let crypto: Arc<dyn CryptoSuite> = Arc::new(InsecureTestCrypto::new());
+        let now = clock.now_unix_ms();
+        let identity = Arc::new(TestIdentity::from_byte(
+            75,
+            "issuer.test",
+            "account-1",
+            now - 60_000,
+            now + 3_600_000,
+        ));
+        let node_id = identity.local_identity().unwrap().view.node_id;
+        let (socket, udp) = bound_loopback_udp_socket();
+        let mut runner = spawn_discovery_runner_with_socket(
+            DiscoveryRunnerConfig {
+                bind_addr: udp,
+                advertised_endpoints: vec![],
+                table_ttl_ms: 4_321,
+                poll_timeout_ms: 20,
+                ..DiscoveryRunnerConfig::default()
+            },
+            socket,
+            crypto,
+            identity,
+            clock,
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        let view = runner.view();
+        assert_eq!(view.table_ttl_ms(), 4_321);
+        assert_eq!(runner.table_ttl_ms(), view.table_ttl_ms());
+        assert_eq!(view.local_node_id(), node_id);
+        assert_eq!(runner.local_node_id(), node_id);
+        assert_eq!(view.snapshot(), runner.snapshot());
+        assert_eq!(view.peer(&node_id), runner.peer(&node_id));
+        runner.stop();
+        // 只读句柄不拥有线程；停止后仍可读取最后快照。
+        assert_eq!(view.snapshot(), runner.snapshot());
+    }
+
+    #[test]
+    fn peer_snapshot_fresh_is_strictly_before_expiry() {
+        let snapshot = PeerSnapshot {
+            node_id: NodeId::from_signing_public_key(&[9u8; 32]),
+            endpoints: vec![],
+            trust: crate::identity::DeviceTrustState::Discovered,
+            seq: 1,
+            last_announced_unix_ms: 1_000,
+            expires_at_unix_ms: 2_000,
+            certificate_expires_at_unix_ms: None,
+            account: None,
+        };
+        assert!(snapshot.is_fresh(1_999));
+        assert!(!snapshot.is_fresh(2_000));
+        assert!(!snapshot.is_fresh(2_001));
+        assert!(!snapshot.is_dialable(), "no endpoints means not dialable");
     }
 }
