@@ -34,13 +34,19 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     private string _currentPage = "home";
     private string _nodePath = string.Empty;
     private readonly string _accountStatePath;
+    private readonly Func<long> _monotonicMs;
+    private DashboardDiscoverySnapshot? _timedDiscovery;
+    private long _timedDiscoveryAtMs;
+    private string _freshnessSignature = string.Empty;
 
-    public DashboardViewModel(DashboardController? controller = null, string? devTestIdentity = null, string? nodePath = null, string? accountStatePath = null)
+    public DashboardViewModel(DashboardController? controller = null, string? devTestIdentity = null, string? nodePath = null, string? accountStatePath = null, Func<long>? monotonicMs = null)
     {
         _controller = controller;
         _devTestIdentity = devTestIdentity;
         _nodePath = nodePath ?? string.Empty;
-        _accountStatePath = string.IsNullOrWhiteSpace(accountStatePath) ? string.Empty : accountStatePath.Trim();
+        // IsNullOrWhiteSpace only for validation: a non-blank path is displayed/passed verbatim.
+        _accountStatePath = string.IsNullOrWhiteSpace(accountStatePath) ? string.Empty : accountStatePath;
+        _monotonicMs = monotonicMs ?? (() => Environment.TickCount64);
         _activityItems = DashboardPresentation.BuildActivity(_snapshot);
     }
 
@@ -403,8 +409,15 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
                     accountPart = "账户设备读取失败";
                 else
                     accountPart = "账户设备未读取";
-                baseText = "共 " + _allDeviceItems.Count + " 行（" + accountPart + " · 已发现对端 "
-                    + discovery!.Peers.Count + " 个，按 nodeId 合并）";
+                // Two counts are deliberately named differently: the page row count is the merged
+                // result (account devices + unmatched peer-only rows, unique by nodeId), while the
+                // discovery table count is the raw discovery.list table (may include matched peers,
+                // expired peers, blocked/revoked peers and duplicate rows). Never call the raw table
+                // count "已发现对端" as if it were the number of additional devices on this page.
+                var discoveryOnlyRows = _allDeviceItems.Count(item => item.IsDiscoveryOnly);
+                baseText = "设备页 " + _allDeviceItems.Count + " 行（纯发现 " + discoveryOnlyRows + " 行） · "
+                    + accountPart + " · discovery 表 " + discovery!.Peers.Count
+                    + " 条（原始条目，含已匹配/过期/阻止）";
             }
             else if (_allDeviceItems.Count == 0)
             {
@@ -493,7 +506,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
             if (discovery.IsAvailable)
                 return "source " + (discovery.Source ?? "—")
                     + " · selfNodeId " + (discovery.SelfNodeId ?? "—")
-                    + " · nowUnixMs " + discovery.NowUnixMs.ToString(CultureInfo.InvariantCulture)
+                    + " · 快照于 nowUnixMs " + discovery.NowUnixMs.ToString(CultureInfo.InvariantCulture)
                     + " · tableTtlMs " + (discovery.TableTtlMs?.ToString(CultureInfo.InvariantCulture) ?? "—")
                     + " · peers " + discovery.Peers.Count.ToString(CultureInfo.InvariantCulture);
             if (discovery.IsUnavailable)
@@ -546,7 +559,7 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     }
 
     public string DiscoveryNoteText =>
-        "discovery.list 只读显示最近收到的签名公告线索：trust=discovered 是已发现（未验证），不等于已验证身份、已配对或账户已确认，也不是在线状态。只有 fresh && dialable 才是可拨号候选，仍不代表已连接。";
+        "discovery.list 只读显示最近收到的签名公告线索：trust=discovered 是已发现（未验证），不等于已验证身份、已配对或账户已确认，也不是在线状态。fresh 以快照 nowUnixMs 计；快照放置后本地经过时间超过 expiresAtUnixMs 时，界面会降级为过期、不再是拨号候选。只有当前有效 fresh && dialable 才是可拨号候选，仍不代表已连接。";
 
     public bool IsDiscoveryIdentityMismatchVisible => DevicesSnapshot is { IsAvailable: true } devices
         && DiscoverySnapshot is { IsAvailable: true } discovery
@@ -812,9 +825,21 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
     {
         _snapshot = snapshot;
         _activityItems = DashboardPresentation.BuildActivity(snapshot);
+        // Freshness is anchored to the moment this discovery snapshot was applied locally. Re-applying
+        // the same discovery snapshot (for example an unrelated controller Changed event) keeps the
+        // original anchor; a new discovery snapshot from a refresh starts a new local elapsed window.
+        var discovery = snapshot.IsConnected ? snapshot.Discovery : null;
+        var timedDiscovery = discovery is { IsAvailable: true } ? discovery : null;
+        if (!ReferenceEquals(_timedDiscovery, timedDiscovery))
+        {
+            _timedDiscovery = timedDiscovery;
+            _timedDiscoveryAtMs = timedDiscovery is null ? 0 : _monotonicMs();
+        }
         _allDeviceItems = DashboardPresentation.BuildDevices(
             snapshot.IsConnected ? snapshot.Devices : null,
-            snapshot.IsConnected ? snapshot.Discovery : null);
+            snapshot.IsConnected ? snapshot.Discovery : null,
+            CurrentDiscoveryElapsedMs());
+        _freshnessSignature = CurrentFreshnessSignature();
         ApplyDeviceFilter();
         if (Connected)
             RefreshCapabilitiesFromSnapshot();
@@ -822,6 +847,50 @@ public sealed class DashboardViewModel : INotifyPropertyChanged
             ResetToolboxForDisconnected();
         OnPropertyChanged(string.Empty);
     }
+
+    /// <summary>
+    /// Re-evaluate the time-dependent discovery freshness (called by a lightweight UI timer). It
+    /// performs no I/O, never touches controller busy flags and only rebuilds/notifies when an
+    /// effective fresh flag actually crossed its expiresAtUnixMs boundary. Safe to call at any time.
+    /// </summary>
+    public void Tick()
+    {
+        var discovery = DiscoverySnapshot;
+        if (discovery is not { IsAvailable: true } || discovery.Peers.Count == 0)
+            return;
+        var elapsedMs = CurrentDiscoveryElapsedMs();
+        var signature = BuildFreshnessSignature(discovery, elapsedMs);
+        if (string.Equals(signature, _freshnessSignature, StringComparison.Ordinal))
+            return;
+        _freshnessSignature = signature;
+        _allDeviceItems = DashboardPresentation.BuildDevices(
+            _snapshot.IsConnected ? _snapshot.Devices : null,
+            _snapshot.IsConnected ? _snapshot.Discovery : null,
+            elapsedMs);
+        ApplyDeviceFilter();
+        OnPropertyChanged(string.Empty);
+    }
+
+    private long CurrentDiscoveryElapsedMs()
+    {
+        var discovery = DiscoverySnapshot;
+        if (discovery is not { IsAvailable: true } || !ReferenceEquals(discovery, _timedDiscovery))
+            return 0;
+        var elapsed = _monotonicMs() - _timedDiscoveryAtMs;
+        return elapsed > 0 ? elapsed : 0;
+    }
+
+    private string CurrentFreshnessSignature()
+    {
+        var discovery = DiscoverySnapshot;
+        if (discovery is not { IsAvailable: true } || discovery.Peers.Count == 0)
+            return string.Empty;
+        return BuildFreshnessSignature(discovery, CurrentDiscoveryElapsedMs());
+    }
+
+    private static string BuildFreshnessSignature(DashboardDiscoverySnapshot discovery, long elapsedMs) =>
+        string.Join("|", discovery.Peers.Select(peer =>
+            DashboardPresentation.IsEffectivelyFresh(peer, discovery.NowUnixMs, elapsedMs) ? "1" : "0"));
 
     private void ApplyDeviceFilter()
     {

@@ -742,18 +742,58 @@ internal static class Program
             }
 
             // 2) Two real Node processes with explicit loopback discovery flags forwarded by DashboardSession.
-            var udpA = FreshUdpPort();
-            var udpB = FreshUdpPort();
-            while (udpB == udpA)
-                udpB = FreshUdpPort();
-            var optionsA = DiscoveryNodeOptions(udpA, udpB);
-            var optionsB = DiscoveryNodeOptions(udpB, udpA);
-            var controllerA = new DashboardController((path, dev) => new DashboardSession(path, dev, null, optionsA));
-            var controllerB = new DashboardController((path, dev) => new DashboardSession(path, dev, null, optionsB));
+            // FreshUdpPort probes a free loopback UDP port by binding :0 and releasing it before Node binds
+            // it; that probe/release has a tiny race with other processes. Instead of relying on one fixed
+            // port pair, retry with newly probed ports (bounded) when a Node fails to bind (Node exits 70).
+            const int maxDiscoveryPortAttempts = 6;
+            DashboardController? controllerA = null;
+            DashboardController? controllerB = null;
+            for (var attempt = 1; attempt <= maxDiscoveryPortAttempts && controllerA is null; attempt++)
+            {
+                var udpA = FreshUdpPort();
+                var udpB = FreshUdpPort();
+                while (udpB == udpA)
+                    udpB = FreshUdpPort();
+                var optionsA = DiscoveryNodeOptions(udpA, udpB);
+                var optionsB = DiscoveryNodeOptions(udpB, udpA);
+                var candidateA = new DashboardController((path, dev) => new DashboardSession(path, dev, null, optionsA));
+                var candidateB = new DashboardController((path, dev) => new DashboardSession(path, dev, null, optionsB));
+                try
+                {
+                    var connectedA = await candidateA.ConnectAsync(nodePath, devTestIdentity);
+                    var connectedB = connectedA && await candidateB.ConnectAsync(nodePath, devTestIdentity);
+                    if (connectedA && connectedB
+                        && candidateA.GetSnapshot().Discovery is { IsAvailable: true } availableA
+                        && candidateB.GetSnapshot().Discovery is { IsAvailable: true } availableB
+                        && availableA.SelfNodeId is { Length: 43 }
+                        && availableB.SelfNodeId is { Length: 43 }
+                        && !string.Equals(availableA.SelfNodeId, availableB.SelfNodeId, StringComparison.Ordinal))
+                    {
+                        controllerA = candidateA;
+                        controllerB = candidateB;
+                        break;
+                    }
+                    System.Console.WriteLine("[dashboard-discovery-smoke] note: UDP port pair attempt " + attempt
+                        + " did not establish both discovery Nodes (A=" + connectedA + ", B=" + connectedB + "); retrying.");
+                }
+                catch (Exception exception)
+                {
+                    System.Console.WriteLine("[dashboard-discovery-smoke] note: UDP port pair attempt " + attempt
+                        + " failed (" + exception.GetType().Name + "); retrying.");
+                }
+                await QuietDisposeAsync(candidateB);
+                await QuietDisposeAsync(candidateA);
+                await Task.Delay(100);
+            }
+            Check(controllerA is not null && controllerB is not null,
+                "discovery: both loopback Nodes bound a newly probed UDP port pair within bounded retries");
+            if (controllerA is null || controllerB is null)
+                throw new InvalidOperationException("could not start two discovery Nodes after "
+                    + maxDiscoveryPortAttempts + " UDP port attempts");
             try
             {
-                Check(await controllerA.ConnectAsync(nodePath, devTestIdentity), "discovery A connect");
-                Check(await controllerB.ConnectAsync(nodePath, devTestIdentity), "discovery B connect");
+                Check(controllerA.GetSnapshot().IsConnected, "discovery A connect");
+                Check(controllerB.GetSnapshot().IsConnected, "discovery B connect");
                 var connectedA = controllerA.GetSnapshot();
                 var connectedB = controllerB.GetSnapshot();
                 Check(connectedA.Discovery is { IsAvailable: true }, "discovery A: available=true with --listen --discover forwarded");
@@ -858,6 +898,12 @@ internal static class Program
             return 1;
         }
     }
+    private static async Task QuietDisposeAsync(DashboardController controller)
+    {
+        try { await controller.DisposeAsync(); }
+        catch { /* best-effort cleanup for a failed discovery port attempt */ }
+    }
+
     private static async Task<bool> WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;

@@ -1,4 +1,5 @@
 using Avalonia;
+using KitX.Dashboard.Core;
 
 namespace KitX.Dashboard.App;
 

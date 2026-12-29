@@ -31,6 +31,7 @@ internal static class Program
         await Run("discovery rows merge by nodeId and keep account fields", DiscoveryMergeAsync);
         await Run("discovery states: unavailable/empty/error/hint preserve account list", DiscoveryStatesAsync);
         await Run("discovery view model + controller integration", DiscoveryControllerIntegrationAsync);
+        await Run("discovery freshness degrades on local elapsed time", DiscoveryFreshnessElapsedAsync);
 
         System.Console.WriteLine("[dashboard-presentation-tests] " + (_failures == 0 ? "PASS" : "FAIL")
             + " checks=" + _checks + " failures=" + _failures);
@@ -915,19 +916,25 @@ internal static class Program
             vm.DevicesEmptyText);
         Check(vm.IsDevicesToolbarVisible && vm.IsDeviceSearchEnabled, "devices rows: filter enabled when devices exist");
 
-        Check(vm.DeviceItems.Count == 3, "devices rows: one row per device, order kept");
-        var first = vm.DeviceItems[0];
-        Eq("devices rows: first index", "01", first.Index);
-        Eq("devices rows: first display name", "Other Device", first.DisplayName);
-        Eq("devices rows: first node id", "node-other", first.NodeId);
-        Eq("devices rows: first node id text", "nodeId node-other", first.NodeIdText);
-        Check(!first.IsSelf, "devices rows: other device is not self");
-        Eq("devices rows: other badge empty", "", first.BadgeText);
-        Eq("devices rows: first revisions", "nameRevision 0 · preferenceRevision 0 · renameConflictCount 0", first.RevisionsText);
-        Check(!first.HasRenameConflicts && first.RenameConflictBadgeText.Length == 0, "devices rows: no conflict badge for zero conflicts");
+        Check(vm.DeviceItems.Count == 3, "devices rows: one row per device, globally sorted by nodeId ordinal");
+        var fallback = vm.DeviceItems[0];
+        Eq("devices rows: fallback node id sorts first", "node-blank", fallback.NodeId);
+        Eq("devices rows: fallback index", "01", fallback.Index);
+        Eq("devices rows: blank displayName falls back to nodeId", "node-blank", fallback.DisplayName);
+        Check(!fallback.IsSelf, "devices rows: fallback device is not self");
 
-        var self = vm.DeviceItems[1];
-        Eq("devices rows: self index", "02", self.Index);
+        var other = vm.DeviceItems[1];
+        Eq("devices rows: first index", "02", other.Index);
+        Eq("devices rows: first display name", "Other Device", other.DisplayName);
+        Eq("devices rows: first node id", "node-other", other.NodeId);
+        Eq("devices rows: first node id text", "nodeId node-other", other.NodeIdText);
+        Check(!other.IsSelf, "devices rows: other device is not self");
+        Eq("devices rows: other badge empty", "", other.BadgeText);
+        Eq("devices rows: first revisions", "nameRevision 0 · preferenceRevision 0 · renameConflictCount 0", other.RevisionsText);
+        Check(!other.HasRenameConflicts && other.RenameConflictBadgeText.Length == 0, "devices rows: no conflict badge for zero conflicts");
+
+        var self = vm.DeviceItems[2];
+        Eq("devices rows: self index", "03", self.Index);
         Eq("devices rows: self display name", "Laptop", self.DisplayName);
         Check(self.IsSelf, "devices rows: self matched by selfNodeId");
         Eq("devices rows: self badge", "本机", self.BadgeText);
@@ -936,11 +943,6 @@ internal static class Program
         Eq("devices rows: self revisions", "nameRevision 7 · preferenceRevision 2 · renameConflictCount 1", self.RevisionsText);
         Check(self.HasRenameConflicts, "devices rows: self has rename conflicts");
         Eq("devices rows: self conflict badge", "改名冲突 1", self.RenameConflictBadgeText);
-
-        var fallback = vm.DeviceItems[2];
-        Eq("devices rows: blank displayName falls back to nodeId", "node-blank", fallback.DisplayName);
-        Check(!fallback.IsSelf, "devices rows: fallback device is not self");
-        Eq("devices rows: fallback index", "03", fallback.Index);
 
         vm.DeviceSearchQuery = "other";
         Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].NodeId == "node-other", "devices filter: matches display name case-insensitively");
@@ -1044,6 +1046,10 @@ internal static class Program
         // Account state CLI selection shown in Settings; default never implies env lookup.
         var withState = new DashboardViewModel(accountStatePath: "C:/temp/account-state.json");
         Eq("settings account state path", "C:/temp/account-state.json", withState.SettingsAccountStateText);
+        var spacedState = new DashboardViewModel(accountStatePath: "  C:/temp/account state.json  ");
+        Eq("settings account state path preserved verbatim (no Trim)", "  C:/temp/account state.json  ", spacedState.SettingsAccountStateText);
+        var blankState = new DashboardViewModel(accountStatePath: "   ");
+        Has("settings account state whitespace-only considered unspecified", "未指定", blankState.SettingsAccountStateText);
         Has("settings account state hint flag", "--account-state <file>", withState.SettingsAccountStateHintText);
         var withoutState = new DashboardViewModel();
         Has("settings account state default", "未指定", withoutState.SettingsAccountStateText);
@@ -1162,22 +1168,42 @@ internal static class Program
         Eq("discovery merge: badge", "已启用", vm.DiscoveryBadgeText);
         Eq("discovery merge: badge colour", "#15805E", vm.DiscoveryBadgeColor);
         Eq("discovery merge: summary",
-            "source network_discovery · selfNodeId node-self · nowUnixMs 1766990000000 · tableTtlMs 7000 · peers 4",
+            "source network_discovery · selfNodeId node-self · 快照于 nowUnixMs 1766990000000 · tableTtlMs 7000 · peers 4",
             vm.DiscoverySummaryText);
         Eq("discovery merge: merged count",
-            "共 5 行（账户已确认 3 台 · 已发现对端 4 个，按 nodeId 合并）", vm.DevicesCountText);
+            "设备页 5 行（纯发现 2 行） · 账户已确认 3 台 · discovery 表 4 条（原始条目，含已匹配/过期/阻止）", vm.DevicesCountText);
 
         Check(vm.DeviceItems.Count == 5, "discovery merge: account 3 + unmatched peers 2 = 5 rows (no duplicate nodeId rows)");
-        var other = vm.DeviceItems[0];
+        Check(vm.DeviceItems.Select(row => row.NodeId).SequenceEqual(new[] { "node-blank", "node-blocked", "node-other", "node-self", "node-stale" }),
+            "discovery merge: account and peer-only rows are globally sorted by nodeId ordinal");
+        var blank = vm.DeviceItems[0];
+        Eq("discovery merge: unmatched account row sorts first", "node-blank", blank.NodeId);
+        Eq("discovery merge: unmatched account index", "01", blank.Index);
+        Check(!blank.HasDiscovery && !blank.IsDiscoveryOnly, "discovery merge: unmatched account device has no discovery fields");
+        Eq("discovery merge: blank displayName fallback kept", "node-blank", blank.DisplayName);
+        Eq("discovery merge: blank discovery text empty", "", blank.DiscoveryTrustText);
+        Check(!blank.IsDialableCandidate && !blank.IsEffectivelyFresh, "discovery merge: no discovery means no dialable candidate");
+
+        var blocked = vm.DeviceItems[1];
+        Eq("discovery merge: peer-only blocked index", "02", blocked.Index);
+        Check(blocked.IsDiscoveryOnly && blocked.HasDiscovery && !blocked.IsSelf, "discovery merge: blocked peer-only row is not self and not account");
+        Eq("discovery merge: blocked trust wording", "trust blocked · 已阻止", blocked.DiscoveryTrustText);
+        Eq("discovery merge: blocked badge", "已阻止", blocked.DiscoveryBadgeText);
+        Eq("discovery merge: blocked badge background", "#FDECEA", blocked.DiscoveryBadgeBackground);
+        Eq("discovery merge: blocked endpoints empty", "endpoints 未返回", blocked.DiscoveryEndpointsText);
+        Eq("discovery merge: blocked dialable wording", "dialable=false · 非可拨号候选（需 fresh && dialable）", blocked.DiscoveryDialableText);
+        Check(!blocked.IsDialableCandidate, "discovery merge: dialable=false is not a candidate");
+
+        var other = vm.DeviceItems[2];
         Eq("discovery merge: matched row keeps displayName", "Other Device", other.DisplayName);
-        Eq("discovery merge: matched row index", "01", other.Index);
+        Eq("discovery merge: matched row index", "03", other.Index);
         Check(other.HasDiscovery && !other.IsDiscoveryOnly && !other.IsSelf, "discovery merge: matched account row keeps account identity");
         Eq("discovery merge: matched row revisions", "nameRevision 0 · preferenceRevision 0 · renameConflictCount 0", other.RevisionsText);
         Eq("discovery merge: endpoints", "endpoints 127.0.0.1:24040, 127.0.0.1:24041", other.DiscoveryEndpointsText);
         Eq("discovery merge: trust discovered wording", "trust discovered · 已发现（未验证）", other.DiscoveryTrustText);
         Eq("discovery merge: fresh wording", "fresh=true · 宣告仍在 TTL 内", other.DiscoveryFreshText);
         Eq("discovery merge: dialable wording", "dialable=true · 可拨号候选（仅 fresh && dialable）", other.DiscoveryDialableText);
-        Check(other.IsDialableCandidate, "discovery merge: fresh && dialable is a dialable candidate");
+        Check(other.IsDialableCandidate && other.IsEffectivelyFresh, "discovery merge: effective fresh && dialable is a dialable candidate");
         Eq("discovery merge: discovered badge", "已发现 · 未验证", other.DiscoveryBadgeText);
         Eq("discovery merge: discovered badge background", "#FFF1DD", other.DiscoveryBadgeBackground);
         Eq("discovery merge: discovered badge foreground", "#A35B17", other.DiscoveryBadgeForeground);
@@ -1188,7 +1214,7 @@ internal static class Program
         Eq("discovery merge: account presence empty for matched row", "", other.AccountPresenceText);
         Check(!other.DiscoveryTrustText.Contains("在线", StringComparison.Ordinal), "discovery merge: trust text makes no online claim");
 
-        var self = vm.DeviceItems[1];
+        var self = vm.DeviceItems[3];
         Check(self.IsSelf && self.BadgeText == "本机", "discovery merge: self badge only from devices.list selfNodeId");
         Eq("discovery merge: self displayName kept", "Laptop", self.DisplayName);
         Eq("discovery merge: self revisions kept", "nameRevision 7 · preferenceRevision 2 · renameConflictCount 1", self.RevisionsText);
@@ -1198,40 +1224,25 @@ internal static class Program
         Eq("discovery merge: verified badge foreground", "#15805E", self.DiscoveryBadgeForeground);
         Check(self.HasDiscovery && self.IsDialableCandidate, "discovery merge: verified fresh peer is a candidate, not marked verified account");
 
-        var blank = vm.DeviceItems[2];
-        Check(!blank.HasDiscovery && !blank.IsDiscoveryOnly, "discovery merge: unmatched account device has no discovery fields");
-        Eq("discovery merge: blank displayName fallback kept", "node-blank", blank.DisplayName);
-        Eq("discovery merge: blank discovery text empty", "", blank.DiscoveryTrustText);
-        Check(!blank.IsDialableCandidate, "discovery merge: no discovery means no dialable candidate");
-
-        var stale = vm.DeviceItems[3];
+        var stale = vm.DeviceItems[4];
         Check(stale.IsDiscoveryOnly && stale.HasDiscovery && !stale.IsSelf, "discovery merge: peer-only row is not self and not account");
         Eq("discovery merge: peer-only display falls back to nodeId", "node-stale", stale.DisplayName);
         Eq("discovery merge: peer-only nodeId text", "nodeId node-stale", stale.NodeIdText);
-        Eq("discovery merge: peer-only index", "04", stale.Index);
+        Eq("discovery merge: peer-only index", "05", stale.Index);
         Eq("discovery merge: peer-only account badge empty", "", stale.BadgeText);
         Eq("discovery merge: peer-only revisions empty", "", stale.RevisionsText);
         Has("discovery merge: peer-only presence", "非账户设备", stale.AccountPresenceText);
         Eq("discovery merge: stale wording", "fresh=false · 宣告已过期", stale.DiscoveryFreshText);
         Eq("discovery merge: stale dialable-true wording", "dialable=true · 非可拨号候选（需 fresh && dialable）", stale.DiscoveryDialableText);
-        Check(!stale.IsDialableCandidate, "discovery merge: stale + dialable=true is NOT a dialable candidate");
+        Check(!stale.IsDialableCandidate && !stale.IsEffectivelyFresh, "discovery merge: stale + dialable=true is NOT a dialable candidate");
 
-        var blocked = vm.DeviceItems[4];
-        Eq("discovery merge: peer-only blocked index", "05", blocked.Index);
-        Eq("discovery merge: blocked trust wording", "trust blocked · 已阻止", blocked.DiscoveryTrustText);
-        Eq("discovery merge: blocked badge", "已阻止", blocked.DiscoveryBadgeText);
-        Eq("discovery merge: blocked badge background", "#FDECEA", blocked.DiscoveryBadgeBackground);
-        Eq("discovery merge: blocked endpoints empty", "endpoints 未返回", blocked.DiscoveryEndpointsText);
-        Eq("discovery merge: blocked dialable wording", "dialable=false · 非可拨号候选（需 fresh && dialable）", blocked.DiscoveryDialableText);
-        Check(!blocked.IsDialableCandidate, "discovery merge: dialable=false is not a candidate");
-
-        Eq("discovery merge: note says discovered is not verified", "discovery.list 只读显示最近收到的签名公告线索：trust=discovered 是已发现（未验证），不等于已验证身份、已配对或账户已确认，也不是在线状态。只有 fresh && dialable 才是可拨号候选，仍不代表已连接。", vm.DiscoveryNoteText);
+        Eq("discovery merge: note says discovered is not verified", "discovery.list 只读显示最近收到的签名公告线索：trust=discovered 是已发现（未验证），不等于已验证身份、已配对或账户已确认，也不是在线状态。fresh 以快照 nowUnixMs 计；快照放置后本地经过时间超过 expiresAtUnixMs 时，界面会降级为过期、不再是拨号候选。只有当前有效 fresh && dialable 才是可拨号候选，仍不代表已连接。", vm.DiscoveryNoteText);
 
         // Filters apply to the merged rows (including peer-only rows and endpoints).
         vm.DeviceSearchQuery = "node-stale";
         Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].NodeId == "node-stale" && vm.DeviceItems[0].IsDiscoveryOnly,
             "discovery filter: matches peer-only nodeId");
-        Eq("discovery filter: count", "共 5 行（账户已确认 3 台 · 已发现对端 4 个，按 nodeId 合并） · 匹配 1", vm.DevicesCountText);
+        Eq("discovery filter: count", "设备页 5 行（纯发现 2 行） · 账户已确认 3 台 · discovery 表 4 条（原始条目，含已匹配/过期/阻止） · 匹配 1", vm.DevicesCountText);
         vm.DeviceSearchQuery = "24041";
         Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].NodeId == "node-other", "discovery filter: matches peer endpoint");
         vm.DeviceSearchQuery = "zzz-no-match";
@@ -1320,7 +1331,7 @@ internal static class Program
             "discovery available: peers render even when account snapshot is unavailable");
         Check(vm.DeviceItems[0].IsDiscoveryOnly && vm.DeviceItems[0].DisplayName == "peer-only" && !vm.DeviceItems[0].IsSelf,
             "discovery available: peer-only row named by nodeId, not self");
-        Eq("discovery available: peer-only count", "共 1 行（账户未配置 · 已发现对端 1 个，按 nodeId 合并）", vm.DevicesCountText);
+        Eq("discovery available: peer-only count", "设备页 1 行（纯发现 1 行） · 账户未配置 · discovery 表 1 条（原始条目，含已匹配/过期/阻止）", vm.DevicesCountText);
 
         // Available with zero peers is a real enabled-but-empty discovery table.
         vm.Apply(Snapshot(devices: twoDevices, discovery: TestData.DiscoveryEmpty()));
@@ -1328,11 +1339,11 @@ internal static class Program
             "discovery empty: only empty panel visible");
         Eq("discovery empty: badge", "已启用", vm.DiscoveryBadgeText);
         Eq("discovery empty: badge colour", "#15805E", vm.DiscoveryBadgeColor);
-        Eq("discovery empty: summary", "source network_discovery · selfNodeId self-discovery-node · nowUnixMs 1766990000000 · tableTtlMs 7000 · peers 0", vm.DiscoverySummaryText);
+        Eq("discovery empty: summary", "source network_discovery · selfNodeId self-discovery-node · 快照于 nowUnixMs 1766990000000 · tableTtlMs 7000 · peers 0", vm.DiscoverySummaryText);
         Has("discovery empty: says not discovered yet", "尚未发现", vm.DiscoveryEmptyText);
         Has("discovery empty: available=true peers=[]", "available=true, peers=[]", vm.DiscoveryEmptyText);
         Check(vm.IsDevicesListVisible && vm.DeviceItems.Count == 2, "discovery empty: account list still shown");
-        Eq("discovery empty: merged count", "共 2 行（账户已确认 2 台 · 已发现对端 0 个，按 nodeId 合并）", vm.DevicesCountText);
+        Eq("discovery empty: merged count", "设备页 2 行（纯发现 0 行） · 账户已确认 2 台 · discovery 表 0 条（原始条目，含已匹配/过期/阻止）", vm.DevicesCountText);
 
         // Account available empty + discovery available empty: both empty states are distinct from unavailable.
         vm.Apply(Snapshot(devices: TestData.DevicesEmpty(), discovery: TestData.DiscoveryEmpty()));
@@ -1385,26 +1396,28 @@ internal static class Program
                 TestData.Peer("p-block", trust: "blocked", fresh: true, dialable: false),
                 TestData.Peer("p-rev", trust: "revoked", fresh: false, dialable: false))));
         Check(vm.DeviceItems.Count == 5, "discovery trust: five peer-only rows");
-        var disc = vm.DeviceItems[0];
+        Check(vm.DeviceItems.Select(row => row.NodeId).SequenceEqual(new[] { "p-block", "p-disc", "p-rev", "p-shared", "p-ver" }),
+            "discovery trust: five peer-only rows sorted by nodeId ordinal");
+        var block = vm.DeviceItems[0];
+        Eq("discovery trust: blocked text", "trust blocked · 已阻止", block.DiscoveryTrustText);
+        Check(block.DiscoveryBadgeText == "已阻止" && !block.IsDialableCandidate && block.DiscoveryDialableText.Contains("非可拨号候选", StringComparison.Ordinal),
+            "discovery trust: blocked with endpoints & fresh is not dialable");
+        var disc = vm.DeviceItems[1];
         Eq("discovery trust: discovered text", "trust discovered · 已发现（未验证）", disc.DiscoveryTrustText);
         Check(!disc.DiscoveryTrustText.Contains("已验证", StringComparison.Ordinal), "discovery trust: discovered is not worded verified");
         Eq("discovery trust: discovered badge", "已发现 · 未验证", disc.DiscoveryBadgeText);
         Check(disc.IsDialableCandidate, "discovery trust: fresh discovered peer is a dial candidate");
-        var ver = vm.DeviceItems[1];
+        var rev = vm.DeviceItems[2];
+        Eq("discovery trust: revoked text", "trust revoked · 已吊销", rev.DiscoveryTrustText);
+        Check(rev.DiscoveryBadgeText == "已吊销" && !rev.IsDialableCandidate, "discovery trust: revoked is not dialable");
+        var shared = vm.DeviceItems[3];
+        Eq("discovery trust: shared text", "trust shared · 共享信任", shared.DiscoveryTrustText);
+        Check(shared.DiscoveryBadgeText == "共享信任" && shared.IsDialableCandidate, "discovery trust: fresh shared peer is a dial candidate");
+        var ver = vm.DeviceItems[4];
         Eq("discovery trust: verified text", "trust verified · 已通过 KSH-1 握手验证", ver.DiscoveryTrustText);
         Check(ver.DiscoveryBadgeText == "已验证 · 握手" && !ver.IsDialableCandidate,
             "discovery trust: verified but stale is not dialable candidate");
         Eq("discovery trust: verified stale dialable wording", "dialable=true · 非可拨号候选（需 fresh && dialable）", ver.DiscoveryDialableText);
-        var shared = vm.DeviceItems[2];
-        Eq("discovery trust: shared text", "trust shared · 共享信任", shared.DiscoveryTrustText);
-        Check(shared.DiscoveryBadgeText == "共享信任" && shared.IsDialableCandidate, "discovery trust: fresh shared peer is a dial candidate");
-        var block = vm.DeviceItems[3];
-        Eq("discovery trust: blocked text", "trust blocked · 已阻止", block.DiscoveryTrustText);
-        Check(block.DiscoveryBadgeText == "已阻止" && !block.IsDialableCandidate && block.DiscoveryDialableText.Contains("非可拨号候选", StringComparison.Ordinal),
-            "discovery trust: blocked with endpoints & fresh is not dialable");
-        var rev = vm.DeviceItems[4];
-        Eq("discovery trust: revoked text", "trust revoked · 已吊销", rev.DiscoveryTrustText);
-        Check(rev.DiscoveryBadgeText == "已吊销" && !rev.IsDialableCandidate, "discovery trust: revoked is not dialable");
         return Task.CompletedTask;
     }
 
@@ -1501,7 +1514,7 @@ internal static class Program
         Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].IsDiscoveryOnly && vm.DeviceItems[0].NodeId == "peer-keep",
             "discovery integration: discovery peers still shown when account devices error");
         Eq("discovery integration: devices error count does not say 0 confirmed",
-            "共 1 行（账户设备读取失败 · 已发现对端 1 个，按 nodeId 合并）", vm.DevicesCountText);
+            "设备页 1 行（纯发现 1 行） · 账户设备读取失败 · discovery 表 1 条（原始条目，含已匹配/过期/阻止）", vm.DevicesCountText);
 
         // Transport failure on discovery read: existing Faulted semantics, both snapshots cleared.
         session.ListDevicesHandler = _ => Task.FromResult(TestData.DevicesResult(TestData.Device("node-self", "Laptop")));
@@ -1513,5 +1526,94 @@ internal static class Program
         Check(vm.DeviceItems.Count == 0 && !vm.IsDevicesListVisible && !vm.IsDiscoveryErrorVisible && !vm.IsDiscoveryUnavailableVisible,
             "discovery integration: fault clears merged rows and discovery state");
         Check(session.DisposeCalls == 1, "discovery integration: transport failure disposes session once");
+    }
+
+    private static Task DiscoveryFreshnessElapsedAsync()
+    {
+        long nowMs = 0;
+        var vm = new DashboardViewModel(monotonicMs: () => nowMs);
+        var baseNow = TestData.DiscoveryNowUnixMs;
+        var peerFresh = TestData.Peer("node-fresh", trust: "discovered", fresh: true, dialable: true,
+            lastAnnouncedUnixMs: baseNow - 1000, expiresAtUnixMs: baseNow + 6000);
+        var peerReportedStale = TestData.Peer("node-stalereported", trust: "discovered", fresh: false, dialable: true,
+            lastAnnouncedUnixMs: baseNow - 8000, expiresAtUnixMs: baseNow - 1000);
+        var discovery = TestData.DiscoveryAvailable("node-self", peerFresh, peerReportedStale);
+        var snapshot = Snapshot(
+            devices: TestData.DevicesAvailable(TestData.Device("node-self", "Laptop")),
+            discovery: discovery);
+
+        vm.Apply(snapshot);
+        var fresh = vm.DeviceItems[0];
+        Check(fresh.NodeId == "node-fresh" && fresh.IsEffectivelyFresh && fresh.IsDialableCandidate,
+            "freshness: Node-reported fresh peer is an effective fresh candidate at apply time");
+        Eq("freshness: initial fresh wording", "fresh=true · 宣告仍在 TTL 内", fresh.DiscoveryFreshText);
+        Eq("freshness: initial dialable wording", "dialable=true · 可拨号候选（仅 fresh && dialable）", fresh.DiscoveryDialableText);
+        var reportedStale = vm.DeviceItems[2];
+        Check(reportedStale.NodeId == "node-stalereported" && !reportedStale.IsEffectivelyFresh
+            && !reportedStale.IsDialableCandidate,
+            "freshness: Node-reported fresh=false peer is never an effective fresh candidate");
+        Eq("freshness: reported stale wording kept", "fresh=false · 宣告已过期", reportedStale.DiscoveryFreshText);
+        Has("freshness: summary says snapshot at nowUnixMs", "快照于 nowUnixMs 1766990000000", vm.DiscoverySummaryText);
+        Has("freshness: note explains local expiry degradation", "本地经过时间超过 expiresAtUnixMs", vm.DiscoveryNoteText);
+
+        var notifications = 0;
+        vm.PropertyChanged += (_, _) => notifications++;
+
+        // One millisecond before expiresAtUnixMs (6000 ms remaining at apply time) still fresh.
+        nowMs = 5999;
+        vm.Tick();
+        Check(notifications == 0, "freshness: tick before the expiry boundary does not rebuild/notify");
+        Check(vm.DeviceItems[0].IsEffectivelyFresh && vm.DeviceItems[0].IsDialableCandidate,
+            "freshness: 1 ms before the expiry boundary the peer is still a dial candidate");
+
+        // At elapsed == remaining TTL the strict boundary flips to stale without any Node I/O.
+        nowMs = 6000;
+        vm.Tick();
+        Check(notifications > 0, "freshness: tick at the boundary notifies the UI to re-render");
+        fresh = vm.DeviceItems[0];
+        Check(fresh.HasDiscovery && !fresh.IsEffectivelyFresh && !fresh.IsDialableCandidate,
+            "freshness: elapsed reaching expiresAtUnixMs degrades effective fresh and candidate flag");
+        Eq("freshness: degraded fresh wording",
+            "fresh=false · 快照后已过期（本地经过时间已超过 expiresAtUnixMs）", fresh.DiscoveryFreshText);
+        Eq("freshness: degraded dialable wording",
+            "dialable=true · 非可拨号候选（需 fresh && dialable）", fresh.DiscoveryDialableText);
+        Eq("freshness: expiry never upgrades trust", "已发现 · 未验证", fresh.DiscoveryBadgeText);
+        Check(vm.DeviceItems.Count == 3, "freshness: expired peer stays visible as a stale clue row");
+
+        // Re-applying the same discovery snapshot must not reset the local elapsed anchor.
+        nowMs = 7000;
+        vm.Apply(snapshot);
+        fresh = vm.DeviceItems[0];
+        Check(!fresh.IsEffectivelyFresh && !fresh.IsDialableCandidate,
+            "freshness: re-applying the same discovery snapshot does not reset the elapsed anchor");
+        Eq("freshness: still degraded after same-snapshot re-apply",
+            "fresh=false · 快照后已过期（本地经过时间已超过 expiresAtUnixMs）", fresh.DiscoveryFreshText);
+
+        // A genuinely new discovery.list snapshot (refresh) starts a new elapsed window.
+        var refreshedNow = baseNow + 7000;
+        var refreshedPeer = TestData.Peer("node-fresh", trust: "discovered", fresh: true, dialable: true,
+            lastAnnouncedUnixMs: refreshedNow - 1000, expiresAtUnixMs: refreshedNow + 6000);
+        var refreshedDiscovery = DashboardDiscoverySnapshot.FromResult(new NodeDiscoveryListResult(true,
+            "network_discovery", "node-self", refreshedNow, 7000, new[] { refreshedPeer }, null));
+        vm.Apply(Snapshot(devices: TestData.DevicesAvailable(TestData.Device("node-self", "Laptop")),
+            discovery: refreshedDiscovery));
+        fresh = vm.DeviceItems[0];
+        Check(fresh.IsEffectivelyFresh && fresh.IsDialableCandidate,
+            "freshness: a new discovery snapshot restarts the local elapsed window");
+        Eq("freshness: refreshed fresh wording restored", "fresh=true · 宣告仍在 TTL 内", fresh.DiscoveryFreshText);
+        Has("freshness: summary carries refreshed snapshot time", "快照于 nowUnixMs " + refreshedNow, vm.DiscoverySummaryText);
+        nowMs = refreshedNow - baseNow + 5999;
+        vm.Tick();
+        Check(vm.DeviceItems[0].IsDialableCandidate, "freshness: refreshed peer still candidate 1 ms before its boundary");
+        nowMs = refreshedNow - baseNow + 6000;
+        vm.Tick();
+        Check(!vm.DeviceItems[0].IsDialableCandidate, "freshness: refreshed peer expires on its own new boundary");
+
+        Check(DashboardPresentation.IsEffectivelyFresh(refreshedPeer, refreshedNow, 5999)
+            && !DashboardPresentation.IsEffectivelyFresh(refreshedPeer, refreshedNow, 6000),
+            "freshness: helper uses strict now + elapsed < expiresAtUnixMs boundary");
+        Check(!DashboardPresentation.IsEffectivelyFresh(peerReportedStale, baseNow, 0),
+            "freshness: helper respects Node-reported fresh=false at zero elapsed");
+        return Task.CompletedTask;
     }
 }

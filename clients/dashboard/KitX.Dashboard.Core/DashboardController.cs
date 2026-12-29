@@ -143,8 +143,9 @@ public sealed class DashboardController : IAsyncDisposable
         if (_closed)
             return false;
 
-        nodePath = nodePath?.Trim() ?? string.Empty;
-        if (nodePath.Length == 0)
+        // Validate whitespace only; keep a non-blank path verbatim (no Trim normalization).
+        nodePath ??= string.Empty;
+        if (string.IsNullOrWhiteSpace(nodePath))
         {
             lock (_gate)
                 _connectionMessage = "请先填写 kitx-node(.exe) 的路径。";
@@ -722,16 +723,32 @@ public sealed class DashboardController : IAsyncDisposable
     /// becomes an explicit Devices error state instead of an empty list; transport failures still
     /// propagate so the caller applies the existing disconnect semantics.
     /// </summary>
-    private static async Task<DashboardDevicesSnapshot> ReadDevicesAsync(IDashboardNodeSession session, CancellationToken token)
+    internal static async Task<DashboardDevicesSnapshot> ReadDevicesAsync(IDashboardNodeSession session, CancellationToken token)
     {
         try
         {
             var result = await session.ListDevicesAsync(token).ConfigureAwait(false);
             return DashboardDevicesSnapshot.FromResult(result);
         }
-        catch (NodeIpcException exception) when (!IsTransportFailure(exception))
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            // Cancellation of the connection scope is lifecycle control, not a snapshot error.
+            throw;
+        }
+        catch (NodeIpcException exception) when (IsTransportFailure(exception))
+        {
+            throw;
+        }
+        catch (NodeIpcException exception)
         {
             return DashboardDevicesSnapshot.FromError(exception.Code, exception.Message);
+        }
+        catch (Exception exception)
+        {
+            // Any other unexpected, non-transport failure stays inside this snapshot: it becomes
+            // an explicit Devices error and must not fail the whole connect/refresh/invoke or drop
+            // a discovery snapshot read in the same refresh.
+            return DashboardDevicesSnapshot.FromError("unexpected_error", DescribeException(exception));
         }
     }
 
@@ -741,16 +758,30 @@ public sealed class DashboardController : IAsyncDisposable
     /// becomes an explicit Discovery error state instead of an empty table; transport failures still
     /// propagate so the caller applies the existing disconnect semantics.
     /// </summary>
-    private static async Task<DashboardDiscoverySnapshot> ReadDiscoveryAsync(IDashboardNodeSession session, CancellationToken token)
+    internal static async Task<DashboardDiscoverySnapshot> ReadDiscoveryAsync(IDashboardNodeSession session, CancellationToken token)
     {
         try
         {
             var result = await session.ListDiscoveryAsync(token).ConfigureAwait(false);
             return DashboardDiscoverySnapshot.FromResult(result);
         }
-        catch (NodeIpcException exception) when (!IsTransportFailure(exception))
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (NodeIpcException exception) when (IsTransportFailure(exception))
+        {
+            throw;
+        }
+        catch (NodeIpcException exception)
         {
             return DashboardDiscoverySnapshot.FromError(exception.Code, exception.Message);
+        }
+        catch (Exception exception)
+        {
+            // Same isolation as devices: an unexpected non-transport failure is this snapshot's
+            // Error state, never a connection failure and never an empty table.
+            return DashboardDiscoverySnapshot.FromError("unexpected_error", DescribeException(exception));
         }
     }
 

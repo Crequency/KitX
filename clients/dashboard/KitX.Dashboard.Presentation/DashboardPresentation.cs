@@ -128,10 +128,17 @@ public static class DashboardPresentation
     /// Build account-device rows from a devices.list snapshot only (no discovery attached).
     /// Rows only exist for available=true; unavailable (no Account state configured) and Error
     /// never masquerade as an empty list. The self row is matched by exact selfNodeId; displayName
-    /// falls back to nodeId when blank.
+    /// falls back to nodeId when blank. Rows are unique by non-empty nodeId and sorted by nodeId.
     /// </summary>
     public static IReadOnlyList<DeviceItem> BuildDevices(DashboardDevicesSnapshot? devices) =>
-        BuildDevices(devices, null);
+        BuildDevices(devices, null, 0);
+
+    /// <summary>
+    /// Build the merged devices page rows with discovery read-time freshness (zero local elapsed).
+    /// </summary>
+    public static IReadOnlyList<DeviceItem> BuildDevices(DashboardDevicesSnapshot? devices,
+        DashboardDiscoverySnapshot? discovery) =>
+        BuildDevices(devices, discovery, 0);
 
     /// <summary>
     /// Build the Devices page merged rows: confirmed account devices (devices.list) plus discovery
@@ -141,10 +148,16 @@ public static class DashboardPresentation
     /// device). Discovery unavailable/error simply contributes no peers; it never hides account rows.
     /// Neither unavailable/error snapshot fabricates rows. Nothing here reads lastSource, signature,
     /// certificate or local bind addresses (they are not in the DTO and are never rendered).
+    /// Merged rows are unique by non-empty nodeId (first occurrence of duplicates wins) and sorted
+    /// globally by nodeId ordinal, so account and peer-only rows share one deterministic order.
+    /// Freshness is effective at discovery.NowUnixMs + discoveryElapsedMs (local elapsed since the
+    /// snapshot was applied): once expiresAtUnixMs has passed, a peer is stale and no longer a
+    /// dialable candidate even if the Node read-time fresh flag was true.
     /// </summary>
     public static IReadOnlyList<DeviceItem> BuildDevices(DashboardDevicesSnapshot? devices,
-        DashboardDiscoverySnapshot? discovery)
+        DashboardDiscoverySnapshot? discovery, long discoveryElapsedMs)
     {
+        var elapsedMs = discoveryElapsedMs > 0 ? discoveryElapsedMs : 0;
         var accountDevices = devices is { IsAvailable: true } ? devices.Devices : Array.Empty<NodeDeviceSummary>();
         var peers = discovery is { IsAvailable: true } ? discovery.Peers : Array.Empty<NodeDiscoveryPeer>();
         if (accountDevices.Count == 0 && peers.Count == 0)
@@ -158,103 +171,137 @@ public static class DashboardPresentation
             peersByNodeId.TryAdd(peer.NodeId, peer);
         }
 
-        var rows = new List<DeviceItem>(accountDevices.Count + peers.Count);
-        var matchedPeerNodeIds = new HashSet<string>(StringComparer.Ordinal);
+        var seeds = new List<DeviceRowSeed>(accountDevices.Count + peersByNodeId.Count);
+        var accountNodeIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var device in accountDevices)
         {
-            NodeDiscoveryPeer? peer = null;
-            if (!string.IsNullOrEmpty(device.NodeId) && peersByNodeId.TryGetValue(device.NodeId, out var matched))
-            {
-                peer = matched;
-                matchedPeerNodeIds.Add(device.NodeId);
-            }
-
-            var isSelf = !string.IsNullOrEmpty(devices!.SelfNodeId)
-                && string.Equals(device.NodeId, devices.SelfNodeId, StringComparison.Ordinal);
-            var displayName = string.IsNullOrWhiteSpace(device.DisplayName)
-                ? (string.IsNullOrWhiteSpace(device.NodeId) ? "—" : device.NodeId)
-                : device.DisplayName;
-            var display = peer is null ? null : DescribeDiscovery(peer);
-            var searchText = displayName + " " + device.NodeId;
-            if (display is not null)
-                searchText += " " + DiscoverySearchText(display);
-            rows.Add(new DeviceItem
-            {
-                Index = (rows.Count + 1).ToString("00", CultureInfo.InvariantCulture),
-                DisplayName = displayName,
-                NodeId = device.NodeId,
-                IsSelf = isSelf,
-                BadgeText = isSelf ? "本机" : "",
-                BadgeBackground = isSelf ? "#E8F7F1" : "#00000000",
-                BadgeForeground = isSelf ? "#15805E" : "#00000000",
-                NodeIdText = "nodeId " + device.NodeId,
-                RevisionsText = "nameRevision " + device.NameRevision.ToString(CultureInfo.InvariantCulture)
-                    + " · preferenceRevision " + device.PreferenceRevision.ToString(CultureInfo.InvariantCulture)
-                    + " · renameConflictCount " + device.RenameConflictCount.ToString(CultureInfo.InvariantCulture),
-                HasRenameConflicts = device.RenameConflictCount > 0,
-                RenameConflictBadgeText = device.RenameConflictCount > 0
-                    ? "改名冲突 " + device.RenameConflictCount.ToString(CultureInfo.InvariantCulture)
-                    : "",
-                SearchText = searchText,
-                HasDiscovery = display is not null,
-                IsDiscoveryOnly = false,
-                DiscoveryBadgeText = display?.BadgeText ?? "",
-                DiscoveryBadgeBackground = display?.BadgeBackground ?? "#00000000",
-                DiscoveryBadgeForeground = display?.BadgeForeground ?? "#00000000",
-                DiscoveryEndpointsText = display?.EndpointsText ?? "",
-                DiscoveryTrustText = display?.TrustText ?? "",
-                DiscoveryFreshText = display?.FreshText ?? "",
-                DiscoveryDialableText = display?.DialableText ?? "",
-                DiscoveryAnnouncedText = display?.AnnouncedText ?? "",
-                IsDialableCandidate = display?.IsDialableCandidate ?? false,
-                AccountPresenceText = "",
-            });
+            if (device is null)
+                continue;
+            if (!string.IsNullOrEmpty(device.NodeId) && !accountNodeIds.Add(device.NodeId))
+                continue; // duplicate account nodeId: first occurrence wins, one row per nodeId
+            peersByNodeId.TryGetValue(device.NodeId ?? string.Empty, out var matchedPeer);
+            seeds.Add(new DeviceRowSeed(device.NodeId ?? string.Empty, device, matchedPeer));
         }
-
-        foreach (var peer in peers)
+        foreach (var peer in peersByNodeId.Values)
         {
-            if (peer is null || string.IsNullOrEmpty(peer.NodeId))
-                continue;
-            if (!matchedPeerNodeIds.Add(peer.NodeId))
-                continue;
-            var display = DescribeDiscovery(peer);
-            rows.Add(new DeviceItem
+            if (accountNodeIds.Contains(peer.NodeId))
+                continue; // already attached to its account row
+            seeds.Add(new DeviceRowSeed(peer.NodeId, null, peer));
+        }
+        // Global nodeId order (ordinal: base64url ids are case-sensitive) across account + peer-only.
+        seeds.Sort((left, right) => string.CompareOrdinal(left.NodeId, right.NodeId));
+
+        var nowUnixMs = discovery?.NowUnixMs ?? 0;
+        var rows = new List<DeviceItem>(seeds.Count);
+        foreach (var seed in seeds)
+        {
+            var index = (rows.Count + 1).ToString("00", CultureInfo.InvariantCulture);
+            if (seed.Device is { } device)
             {
-                Index = (rows.Count + 1).ToString("00", CultureInfo.InvariantCulture),
-                DisplayName = peer.NodeId,
-                NodeId = peer.NodeId,
-                IsSelf = false,
-                BadgeText = "",
-                BadgeBackground = "#00000000",
-                BadgeForeground = "#00000000",
-                NodeIdText = "nodeId " + peer.NodeId,
-                RevisionsText = "",
-                HasRenameConflicts = false,
-                RenameConflictBadgeText = "",
-                SearchText = peer.NodeId + " " + DiscoverySearchText(display),
-                HasDiscovery = true,
-                IsDiscoveryOnly = true,
-                DiscoveryBadgeText = display.BadgeText,
-                DiscoveryBadgeBackground = display.BadgeBackground,
-                DiscoveryBadgeForeground = display.BadgeForeground,
-                DiscoveryEndpointsText = display.EndpointsText,
-                DiscoveryTrustText = display.TrustText,
-                DiscoveryFreshText = display.FreshText,
-                DiscoveryDialableText = display.DialableText,
-                DiscoveryAnnouncedText = display.AnnouncedText,
-                IsDialableCandidate = display.IsDialableCandidate,
-                AccountPresenceText = "未出现在账户已确认设备中 · 非账户设备（只是发现线索）",
-            });
+                var peer = seed.Peer;
+                var isSelf = !string.IsNullOrEmpty(devices!.SelfNodeId)
+                    && string.Equals(device.NodeId, devices.SelfNodeId, StringComparison.Ordinal);
+                var displayName = string.IsNullOrWhiteSpace(device.DisplayName)
+                    ? (string.IsNullOrWhiteSpace(device.NodeId) ? "—" : device.NodeId)
+                    : device.DisplayName;
+                var display = peer is null ? null : DescribeDiscovery(peer, nowUnixMs, elapsedMs);
+                var searchText = displayName + " " + device.NodeId;
+                if (display is not null)
+                    searchText += " " + DiscoverySearchText(display);
+                rows.Add(new DeviceItem
+                {
+                    Index = index,
+                    DisplayName = displayName,
+                    NodeId = device.NodeId,
+                    IsSelf = isSelf,
+                    BadgeText = isSelf ? "本机" : "",
+                    BadgeBackground = isSelf ? "#E8F7F1" : "#00000000",
+                    BadgeForeground = isSelf ? "#15805E" : "#00000000",
+                    NodeIdText = "nodeId " + device.NodeId,
+                    RevisionsText = "nameRevision " + device.NameRevision.ToString(CultureInfo.InvariantCulture)
+                        + " · preferenceRevision " + device.PreferenceRevision.ToString(CultureInfo.InvariantCulture)
+                        + " · renameConflictCount " + device.RenameConflictCount.ToString(CultureInfo.InvariantCulture),
+                    HasRenameConflicts = device.RenameConflictCount > 0,
+                    RenameConflictBadgeText = device.RenameConflictCount > 0
+                        ? "改名冲突 " + device.RenameConflictCount.ToString(CultureInfo.InvariantCulture)
+                        : "",
+                    SearchText = searchText,
+                    HasDiscovery = display is not null,
+                    IsDiscoveryOnly = false,
+                    DiscoveryBadgeText = display?.BadgeText ?? "",
+                    DiscoveryBadgeBackground = display?.BadgeBackground ?? "#00000000",
+                    DiscoveryBadgeForeground = display?.BadgeForeground ?? "#00000000",
+                    DiscoveryEndpointsText = display?.EndpointsText ?? "",
+                    DiscoveryTrustText = display?.TrustText ?? "",
+                    DiscoveryFreshText = display?.FreshText ?? "",
+                    DiscoveryDialableText = display?.DialableText ?? "",
+                    DiscoveryAnnouncedText = display?.AnnouncedText ?? "",
+                    IsEffectivelyFresh = display?.IsEffectivelyFresh ?? false,
+                    IsDialableCandidate = display?.IsDialableCandidate ?? false,
+                    AccountPresenceText = "",
+                });
+            }
+            else if (seed.Peer is { } peer)
+            {
+                var display = DescribeDiscovery(peer, nowUnixMs, elapsedMs);
+                rows.Add(new DeviceItem
+                {
+                    Index = index,
+                    DisplayName = peer.NodeId,
+                    NodeId = peer.NodeId,
+                    IsSelf = false,
+                    BadgeText = "",
+                    BadgeBackground = "#00000000",
+                    BadgeForeground = "#00000000",
+                    NodeIdText = "nodeId " + peer.NodeId,
+                    RevisionsText = "",
+                    HasRenameConflicts = false,
+                    RenameConflictBadgeText = "",
+                    SearchText = peer.NodeId + " " + DiscoverySearchText(display),
+                    HasDiscovery = true,
+                    IsDiscoveryOnly = true,
+                    DiscoveryBadgeText = display.BadgeText,
+                    DiscoveryBadgeBackground = display.BadgeBackground,
+                    DiscoveryBadgeForeground = display.BadgeForeground,
+                    DiscoveryEndpointsText = display.EndpointsText,
+                    DiscoveryTrustText = display.TrustText,
+                    DiscoveryFreshText = display.FreshText,
+                    DiscoveryDialableText = display.DialableText,
+                    DiscoveryAnnouncedText = display.AnnouncedText,
+                    IsEffectivelyFresh = display.IsEffectivelyFresh,
+                    IsDialableCandidate = display.IsDialableCandidate,
+                    AccountPresenceText = "未出现在账户已确认设备中 · 非账户设备（只是发现线索）",
+                });
+            }
         }
         return rows;
     }
 
+    private readonly record struct DeviceRowSeed(string NodeId, NodeDeviceSummary? Device, NodeDiscoveryPeer? Peer);
+
     private sealed record DiscoveryDisplay(
         string BadgeText, string BadgeBackground, string BadgeForeground,
         string EndpointsText, string TrustText, string FreshText, string DialableText,
-        string AnnouncedText, bool IsDialableCandidate);
+        string AnnouncedText, bool IsEffectivelyFresh, bool IsDialableCandidate);
 
-    private static DiscoveryDisplay DescribeDiscovery(NodeDiscoveryPeer peer)
+    /// <summary>
+    /// Node's read-time fresh flag is only true while expiresAtUnixMs was ahead of the snapshot
+    /// nowUnixMs. The UI keeps counting local elapsed time since the snapshot was applied; once
+    /// nowUnixMs + elapsed reaches expiresAtUnixMs the peer is effectively stale, regardless of
+    /// the flag the Node reported at read time.
+    /// </summary>
+    public static bool IsEffectivelyFresh(NodeDiscoveryPeer? peer, long discoveryNowUnixMs, long elapsedMs)
+    {
+        if (peer is null || !peer.Fresh)
+            return false;
+        if (elapsedMs < 0)
+            elapsedMs = 0;
+        if (peer.ExpiresAtUnixMs <= discoveryNowUnixMs)
+            return false;
+        return elapsedMs < peer.ExpiresAtUnixMs - discoveryNowUnixMs;
+    }
+
+    private static DiscoveryDisplay DescribeDiscovery(NodeDiscoveryPeer peer, long discoveryNowUnixMs, long elapsedMs)
     {
         var trust = peer.Trust ?? string.Empty;
         var (badgeText, badgeBackground, badgeForeground) = trust switch
@@ -270,10 +317,13 @@ public static class DashboardPresentation
             ? "endpoints " + string.Join(", ", peer.Endpoints)
             : "endpoints 未返回";
         var trustText = "trust " + (trust.Length == 0 ? "—" : trust) + " · " + TrustMeaning(trust);
-        var freshText = peer.Fresh
+        var effectiveFresh = IsEffectivelyFresh(peer, discoveryNowUnixMs, elapsedMs);
+        var freshText = effectiveFresh
             ? "fresh=true · 宣告仍在 TTL 内"
-            : "fresh=false · 宣告已过期";
-        var candidate = peer.Fresh && peer.Dialable;
+            : peer.Fresh
+                ? "fresh=false · 快照后已过期（本地经过时间已超过 expiresAtUnixMs）"
+                : "fresh=false · 宣告已过期";
+        var candidate = effectiveFresh && peer.Dialable;
         var dialableText = candidate
             ? "dialable=true · 可拨号候选（仅 fresh && dialable）"
             : "dialable=" + (peer.Dialable ? "true" : "false") + " · 非可拨号候选（需 fresh && dialable）";
@@ -282,7 +332,7 @@ public static class DashboardPresentation
             + " · expiresAtUnixMs " + peer.ExpiresAtUnixMs.ToString(CultureInfo.InvariantCulture)
             + " · 最近发现 / 公告 sender 时间戳（不是在线或已配对）";
         return new DiscoveryDisplay(badgeText, badgeBackground, badgeForeground, endpointsText, trustText,
-            freshText, dialableText, announcedText, candidate);
+            freshText, dialableText, announcedText, effectiveFresh, candidate);
     }
 
     private static string TrustMeaning(string trust) => trust switch

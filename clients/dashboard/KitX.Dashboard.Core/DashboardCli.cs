@@ -1,6 +1,4 @@
-using KitX.Dashboard.Core;
-
-namespace KitX.Dashboard.App;
+namespace KitX.Dashboard.Core;
 
 /// <summary>Command line for the Dashboard. Default identity is always u-local; discovery stays off.
 /// Explicit --listen/--discover/identity flags are forwarded verbatim to Node's existing CLI flags.</summary>
@@ -40,10 +38,16 @@ public sealed record DashboardCli
         var raw = string.IsNullOrWhiteSpace(NodePath)
             ? Environment.GetEnvironmentVariable("KITX_NODE_PATH")
             : NodePath;
-        return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+        // IsNullOrWhiteSpace only for validation; a non-blank path is returned verbatim.
+        return string.IsNullOrWhiteSpace(raw) ? null : raw;
     }
 
     /// <summary>The explicit Node discovery/listen options; empty means Node's defaults (discovery off).</summary>
+    /// <remarks>
+    /// Every value is forwarded verbatim (the parser and options never Trim or rewrite token/path
+    /// values). --revocations-token is visible in this process argv and the child Node argv; the
+    /// help and README warn against using it on sensitive hosts. Node's own flag contract is unchanged.
+    /// </remarks>
     public DashboardDiscoveryOptions BuildDiscoveryOptions() => new()
     {
         Listen = Listen,
@@ -229,6 +233,11 @@ public sealed record DashboardCli
         "  --identity-file <path>       Forward --identity-file <path> (Node requires --revocations-url with it)." + Environment.NewLine +
         "  --revocations-url <url>      Forward --revocations-url <url>." + Environment.NewLine +
         "  --revocations-token <token>  Forward --revocations-token <token>." + Environment.NewLine +
+        "                               WARNING: the token appears in this process command line and in the" + Environment.NewLine +
+        "                               child Node command line (visible to same-machine process viewers and" + Environment.NewLine +
+        "                               crash dumps). Do not pass secrets here in sensitive environments; prefer" + Environment.NewLine +
+        "                               omitting the flag (public revocation endpoints normally need none) or" + Environment.NewLine +
+        "                               configuring Node directly instead of the Dashboard pass-through." + Environment.NewLine +
         "  --tls-ca <pem>               Forward --tls-ca <pem>." + Environment.NewLine +
         "  --tls-webpki-roots           Forward --tls-webpki-roots." + Environment.NewLine +
         "" + Environment.NewLine +

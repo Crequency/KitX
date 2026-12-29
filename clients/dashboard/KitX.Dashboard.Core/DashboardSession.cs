@@ -17,9 +17,11 @@ public sealed class DashboardSession : IDashboardNodeSession
         if (string.IsNullOrWhiteSpace(nodePath))
             throw new ArgumentException("Node executable path is required.", nameof(nodePath));
 
-        NodePath = nodePath.Trim();
-        DevTestIdentity = string.IsNullOrWhiteSpace(devTestIdentity) ? null : devTestIdentity.Trim();
-        AccountStatePath = string.IsNullOrWhiteSpace(accountStatePath) ? null : accountStatePath.Trim();
+        // Only whitespace validation happens here: non-blank values are kept exactly as given
+        // (paths and labels are passed through to Node untouched, not normalized with Trim).
+        NodePath = nodePath;
+        DevTestIdentity = string.IsNullOrWhiteSpace(devTestIdentity) ? null : devTestIdentity;
+        AccountStatePath = string.IsNullOrWhiteSpace(accountStatePath) ? null : accountStatePath;
         DiscoveryOptions = discoveryOptions is { IsEmpty: false } ? discoveryOptions : null;
 
         var extraArguments = new List<string>();
@@ -38,11 +40,15 @@ public sealed class DashboardSession : IDashboardNodeSession
         var options = extraArguments.Count == 0
             ? NodeIpcOptions.ForKitxNode(NodePath)
             : NodeIpcOptions.ForKitxNode(NodePath, extraArguments);
+        NodeArguments = options.Arguments;
         _client = new NodeIpcClient(options);
         _client.StateChanged += OnClientStateChanged;
     }
 
     public string NodePath { get; }
+
+    /// <summary>Test/diagnostic hook: the exact argv tail passed to Node (never shell-joined).</summary>
+    internal IReadOnlyList<string> NodeArguments { get; }
 
     /// <summary>Only set by an explicit developer/test CLI opt-in. Null means default u-local.</summary>
     public string? DevTestIdentity { get; }
