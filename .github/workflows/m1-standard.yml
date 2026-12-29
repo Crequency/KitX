@@ -67,10 +67,10 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Setup Dart SDK 3.13.5
+      - name: Setup Dart SDK 3.14.5
         uses: dart-lang/setup-dart@cee4e449d4fea02e63936d7de06aebedcd436e91 # v1.9.0
         with:
-          sdk: '3.13.5'
+          sdk: '3.14.5'
 
       # 仅可丢弃的下载缓存：不缓存 target/ 或任何构建产物。
       - name: Restore dependency download caches (non-authoritative)
@@ -107,7 +107,7 @@ jobs:
           $lines | ForEach-Object { Write-Host $_ }
           if ($dotnetVersion -notmatch '^10\.') { Write-Host "::error title=Unexpected .NET SDK::got $dotnetVersion, expected 10.x"; exit 1 }
           if ($rustVersion -notmatch '^rustc 1\.101\.0 ') { Write-Host "::error title=Unexpected Rust::got $rustVersion"; exit 1 }
-          if ($dartVersion -notmatch '3\.13\.5') { Write-Host "::error title=Unexpected Dart SDK::got $dartVersion"; exit 1 }
+          if ($dartVersion -notmatch '3\.14\.5') { Write-Host "::error title=Unexpected Dart SDK::got $dartVersion"; exit 1 }
 
       - name: Build Rust SDK adapter (release, -j 4)
         run: cargo build --manifest-path sdk/rust/Cargo.toml --lib --bins -j 4 --release
