@@ -125,23 +125,59 @@ public static class DashboardPresentation
     }
 
     /// <summary>
-    /// Build account-device rows from a devices.list snapshot. Rows only exist for available=true;
-    /// unavailable (no Account state configured) and Error never masquerade as an empty list.
-    /// The self row is matched by exact selfNodeId; displayName falls back to nodeId when blank.
+    /// Build account-device rows from a devices.list snapshot only (no discovery attached).
+    /// Rows only exist for available=true; unavailable (no Account state configured) and Error
+    /// never masquerade as an empty list. The self row is matched by exact selfNodeId; displayName
+    /// falls back to nodeId when blank.
     /// </summary>
-    public static IReadOnlyList<DeviceItem> BuildDevices(DashboardDevicesSnapshot? devices)
+    public static IReadOnlyList<DeviceItem> BuildDevices(DashboardDevicesSnapshot? devices) =>
+        BuildDevices(devices, null);
+
+    /// <summary>
+    /// Build the Devices page merged rows: confirmed account devices (devices.list) plus discovery
+    /// peers (discovery.list), joined by exact nodeId. An account row always keeps displayName /
+    /// self badge / revisions / rename conflict and only gains labelled discovery clue fields; a
+    /// peer without an account device becomes its own row named by nodeId (not 本机, not an account
+    /// device). Discovery unavailable/error simply contributes no peers; it never hides account rows.
+    /// Neither unavailable/error snapshot fabricates rows. Nothing here reads lastSource, signature,
+    /// certificate or local bind addresses (they are not in the DTO and are never rendered).
+    /// </summary>
+    public static IReadOnlyList<DeviceItem> BuildDevices(DashboardDevicesSnapshot? devices,
+        DashboardDiscoverySnapshot? discovery)
     {
-        if (devices is null || !devices.IsAvailable)
+        var accountDevices = devices is { IsAvailable: true } ? devices.Devices : Array.Empty<NodeDeviceSummary>();
+        var peers = discovery is { IsAvailable: true } ? discovery.Peers : Array.Empty<NodeDiscoveryPeer>();
+        if (accountDevices.Count == 0 && peers.Count == 0)
             return Array.Empty<DeviceItem>();
 
-        var rows = new List<DeviceItem>(devices.Devices.Count);
-        foreach (var device in devices.Devices)
+        var peersByNodeId = new Dictionary<string, NodeDiscoveryPeer>(StringComparer.Ordinal);
+        foreach (var peer in peers)
         {
-            var isSelf = !string.IsNullOrEmpty(devices.SelfNodeId)
+            if (peer is null || string.IsNullOrEmpty(peer.NodeId))
+                continue;
+            peersByNodeId.TryAdd(peer.NodeId, peer);
+        }
+
+        var rows = new List<DeviceItem>(accountDevices.Count + peers.Count);
+        var matchedPeerNodeIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var device in accountDevices)
+        {
+            NodeDiscoveryPeer? peer = null;
+            if (!string.IsNullOrEmpty(device.NodeId) && peersByNodeId.TryGetValue(device.NodeId, out var matched))
+            {
+                peer = matched;
+                matchedPeerNodeIds.Add(device.NodeId);
+            }
+
+            var isSelf = !string.IsNullOrEmpty(devices!.SelfNodeId)
                 && string.Equals(device.NodeId, devices.SelfNodeId, StringComparison.Ordinal);
             var displayName = string.IsNullOrWhiteSpace(device.DisplayName)
                 ? (string.IsNullOrWhiteSpace(device.NodeId) ? "—" : device.NodeId)
                 : device.DisplayName;
+            var display = peer is null ? null : DescribeDiscovery(peer);
+            var searchText = displayName + " " + device.NodeId;
+            if (display is not null)
+                searchText += " " + DiscoverySearchText(display);
             rows.Add(new DeviceItem
             {
                 Index = (rows.Count + 1).ToString("00", CultureInfo.InvariantCulture),
@@ -159,11 +195,122 @@ public static class DashboardPresentation
                 RenameConflictBadgeText = device.RenameConflictCount > 0
                     ? "改名冲突 " + device.RenameConflictCount.ToString(CultureInfo.InvariantCulture)
                     : "",
-                SearchText = displayName + " " + device.NodeId,
+                SearchText = searchText,
+                HasDiscovery = display is not null,
+                IsDiscoveryOnly = false,
+                DiscoveryBadgeText = display?.BadgeText ?? "",
+                DiscoveryBadgeBackground = display?.BadgeBackground ?? "#00000000",
+                DiscoveryBadgeForeground = display?.BadgeForeground ?? "#00000000",
+                DiscoveryEndpointsText = display?.EndpointsText ?? "",
+                DiscoveryTrustText = display?.TrustText ?? "",
+                DiscoveryFreshText = display?.FreshText ?? "",
+                DiscoveryDialableText = display?.DialableText ?? "",
+                DiscoveryAnnouncedText = display?.AnnouncedText ?? "",
+                IsDialableCandidate = display?.IsDialableCandidate ?? false,
+                AccountPresenceText = "",
+            });
+        }
+
+        foreach (var peer in peers)
+        {
+            if (peer is null || string.IsNullOrEmpty(peer.NodeId))
+                continue;
+            if (!matchedPeerNodeIds.Add(peer.NodeId))
+                continue;
+            var display = DescribeDiscovery(peer);
+            rows.Add(new DeviceItem
+            {
+                Index = (rows.Count + 1).ToString("00", CultureInfo.InvariantCulture),
+                DisplayName = peer.NodeId,
+                NodeId = peer.NodeId,
+                IsSelf = false,
+                BadgeText = "",
+                BadgeBackground = "#00000000",
+                BadgeForeground = "#00000000",
+                NodeIdText = "nodeId " + peer.NodeId,
+                RevisionsText = "",
+                HasRenameConflicts = false,
+                RenameConflictBadgeText = "",
+                SearchText = peer.NodeId + " " + DiscoverySearchText(display),
+                HasDiscovery = true,
+                IsDiscoveryOnly = true,
+                DiscoveryBadgeText = display.BadgeText,
+                DiscoveryBadgeBackground = display.BadgeBackground,
+                DiscoveryBadgeForeground = display.BadgeForeground,
+                DiscoveryEndpointsText = display.EndpointsText,
+                DiscoveryTrustText = display.TrustText,
+                DiscoveryFreshText = display.FreshText,
+                DiscoveryDialableText = display.DialableText,
+                DiscoveryAnnouncedText = display.AnnouncedText,
+                IsDialableCandidate = display.IsDialableCandidate,
+                AccountPresenceText = "未出现在账户已确认设备中 · 非账户设备（只是发现线索）",
             });
         }
         return rows;
     }
+
+    private sealed record DiscoveryDisplay(
+        string BadgeText, string BadgeBackground, string BadgeForeground,
+        string EndpointsText, string TrustText, string FreshText, string DialableText,
+        string AnnouncedText, bool IsDialableCandidate);
+
+    private static DiscoveryDisplay DescribeDiscovery(NodeDiscoveryPeer peer)
+    {
+        var trust = peer.Trust ?? string.Empty;
+        var (badgeText, badgeBackground, badgeForeground) = trust switch
+        {
+            "discovered" => ("已发现 · 未验证", "#FFF1DD", "#A35B17"),
+            "verified" => ("已验证 · 握手", "#E8F7F1", "#15805E"),
+            "shared" => ("共享信任", "#E8F7F1", "#15805E"),
+            "blocked" => ("已阻止", "#FDECEA", "#B4473D"),
+            "revoked" => ("已吊销", "#FDECEA", "#B4473D"),
+            _ => ("线索 " + (trust.Length == 0 ? "—" : trust), "#F1F5FA", "#66768C"),
+        };
+        var endpointsText = peer.Endpoints is { Count: > 0 }
+            ? "endpoints " + string.Join(", ", peer.Endpoints)
+            : "endpoints 未返回";
+        var trustText = "trust " + (trust.Length == 0 ? "—" : trust) + " · " + TrustMeaning(trust);
+        var freshText = peer.Fresh
+            ? "fresh=true · 宣告仍在 TTL 内"
+            : "fresh=false · 宣告已过期";
+        var candidate = peer.Fresh && peer.Dialable;
+        var dialableText = candidate
+            ? "dialable=true · 可拨号候选（仅 fresh && dialable）"
+            : "dialable=" + (peer.Dialable ? "true" : "false") + " · 非可拨号候选（需 fresh && dialable）";
+        var announcedText = "lastAnnouncedUnixMs " + peer.LastAnnouncedUnixMs.ToString(CultureInfo.InvariantCulture)
+            + " · " + FormatUnixTime(peer.LastAnnouncedUnixMs)
+            + " · expiresAtUnixMs " + peer.ExpiresAtUnixMs.ToString(CultureInfo.InvariantCulture)
+            + " · 最近发现 / 公告 sender 时间戳（不是在线或已配对）";
+        return new DiscoveryDisplay(badgeText, badgeBackground, badgeForeground, endpointsText, trustText,
+            freshText, dialableText, announcedText, candidate);
+    }
+
+    private static string TrustMeaning(string trust) => trust switch
+    {
+        "discovered" => "已发现（未验证）",
+        "verified" => "已通过 KSH-1 握手验证",
+        "shared" => "共享信任",
+        "blocked" => "已阻止",
+        "revoked" => "已吊销",
+        _ => "未知 trust（按未验证线索处理）",
+    };
+
+    private static string FormatUnixTime(long unixMs)
+    {
+        try
+        {
+            return "本地 " + DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToLocalTime()
+                .ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return "本地 —";
+        }
+    }
+
+    private static string DiscoverySearchText(DiscoveryDisplay display) =>
+        display.BadgeText + " " + display.EndpointsText + " " + display.TrustText + " "
+        + display.FreshText + " " + display.DialableText + " " + display.AnnouncedText;
 
     public static string FormatInvokeText(NodeInvokeResult result)
     {

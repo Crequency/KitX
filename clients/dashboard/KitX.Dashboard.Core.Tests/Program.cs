@@ -32,6 +32,9 @@ internal static class Program
         await Run("cancellation scopes are disposed across lifecycle", ScopesAreDisposedAcrossLifecycleAsync);
         await Run("devices.list states are distinct and published on connect/refresh/invoke", DevicesStatesAsync);
         await Run("devices snapshot is not half-overwritten and is fenced/cleared with the session", DevicesAtomicityAndFencingAsync);
+        await Run("discovery.list states are distinct and published on connect/refresh/invoke", DiscoveryStatesAsync);
+        await Run("discovery snapshot is independent, fenced and cleared with the session", DiscoveryAtomicityAndFencingAsync);
+        await Run("discovery options forward existing Node flags", DiscoveryOptionsAsync);
 
         System.Console.WriteLine("[dashboard-core-tests] " + (_failures == 0 ? "PASS" : "FAIL")
             + " checks=" + _checks + " failures=" + _failures);
@@ -902,5 +905,227 @@ internal static class Program
         await fenced.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(3));
         Check(fenced.GetSnapshot().Devices is null, "devices-fence: disconnect clears the device snapshot");
         await fenced.DisposeAsync();
+    }
+
+    private static async Task DiscoveryStatesAsync()
+    {
+        var session = ConnectedSession();
+        var two = FakeData.DiscoveryAvailable(
+            FakeData.Peer("node-other", "discovered", true, true, new[] { "127.0.0.1:24040" }),
+            FakeData.Peer("node-self", "verified", true, false, new[] { "127.0.0.1:24041" }, seq: 9,
+                lastAnnouncedUnixMs: 1_766_989_991_000, expiresAtUnixMs: 1_766_989_998_000));
+        var empty = FakeData.DiscoveryAvailable();
+        var unavailable = FakeData.DiscoveryUnavailable();
+        session.ListDiscoveryHandler = _ => Task.FromResult(two);
+
+        var controller = await ConnectAsync(session);
+        var snapshot = controller.GetSnapshot();
+        Check(session.ListDiscoveryCalls == 1, "discovery: connect performs one discovery.list call");
+        Check(snapshot.Discovery is { IsAvailable: true } && snapshot.Discovery.Peers.Count == 2,
+            "discovery: connect snapshot available with two peers");
+        Check(snapshot.Discovery?.SelfNodeId == "self-discovery-node" && snapshot.Discovery?.NowUnixMs == 1_766_990_000_000
+            && snapshot.Discovery?.TableTtlMs == 7000 && snapshot.Discovery?.Source == "network_discovery",
+            "discovery: selfNodeId/nowUnixMs/tableTtlMs/source kept");
+        Check(snapshot.Discovery?.Peers[0].NodeId == "node-other" && snapshot.Discovery?.Peers[0].Trust == "discovered"
+            && snapshot.Discovery?.Peers[0].Fresh == true && snapshot.Discovery?.Peers[0].Dialable == true
+            && snapshot.Discovery?.Peers[0].Endpoints.Count == 1 && snapshot.Discovery?.Peers[0].Seq == 12,
+            "discovery: first peer fields preserved (endpoints/trust/fresh/dialable/seq)");
+        Check(snapshot.Discovery?.Peers[1].NodeId == "node-self" && snapshot.Discovery?.Peers[1].Trust == "verified"
+            && snapshot.Discovery?.Peers[1].Fresh == true && snapshot.Discovery?.Peers[1].Dialable == false
+            && snapshot.Discovery?.Peers[1].LastAnnouncedUnixMs == 1_766_989_991_000
+            && snapshot.Discovery?.Peers[1].ExpiresAtUnixMs == 1_766_989_998_000,
+            "discovery: second peer fields preserved (lastAnnounced/expires/dialable)");
+        Check(session.ListDevicesCalls == 1 && snapshot.Devices is { IsUnavailable: true },
+            "discovery: devices.list is read independently and keeps its own state");
+
+        session.ListDiscoveryHandler = _ => Task.FromResult(empty);
+        Check(await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "discovery: refresh succeeds for empty available snapshot");
+        snapshot = controller.GetSnapshot();
+        Check(session.ListDiscoveryCalls == 2, "discovery: refresh calls discovery.list once");
+        Check(snapshot.Discovery is { IsAvailable: true } && snapshot.Discovery.Peers.Count == 0,
+            "discovery: available empty stays available empty");
+
+        session.ListDiscoveryHandler = _ => Task.FromResult(unavailable);
+        Check(await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "discovery: refresh succeeds for unavailable result");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.Discovery is { IsUnavailable: true } && !snapshot.Discovery.IsError,
+            "discovery: available=false is unavailable, not error");
+        Check(snapshot.Discovery?.UnavailableReason == "discovery_not_enabled" && snapshot.Discovery?.Peers.Count == 0,
+            "discovery: unavailable reason kept, not an empty discovery table");
+        Check(snapshot.Discovery?.IsAvailable == false, "discovery: unavailable is not available");
+        Check(snapshot.IsConnected && snapshot.OperationMessage is null,
+            "discovery: unavailable is not an error or disconnect");
+
+        session.ListDiscoveryHandler = _ => throw new NodeIpcException("protocol.error", "bad discovery payload");
+        Check(await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "discovery: non-transport error still completes refresh");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.Discovery is { IsError: true }, "discovery: call error is an explicit error state");
+        Check(snapshot.Discovery?.ErrorCode == "protocol.error" && snapshot.Discovery?.ErrorMessage == "bad discovery payload",
+            "discovery: error code/message preserved");
+        Check(!snapshot.Discovery!.IsAvailable && !snapshot.Discovery.IsUnavailable,
+            "discovery: error is neither available nor unavailable");
+        Check(snapshot.IsConnected && snapshot.OperationMessage is null,
+            "discovery: protocol error does not mark the Node disconnected");
+        Check(snapshot.Devices is { IsUnavailable: true}, "discovery error: devices snapshot unchanged");
+
+        // A devices.list error must not overwrite a good discovery result read in the same refresh.
+        session.ListDevicesHandler = _ => throw new NodeIpcException("protocol.error", "bad devices payload");
+        session.ListDiscoveryHandler = _ => Task.FromResult(two);
+        Check(await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "discovery: refresh still succeeds when only devices errors");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.Devices is { IsError: true }, "discovery: devices error stays explicit");
+        Check(snapshot.Discovery is { IsAvailable: true } && snapshot.Discovery.Peers.Count == 2,
+            "discovery: devices error does not overwrite discovery snapshot");
+        session.ListDevicesHandler = _ => Task.FromResult(FakeData.DevicesUnavailable());
+
+        // A successful invoke triggers the normal overview refresh, which also re-reads discovery.list.
+        session.InvokeHandler = (_, _) => Task.FromResult(FakeData.SuccessInvoke());
+        var callsBeforeInvoke = session.ListDiscoveryCalls;
+        Check(await controller.InvokeAsync("kitx.system.info", 1, Element("{}")).WaitAsync(TimeSpan.FromSeconds(3)),
+            "discovery: invoke succeeds");
+        snapshot = controller.GetSnapshot();
+        Check(session.ListDiscoveryCalls == callsBeforeInvoke + 1,
+            "discovery: post-invoke overview refresh also reads discovery.list");
+        Check(snapshot.Discovery is { IsAvailable: true } && snapshot.Discovery.Peers.Count == 2,
+            "discovery: post-invoke snapshot carries the fresh peer list");
+
+        // Transport failure from discovery.list follows the existing fault semantics.
+        session.ListDiscoveryHandler = _ => throw new NodeIpcException("transport.closed", "stdin closed");
+        Check(!await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)), "discovery: transport failure fails refresh");
+        snapshot = controller.GetSnapshot();
+        Check(!snapshot.IsConnected && snapshot.State == NodeConnectionState.Faulted,
+            "discovery: transport failure marks session lost");
+        Check(snapshot.Discovery is null && snapshot.Devices is null,
+            "discovery: transport failure clears both discovery and device snapshots");
+        Check(session.DisposeCalls == 1, "discovery: transport failure disposes session once");
+        await controller.DisposeAsync();
+    }
+
+    private static async Task DiscoveryAtomicityAndFencingAsync()
+    {
+        // A failed overview refresh must leave the previous discovery snapshot intact.
+        var session = ConnectedSession();
+        var first = FakeData.DiscoveryAvailable(FakeData.Peer("node-first"));
+        session.ListDiscoveryHandler = _ => Task.FromResult(first);
+        var controller = await ConnectAsync(session);
+        var initialDiscovery = controller.GetSnapshot().Discovery;
+        Check(initialDiscovery is { IsAvailable: true } && initialDiscovery.Peers.Count == 1
+            && initialDiscovery.Peers[0].NodeId == "node-first",
+            "discovery-atomic: initial discovery snapshot visible");
+
+        session.ListDiscoveryHandler = _ => Task.FromResult(FakeData.DiscoveryAvailable(
+            FakeData.Peer("node-second"), FakeData.Peer("node-third")));
+        session.RefreshHandler = _ => throw new NodeIpcException("protocol.error", "grants failed");
+        Check(!await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "discovery-atomic: overview failure rejects refresh");
+        var snapshot = controller.GetSnapshot();
+        Check(ReferenceEquals(snapshot.Discovery, initialDiscovery),
+            "discovery-atomic: overview failure leaves prior discovery snapshot untouched");
+        Check(session.ListDiscoveryCalls == 1, "discovery-atomic: overview failure never reads discovery");
+        Check(snapshot.OperationMessage?.Contains("刷新失败") == true, "discovery-atomic: overview failure stays visible");
+
+        session.RefreshHandler = _ => Task.CompletedTask;
+        Check(await controller.RefreshAsync().WaitAsync(TimeSpan.FromSeconds(3)),
+            "discovery-atomic: next refresh succeeds");
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.Discovery is { IsAvailable: true } && snapshot.Discovery.Peers.Count == 2
+            && snapshot.Discovery.Peers[0].NodeId == "node-second",
+            "discovery-atomic: successful refresh replaces discovery");
+
+        // Fault clears discovery together with the rest of the session snapshot.
+        session.RaiseFault();
+        snapshot = controller.GetSnapshot();
+        Check(snapshot.Discovery is null && snapshot.Devices is null && !snapshot.IsConnected,
+            "discovery-atomic: fault clears discovery and devices with the session");
+        await controller.DisposeAsync();
+
+        // An old refresh still awaiting discovery.list must not overwrite the new connection.
+        var oldSession = ConnectedSession();
+        var secondSession = ConnectedSession("kitx.second");
+        secondSession.Capabilities = FakeData.Caps(FakeData.Capability("kitx.second"));
+        secondSession.ConnectHandler = _ =>
+        {
+            secondSession.ReadyInfo = FakeData.Ready("node-second");
+            secondSession.MarkConnected();
+            return Task.CompletedTask;
+        };
+        oldSession.ListDiscoveryHandler = _ => Task.FromResult(FakeData.DiscoveryAvailable(FakeData.Peer("node-old")));
+        secondSession.ListDiscoveryHandler = _ => Task.FromResult(FakeData.DiscoveryAvailable(FakeData.Peer("node-new")));
+        var made = 0;
+        var fenced = new DashboardController((_, _) => ++made == 1 ? oldSession : secondSession);
+        Check(await fenced.ConnectAsync("old-node").WaitAsync(TimeSpan.FromSeconds(3)), "discovery-fence: first connect succeeds");
+        Check(fenced.GetSnapshot().Discovery?.Peers[0].NodeId == "node-old", "discovery-fence: old discovery visible first");
+
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        oldSession.ListDiscoveryHandler = async _ =>
+        {
+            entered.TrySetResult(true);
+            await gate.Task;
+            return FakeData.DiscoveryAvailable(FakeData.Peer("node-old-late"));
+        };
+        var staleRefresh = fenced.RefreshAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Check(await fenced.ConnectAsync("new-node").WaitAsync(TimeSpan.FromSeconds(3)),
+            "discovery-fence: new connect supersedes the pending discovery read");
+        Check(fenced.GetSnapshot().Discovery?.Peers[0].NodeId == "node-new",
+            "discovery-fence: new connection shows its own discovery");
+        gate.SetResult(true);
+        Check(!await staleRefresh.WaitAsync(TimeSpan.FromSeconds(3)), "discovery-fence: stale refresh resolves false");
+        var after = fenced.GetSnapshot();
+        Check(after.IsConnected && after.Discovery?.Peers[0].NodeId == "node-new",
+            "discovery-fence: late old discovery cannot overwrite the new connection");
+        await fenced.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        Check(fenced.GetSnapshot().Discovery is null, "discovery-fence: disconnect clears the discovery snapshot");
+        await fenced.DisposeAsync();
+    }
+
+    private static Task DiscoveryOptionsAsync()
+    {
+        var defaultOptions = new DashboardDiscoveryOptions();
+        Check(defaultOptions.IsEmpty && defaultOptions.BuildNodeArguments().Count == 0,
+            "discovery-options: default is empty and forwards nothing");
+        Check(!new DashboardDiscoveryOptions { Listen = "127.0.0.1:56895" }.IsEmpty,
+            "discovery-options: explicit listen makes options non-empty");
+
+        var options = new DashboardDiscoveryOptions
+        {
+            Listen = "127.0.0.1:56895",
+            Discover = true,
+            DiscoverBind = "127.0.0.1:0",
+            DiscoverPeers = new[] { "127.0.0.1:24041", "127.0.0.1:24042" },
+            DiscoverGroup = "239.0.0.1:24040",
+            DiscoverIntervalMs = 100,
+            DiscoverTtlMs = 5000,
+            IdentityFile = "identity.json",
+            RevocationsUrl = "https://example.test/base",
+            RevocationsToken = "token-x",
+            TlsCa = "ca.pem",
+            TlsWebpkiRoots = true,
+        };
+        var args = options.BuildNodeArguments();
+        var expected = new[]
+        {
+            "--listen", "127.0.0.1:56895", "--identity-file", "identity.json",
+            "--revocations-url", "https://example.test/base", "--revocations-token", "token-x",
+            "--tls-ca", "ca.pem", "--tls-webpki-roots", "--discover",
+            "--discover-bind", "127.0.0.1:0", "--discover-peer", "127.0.0.1:24041",
+            "--discover-peer", "127.0.0.1:24042", "--discover-group", "239.0.0.1:24040",
+            "--discover-interval-ms", "100", "--discover-ttl-ms", "5000",
+        };
+        Check(args.SequenceEqual(expected), "discovery-options: existing Node flag spelling and values forwarded as argv items");
+        Check(new DashboardDiscoveryOptions { Listen = "127.0.0.1:56895" }.BuildNodeArguments()
+            .SequenceEqual(new[] { "--listen", "127.0.0.1:56895" }),
+            "discovery-options: listen alone does not add --discover");
+        Check(new DashboardDiscoveryOptions { Discover = true }.BuildNodeArguments()
+            .SequenceEqual(new[] { "--discover" }),
+            "discovery-options: discover switch is a bare flag, prerequisites left to Node");
+        Check(new DashboardDiscoveryOptions { Listen = "  ", DiscoverPeers = new[] { "", " " } }.BuildNodeArguments().Count == 0,
+            "discovery-options: whitespace values are not forwarded");
+        return Task.CompletedTask;
     }
 }

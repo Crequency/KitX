@@ -28,6 +28,9 @@ internal static class Program
         await Run("device rows: available multi-device, self badge, fallback and filter", DevicesRowsAsync);
         await Run("device states: empty vs unavailable vs error vs not loaded", DevicesStatesAsync);
         await Run("devices view model + controller integration (toolbox unaffected)", DevicesControllerIntegrationAsync);
+        await Run("discovery rows merge by nodeId and keep account fields", DiscoveryMergeAsync);
+        await Run("discovery states: unavailable/empty/error/hint preserve account list", DiscoveryStatesAsync);
+        await Run("discovery view model + controller integration", DiscoveryControllerIntegrationAsync);
 
         System.Console.WriteLine("[dashboard-presentation-tests] " + (_failures == 0 ? "PASS" : "FAIL")
             + " checks=" + _checks + " failures=" + _failures);
@@ -76,7 +79,7 @@ internal static class Program
         NodeInvokeResult? lastInvoke = null, string? lastInvokeCapability = null, long invokeAttempt = 0,
         long lastInvokeAttempt = 0, int activeGrantCount = 0, string? connectionMessage = null,
         string? operationMessage = null, string? devTestIdentity = null, bool? hasSession = null,
-        DashboardDevicesSnapshot? devices = null)
+        DashboardDevicesSnapshot? devices = null, DashboardDiscoverySnapshot? discovery = null)
     {
         var resolvedCaps = capabilities ?? (connected ? TestData.Caps(TestData.InfoCap(), TestData.ImageCap()) : null);
         var resolvedReady = ready ?? (connected ? TestData.Ready(capabilityCount: resolvedCaps?.Capabilities.Count ?? 0) : null);
@@ -94,6 +97,7 @@ internal static class Program
             Invocations = invocations ?? (connected ? TestData.Invocations() : null),
             Audit = audit ?? (connected ? TestData.Audit() : null),
             Devices = devices,
+            Discovery = discovery,
             LastInvoke = lastInvoke,
             LastInvokeCapability = lastInvokeCapability,
             InvokeAttempt = invokeAttempt,
@@ -1126,5 +1130,388 @@ internal static class Program
         await vm.DisconnectAsync();
         Check(vm.IsDevicesHintVisible && vm.DeviceItems.Count == 0, "devices integration: disconnect clears device rows");
         Check(vm.SelectedCapabilityKey is null, "devices integration: disconnect still resets the toolbox");
+    }
+
+    // ------------------------------------------------------------------ discovery.list presentation
+
+    private static Task DiscoveryMergeAsync()
+    {
+        var vm = new DashboardViewModel();
+        vm.Apply(Snapshot(
+            devices: TestData.DevicesAvailable(
+                TestData.Device("node-other", "Other Device"),
+                TestData.Device("node-self", "Laptop", 7, 2, 1),
+                TestData.Device("node-blank", "   ")),
+            discovery: TestData.DiscoveryAvailable("node-self",
+                TestData.Peer("node-other", trust: "discovered", fresh: true, dialable: true,
+                    endpoints: new[] { "127.0.0.1:24040", "127.0.0.1:24041" }),
+                TestData.Peer("node-self", trust: "verified", fresh: true, dialable: true,
+                    endpoints: new[] { "127.0.0.1:24042" }),
+                TestData.Peer("node-stale", trust: "discovered", fresh: false, dialable: true,
+                    endpoints: new[] { "127.0.0.1:24043" }),
+                TestData.Peer("node-blocked", trust: "blocked", fresh: true, dialable: false,
+                    endpoints: Array.Empty<string>()))));
+
+        Check(vm.IsDevicesListVisible && vm.IsDevicesToolbarVisible, "discovery merge: merged list visible with rows");
+        Check(!vm.IsDevicesEmptyVisible && !vm.IsDevicesUnavailableVisible && !vm.IsDevicesErrorVisible && !vm.IsDevicesHintVisible,
+            "discovery merge: account device state panels hidden for available list");
+        Check(vm.IsDiscoveryHintVisible == false && vm.IsDiscoveryUnavailableVisible == false
+            && vm.IsDiscoveryEmptyVisible == false && vm.IsDiscoveryErrorVisible == false,
+            "discovery merge: discovery state panels hidden when available with peers");
+        Check(!vm.IsDiscoveryIdentityMismatchVisible, "discovery merge: matching selfNodeId does not show mismatch");
+        Eq("discovery merge: badge", "已启用", vm.DiscoveryBadgeText);
+        Eq("discovery merge: badge colour", "#15805E", vm.DiscoveryBadgeColor);
+        Eq("discovery merge: summary",
+            "source network_discovery · selfNodeId node-self · nowUnixMs 1766990000000 · tableTtlMs 7000 · peers 4",
+            vm.DiscoverySummaryText);
+        Eq("discovery merge: merged count",
+            "共 5 行（账户已确认 3 台 · 已发现对端 4 个，按 nodeId 合并）", vm.DevicesCountText);
+
+        Check(vm.DeviceItems.Count == 5, "discovery merge: account 3 + unmatched peers 2 = 5 rows (no duplicate nodeId rows)");
+        var other = vm.DeviceItems[0];
+        Eq("discovery merge: matched row keeps displayName", "Other Device", other.DisplayName);
+        Eq("discovery merge: matched row index", "01", other.Index);
+        Check(other.HasDiscovery && !other.IsDiscoveryOnly && !other.IsSelf, "discovery merge: matched account row keeps account identity");
+        Eq("discovery merge: matched row revisions", "nameRevision 0 · preferenceRevision 0 · renameConflictCount 0", other.RevisionsText);
+        Eq("discovery merge: endpoints", "endpoints 127.0.0.1:24040, 127.0.0.1:24041", other.DiscoveryEndpointsText);
+        Eq("discovery merge: trust discovered wording", "trust discovered · 已发现（未验证）", other.DiscoveryTrustText);
+        Eq("discovery merge: fresh wording", "fresh=true · 宣告仍在 TTL 内", other.DiscoveryFreshText);
+        Eq("discovery merge: dialable wording", "dialable=true · 可拨号候选（仅 fresh && dialable）", other.DiscoveryDialableText);
+        Check(other.IsDialableCandidate, "discovery merge: fresh && dialable is a dialable candidate");
+        Eq("discovery merge: discovered badge", "已发现 · 未验证", other.DiscoveryBadgeText);
+        Eq("discovery merge: discovered badge background", "#FFF1DD", other.DiscoveryBadgeBackground);
+        Eq("discovery merge: discovered badge foreground", "#A35B17", other.DiscoveryBadgeForeground);
+        Has("discovery merge: announced number", "lastAnnouncedUnixMs 1766989999000", other.DiscoveryAnnouncedText);
+        Has("discovery merge: announced is sender time", "最近发现 / 公告 sender 时间戳", other.DiscoveryAnnouncedText);
+        Has("discovery merge: announced is not online/paired", "不是在线或已配对", other.DiscoveryAnnouncedText);
+        Has("discovery merge: announced expiry", "expiresAtUnixMs 1766990006000", other.DiscoveryAnnouncedText);
+        Eq("discovery merge: account presence empty for matched row", "", other.AccountPresenceText);
+        Check(!other.DiscoveryTrustText.Contains("在线", StringComparison.Ordinal), "discovery merge: trust text makes no online claim");
+
+        var self = vm.DeviceItems[1];
+        Check(self.IsSelf && self.BadgeText == "本机", "discovery merge: self badge only from devices.list selfNodeId");
+        Eq("discovery merge: self displayName kept", "Laptop", self.DisplayName);
+        Eq("discovery merge: self revisions kept", "nameRevision 7 · preferenceRevision 2 · renameConflictCount 1", self.RevisionsText);
+        Check(self.HasRenameConflicts && self.RenameConflictBadgeText == "改名冲突 1", "discovery merge: rename conflict kept");
+        Eq("discovery merge: verified wording", "trust verified · 已通过 KSH-1 握手验证", self.DiscoveryTrustText);
+        Eq("discovery merge: verified badge", "已验证 · 握手", self.DiscoveryBadgeText);
+        Eq("discovery merge: verified badge foreground", "#15805E", self.DiscoveryBadgeForeground);
+        Check(self.HasDiscovery && self.IsDialableCandidate, "discovery merge: verified fresh peer is a candidate, not marked verified account");
+
+        var blank = vm.DeviceItems[2];
+        Check(!blank.HasDiscovery && !blank.IsDiscoveryOnly, "discovery merge: unmatched account device has no discovery fields");
+        Eq("discovery merge: blank displayName fallback kept", "node-blank", blank.DisplayName);
+        Eq("discovery merge: blank discovery text empty", "", blank.DiscoveryTrustText);
+        Check(!blank.IsDialableCandidate, "discovery merge: no discovery means no dialable candidate");
+
+        var stale = vm.DeviceItems[3];
+        Check(stale.IsDiscoveryOnly && stale.HasDiscovery && !stale.IsSelf, "discovery merge: peer-only row is not self and not account");
+        Eq("discovery merge: peer-only display falls back to nodeId", "node-stale", stale.DisplayName);
+        Eq("discovery merge: peer-only nodeId text", "nodeId node-stale", stale.NodeIdText);
+        Eq("discovery merge: peer-only index", "04", stale.Index);
+        Eq("discovery merge: peer-only account badge empty", "", stale.BadgeText);
+        Eq("discovery merge: peer-only revisions empty", "", stale.RevisionsText);
+        Has("discovery merge: peer-only presence", "非账户设备", stale.AccountPresenceText);
+        Eq("discovery merge: stale wording", "fresh=false · 宣告已过期", stale.DiscoveryFreshText);
+        Eq("discovery merge: stale dialable-true wording", "dialable=true · 非可拨号候选（需 fresh && dialable）", stale.DiscoveryDialableText);
+        Check(!stale.IsDialableCandidate, "discovery merge: stale + dialable=true is NOT a dialable candidate");
+
+        var blocked = vm.DeviceItems[4];
+        Eq("discovery merge: peer-only blocked index", "05", blocked.Index);
+        Eq("discovery merge: blocked trust wording", "trust blocked · 已阻止", blocked.DiscoveryTrustText);
+        Eq("discovery merge: blocked badge", "已阻止", blocked.DiscoveryBadgeText);
+        Eq("discovery merge: blocked badge background", "#FDECEA", blocked.DiscoveryBadgeBackground);
+        Eq("discovery merge: blocked endpoints empty", "endpoints 未返回", blocked.DiscoveryEndpointsText);
+        Eq("discovery merge: blocked dialable wording", "dialable=false · 非可拨号候选（需 fresh && dialable）", blocked.DiscoveryDialableText);
+        Check(!blocked.IsDialableCandidate, "discovery merge: dialable=false is not a candidate");
+
+        Eq("discovery merge: note says discovered is not verified", "discovery.list 只读显示最近收到的签名公告线索：trust=discovered 是已发现（未验证），不等于已验证身份、已配对或账户已确认，也不是在线状态。只有 fresh && dialable 才是可拨号候选，仍不代表已连接。", vm.DiscoveryNoteText);
+
+        // Filters apply to the merged rows (including peer-only rows and endpoints).
+        vm.DeviceSearchQuery = "node-stale";
+        Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].NodeId == "node-stale" && vm.DeviceItems[0].IsDiscoveryOnly,
+            "discovery filter: matches peer-only nodeId");
+        Eq("discovery filter: count", "共 5 行（账户已确认 3 台 · 已发现对端 4 个，按 nodeId 合并） · 匹配 1", vm.DevicesCountText);
+        vm.DeviceSearchQuery = "24041";
+        Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].NodeId == "node-other", "discovery filter: matches peer endpoint");
+        vm.DeviceSearchQuery = "zzz-no-match";
+        Check(vm.DeviceItems.Count == 0 && vm.IsDevicesFilterEmptyVisible && !vm.IsDevicesListVisible,
+            "discovery filter: no match shows filter-empty, not data-empty");
+        vm.DeviceSearchQuery = "";
+        Check(vm.DeviceItems.Count == 5, "discovery filter: clearing restores merged rows");
+
+        // Pure merge: unavailable/error discovery contributes no rows but never removes account rows.
+        var onlyAccount = DashboardPresentation.BuildDevices(
+            TestData.DevicesAvailable(TestData.Device("node-other", "Other Device")), TestData.DiscoveryUnavailable());
+        Check(onlyAccount.Count == 1 && onlyAccount[0].DisplayName == "Other Device" && !onlyAccount[0].HasDiscovery,
+            "discovery merge pure: unavailable discovery keeps account rows");
+        var onlyPeers = DashboardPresentation.BuildDevices(TestData.DevicesUnavailable(),
+            TestData.DiscoveryAvailable("self-discovery-node",
+                TestData.Peer("peer-a"), TestData.Peer("peer-b", fresh: false)));
+        Check(onlyPeers.Count == 2 && onlyPeers.All(r => r.IsDiscoveryOnly && !r.IsSelf && r.DisplayName == r.NodeId),
+            "discovery merge pure: available peers show without account snapshot, named by nodeId, not self");
+        var none = DashboardPresentation.BuildDevices(TestData.DevicesUnavailable(), TestData.DiscoveryUnavailable());
+        Check(none.Count == 0, "discovery merge pure: both unavailable yields no fabricated rows");
+        var errorNoRows = DashboardPresentation.BuildDevices(TestData.DevicesAvailable(TestData.Device("node-other", "Other")),
+            TestData.DiscoveryError());
+        Check(errorNoRows.Count == 1 && !errorNoRows[0].HasDiscovery, "discovery merge pure: discovery error yields no peer rows");
+
+        // No forbidden fields leak into any rendered text.
+        var allText = string.Join(" | ", vm.DeviceItems.SelectMany(r => new[]
+        {
+            r.DisplayName, r.NodeIdText, r.RevisionsText, r.AccountPresenceText, r.DiscoveryBadgeText,
+            r.DiscoveryEndpointsText, r.DiscoveryTrustText, r.DiscoveryFreshText, r.DiscoveryDialableText, r.DiscoveryAnnouncedText
+        })) + " | " + vm.DiscoverySummaryText + " | " + vm.DiscoveryNoteText;
+        foreach (var forbidden in new[] { "lastSource", "signature", "certificate", "bind", "local bind" })
+            Check(!allText.Contains(forbidden, StringComparison.OrdinalIgnoreCase), "discovery merge: rendered text never includes " + forbidden);
+        return Task.CompletedTask;
+    }
+
+    private static Task DiscoveryStatesAsync()
+    {
+        var twoDevices = TestData.DevicesAvailable(
+            TestData.Device("node-other", "Other Device"),
+            TestData.Device("node-self", "Laptop"));
+        var vm = new DashboardViewModel();
+
+        // Connected but no discovery result yet: independent hint, account list normal.
+        vm.Apply(Snapshot(devices: twoDevices));
+        Check(vm.IsDiscoveryHintVisible && !vm.IsDiscoveryUnavailableVisible && !vm.IsDiscoveryEmptyVisible && !vm.IsDiscoveryErrorVisible,
+            "discovery states: not loaded shows only the hint");
+        Eq("discovery states: not loaded badge", "未读取", vm.DiscoveryBadgeText);
+        Eq("discovery states: not loaded summary", "尚未读取 discovery.list。", vm.DiscoverySummaryText);
+        Eq("discovery states: not loaded hint", "当前快照还没有 discovery.list 结果，点击刷新重新读取。", vm.DiscoveryHintText);
+        Eq("discovery states: not loaded colour", "#66768C", vm.DiscoveryBadgeColor);
+        Check(vm.IsDevicesListVisible && vm.DeviceItems.Count == 2, "discovery states: no discovery result keeps account list");
+
+        // Unavailable (discovery not enabled) is a normal result and must not block account devices.
+        vm.Apply(Snapshot(devices: twoDevices, discovery: TestData.DiscoveryUnavailable()));
+        Check(vm.IsDiscoveryUnavailableVisible && !vm.IsDiscoveryHintVisible && !vm.IsDiscoveryEmptyVisible && !vm.IsDiscoveryErrorVisible,
+            "discovery unavailable: only unavailable panel is visible");
+        Eq("discovery unavailable: badge", "未启用", vm.DiscoveryBadgeText);
+        Eq("discovery unavailable: badge colour", "#A35B17", vm.DiscoveryBadgeColor);
+        Eq("discovery unavailable: summary", "available=false · unavailableReason=discovery_not_enabled · source network_discovery", vm.DiscoverySummaryText);
+        Eq("discovery unavailable: title", "在线发现未启用（不是错误）", vm.DiscoveryUnavailableTitleText);
+        Eq("discovery unavailable: reason", "available=false · unavailableReason=discovery_not_enabled", vm.DiscoveryUnavailableReasonText);
+        Has("discovery unavailable: not a call failure", "这不是调用失败", vm.DiscoveryUnavailableText);
+        Has("discovery unavailable: not empty snapshot", "也不是「尚未发现」的已启用空发现表", vm.DiscoveryUnavailableText);
+        Has("discovery unavailable: does not block account list", "不会阻塞上面的账户设备清单", vm.DiscoveryUnavailableText);
+        Has("discovery unavailable: hint listen", "--listen <addr> --discover", vm.DiscoveryUnavailableHintText);
+        Has("discovery unavailable: hint identity", "--identity-file <file>", vm.DiscoveryUnavailableHintText);
+        Has("discovery unavailable: hint revocations", "--revocations-url <url>", vm.DiscoveryUnavailableHintText);
+        Has("discovery unavailable: hint default off", "默认不启用", vm.DiscoveryUnavailableHintText);
+        Check(vm.IsDevicesListVisible && vm.DeviceItems.Count == 2 && vm.DeviceItems[1].IsSelf,
+            "discovery unavailable: account list and self badge remain visible");
+        Check(!vm.IsDevicesUnavailableVisible && !vm.IsDevicesErrorVisible && !vm.IsDevicesEmptyVisible,
+            "discovery unavailable: account state unchanged");
+        Eq("discovery unavailable: account count unchanged", "共 2 台已确认设备", vm.DevicesCountText);
+        Check(!vm.DeviceItems[0].HasDiscovery, "discovery unavailable: no discovery fields on account rows");
+
+        // Account unavailable + discovery unavailable: both normal hints, no rows.
+        vm.Apply(Snapshot(devices: TestData.DevicesUnavailable(), discovery: TestData.DiscoveryUnavailable()));
+        Check(vm.IsDevicesUnavailableVisible && vm.IsDiscoveryUnavailableVisible, "discovery unavailable: both unavailable panels visible");
+        Check(vm.DeviceItems.Count == 0 && !vm.IsDevicesListVisible && !vm.IsDevicesToolbarVisible,
+            "discovery unavailable: no rows or toolbar when account is also unavailable");
+
+        // Account unavailable + discovery peers: peer-only rows still render (not account devices).
+        vm.Apply(Snapshot(devices: TestData.DevicesUnavailable(),
+            discovery: TestData.DiscoveryAvailable("self-discovery-node", TestData.Peer("peer-only"))));
+        Check(vm.IsDevicesUnavailableVisible && vm.IsDevicesListVisible && vm.DeviceItems.Count == 1,
+            "discovery available: peers render even when account snapshot is unavailable");
+        Check(vm.DeviceItems[0].IsDiscoveryOnly && vm.DeviceItems[0].DisplayName == "peer-only" && !vm.DeviceItems[0].IsSelf,
+            "discovery available: peer-only row named by nodeId, not self");
+        Eq("discovery available: peer-only count", "共 1 行（账户未配置 · 已发现对端 1 个，按 nodeId 合并）", vm.DevicesCountText);
+
+        // Available with zero peers is a real enabled-but-empty discovery table.
+        vm.Apply(Snapshot(devices: twoDevices, discovery: TestData.DiscoveryEmpty()));
+        Check(vm.IsDiscoveryEmptyVisible && !vm.IsDiscoveryUnavailableVisible && !vm.IsDiscoveryErrorVisible && !vm.IsDiscoveryHintVisible,
+            "discovery empty: only empty panel visible");
+        Eq("discovery empty: badge", "已启用", vm.DiscoveryBadgeText);
+        Eq("discovery empty: badge colour", "#15805E", vm.DiscoveryBadgeColor);
+        Eq("discovery empty: summary", "source network_discovery · selfNodeId self-discovery-node · nowUnixMs 1766990000000 · tableTtlMs 7000 · peers 0", vm.DiscoverySummaryText);
+        Has("discovery empty: says not discovered yet", "尚未发现", vm.DiscoveryEmptyText);
+        Has("discovery empty: available=true peers=[]", "available=true, peers=[]", vm.DiscoveryEmptyText);
+        Check(vm.IsDevicesListVisible && vm.DeviceItems.Count == 2, "discovery empty: account list still shown");
+        Eq("discovery empty: merged count", "共 2 行（账户已确认 2 台 · 已发现对端 0 个，按 nodeId 合并）", vm.DevicesCountText);
+
+        // Account available empty + discovery available empty: both empty states are distinct from unavailable.
+        vm.Apply(Snapshot(devices: TestData.DevicesEmpty(), discovery: TestData.DiscoveryEmpty()));
+        Check(vm.IsDevicesEmptyVisible && vm.IsDiscoveryEmptyVisible, "discovery empty: account-empty and discovery-empty can both be shown");
+
+        // Error must not masquerade as empty/unavailable and must not remove account rows.
+        vm.Apply(Snapshot(devices: twoDevices, discovery: TestData.DiscoveryError("protocol.error", "bad discovery payload")));
+        Check(vm.IsDiscoveryErrorVisible && !vm.IsDiscoveryUnavailableVisible && !vm.IsDiscoveryEmptyVisible && !vm.IsDiscoveryHintVisible,
+            "discovery error: only error panel visible");
+        Eq("discovery error: badge", "读取失败", vm.DiscoveryBadgeText);
+        Eq("discovery error: badge colour", "#B4473D", vm.DiscoveryBadgeColor);
+        Eq("discovery error: summary", "discovery.list 调用失败 · protocol.error: bad discovery payload", vm.DiscoverySummaryText);
+        Eq("discovery error: title", "读取发现快照失败", vm.DiscoveryErrorTitleText);
+        Has("discovery error: text carries code", "protocol.error: bad discovery payload", vm.DiscoveryErrorText);
+        Has("discovery error: not empty table", "这不是空发现表", vm.DiscoveryErrorText);
+        Has("discovery error: not unavailable", "也不代表在线发现未启用", vm.DiscoveryErrorText);
+        Check(vm.IsDevicesListVisible && vm.DeviceItems.Count == 2 && vm.DeviceItems.All(r => !r.HasDiscovery),
+            "discovery error: account list stays intact without fabricated peers");
+
+        // Disconnected / connecting snapshots ignore stale discovery payloads.
+        vm.Apply(Snapshot(connected: false, devices: twoDevices, discovery: TestData.DiscoveryAvailable("self-discovery-node", TestData.Peer("peer-1"))));
+        Check(vm.IsDiscoveryHintVisible && !vm.IsDiscoveryEmptyVisible && vm.DeviceItems.Count == 0 && !vm.IsDevicesListVisible,
+            "discovery hint: disconnected ignores stale discovery payload");
+        Eq("discovery hint: disconnected badge", "未连接", vm.DiscoveryBadgeText);
+        Eq("discovery hint: disconnected summary", "discovery.list · 等待连接", vm.DiscoverySummaryText);
+        Eq("discovery hint: disconnected text", "连接 Node 后，这里显示 discovery.list 的只读发现表快照。", vm.DiscoveryHintText);
+        vm.Apply(Snapshot(connected: false, connecting: true, hasSession: false));
+        Eq("discovery hint: connecting badge", "等待连接", vm.DiscoveryBadgeText);
+        Eq("discovery hint: connecting summary", "正在等待 Node 连接…", vm.DiscoverySummaryText);
+        Eq("discovery hint: connecting text", "正在连接 Node，连接完成后读取 discovery.list…", vm.DiscoveryHintText);
+
+        // Identity mismatch between devices.list selfNodeId and discovery.list selfNodeId.
+        vm.Apply(Snapshot(devices: twoDevices,
+            discovery: TestData.DiscoveryAvailable("other-discovery-self", TestData.Peer("other-discovery-self"), TestData.Peer("peer-x"))));
+        Check(vm.IsDiscoveryIdentityMismatchVisible, "discovery mismatch: different selfNodeIds show the warning");
+        Has("discovery mismatch: names devices id", "devices.list selfNodeId node-self", vm.DiscoveryIdentityMismatchText);
+        Has("discovery mismatch: names discovery id", "discovery.list selfNodeId other-discovery-self", vm.DiscoveryIdentityMismatchText);
+        Has("discovery mismatch: self badge stays devices-only", "本机徽标仍只来自 devices.list", vm.DiscoveryIdentityMismatchText);
+        Check(vm.DeviceItems.Count(i => i.IsSelf) == 1 && vm.DeviceItems.Single(i => i.IsSelf).NodeId == "node-self",
+            "discovery mismatch: self badge only on devices.list self row");
+        Check(vm.DeviceItems.Where(i => i.IsDiscoveryOnly).All(i => !i.IsSelf),
+            "discovery mismatch: no discovery-only row marked self");
+
+        // Trust wording for all five trust values (account unavailable: peer-only rows).
+        vm.Apply(Snapshot(devices: TestData.DevicesUnavailable(),
+            discovery: TestData.DiscoveryAvailable("self-discovery-node",
+                TestData.Peer("p-disc", trust: "discovered", fresh: true, dialable: true),
+                TestData.Peer("p-ver", trust: "verified", fresh: false, dialable: true),
+                TestData.Peer("p-shared", trust: "shared", fresh: true, dialable: true),
+                TestData.Peer("p-block", trust: "blocked", fresh: true, dialable: false),
+                TestData.Peer("p-rev", trust: "revoked", fresh: false, dialable: false))));
+        Check(vm.DeviceItems.Count == 5, "discovery trust: five peer-only rows");
+        var disc = vm.DeviceItems[0];
+        Eq("discovery trust: discovered text", "trust discovered · 已发现（未验证）", disc.DiscoveryTrustText);
+        Check(!disc.DiscoveryTrustText.Contains("已验证", StringComparison.Ordinal), "discovery trust: discovered is not worded verified");
+        Eq("discovery trust: discovered badge", "已发现 · 未验证", disc.DiscoveryBadgeText);
+        Check(disc.IsDialableCandidate, "discovery trust: fresh discovered peer is a dial candidate");
+        var ver = vm.DeviceItems[1];
+        Eq("discovery trust: verified text", "trust verified · 已通过 KSH-1 握手验证", ver.DiscoveryTrustText);
+        Check(ver.DiscoveryBadgeText == "已验证 · 握手" && !ver.IsDialableCandidate,
+            "discovery trust: verified but stale is not dialable candidate");
+        Eq("discovery trust: verified stale dialable wording", "dialable=true · 非可拨号候选（需 fresh && dialable）", ver.DiscoveryDialableText);
+        var shared = vm.DeviceItems[2];
+        Eq("discovery trust: shared text", "trust shared · 共享信任", shared.DiscoveryTrustText);
+        Check(shared.DiscoveryBadgeText == "共享信任" && shared.IsDialableCandidate, "discovery trust: fresh shared peer is a dial candidate");
+        var block = vm.DeviceItems[3];
+        Eq("discovery trust: blocked text", "trust blocked · 已阻止", block.DiscoveryTrustText);
+        Check(block.DiscoveryBadgeText == "已阻止" && !block.IsDialableCandidate && block.DiscoveryDialableText.Contains("非可拨号候选", StringComparison.Ordinal),
+            "discovery trust: blocked with endpoints & fresh is not dialable");
+        var rev = vm.DeviceItems[4];
+        Eq("discovery trust: revoked text", "trust revoked · 已吊销", rev.DiscoveryTrustText);
+        Check(rev.DiscoveryBadgeText == "已吊销" && !rev.IsDialableCandidate, "discovery trust: revoked is not dialable");
+        return Task.CompletedTask;
+    }
+
+    private static async Task DiscoveryControllerIntegrationAsync()
+    {
+        var session = new FakeDashboardSession
+        {
+            Capabilities = TestData.Caps(TestData.InfoCap(), TestData.ImageCap()),
+            Grants = TestData.NoGrants(),
+            Invocations = TestData.Invocations(),
+            Audit = TestData.Audit(),
+        };
+        session.ConnectHandler = _ =>
+        {
+            session.ReadyInfo = TestData.Ready(capabilityCount: 2);
+            session.MarkConnected();
+            return Task.CompletedTask;
+        };
+        session.InvokeHandler = (request, _) => Task.FromResult(
+            request.Capability == "kitx.system.info" ? TestData.SuccessInvoke() : TestData.FailedInvoke());
+        session.ListDevicesHandler = _ => Task.FromResult(TestData.DevicesResult(
+            TestData.Device("node-other", "Other Device"),
+            TestData.Device("node-self", "Laptop", 7, 2, 1)));
+        // FakeDashboardSession default: discovery unavailable (discovery_not_enabled).
+
+        var controller = new DashboardController((_, _) => session);
+        await using var controllerScope = controller;
+        var vm = new DashboardViewModel(controller, nodePath: "fake-node");
+        vm.Apply(controller.GetSnapshot());
+        await vm.ConnectAsync();
+
+        var snap = controller.GetSnapshot();
+        Check(session.ListDiscoveryCalls == 1, "discovery integration: connect calls discovery.list once");
+        Check(snap.Discovery is { IsUnavailable: true } && snap.Discovery.UnavailableReason == "discovery_not_enabled",
+            "discovery integration: default connect shows unavailable (not error)");
+        Check(snap.Devices is { IsAvailable: true } && vm.DeviceItems.Count == 2 && vm.IsDevicesListVisible,
+            "discovery integration: unavailable discovery does not block account device rows");
+        Check(vm.IsDiscoveryUnavailableVisible && !vm.IsDiscoveryErrorVisible && vm.IsDevicesUnavailableVisible == false,
+            "discovery integration: view model shows discovery unavailable hint beside account list");
+
+        // Available + peers: merged rows appear on refresh without disturbing the toolbox.
+        session.ListDiscoveryHandler = _ => Task.FromResult(TestData.DiscoveryResult("node-self",
+            TestData.Peer("node-other", trust: "discovered", fresh: true, dialable: true),
+            TestData.Peer("node-other", trust: "discovered", fresh: true, dialable: true),
+            TestData.Peer("node-self", trust: "verified", fresh: true, dialable: true),
+            TestData.Peer("peer-extra", trust: "discovered", fresh: false, dialable: true)));
+        await vm.RefreshAsync();
+        snap = controller.GetSnapshot();
+        Check(session.ListDiscoveryCalls == 2, "discovery integration: refresh calls discovery.list once");
+        Check(snap.Discovery is { IsAvailable: true, Peers.Count: 4 }, "discovery integration: refresh snapshot carries all peers (including stale)");
+        Check(vm.DeviceItems.Count == 3, "discovery integration: duplicate peer nodeId merges into one account row plus one peer-only row");
+        Check(vm.DeviceItems[0].HasDiscovery && !vm.DeviceItems[0].IsDiscoveryOnly && vm.DeviceItems[0].DisplayName == "Other Device",
+            "discovery integration: matched account row keeps displayName and gains peer clue");
+        Check(vm.DeviceItems[2].IsDiscoveryOnly && vm.DeviceItems[2].NodeId == "peer-extra" && !vm.DeviceItems[2].IsSelf,
+            "discovery integration: extra peer is a peer-only row");
+        Check(!vm.DeviceItems[2].IsDialableCandidate && vm.DeviceItems[0].IsDialableCandidate,
+            "discovery integration: stale extra peer is not a dial candidate");
+        Check(vm.SelectedCapabilityKey == "kitx.system.info@1" && vm.CanInvokeSelected,
+            "discovery integration: toolbox selection remains usable");
+
+        // Post-invoke overview refresh also reads discovery.list.
+        var discoveryCallsBeforeInvoke = session.ListDiscoveryCalls;
+        await vm.InvokeSelectedAsync();
+        Check(controller.GetSnapshot().LastInvokeAttempt == 1 && session.ListDiscoveryCalls == discoveryCallsBeforeInvoke + 1,
+            "discovery integration: post-invoke overview refresh re-reads discovery.list");
+
+        // Discovery non-transport error: explicit error state, connection stays, devices intact.
+        session.ListDiscoveryHandler = _ => throw new NodeIpcException("protocol.error", "discovery.list payload rejected");
+        await vm.RefreshAsync();
+        snap = controller.GetSnapshot();
+        Check(snap.IsConnected && snap.Discovery is { IsError: true } && snap.Discovery.ErrorCode == "protocol.error",
+            "discovery integration: protocol error becomes error state, not disconnect");
+        Check(vm.IsDiscoveryErrorVisible && !vm.IsDiscoveryUnavailableVisible && !vm.IsDiscoveryEmptyVisible,
+            "discovery integration: view model shows discovery error only");
+        Has("discovery integration: error carries code", "protocol.error", vm.DiscoveryErrorText);
+        Check(vm.DeviceItems.Count == 2 && vm.IsDevicesListVisible, "discovery integration: discovery error drops no account rows");
+        Check(vm.SelectedCapabilityKey == "kitx.system.info@1" && vm.CanInvokeSelected,
+            "discovery integration: toolbox remains usable after discovery error");
+
+        // Back to unavailable: normal state, not error.
+        session.ListDiscoveryHandler = _ => Task.FromResult(TestData.DiscoveryUnavailableResult());
+        await vm.RefreshAsync();
+        Check(vm.IsDiscoveryUnavailableVisible && !vm.IsDiscoveryErrorVisible, "discovery integration: unavailable after error is not sticky");
+        Check(controller.GetSnapshot().IsConnected && vm.DeviceItems.Count == 2, "discovery integration: connection/account list intact");
+
+        // Device error does not overwrite a good discovery snapshot read in the same refresh.
+        session.ListDiscoveryHandler = _ => Task.FromResult(TestData.DiscoveryResult("node-self",
+            TestData.Peer("peer-keep", trust: "discovered", fresh: true, dialable: true)));
+        session.ListDevicesHandler = _ => throw new NodeIpcException("protocol.error", "devices.list payload rejected");
+        await vm.RefreshAsync();
+        snap = controller.GetSnapshot();
+        Check(snap.IsConnected && snap.Devices is { IsError: true }, "discovery integration: devices error stays explicit error");
+        Check(snap.Discovery is { IsAvailable: true, Peers.Count: 1 }, "discovery integration: devices error does not overwrite discovery");
+        Check(vm.DeviceItems.Count == 1 && vm.DeviceItems[0].IsDiscoveryOnly && vm.DeviceItems[0].NodeId == "peer-keep",
+            "discovery integration: discovery peers still shown when account devices error");
+        Eq("discovery integration: devices error count does not say 0 confirmed",
+            "共 1 行（账户设备读取失败 · 已发现对端 1 个，按 nodeId 合并）", vm.DevicesCountText);
+
+        // Transport failure on discovery read: existing Faulted semantics, both snapshots cleared.
+        session.ListDevicesHandler = _ => Task.FromResult(TestData.DevicesResult(TestData.Device("node-self", "Laptop")));
+        session.ListDiscoveryHandler = _ => throw new NodeIpcException("transport.closed", "stdin closed");
+        await vm.RefreshAsync();
+        snap = controller.GetSnapshot();
+        Check(!snap.IsConnected && snap.State == NodeConnectionState.Faulted, "discovery integration: transport failure faults the session");
+        Check(snap.Discovery is null && snap.Devices is null, "discovery integration: transport failure clears both snapshots");
+        Check(vm.DeviceItems.Count == 0 && !vm.IsDevicesListVisible && !vm.IsDiscoveryErrorVisible && !vm.IsDiscoveryUnavailableVisible,
+            "discovery integration: fault clears merged rows and discovery state");
+        Check(session.DisposeCalls == 1, "discovery integration: transport failure disposes session once");
     }
 }

@@ -32,8 +32,9 @@ public partial class MainWindow : Window
     {
         _cli = cli;
         var accountStatePath = cli.AccountStatePath;
+        var discoveryOptions = cli.BuildDiscoveryOptions();
         _controller = new DashboardController((nodePath, devTestIdentity) =>
-            new DashboardSession(nodePath, devTestIdentity, accountStatePath));
+            new DashboardSession(nodePath, devTestIdentity, accountStatePath, discoveryOptions));
         _viewModel = new DashboardViewModel(_controller, cli.DevTestIdentity, cli.ResolveNodePath(), accountStatePath);
         InitializeComponent();
         DataContext = _viewModel;

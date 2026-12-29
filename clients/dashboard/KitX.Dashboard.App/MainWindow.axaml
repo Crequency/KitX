@@ -439,8 +439,8 @@
                             <StackPanel Spacing="10">
                                 <Grid ColumnDefinitions="*,Auto">
                                     <StackPanel Spacing="2">
-                                        <TextBlock Classes="eyebrow" Text="ACCOUNT DEVICES · devices.list"/>
-                                        <TextBlock Text="账户设备" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
+                                        <TextBlock Classes="eyebrow" Text="DEVICES · devices.list + discovery.list"/>
+                                        <TextBlock Text="设备（账户已确认 + 在线发现）" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
                                     </StackPanel>
                                     <Border Grid.Column="1" Background="#F1F5FA" CornerRadius="6" Padding="9,4" VerticalAlignment="Center">
                                         <TextBlock x:Name="DevicesListBadgeText" Text="{Binding DevicesListBadgeText}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding DevicesListBadgeColor, Converter={StaticResource HexBrush}}"/>
@@ -448,6 +448,7 @@
                                 </Grid>
 
                                 <TextBlock x:Name="DevicesListSummaryText" Text="{Binding DevicesListSummaryText}" Classes="caption" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="DevicesMergeNoteText" Text="按 nodeId 合并账户已确认设备与 discovery.list 发现对端：账户设备保留 displayName / 本机 / revision / 冲突；发现对端只是最近签名公告线索（已发现 ≠ 已验证 / 已配对），不是在线状态。" Classes="caption" TextWrapping="Wrap"/>
 
                                 <Border IsVisible="{Binding IsDevicesHintVisible}" Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="14,12">
                                     <TextBlock x:Name="DevicesHintText" Text="{Binding DevicesHintText}" Classes="caption" TextWrapping="Wrap"/>
@@ -496,9 +497,20 @@
                                                             <Border IsVisible="{Binding IsSelf}" Background="{Binding BadgeBackground, Converter={StaticResource HexBrush}}" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
                                                                 <TextBlock Text="{Binding BadgeText}" Foreground="{Binding BadgeForeground, Converter={StaticResource HexBrush}}" FontSize="10.5" FontWeight="SemiBold"/>
                                                             </Border>
+                                                            <Border IsVisible="{Binding HasDiscovery}" Background="{Binding DiscoveryBadgeBackground, Converter={StaticResource HexBrush}}" CornerRadius="5" Padding="7,2" VerticalAlignment="Center">
+                                                                <TextBlock Text="{Binding DiscoveryBadgeText}" Foreground="{Binding DiscoveryBadgeForeground, Converter={StaticResource HexBrush}}" FontSize="10.5" FontWeight="SemiBold"/>
+                                                            </Border>
                                                         </StackPanel>
                                                         <TextBlock Text="{Binding NodeIdText}" FontSize="11.5" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
                                                         <TextBlock Text="{Binding RevisionsText}" FontSize="11" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
+                                                        <StackPanel Spacing="2" IsVisible="{Binding HasDiscovery}">
+                                                            <TextBlock Text="{Binding DiscoveryEndpointsText}" FontSize="11.5" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
+                                                            <TextBlock Text="{Binding DiscoveryTrustText}" FontSize="11.5" Foreground="{StaticResource KitXText}" TextWrapping="Wrap"/>
+                                                            <TextBlock Text="{Binding DiscoveryFreshText}" FontSize="11" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
+                                                            <TextBlock Text="{Binding DiscoveryDialableText}" FontSize="11" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
+                                                            <TextBlock Text="{Binding DiscoveryAnnouncedText}" FontSize="11" Foreground="{StaticResource KitXMuted}" TextWrapping="Wrap"/>
+                                                            <TextBlock Text="{Binding AccountPresenceText}" FontSize="11" Foreground="#8A5A16" TextWrapping="Wrap" IsVisible="{Binding IsDiscoveryOnly}"/>
+                                                        </StackPanel>
                                                     </StackPanel>
                                                     <Border Grid.Column="2" IsVisible="{Binding HasRenameConflicts}" Background="#FFF1DD" CornerRadius="5" Padding="7,3" VerticalAlignment="Top">
                                                         <TextBlock Text="{Binding RenameConflictBadgeText}" Foreground="#A35B17" FontSize="10.5" FontWeight="SemiBold"/>
@@ -511,11 +523,57 @@
                             </StackPanel>
                         </Border>
 
+                        <Border Classes="card" Padding="20,16">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnDefinitions="*,Auto">
+                                    <StackPanel Spacing="2">
+                                        <TextBlock Classes="eyebrow" Text="ONLINE DISCOVERY · discovery.list"/>
+                                        <TextBlock Text="在线发现（只读快照）" FontSize="18" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
+                                    </StackPanel>
+                                    <Border Grid.Column="1" Background="#F1F5FA" CornerRadius="6" Padding="9,4" VerticalAlignment="Center">
+                                        <TextBlock x:Name="DiscoveryBadgeText" Text="{Binding DiscoveryBadgeText}" FontSize="11" FontWeight="SemiBold" Foreground="{Binding DiscoveryBadgeColor, Converter={StaticResource HexBrush}}"/>
+                                    </Border>
+                                </Grid>
+
+                                <TextBlock x:Name="DiscoverySummaryText" Text="{Binding DiscoverySummaryText}" Classes="caption" TextWrapping="Wrap"/>
+
+                                <Border IsVisible="{Binding IsDiscoveryHintVisible}" Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="14,12">
+                                    <TextBlock x:Name="DiscoveryHintText" Text="{Binding DiscoveryHintText}" Classes="caption" TextWrapping="Wrap"/>
+                                </Border>
+
+                                <Border IsVisible="{Binding IsDiscoveryUnavailableVisible}" Background="#FFF9EE" BorderBrush="#F0DFC0" BorderThickness="1" CornerRadius="7" Padding="14,12">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock x:Name="DiscoveryUnavailableTitleText" Text="{Binding DiscoveryUnavailableTitleText}" FontSize="14" FontWeight="SemiBold" Foreground="#8A5A16"/>
+                                        <TextBlock x:Name="DiscoveryUnavailableReasonText" Text="{Binding DiscoveryUnavailableReasonText}" FontSize="12" Foreground="#8A5A16" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="DiscoveryUnavailableText" Text="{Binding DiscoveryUnavailableText}" Classes="caption" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="DiscoveryUnavailableHintText" Text="{Binding DiscoveryUnavailableHintText}" Classes="caption" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border IsVisible="{Binding IsDiscoveryEmptyVisible}" Background="#F8FAFD" BorderBrush="#E9EFF8" BorderThickness="1" CornerRadius="7" Padding="14,12">
+                                    <TextBlock x:Name="DiscoveryEmptyText" Text="{Binding DiscoveryEmptyText}" Classes="caption" TextWrapping="Wrap"/>
+                                </Border>
+
+                                <Border IsVisible="{Binding IsDiscoveryErrorVisible}" Background="#FDECEA" BorderBrush="#F2C7C1" BorderThickness="1" CornerRadius="7" Padding="14,12">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock x:Name="DiscoveryErrorTitleText" Text="{Binding DiscoveryErrorTitleText}" FontSize="14" FontWeight="SemiBold" Foreground="#B4473D"/>
+                                        <TextBlock x:Name="DiscoveryErrorText" Text="{Binding DiscoveryErrorText}" Classes="caption" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border IsVisible="{Binding IsDiscoveryIdentityMismatchVisible}" Background="#FFF9EE" BorderBrush="#F0DFC0" BorderThickness="1" CornerRadius="7" Padding="14,12">
+                                    <TextBlock x:Name="DiscoveryIdentityMismatchText" Text="{Binding DiscoveryIdentityMismatchText}" Classes="caption" TextWrapping="Wrap"/>
+                                </Border>
+
+                                <TextBlock x:Name="DiscoveryNoteText" Text="{Binding DiscoveryNoteText}" Classes="caption" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+
                         <Border Classes="card" Background="#F7FAFF" BorderBrush="#DDE8F8">
                             <StackPanel Spacing="5">
                                 <TextBlock Classes="eyebrow" Text="COMING NEXT · 占位"/>
-                                <TextBlock Text="设备配对、局域网发现与跨设备同步" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
-                                <TextBlock Text="上面的清单只是 devices.list 返回的已确认账户设备快照（不是在线状态）。在线发现、配对、改名、吊销与跨设备同步仍未实现；不伪造在线状态，也不显示未返回的端点。" Classes="caption" TextWrapping="Wrap"/>
+                                <TextBlock Text="设备配对、改名、吊销与跨设备同步（仍未实现）" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource KitXText}"/>
+                                <TextBlock Text="在线发现已只读接入 discovery.list：设备清单里按 nodeId 合并了账户已确认设备与发现对端；发现对端只是最近签名公告线索（已发现 ≠ 已验证 / 已配对），不是在线状态，也不会写成账户设备。设备配对、改名、吊销与跨设备同步仍未实现；不伪造在线状态，也不显示未返回的字段（lastSource / 签名 / 证书 / 本地绑定地址）。" Classes="caption" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>

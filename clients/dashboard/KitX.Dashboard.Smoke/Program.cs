@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -10,7 +12,7 @@ namespace KitX.Dashboard.Smoke;
 
 internal static class Program
 {
-    private const string Usage = "Usage: KitX.Dashboard.Smoke --node <kitx-node(.exe)> [--dev-test-identity <label>] [--controller-smoke] [--fault-smoke] [--cancel-smoke] [--devices-smoke]" + " (or set KITX_NODE_PATH)";
+    private const string Usage = "Usage: KitX.Dashboard.Smoke --node <kitx-node(.exe)> [--dev-test-identity <label>] [--controller-smoke] [--fault-smoke] [--cancel-smoke] [--devices-smoke] [--discovery-smoke]" + " (or set KITX_NODE_PATH)";
 
     private static async Task<int> Main(string[] args)
     {
@@ -20,6 +22,7 @@ internal static class Program
         var faultSmoke = false;
         var cancelSmoke = false;
         var devicesSmoke = false;
+        var discoverySmoke = false;
 
         for (var index = 0; index < args.Length; index++)
         {
@@ -48,6 +51,9 @@ internal static class Program
                     break;
                 case "--devices-smoke":
                     devicesSmoke = true;
+                    break;
+                case "--discovery-smoke":
+                    discoverySmoke = true;
                     break;
                 default:
                     System.Console.Error.WriteLine("[dashboard-smoke] unknown argument: " + args[index]);
@@ -82,6 +88,9 @@ internal static class Program
 
         if (devicesSmoke)
             return await RunDevicesSmokeAsync(nodePath.Trim(), string.IsNullOrWhiteSpace(devLabel) ? null : devLabel.Trim());
+
+        if (discoverySmoke)
+            return await RunDiscoverySmokeAsync(nodePath.Trim(), string.IsNullOrWhiteSpace(devLabel) ? null : devLabel.Trim());
 
         return await RunAsync(nodePath.Trim(), string.IsNullOrWhiteSpace(devLabel) ? null : devLabel.Trim());
     }
@@ -670,6 +679,185 @@ internal static class Program
         }
     }
 
+    private static int FreshUdpPort()
+    {
+        using var socket = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        return ((IPEndPoint)socket.Client.LocalEndPoint!).Port;
+    }
+
+    private static DashboardDiscoveryOptions DiscoveryNodeOptions(int udpPort, int peerPort) => new()
+    {
+        Listen = "127.0.0.1:0",
+        Discover = true,
+        DiscoverBind = "127.0.0.1:" + udpPort.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        DiscoverPeers = new[] { "127.0.0.1:" + peerPort.ToString(System.Globalization.CultureInfo.InvariantCulture) },
+        DiscoverIntervalMs = 100,
+        DiscoverTtlMs = 5000,
+    };
+
+    /// <summary>
+    /// Real-Node discovery.list smoke (opt-in): default start is unavailable (discovery_not_enabled,
+    /// not an error). Then two real Node processes are started with the Dashboard's explicit
+    /// discovery options forwarded verbatim (--listen 127.0.0.1:0 --discover --discover-bind
+    /// 127.0.0.1:&lt;free udp&gt; --discover-peer 127.0.0.1:&lt;other free udp&gt; ...): each discovery.list
+    /// shows the other peer as discovered, fresh and dialable, but not verified/account-confirmed.
+    /// </summary>
+    private static async Task<int> RunDiscoverySmokeAsync(string nodePath, string? devTestIdentity)
+    {
+        var checks = 0;
+        var failures = 0;
+        void Check(bool condition, string name)
+        {
+            checks++;
+            if (condition) System.Console.WriteLine("[dashboard-discovery-smoke] ok " + name);
+            else
+            {
+                failures++;
+                System.Console.Error.WriteLine("[dashboard-discovery-smoke] FAIL " + name);
+            }
+        }
+
+        try
+        {
+            // 1) Default start: no --listen/--discover -> discovery.list available=false is normal.
+            await using (var controller = new DashboardController())
+            {
+                Check(await controller.ConnectAsync(nodePath, devTestIdentity), "default connect (no discovery flags)");
+                var snapshot = controller.GetSnapshot();
+                Check(snapshot.Devices is { IsUnavailable: true }, "default: devices stays unavailable without account-state");
+                Check(snapshot.Discovery is { IsUnavailable: true }, "default: Discovery is Unavailable");
+                Check(snapshot.Discovery?.UnavailableReason == "discovery_not_enabled",
+                    "default: unavailableReason=discovery_not_enabled");
+                Check(snapshot.Discovery?.IsError == false && snapshot.Discovery?.Peers.Count == 0,
+                    "default: not an error and no fabricated peers");
+                Check(snapshot.IsConnected, "default: Node remains connected");
+                var vm = new DashboardViewModel(controller);
+                vm.Apply(snapshot);
+                Check(vm.IsDiscoveryUnavailableVisible && !vm.IsDiscoveryErrorVisible && !vm.IsDiscoveryEmptyVisible,
+                    "default: view model shows discovery unavailable, not error/empty");
+                Check(vm.DevicesUnavailableHintText.Contains("--account-state <file>", StringComparison.Ordinal),
+                    "default: account-state hint remains intact");
+                Check(!vm.IsDevicesListVisible && vm.DeviceItems.Count == 0, "default: no device rows fabricated");
+                await controller.DisconnectAsync();
+            }
+
+            // 2) Two real Node processes with explicit loopback discovery flags forwarded by DashboardSession.
+            var udpA = FreshUdpPort();
+            var udpB = FreshUdpPort();
+            while (udpB == udpA)
+                udpB = FreshUdpPort();
+            var optionsA = DiscoveryNodeOptions(udpA, udpB);
+            var optionsB = DiscoveryNodeOptions(udpB, udpA);
+            var controllerA = new DashboardController((path, dev) => new DashboardSession(path, dev, null, optionsA));
+            var controllerB = new DashboardController((path, dev) => new DashboardSession(path, dev, null, optionsB));
+            try
+            {
+                Check(await controllerA.ConnectAsync(nodePath, devTestIdentity), "discovery A connect");
+                Check(await controllerB.ConnectAsync(nodePath, devTestIdentity), "discovery B connect");
+                var connectedA = controllerA.GetSnapshot();
+                var connectedB = controllerB.GetSnapshot();
+                Check(connectedA.Discovery is { IsAvailable: true }, "discovery A: available=true with --listen --discover forwarded");
+                Check(connectedB.Discovery is { IsAvailable: true }, "discovery B: available=true with --listen --discover forwarded");
+                Check(connectedA.Discovery?.Source == "network_discovery" && connectedA.Discovery?.TableTtlMs == 5000,
+                    "discovery A: source and tableTtlMs=5000 preserved");
+                Check(connectedA.Discovery?.SelfNodeId is { Length: 43 }, "discovery A: selfNodeId is 43 chars");
+                Check(connectedB.Discovery?.SelfNodeId is { Length: 43 }, "discovery B: selfNodeId is 43 chars");
+                var selfA = connectedA.Discovery?.SelfNodeId ?? string.Empty;
+                var selfB = connectedB.Discovery?.SelfNodeId ?? string.Empty;
+                Check(selfA.Length == 43 && selfB.Length == 43 && !string.Equals(selfA, selfB, StringComparison.Ordinal),
+                    "discovery: two ephemeral loopback identities have distinct selfNodeIds");
+                Check(connectedA.Devices is { IsUnavailable: true }, "discovery A: devices stays unavailable without account-state");
+
+                // discovery.list is a pull snapshot (no event push): poll with explicit RefreshAsync.
+                var seen = false;
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(12);
+                while (!seen && DateTime.UtcNow < deadline)
+                {
+                    await controllerA.RefreshAsync();
+                    await controllerB.RefreshAsync();
+                    var a = controllerA.GetSnapshot().Discovery;
+                    var b = controllerB.GetSnapshot().Discovery;
+                    seen = a is { IsAvailable: true } && b is { IsAvailable: true }
+                        && a.Peers.Any(p => p.NodeId == selfB) && b.Peers.Any(p => p.NodeId == selfA);
+                    if (!seen)
+                        await Task.Delay(100);
+                }
+                Check(seen, "discovery: two loopback Node processes discover each other within 12s");
+                var snapA = controllerA.GetSnapshot();
+                var snapB = controllerB.GetSnapshot();
+                var peerInA = snapA.Discovery?.Peers.FirstOrDefault(p => p.NodeId == selfB);
+                var peerInB = snapB.Discovery?.Peers.FirstOrDefault(p => p.NodeId == selfA);
+                Check(peerInA is not null && peerInB is not null, "discovery: each live table carries the other NodeId");
+                Check(peerInA?.Trust == "discovered", "discovery: trust is discovered, not auto-verified");
+                Check(peerInA is { Fresh: true, Dialable: true }, "discovery: live loopback peer is fresh && dialable");
+                Check(peerInA is { Endpoints.Count: 1 }
+                    && peerInA.Endpoints[0].StartsWith("127.0.0.1:", StringComparison.Ordinal),
+                    "discovery: signed announce endpoint is the loopback listener");
+                Check(peerInA is { Account: null, CertificateExpiresAtUnixMs: null },
+                    "discovery: peer is not account-confirmed (account/certificate null)");
+                Check(peerInA is not null && peerInA.LastAnnouncedUnixMs > 0
+                    && peerInA.ExpiresAtUnixMs == peerInA.LastAnnouncedUnixMs + 5000,
+                    "discovery: expiresAtUnixMs = lastAnnouncedUnixMs + tableTtlMs");
+                Check(peerInA is not null && (snapA.Discovery?.NowUnixMs ?? 0) < peerInA.ExpiresAtUnixMs,
+                    "discovery: fresh peer expires after the Node nowUnixMs");
+                Check(peerInA is not null && peerInA.Seq >= 1, "discovery: announce seq is recorded");
+                var peerInAEndpoints = peerInA?.Endpoints ?? Array.Empty<string>();
+                Check(!peerInAEndpoints.Any(e => e.StartsWith("0.0.0.0", StringComparison.Ordinal)),
+                    "discovery: endpoint is the concrete 127.0.0.1 listener, not a wildcard bind");
+
+                // ViewModel: discovery-only rows (account devices unavailable) merged by nodeId.
+                var vm = new DashboardViewModel(controllerA);
+                vm.Apply(snapA);
+                var peerCount = snapA.Discovery?.Peers.Count ?? -1;
+                Check(peerCount >= 1 && vm.IsDevicesListVisible && vm.DeviceItems.Count == peerCount,
+                    "discovery vm: every peer gets a merged row even without account devices");
+                var row = vm.DeviceItems.FirstOrDefault(i => i.NodeId == selfB);
+                Check(row is { IsDiscoveryOnly: true, IsSelf: false, HasDiscovery: true },
+                    "discovery vm: loopback peer is a discovery-only row, not self/account");
+                Check(row?.DisplayName == selfB, "discovery vm: peer-only row displays nodeId");
+                Check(row?.IsDialableCandidate == true, "discovery vm: fresh && dialable peer is a dialable candidate");
+                Check(row?.DiscoveryTrustText.Contains("已发现（未验证）", StringComparison.Ordinal) == true,
+                    "discovery vm: trust wording is discovered (unverified)");
+                Check(row?.DiscoveryEndpointsText.Contains("127.0.0.1:", StringComparison.Ordinal) == true,
+                    "discovery vm: endpoint shown from signed announce");
+                Check(row?.DiscoveryAnnouncedText.Contains("sender", StringComparison.Ordinal) == true,
+                    "discovery vm: announce time labelled as sender time");
+                Check(vm.DiscoveryBadgeText == "已启用" && vm.DevicesUnavailableHintText.Length > 0,
+                    "discovery vm: enabled discovery badge with account unavailable hint still present");
+                Check(!vm.IsDiscoveryIdentityMismatchVisible, "discovery vm: account unavailable means no mismatch warning");
+
+                Check(await controllerA.RefreshAsync(), "discovery A: explicit refresh succeeds");
+                var refreshedA = controllerA.GetSnapshot().Discovery;
+                Check(refreshedA is { IsAvailable: true } && refreshedA.Peers.Any(p => p.NodeId == selfB),
+                    "discovery A: refresh re-reads the live discovery list");
+                Check(controllerA.GetSnapshot().Devices is { IsUnavailable: true },
+                    "discovery A: refresh keeps devices unavailable");
+
+                await controllerA.DisconnectAsync();
+                Check(controllerA.GetSnapshot().Discovery is null, "discovery A: disconnect clears the discovery snapshot");
+            }
+            finally
+            {
+                await controllerB.DisconnectAsync();
+                await controllerA.DisposeAsync();
+                await controllerB.DisposeAsync();
+            }
+
+            if (failures != 0)
+            {
+                System.Console.Error.WriteLine("[dashboard-discovery-smoke] FAIL checks=" + checks + " failures=" + failures);
+                return 1;
+            }
+            System.Console.WriteLine("[dashboard-discovery-smoke] PASS checks=" + checks + " failures=0 mode="
+                + (devTestIdentity is null ? "u-local" : "dev-test"));
+            return 0;
+        }
+        catch (Exception exception)
+        {
+            System.Console.Error.WriteLine("[dashboard-discovery-smoke] EXCEPTION: " + exception);
+            return 1;
+        }
+    }
     private static async Task<bool> WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;

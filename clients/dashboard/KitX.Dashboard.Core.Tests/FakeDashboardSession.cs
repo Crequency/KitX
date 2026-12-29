@@ -20,6 +20,7 @@ internal sealed class FakeDashboardSession : IDashboardNodeSession
     public int ConnectCalls;
     public int RefreshCalls;
     public int ListDevicesCalls;
+    public int ListDiscoveryCalls;
     public int InvokeCalls;
     public int DisposeCalls;
     public int CancelInvokeCalls;
@@ -31,6 +32,8 @@ internal sealed class FakeDashboardSession : IDashboardNodeSession
     public Func<CancellationToken, Task> RefreshHandler { get; set; } = _ => Task.CompletedTask;
     public Func<CancellationToken, Task<NodeDevicesListResult>> ListDevicesHandler { get; set; } =
         _ => Task.FromResult(FakeData.DevicesUnavailable());
+    public Func<CancellationToken, Task<NodeDiscoveryListResult>> ListDiscoveryHandler { get; set; } =
+        _ => Task.FromResult(FakeData.DiscoveryUnavailable());
     public Func<NodeInvokeRequest, CancellationToken, Task<NodeInvokeResult>> InvokeHandler { get; set; } =
         (_, _) => Task.FromResult(FakeData.FailedInvoke("not-configured"));
     public Func<string, CancellationToken, Task>? CancelInvokeHandler { get; set; }
@@ -53,6 +56,12 @@ internal sealed class FakeDashboardSession : IDashboardNodeSession
     {
         Interlocked.Increment(ref ListDevicesCalls);
         return await ListDevicesHandler(cancellationToken);
+    }
+
+    public async Task<NodeDiscoveryListResult> ListDiscoveryAsync(CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref ListDiscoveryCalls);
+        return await ListDiscoveryHandler(cancellationToken);
     }
 
     public async Task<NodeInvokeResult> InvokeAsync(NodeInvokeRequest request, CancellationToken cancellationToken = default)
@@ -126,6 +135,23 @@ internal static class FakeData
 
     public static NodeDevicesListResult DevicesAvailable(params NodeDeviceSummary[] devices) =>
         new(true, "account_replica", new NodeAccountScope("issuer.test", "acct-1"), "node-test", 12, devices, null);
+
+    public static NodeDiscoveryListResult DiscoveryUnavailable(string reason = "discovery_not_enabled",
+        long nowUnixMs = 1_766_990_000_000) =>
+        new(false, "network_discovery", null, nowUnixMs, null, Array.Empty<NodeDiscoveryPeer>(), reason);
+
+    public static NodeDiscoveryListResult DiscoveryAvailable(params NodeDiscoveryPeer[] peers) =>
+        DiscoveryAvailable("self-discovery-node", peers);
+
+    public static NodeDiscoveryListResult DiscoveryAvailable(string selfNodeId, params NodeDiscoveryPeer[] peers) =>
+        new(true, "network_discovery", selfNodeId, 1_766_990_000_000, 7000, peers, null);
+
+    public static NodeDiscoveryPeer Peer(string nodeId, string trust = "discovered", bool fresh = true,
+        bool dialable = true, string[]? endpoints = null, ulong seq = 12,
+        long lastAnnouncedUnixMs = 1_766_989_999_000, long expiresAtUnixMs = 1_766_990_006_000,
+        long? certificateExpiresAtUnixMs = null, NodeDiscoveryAccount? account = null) =>
+        new(nodeId, endpoints ?? new[] { "127.0.0.1:24040" }, trust, seq, lastAnnouncedUnixMs,
+            expiresAtUnixMs, certificateExpiresAtUnixMs, account, fresh, dialable);
 
     public static NodeInvokeResult FailedInvoke(string code = "permission.denied")
     {
